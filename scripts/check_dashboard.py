@@ -3967,11 +3967,11 @@ def _run_scoped_questions_flow(browser, origin: str, store: SyntheticStore, scre
             store.items["orbiter"]["running"] = [
                 {"id": "run-w1", "title": "Build preview assets", "about": "task-w1", "role": "implement", "model": "sonnet"},
             ]
-            # Daemon guarantees status:"queued" for queued tasks; keep one older working-shaped entry too to prove no duplicates for either.
+            # Real a43f7a96 server detail shape: running task has status:"working", queued tasks have status:"queued".
             store.items["orbiter"]["work"] = [
                 {"id": "task-w1", "title": "Build preview assets", "status": "working"},
                 {"id": "task-q1", "title": "Re-index archive shards", "status": "queued"},
-                {"id": "task-q2", "title": "Verify warm cache", "status": "working"},
+                {"id": "task-q2", "title": "Verify warm cache", "status": "queued"},
             ]
             store.items["orbiter"]["stoppable"] = {"run-w1": "task-w1"}
             store.items["orbiter"]["queued_stoppable"] = [
@@ -4102,11 +4102,13 @@ def _run_scoped_questions_flow(browser, origin: str, store: SyntheticStore, scre
             page.locator(".decision-title", has_text="Pick staging region for synthetic rollout").wait_for(timeout=5000)
             assert page.locator(".decision-questions[data-about='d-oldest'] .question-form").count() == 0
             assert page.locator("#questions-card .question-form[data-target-kind='general']").count() == 0
-            preserved = page.locator("#questions-card .question-preserved-refusal[data-about='d-unknown']")
+            preserved = page.locator("#questions-card .question-composer[data-about='d-unknown']")
             preserved.wait_for(state="visible", timeout=5000)
-            _assert_in_viewport(page, "#questions-card .question-preserved-refusal[data-about='d-unknown']")
-            pres_text = preserved.inner_text()
-            assert "d-unknown is no longer open" in pres_text and "Does Strip tags alter markdown?" in pres_text, pres_text
+            _assert_in_viewport(page, "#questions-card .question-composer[data-about='d-unknown'] .question-status")
+            assert "d-unknown is no longer open" in preserved.locator(".question-status").inner_text()
+            assert preserved.locator(".question-input").input_value() == "Does Strip tags alter markdown?"
+            if screenshots_dir is not None:
+                page.screenshot(path=str(screenshots_dir / f"scoped-questions-orphan-refusal-{label}.png"), full_page=False)
 
             # 4. Queued non-parent Stop: stale queue 409 sends explicit expected_run: null, keeps refusal in viewport, never stops replacement.
             q1_ctrl = page.locator(".queued-item[data-task-id='task-q1'] .stop-worker-control[data-task-id='task-q1'][data-queued='true']")
@@ -4203,7 +4205,7 @@ def _run_scoped_questions_flow(browser, origin: str, store: SyntheticStore, scre
             h_item = page.locator("#questions-card .question-item[data-request-id='q-harbor-1']")
             h_item.wait_for(state="visible", timeout=5000)
             assert "Yes, KMS key rotation is enabled." in h_item.inner_text()
-            assert page.locator("#questions-card .question-preserved-refusal").count() == 0
+            assert page.locator("#questions-card .question-composer[data-about]").count() == 0
             assert page.locator("#questions-card .question-item").count() == 1
             assert page.locator(".stop-status").count() == 0
             assert page.locator(".running-group").count() == 0
@@ -4269,6 +4271,16 @@ def _run_shortcuts_flow(browser, origin: str, store: SyntheticStore, screenshots
                 }
             )
             store.items["orbiter"]["waiting"] = len(store.items["orbiter"]["decisions"])
+            store.items["orbiter"]["approvals"] = [
+                {
+                    "id": "acme/demo#77",
+                    "title": "Enable synthetic shard cache",
+                    "head": "1234567890ab",
+                    "checks": "green",
+                    "approval": "acme/demo#77@1234567",
+                    "lane": "lane-orbiter",
+                }
+            ]
             store.items[APPROVAL["drive_id"]] = {
                 "id": APPROVAL["drive_id"],
                 "name": "Synthetic widgets",
@@ -4300,9 +4312,9 @@ def _run_shortcuts_flow(browser, origin: str, store: SyntheticStore, screenshots
             _wait_until(lambda: store.active_stream_drives() == ["orbiter"], label="shortcuts orbiter stream")
             _assert_layout_and_banner(page)
 
-            # 1. ? opens shared shadcn help dialog; dialog blocks board shortcuts; Esc closes it.
+            # 1. ? opens native modal <dialog> with shared shadcn card; blocks board shortcuts; Esc closes it and restores focus.
             page.keyboard.press("?")
-            dlg = page.locator("#keys-dialog[role='dialog'][aria-modal='true']")
+            dlg = page.locator("dialog#keys-dialog[open][role='dialog'][aria-modal='true']")
             dlg.wait_for(state="visible", timeout=5000)
             assert dlg.locator("[data-slot='card']").count() == 1
             assert dlg.locator("[data-slot='button']").count() >= 1
@@ -4315,6 +4327,11 @@ def _run_shortcuts_flow(browser, origin: str, store: SyntheticStore, screenshots
             if screenshots_dir is not None:
                 page.screenshot(path=str(screenshots_dir / f"shortcuts-help-{label}.png"), full_page=False)
             page.keyboard.press("Escape")
+            dlg.wait_for(state="hidden", timeout=5000)
+            # Backdrop click also closes native modal dialog.
+            page.keyboard.press("?")
+            dlg.wait_for(state="visible", timeout=5000)
+            dlg.evaluate("(d) => d.dispatchEvent(new MouseEvent('click', { bubbles: true }))")
             dlg.wait_for(state="hidden", timeout=5000)
 
             # 2. Modifiers and key repeats are ignored.
@@ -4390,12 +4407,20 @@ def _run_shortcuts_flow(browser, origin: str, store: SyntheticStore, screenshots
             page.keyboard.press("q")
             assert page.evaluate("Boolean(document.activeElement?.closest('#waiting-card, #decision-content'))")
 
-            # 5. j / k move across waiting items ([d-unknown, d-oldest, d-ten]); 1-9 disabled for >9 options; o opens full view page.
+            # 5. Mixed queue j / k steps across both waiting decisions ([d-unknown, d-oldest, d-ten]) and waiting PRs; 1-9 disabled for >9 options; o opens full view page.
             page.keyboard.press("j")
             page.locator(".decision-title", has_text="Pick synthetic shard bucket (10 options)").wait_for(timeout=5000)
             page.keyboard.press("1")
             page.keyboard.press("9")
             assert len(store.calls) == 0, "1-9 must not fire when decision has >9 options"
+            page.keyboard.press("j")
+            assert page.evaluate("document.activeElement === document.querySelector(\"#context-card .approval-item[data-pr-id='acme/demo#77'] .approval-open\")")
+            page.keyboard.press("a")
+            assert not store.approvals
+            if screenshots_dir is not None:
+                page.screenshot(path=str(screenshots_dir / f"shortcuts-mixed-queue-pr-{label}.png"), full_page=False)
+            page.keyboard.press("k")
+            page.locator(".decision-title", has_text="Pick synthetic shard bucket (10 options)").wait_for(timeout=5000)
             page.keyboard.press("k")
             page.locator(".decision-title", has_text="Pick staging region for synthetic rollout").wait_for(timeout=5000)
             page.keyboard.press("k")
@@ -4454,7 +4479,7 @@ def _run_shortcuts_flow(browser, origin: str, store: SyntheticStore, screenshots
             assert store.acts[-1]["action"] == "undo:d-oldest" and store.acts[-1]["drive"] == "orbiter"
             page.locator(".option-btn[data-option-id='opt-us-west']:not(:disabled)").wait_for(timeout=5000)
 
-            # 7. Stream replacement removes focused decision -> 1 must not retarget to replacement without refocus.
+            # 7. Stream replacement removes focused decision -> 1 must not retarget to replacement without refocus; j onto PR blocks 1 retargeting too.
             with store.lock:
                 store.items["orbiter"]["decisions"] = [d for d in store.items["orbiter"]["decisions"] if d["id"] == "d-unknown"]
                 store.items["orbiter"]["waiting"] = len(store.items["orbiter"]["decisions"])
@@ -4464,6 +4489,11 @@ def _run_shortcuts_flow(browser, origin: str, store: SyntheticStore, screenshots
             page.keyboard.press("1")
             assert len(store.calls) == calls_before, "Replacement decision must not be answered without refocus"
             page.locator("#shortcut-status").wait_for(state="visible", timeout=5000)
+            page.keyboard.press("j")
+            assert page.evaluate("document.activeElement === document.querySelector(\"#context-card .approval-item[data-pr-id='acme/demo#77'] .approval-open\")")
+            page.keyboard.press("1")
+            assert len(store.calls) == calls_before, "PR focus must not retarget 1-9 to decision without refocus"
+            assert page.evaluate("document.activeElement === document.querySelector('#decision-content .decision-title')")
 
             # 8. Stop form Escape closes and Ctrl+Enter submits.
             page.locator(".stop-worker-trigger").click()

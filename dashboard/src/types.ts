@@ -118,7 +118,7 @@ export const isDrivePaused = (drv: { state?: string | null } | null | undefined)
 
 export function revealElement(
   el: HTMLElement | null,
-  opts: { focus?: boolean; block?: ScrollLogicalPosition; pad?: number; scrollTop?: boolean } = {},
+  opts: { focus?: boolean; block?: ScrollLogicalPosition; scrollTop?: boolean } = {},
 ): boolean {
   if (!el || !el.isConnected || typeof window === "undefined") return false;
   if (opts.scrollTop) window.scrollTo(0, 0);
@@ -126,23 +126,16 @@ export function revealElement(
     if (el.tabIndex < 0 && !el.hasAttribute("tabindex")) el.tabIndex = -1;
     el.focus({ preventScroll: true });
   }
-  if (opts.scrollTop) return true;
-  const r = el.getBoundingClientRect();
-  const vh = window.innerHeight || document.documentElement.clientHeight || 0;
-  if (vh <= 0 || r.height <= 0) return true;
-  const pad = opts.pad ?? 0;
-  if (opts.block) {
-    if (r.top < pad || r.bottom > vh - pad) el.scrollIntoView({ block: opts.block });
-  } else if (r.top < pad) {
-    window.scrollBy({ top: Math.floor(r.top - pad), behavior: "auto" });
-  } else if (r.bottom > vh - pad) {
-    window.scrollBy({ top: Math.ceil(r.bottom - (vh - pad)), behavior: "auto" });
+  if (!opts.scrollTop) {
+    const block = opts.block ?? "nearest";
+    const r = el.getBoundingClientRect();
+    if (block === "nearest" || r.top < 0 || r.bottom > window.innerHeight) el.scrollIntoView({ block });
   }
   return true;
 }
 
-export function revealNextFrame(getEl: () => HTMLElement | null, pad = 16): () => void {
-  const run = () => { revealElement(getEl(), { pad }); };
+export function revealNextFrame(getEl: () => HTMLElement | null): () => void {
+  const run = () => { revealElement(getEl()); };
   run();
   const raf = requestAnimationFrame(run);
   return () => cancelAnimationFrame(raf);

@@ -593,11 +593,8 @@ export function useBoard(options: UseBoardOptions = {}) {
       applyRoute, closeStream, cancelPageFetch,
       actions: {
         selectDrive, undoAnswer, postApproval, reloadApproval,
-        askCoordinator: (payload: AskPayload) => postScopedAct(payload),
-        askQuestion: (payload: QuestionPayload) => postScopedAct(payload),
-        stopWorker: (payload: StopPayload) => postScopedAct(payload),
-        refreshContext: () =>
-          s.selectedDriveId && !s.inFlight ? refreshCurrentDrive(s.selectedDriveId, { preserveNotice: true }).then(() => undefined) : Promise.resolve(),
+        postAct: postScopedAct,
+        refreshContext: () => { if (s.selectedDriveId && !s.inFlight) void refreshCurrentDrive(s.selectedDriveId, { preserveNotice: true }); },
         reloadDrives: () => loadDrivesList({ selectIfEmpty: true }),
         refresh: async () => {
           if (s.inFlight) return;

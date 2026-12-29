@@ -1,7 +1,7 @@
 import * as React from "react";
 import { flushSync } from "react-dom";
 import { createRoot } from "react-dom/client";
-import { ItemQuestionsSection, normalizeQuestions, QuestionsCard, useScopedQuestions } from "./actions";
+import { ItemQuestionsSection, QuestionsCard, useScopedQuestions } from "./actions";
 import { Blocks, type LinkMap, type PageBlock } from "./blocks";
 import { ApprovalView, DriveContext } from "./context";
 import { DecisionPanel, renderCustomTrial, WaitingList, type InFlightAction as PanelInFlight } from "./decision";
@@ -9,6 +9,9 @@ import { DriveHeader } from "./drive-header";
 import { KeyboardShortcuts, type QuestionComposerHandle } from "./shortcuts";
 import { isDrivePaused, isPositiveInt, nonEmptyText } from "./types";
 import { useBoard, type UseBoardOptions } from "./use-board";
+
+const CTX_ITEM_ATTRS = ["data-pr-id", "data-decision-id", "data-task-id", "data-about"] as const;
+const CTX_ITEM_SEL = CTX_ITEM_ATTRS.map((a) => `#context-card [${a}]`).join(", ");
 
 export function renderBlocks(blocks: readonly PageBlock[], opts?: { links?: LinkMap | null }): DocumentFragment {
   const host = document.createElement("div");
@@ -43,17 +46,20 @@ export function DashboardApp(options: UseBoardOptions = {}) {
   const driveId = board.selectedDriveId ?? "";
   const driveName = nonEmptyText(board.driveData?.name) || nonEmptyText(board.drives.find((d) => d.id === driveId)?.name) || driveId;
   const drivePaused = isDrivePaused(board.driveData);
-  const questions = React.useMemo(() => normalizeQuestions(board.driveData?.questions), [board.driveData?.questions]);
-  const questionsCtrl = useScopedQuestions(driveId, board.askQuestion, board.refreshContext, board.driveData, drivePaused);
+  const questions = board.driveData?.questions ?? [];
+  const questionsCtrl = useScopedQuestions(driveId, board.postAct, board.refreshContext, board.driveData, drivePaused);
   const itemTitles = React.useMemo(() => {
     const map = new Map<string, string>();
-    const add = (id: unknown, title: unknown) => { const k = nonEmptyText(id), v = nonEmptyText(title); if (k && v && !map.has(k)) map.set(k, v); };
-    for (const d of board.waitingDecisions) add(d.id, d.title);
-    if (board.activeDecision) add(board.activeDecision.id, board.activeDecision.title);
-    for (const p of board.driveData?.past_decisions ?? []) add(p.id, p.title);
-    for (const r of board.driveData?.running ?? []) { add(r.id, r.title); add(r.about, r.title); }
-    for (const q of board.driveData?.queued_stoppable ?? []) add(q.task, q.title);
-    for (const a of board.driveData?.approvals ?? []) { add(a.id, a.title); add(a.approval, a.title); }
+    const d = board.driveData;
+    const rows: readonly { id?: unknown; about?: unknown; approval?: unknown; title?: unknown }[] = [
+      ...board.waitingDecisions, ...(board.activeDecision ? [board.activeDecision] : []),
+      ...(d?.past_decisions ?? []), ...(d?.running ?? []), ...(d?.work ?? []), ...(d?.approvals ?? []),
+    ];
+    for (const r of rows) {
+      const title = nonEmptyText(r.title);
+      if (!title) continue;
+      for (const k of [r.id, r.about, r.approval].map(nonEmptyText)) if (k && !map.has(k)) map.set(k, title);
+    }
     return map;
   }, [board.activeDecision, board.driveData, board.waitingDecisions]);
   const resolveTitle = React.useCallback((id: string) => itemTitles.get(id) ?? id, [itemTitles]);
@@ -64,12 +70,8 @@ export function DashboardApp(options: UseBoardOptions = {}) {
   const questionComposer: QuestionComposerHandle = {
     open: () => {
       if (!canAskQuestions || drivePaused) return false;
-      const ctxEl = document.activeElement instanceof Element
-        ? document.activeElement.closest("#context-card [data-pr-id], #context-card [data-decision-id], #context-card [data-task-id], #context-card [data-about]")
-        : null;
-      const ctxId = ctxEl
-        ? nonEmptyText(ctxEl.getAttribute("data-pr-id") || ctxEl.getAttribute("data-decision-id") || ctxEl.getAttribute("data-task-id") || ctxEl.getAttribute("data-about"))
-        : "";
+      const ctxEl = document.activeElement instanceof Element ? document.activeElement.closest(CTX_ITEM_SEL) : null;
+      const ctxId = ctxEl ? CTX_ITEM_ATTRS.map((a) => nonEmptyText(ctxEl.getAttribute(a))).find(Boolean) ?? "" : "";
       if (ctxId) {
         questionsCtrl.openComposer({ about: ctxId, title: resolveTitle(ctxId) }, ctxId !== activeItemId);
         return true;
@@ -154,7 +156,7 @@ export function DashboardApp(options: UseBoardOptions = {}) {
                 hidden={hideWaiting}
                 onSelect={board.selectDecision}
               />
-              <DriveContext drive={board.driveData} loading={board.driveLoading} error={board.driveError} onAsk={board.askCoordinator} onStop={board.stopWorker} onRefreshDrive={board.refreshContext} />
+              <DriveContext drive={board.driveData} loading={board.driveLoading} error={board.driveError} onAsk={board.postAct} onStop={board.postAct} onRefreshDrive={board.refreshContext} />
               <QuestionsCard
                 driveId={driveId} driveName={driveName} activeItemId={activeItemId}
                 questions={questions} controller={questionsCtrl} resolveTitle={resolveTitle}

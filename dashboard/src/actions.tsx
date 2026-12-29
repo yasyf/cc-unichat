@@ -1,32 +1,18 @@
 import * as React from "react";
 import { Badge, Button, Card, CardContent, CardHeader, CardTitle, ChevronIcon, Collapsible, CollapsibleContent, CollapsibleTrigger, ITEM_CLS, LIST_CLS, ROW_CLS } from "./ui";
-import { createRequestId, isPositiveInt, isRecord, nonEmptyText, revealNextFrame } from "./types";
+import { createRequestId, isPositiveInt, nonEmptyText, revealNextFrame } from "./types";
 
 export interface AskPayload { drive: string; action: "ask"; value: string; request_id: string; lane: string; }
 export interface StopPayload { drive: string; action: `stop:${string}`; value: string; expected_run: string | null; request_id: string; }
 export interface QuestionPayload { drive: string; action: "question"; value: string; request_id: string; about?: string; }
-export interface QuestionInput { request_id?: string | null; about?: string | null; text?: string | null; reply?: string | null; }
-export interface NormalizedQuestion { request_id: string; about: string | null; text: string; reply: string | null; }
+export interface QuestionItem { request_id: string; about?: string | null; text: string; reply?: string | null; }
 export interface QuestionTarget { about: string | null; title?: string; }
 export interface ActionResult { status: number; ok: boolean; data: Record<string, unknown> | null; }
-
-export function normalizeQuestions(raw: unknown): NormalizedQuestion[] {
-  if (!Array.isArray(raw)) return [];
-  const byId = new Map<string, NormalizedQuestion>();
-  for (const e of raw) {
-    if (!isRecord(e)) continue;
-    const request_id = nonEmptyText(e.request_id), text = nonEmptyText(e.text);
-    if (!request_id || !text) continue;
-    byId.set(request_id, { request_id, about: nonEmptyText(e.about) || null, text, reply: nonEmptyText(e.reply) || null });
-  }
-  return Array.from(byId.values());
-}
 
 type StatusTone = "pending" | "ok" | "conflict" | "error";
 export type ActionStatus = { kind: StatusTone; text: string; draft?: string } | null;
 type ActionPhase = "idle" | "busy" | "retry" | "done";
 type ActionOutcome = "ok" | "conflict" | "retry" | "idle" | "clear";
-type RefreshFn = () => Promise<void> | void;
 
 const FIELD_CLS = "w-full min-w-0 rounded-md border border-input bg-background px-2.5 py-1.5 text-sm text-foreground placeholder:text-muted-foreground outline-none focus-visible:border-ring focus-visible:ring-2 focus-visible:ring-ring";
 const STATUS_CLS: Record<StatusTone, string> = {
@@ -40,37 +26,18 @@ const runAct = async <T,>(fn: (payload: T) => Promise<ActionResult>, payload: T)
   try { return await fn(payload); } catch { return { status: 0, ok: false, data: null }; }
 };
 
-function useActionReveal(driveId: string, refreshKey: unknown, onBump: (key: string) => void) {
-  const driveRef = React.useRef(driveId), bumpRef = React.useRef(onBump);
-  const genRef = React.useRef(0), pendingRef = React.useRef<{ key: string; gen: number } | null>(null);
+function usePostRefreshReveal(driveId: string, refreshKey: unknown, onReveal: (key: string) => void) {
+  const driveRef = React.useRef(driveId), pendingRef = React.useRef<string | null>(null);
   driveRef.current = driveId;
-  bumpRef.current = onBump;
-
-  const cancel = React.useCallback(() => {
-    genRef.current += 1;
-    pendingRef.current = null;
-  }, []);
-
-  React.useEffect(() => { cancel(); }, [driveId, cancel]);
+  const run = React.useEffectEvent(onReveal);
+  React.useEffect(() => { pendingRef.current = null; }, [driveId]);
   React.useEffect(() => {
-    const pend = pendingRef.current;
-    if (pend && pend.gen === genRef.current) {
-      pendingRef.current = null;
-      bumpRef.current(pend.key);
-    }
-  }, [driveId, refreshKey]);
-
-  const begin = () => {
+    if (pendingRef.current === null) return;
+    const key = pendingRef.current;
     pendingRef.current = null;
-    return ++genRef.current;
-  };
-  const afterRefresh = (reqDrive: string, gen: number, key: string, onRefresh?: RefreshFn) => {
-    pendingRef.current = { key, gen };
-    void Promise.resolve(onRefresh?.()).then(() => {
-      if (driveRef.current === reqDrive && genRef.current === gen) bumpRef.current(key);
-    });
-  };
-  return { driveRef, begin, cancel, afterRefresh };
+    run(key);
+  }, [driveId, refreshKey]);
+  return { driveRef, arm: (key: string) => { pendingRef.current = key; }, clear: () => { pendingRef.current = null; } };
 }
 
 function classifyAct(res: ActionResult, opts: {
@@ -95,14 +62,50 @@ export function ActionStatusLine({
   React.useEffect(() => {
     if (!status || revealToken <= 0 || revealToken === lastRevealRef.current) return;
     lastRevealRef.current = revealToken;
-    return revealNextFrame(() => (ref.current?.closest(".question-preserved-refusal") as HTMLElement | null) ?? ref.current);
+    return revealNextFrame(() => ref.current);
   }, [status, revealToken]);
   if (!status) return null;
   return (
-    <p ref={ref} className={`${cls} m-0 text-xs font-medium [overflow-wrap:anywhere] ${STATUS_CLS[status.kind]}`} role="status" data-kind={status.kind}>
+    <p ref={ref} className={`${cls} scroll-my-4 m-0 text-xs font-medium [overflow-wrap:anywhere] ${STATUS_CLS[status.kind]}`} role="status" data-kind={status.kind}>
       <span>{status.text}</span>
       {showDraft && status.draft && <span className="stop-unsent-reason mt-0.5 block font-normal text-muted-foreground">{draftLabel}: {status.draft}</span>}
     </p>
+  );
+}
+
+/** Shared composer form for Coordinator Ask, item questions, and drive questions with distinct caller routing and guards. */
+function MessageComposerForm({
+  id, formClass, inputId, inputClass, inputRef, submitId, submitClass, statusClass,
+  driveId, coordinator, about, targetKind, targetLabel, ariaLabel, placeholder, hint, submitLabel,
+  value, readOnly, phase, status, showStatusDraft = true, revealToken = 0, onChange, onSubmit,
+}: {
+  id?: string; formClass: string; inputId?: string; inputClass: string; inputRef?: React.RefObject<HTMLTextAreaElement | null>;
+  submitId?: string; submitClass?: string; statusClass: string;
+  driveId: string; coordinator?: string; about?: string; targetKind?: "item" | "general"; targetLabel?: string;
+  ariaLabel: string; placeholder: string; hint: string; submitLabel: string;
+  value: string; readOnly: boolean; phase: ActionPhase; status: ActionStatus; showStatusDraft?: boolean; revealToken?: number;
+  onChange: (text: string) => void; onSubmit: () => void;
+}) {
+  return (
+    <form
+      id={id} className={`${formClass} scroll-my-4 flex min-w-0 flex-col gap-1.5`}
+      data-drive-id={driveId} data-coordinator={coordinator} data-about={about} data-target-kind={targetKind}
+      onSubmit={(ev) => { ev.preventDefault(); onSubmit(); }}
+    >
+      {targetLabel && <p className="question-target m-0 text-xs font-medium text-muted-foreground [overflow-wrap:anywhere]">{targetLabel}</p>}
+      <textarea
+        ref={inputRef} id={inputId} rows={2} value={value} readOnly={readOnly} disabled={phase === "busy"}
+        className={`${inputClass} min-h-14 resize-y ${FIELD_CLS}`} aria-label={ariaLabel} placeholder={placeholder}
+        onChange={(ev) => onChange(ev.target.value)}
+      />
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <span className="text-[0.6875rem] text-muted-foreground">{hint}</span>
+        <Button id={submitId} type="submit" size="sm" className={submitClass} disabled={readOnly || phase === "busy" || !value.trim()}>
+          {phase === "busy" ? "Sending…" : phase === "retry" ? "Retry" : submitLabel}
+        </Button>
+      </div>
+      <ActionStatusLine cls={statusClass} status={status} showDraft={showStatusDraft} revealToken={revealToken} />
+    </form>
   );
 }
 
@@ -110,7 +113,7 @@ export function useDriveAsk(
   driveId: string,
   coordinator: string,
   onAsk?: (payload: AskPayload) => Promise<ActionResult>,
-  onRefresh?: RefreshFn,
+  onRefresh?: () => void,
   refreshKey?: unknown,
 ) {
   const blank = (id = driveId) => ({ driveId: id, text: "", phase: "idle" as ActionPhase, status: null as ActionStatus, revealSeq: 0 });
@@ -118,7 +121,7 @@ export function useDriveAsk(
   const reqRef = React.useRef({ key: "", id: "" }), coordRef = React.useRef(coordinator);
   coordRef.current = coordinator;
 
-  const reveal = useActionReveal(driveId, refreshKey, () => {
+  const reveal = usePostRefreshReveal(driveId, refreshKey, () => {
     setSt((p) => (p.driveId === driveId && p.status ? { ...p, revealSeq: p.revealSeq + 1 } : p));
   });
 
@@ -133,7 +136,7 @@ export function useDriveAsk(
     setSt((p) => {
       const base = p.driveId === driveId ? p : blank(driveId);
       const clearStatus = base.status?.kind === "error" || base.status?.kind === "conflict";
-      if (clearStatus) reveal.cancel();
+      if (clearStatus) reveal.clear();
       return { ...base, text: next, phase: base.phase === "retry" ? "idle" : base.phase, status: clearStatus ? null : base.status };
     });
   };
@@ -143,7 +146,8 @@ export function useDriveAsk(
     if (!onAsk || !driveId || !coordinator || !value || cur.phase === "busy") return;
     const reqKey = `${driveId}\0${coordinator}\0${value}`;
     if (reqRef.current.key !== reqKey || !reqRef.current.id) reqRef.current = { key: reqKey, id: createRequestId() };
-    const reqDrive = driveId, reqCoord = coordinator, request_id = reqRef.current.id, myGen = reveal.begin();
+    const reqDrive = driveId, reqCoord = coordinator, request_id = reqRef.current.id;
+    reveal.clear();
     setSt((p) => ({ ...(p.driveId === reqDrive ? p : blank(reqDrive)), phase: "busy", status: { kind: "pending", text: "Sending to coordinator…" } }));
     const res = await runAct(onAsk, { drive: reqDrive, action: "ask", value, request_id, lane: reqCoord });
     if (reveal.driveRef.current !== reqDrive) return;
@@ -159,7 +163,7 @@ export function useDriveAsk(
       const base = p.driveId === reqDrive ? p : blank(reqDrive);
       return { ...base, text: out.outcome === "ok" ? "" : base.text, phase: canRetry ? "retry" : "idle", status: out.status, revealSeq: base.revealSeq + 1 };
     });
-    if (out.outcome === "ok" || out.outcome === "conflict") reveal.afterRefresh(reqDrive, myGen, "ask", onRefresh);
+    if (out.outcome === "ok" || out.outcome === "conflict") { reveal.arm("ask"); onRefresh?.(); }
   };
 
   return { ...cur, visible: Boolean(onAsk && (coordinator || cur.status || cur.text.trim())), setText, submit };
@@ -167,33 +171,26 @@ export function useDriveAsk(
 
 export function CoordinatorAsk({ driveId, coordinator, ask }: { driveId: string; coordinator: string; ask: ReturnType<typeof useDriveAsk> }) {
   return (
-    <form id="ask-form" className="ask-form flex flex-col gap-1.5" data-drive-id={driveId} data-coordinator={coordinator || undefined} onSubmit={(ev) => { ev.preventDefault(); void ask.submit(); }}>
-      <textarea
-        id="ask-input" className={`ask-input min-h-14 resize-y ${FIELD_CLS}`} rows={2} value={ask.text}
-        readOnly={!coordinator} disabled={ask.phase === "busy"}
-        aria-label="Ask coordinator" placeholder="Message this drive's coordinator…"
-        onChange={(ev) => ask.setText(ev.target.value)}
-      />
-      <div className="flex items-center justify-between gap-2">
-        <span className="text-[0.6875rem] text-muted-foreground">{coordinator ? "Selected drive only" : "Coordinator unavailable"}</span>
-        <Button id="ask-submit" type="submit" size="sm" disabled={!coordinator || ask.phase === "busy" || !ask.text.trim()}>
-          {ask.phase === "busy" ? "Sending…" : ask.phase === "retry" ? "Retry" : "Ask"}
-        </Button>
-      </div>
-      <ActionStatusLine cls="ask-status" status={ask.status} revealToken={ask.revealSeq} />
-    </form>
+    <MessageComposerForm
+      id="ask-form" formClass="ask-form" inputId="ask-input" inputClass="ask-input"
+      submitId="ask-submit" statusClass="ask-status" driveId={driveId} coordinator={coordinator || undefined}
+      ariaLabel="Ask coordinator" placeholder="Message this drive's coordinator…"
+      hint={coordinator ? "Selected drive only" : "Coordinator unavailable"} submitLabel="Ask"
+      value={ask.text} readOnly={!coordinator} phase={ask.phase} status={ask.status} revealToken={ask.revealSeq}
+      onChange={ask.setText} onSubmit={() => { void ask.submit(); }}
+    />
   );
 }
 
 export function useDriveStop(
   driveId: string,
   onStop?: (payload: StopPayload) => Promise<ActionResult>,
-  onRefresh?: RefreshFn,
+  onRefresh?: () => void,
   refreshKey?: unknown,
 ) {
   const blank = (id = driveId) => ({ driveId: id, status: null as ActionStatus, revealSeq: 0 });
   const [st, setSt] = React.useState(blank);
-  const reveal = useActionReveal(driveId, refreshKey, () => {
+  const reveal = usePostRefreshReveal(driveId, refreshKey, () => {
     setSt((p) => (p.driveId === driveId && p.status ? { ...p, revealSeq: p.revealSeq + 1 } : p));
   });
 
@@ -201,7 +198,8 @@ export function useDriveStop(
 
   const submit = async (payload: StopPayload, title: string, draftReason: string): Promise<ActionOutcome> => {
     if (!onStop || !driveId || payload.drive !== driveId) return "clear";
-    const reqDrive = payload.drive, myGen = reveal.begin();
+    const reqDrive = payload.drive;
+    reveal.clear();
     setSt((p) => ({ driveId: reqDrive, status: { kind: "pending", text: `Stopping ${title}…` }, revealSeq: p.driveId === reqDrive ? p.revealSeq : 0 }));
     const res = await runAct(onStop, payload);
     if (reveal.driveRef.current !== reqDrive) return "clear";
@@ -217,7 +215,7 @@ export function useDriveStop(
       draft: draftReason || undefined,
     });
     setSt((p) => ({ driveId: reqDrive, status: out.status, revealSeq: (p.driveId === reqDrive ? p.revealSeq : 0) + 1 }));
-    if (out.outcome === "ok" || out.outcome === "conflict") reveal.afterRefresh(reqDrive, myGen, "stop", onRefresh);
+    if (out.outcome === "ok" || out.outcome === "conflict") { reveal.arm("stop"); onRefresh?.(); }
     return out.outcome;
   };
 
@@ -287,17 +285,16 @@ const blankSlot = (about: string | null, title = ""): QuestionSlot => ({ about, 
 export function useScopedQuestions(
   driveId: string,
   onQuestion?: (payload: QuestionPayload) => Promise<ActionResult>,
-  onRefresh?: RefreshFn,
+  onRefresh?: () => void,
   refreshKey?: unknown,
   paused = false,
 ) {
   type State = { driveId: string; slots: Record<string, QuestionSlot>; extraAbout: string | null };
   const blank = (id = driveId): State => ({ driveId: id, slots: {}, extraAbout: null });
   const [st, setSt] = React.useState<State>(() => blank());
-  const reqRef = React.useRef<Record<string, { key: string; id: string }>>({}), stRef = React.useRef(st), pausedRef = React.useRef(paused);
-  pausedRef.current = paused;
+  const reqRef = React.useRef<Record<string, { key: string; id: string }>>({}), stRef = React.useRef(st);
 
-  const reveal = useActionReveal(driveId, refreshKey, (k) => {
+  const reveal = usePostRefreshReveal(driveId, refreshKey, (k) => {
     setSt((p) => {
       if (p.driveId !== driveId || !(k in p.slots)) return p;
       const prev = p.slots[k];
@@ -327,8 +324,7 @@ export function useScopedQuestions(
     updateSlot(about, title, (s) => ({ ...s, title: title || s.title, open: true, focusSeq: s.focusSeq + 1 }), showInCard && about ? about : null);
   };
   const closeOpen = (): boolean => {
-    const entries = Object.entries(stRef.current.slots);
-    if (!entries.some(([, s]) => s.open)) return false;
+    if (!Object.values(stRef.current.slots).some((s) => s.open)) return false;
     setSt((p) => {
       if (p.driveId !== driveId) return p;
       const next: Record<string, QuestionSlot> = {};
@@ -341,22 +337,13 @@ export function useScopedQuestions(
     updateSlot(about, title, (s) => ({ ...s, title: title || s.title, open: nextOpen, focusSeq: nextOpen ? s.focusSeq + 1 : s.focusSeq }), !nextOpen && about && cur.extraAbout === about ? null : undefined);
   const setText = (about: string | null, title: string, nextText: string) =>
     updateSlot(about, title, (s) => ({ ...s, title: title || s.title, text: nextText, phase: s.phase === "retry" ? "idle" : s.phase, status: s.status?.kind === "error" || s.status?.kind === "conflict" ? null : s.status }));
-  const dismissSlot = (about: string | null) => {
-    const k = slotKey(about);
-    delete reqRef.current[k];
-    setSt((p) => {
-      if (p.driveId !== driveId || !(k in p.slots)) return p;
-      const next = { ...p.slots };
-      delete next[k];
-      return { ...p, slots: next, extraAbout: p.extraAbout === about ? null : p.extraAbout };
-    });
-  };
   const submit = async (about: string | null, title: string) => {
     const k = slotKey(about), slot = stRef.current.slots[k] ?? blankSlot(about, title), value = slot.text.trim();
-    if (pausedRef.current || !onQuestion || !driveId || !value || slot.phase === "busy") return;
+    if (paused || !onQuestion || !driveId || !value || slot.phase === "busy") return;
     const reqKey = `${driveId}\0${k}\0${value}`;
     if (reqRef.current[k]?.key !== reqKey || !reqRef.current[k]?.id) reqRef.current[k] = { key: reqKey, id: createRequestId() };
-    const reqDrive = driveId, request_id = reqRef.current[k].id, myGen = reveal.begin();
+    const reqDrive = driveId, request_id = reqRef.current[k].id;
+    reveal.clear();
     updateSlot(about, title, (s) => ({ ...s, title: title || s.title, phase: "busy", status: { kind: "pending", text: "Sending question…" } }));
     const payload: QuestionPayload = about ? { drive: reqDrive, action: "question", value, request_id, about } : { drive: reqDrive, action: "question", value, request_id };
     const res = await runAct(onQuestion, payload);
@@ -371,20 +358,21 @@ export function useScopedQuestions(
     setSt((p) => {
       if (p.driveId !== reqDrive) return p;
       const prev = p.slots[k] ?? blankSlot(about, title);
+      const keepExtra = (out.outcome === "conflict" || out.outcome === "clear" || out.outcome === "retry") && about ? about : p.extraAbout === about && out.outcome === "ok" ? null : p.extraAbout;
       return {
         ...p,
         slots: { ...p.slots, [k]: { ...prev, title: title || prev.title, text: out.outcome === "ok" ? "" : prev.text, open: out.outcome === "ok" ? false : prev.open, phase: out.outcome === "retry" ? "retry" : "idle", status: out.status, revealSeq: prev.revealSeq + 1 } },
-        extraAbout: out.outcome === "ok" && p.extraAbout === about ? null : p.extraAbout,
+        extraAbout: keepExtra,
       };
     });
-    if (out.outcome === "ok" || out.outcome === "conflict") reveal.afterRefresh(reqDrive, myGen, k, onRefresh);
+    if (out.outcome === "ok" || out.outcome === "conflict") { reveal.arm(k); onRefresh?.(); }
   };
-  return { driveId, paused, slots: cur.slots, extraAbout: cur.extraAbout, getSlot, openComposer, closeOpen, setOpen, setText, dismissSlot, submit };
+  return { driveId, paused, extraAbout: cur.extraAbout, getSlot, openComposer, closeOpen, setOpen, setText, submit };
 }
 
 export type ScopedQuestionsController = ReturnType<typeof useScopedQuestions>;
 
-function QuestionList({ questions, showScope, resolveTitle }: { questions: readonly NormalizedQuestion[]; showScope: boolean; resolveTitle: (id: string) => string }) {
+function QuestionList({ questions, showScope, resolveTitle }: { questions: readonly QuestionItem[]; showScope: boolean; resolveTitle: (id: string) => string }) {
   if (questions.length === 0) return null;
   return (
     <ul className={`question-list ${LIST_CLS} gap-2`}>
@@ -394,12 +382,10 @@ function QuestionList({ questions, showScope, resolveTitle }: { questions: reado
             {showScope
               ? <Badge variant={q.about ? "secondary" : "outline"} className="question-scope max-w-full whitespace-normal [overflow-wrap:anywhere]">{q.about ? `About: ${resolveTitle(q.about)}` : "General"}</Badge>
               : <span className="text-xs font-semibold text-muted-foreground">Question</span>}
-            <Badge variant={q.reply ? "ok" : "waiting"} className="question-reply-state">{q.reply ? "Replied" : "Waiting"}</Badge>
+            <Badge variant={q.reply ? "ok" : "waiting"} className="question-reply-state">{q.reply ? "Replied" : "Waiting for reply"}</Badge>
           </div>
           <p className="question-text m-0 text-[0.8125rem] leading-snug font-medium whitespace-pre-line text-foreground [overflow-wrap:anywhere]">{q.text}</p>
-          {q.reply
-            ? <p className="question-reply m-0 rounded-sm border border-emerald-200 bg-emerald-50/70 px-2 py-1.5 text-[0.8125rem] leading-snug whitespace-pre-line text-foreground [overflow-wrap:anywhere] dark:border-emerald-800/70 dark:bg-emerald-950/40">{q.reply}</p>
-            : <p className="question-waiting m-0 text-xs text-muted-foreground">Waiting for reply…</p>}
+          {q.reply && <p className="question-reply m-0 rounded-sm border border-emerald-200 bg-emerald-50/70 px-2 py-1.5 text-[0.8125rem] leading-snug whitespace-pre-line text-foreground [overflow-wrap:anywhere] dark:border-emerald-800/70 dark:bg-emerald-950/40">{q.reply}</p>}
         </li>
       ))}
     </ul>
@@ -430,20 +416,13 @@ function QuestionComposer({
         </Button>
       </CollapsibleTrigger>
       <CollapsibleContent className="flex min-w-0 flex-col gap-1.5 pt-0.5">
-        <form className="question-form flex min-w-0 flex-col gap-1.5" data-drive-id={driveId} data-about={about ?? undefined} data-target-kind={kind} onSubmit={(ev) => { ev.preventDefault(); void controller.submit(about, title); }}>
-          <p className="question-target m-0 text-xs font-medium text-muted-foreground [overflow-wrap:anywhere]">{targetLabel}</p>
-          <textarea
-            ref={inputRef} rows={2} value={slot.text} readOnly={controller.paused} disabled={slot.phase === "busy"} className={`question-input min-h-14 resize-y ${FIELD_CLS}`}
-            aria-label={targetLabel} placeholder={placeholder} onChange={(ev) => controller.setText(about, title, ev.target.value)}
-          />
-          <div className="flex flex-wrap items-center justify-between gap-2">
-            <span className="text-[0.6875rem] text-muted-foreground">{controller.paused ? "Drive paused" : "Cmd/Ctrl+Enter to send"}</span>
-            <Button type="submit" size="sm" className="question-submit" disabled={controller.paused || slot.phase === "busy" || !slot.text.trim()}>
-              {slot.phase === "busy" ? "Sending…" : slot.phase === "retry" ? "Retry" : "Send question"}
-            </Button>
-          </div>
-          <ActionStatusLine cls="question-status" status={slot.status} showDraft={false} revealToken={slot.revealSeq} />
-        </form>
+        <MessageComposerForm
+          formClass="question-form" inputClass="question-input" inputRef={inputRef} submitClass="question-submit" statusClass="question-status"
+          driveId={driveId} about={about ?? undefined} targetKind={kind} targetLabel={targetLabel} ariaLabel={targetLabel}
+          placeholder={placeholder} hint={controller.paused ? "Drive paused" : "Cmd/Ctrl+Enter to send"} submitLabel="Send question"
+          value={slot.text} readOnly={controller.paused} phase={slot.phase} status={slot.status} showStatusDraft={false} revealToken={slot.revealSeq}
+          onChange={(text) => controller.setText(about, title, text)} onSubmit={() => { void controller.submit(about, title); }}
+        />
       </CollapsibleContent>
       {!slot.open && <ActionStatusLine cls="question-status" status={slot.status} draftLabel="Unsent question" revealToken={slot.revealSeq} />}
     </Collapsible>
@@ -453,7 +432,7 @@ function QuestionComposer({
 export function ItemQuestionsSection({
   driveId, itemId, itemTitle, questions, controller,
 }: {
-  driveId: string; itemId: string; itemTitle: string; questions: readonly NormalizedQuestion[]; controller: ScopedQuestionsController;
+  driveId: string; itemId: string; itemTitle: string; questions: readonly QuestionItem[]; controller: ScopedQuestionsController;
 }) {
   return (
     <section className="decision-questions flex min-w-0 flex-col gap-2 border-t border-border pt-2.5" aria-label={`Questions about ${itemTitle}`} data-about={itemId}>
@@ -469,15 +448,12 @@ export function ItemQuestionsSection({
 export function QuestionsCard({
   driveId, driveName, activeItemId, questions, controller, resolveTitle, hidden = false,
 }: {
-  driveId: string; driveName: string; activeItemId: string | null; questions: readonly NormalizedQuestion[];
+  driveId: string; driveName: string; activeItemId: string | null; questions: readonly QuestionItem[];
   controller: ScopedQuestionsController; resolveTitle: (id: string) => string; hidden?: boolean;
 }) {
   const cardQuestions = questions.filter((q) => !q.about || q.about !== activeItemId);
   const extraAbout = controller.extraAbout && controller.extraAbout !== activeItemId ? controller.extraAbout : null;
   const extraTitle = extraAbout ? (controller.getSlot(extraAbout, resolveTitle(extraAbout)).title || resolveTitle(extraAbout)) : "";
-  const orphanedRefusals = Object.values(controller.slots).filter(
-    (s) => s.about && s.about !== activeItemId && s.about !== extraAbout && (s.status?.kind === "conflict" || s.status?.kind === "error"),
-  );
   return (
     <Card id="questions-card" role="region" aria-labelledby="questions-heading" hidden={hidden} className="rail-card questions-card min-w-0 gap-3! p-4! shadow-xs">
       <CardHeader className="rail-header flex flex-row items-center justify-between gap-2 p-0">
@@ -486,15 +462,6 @@ export function QuestionsCard({
       </CardHeader>
       <CardContent className="flex min-w-0 flex-col gap-2.5 p-0">
         <QuestionList questions={cardQuestions} showScope resolveTitle={resolveTitle} />
-        {orphanedRefusals.map((s) => (
-          <div key={s.about!} className="question-preserved-refusal flex min-w-0 flex-col gap-1 rounded-md border border-[var(--warn-border)] bg-[var(--warn-bg)] px-2.5 py-2" data-about={s.about!}>
-            <div className={ROW_CLS}>
-              <span className="text-xs font-semibold text-[var(--warn-fg)] [overflow-wrap:anywhere]">About: {s.title || resolveTitle(s.about!)}</span>
-              <Button type="button" variant="ghost" size="xs" className="h-auto px-1.5 py-0.5 text-[0.6875rem]" onClick={() => controller.dismissSlot(s.about)}>Dismiss</Button>
-            </div>
-            <ActionStatusLine cls="question-status" status={s.status ? { ...s.status, draft: s.text.trim() || s.status.draft } : null} draftLabel="Unsent question" revealToken={s.revealSeq} />
-          </div>
-        ))}
         {extraAbout && (
           <QuestionComposer
             driveId={driveId} about={extraAbout} title={extraTitle} targetLabel={`About: ${extraTitle}`} triggerLabel={`Ask about ${extraTitle}`} placeholder="Ask a question about this item…"
