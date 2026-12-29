@@ -2219,24 +2219,49 @@ async def test_api_steps_and_board_redact_tokens_and_query_secrets(tmp_path: Pat
         cleanup_drives(store, drives)
 
 
-def test_render_page_html_redacts_values_once_and_preserves_following_html() -> None:
+def test_render_page_shell_redacts_escapes_closing_tags_and_pins_bundled_script() -> None:
     pg = pages.Page(
         id="page-dec-1",
         wait=None,
         about="dec-1",
         lane=MAIN,
-        title="Signed URLs",
+        title="Signed URLs </title><script>alert(1)</script>",
         at=0.0,
         head={"summary": "Download https://example.com/item?token=topsecret123"},
         blocks=(
             {"kind": "text", "title": "First", "text": "Fetch https://s3.example.com/b/k?a=1&X-Amz-Signature=deadbeef0123456789"},
+            {"kind": "text", "title": "Breakout", "text": "</script><script>alert(2)</script></SCRIPT><!-- comment -->\u2028\u2029"},
             {"kind": "text", "title": "Following section", "text": "Still intact."},
         ),
     )
-    rendered = web._render_page_html(pg).decode()
+    pg_bytes = web._page_content_bytes(State(), pg, {}, standalone=True)
+    assert pg_bytes is not None
+    shell = web._render_page_shell(pg_bytes[0])
+    assert shell is not None
+    raw_html, hdrs = shell
+    rendered = raw_html.decode("utf-8")
     assert "topsecret123" not in rendered and "deadbeef0123456789" not in rendered
-    assert "?token=…</p>" in rendered and "&amp;X-Amz-Signature=…</p>" in rendered
-    assert "<h2>Following section</h2><p>Still intact.</p></main></body></html>" in rendered
+    assert "ccu-token" not in rendered and "{{token}}" not in rendered
+    assert 'src="/app.js"' in rendered and 'href="/styles.css"' in rendered
+    assert "</script><script>" not in rendered and "</SCRIPT>" not in rendered and "<!--" not in rendered
+    m = re.search(r'<script type="application/json" id="ccu-page">(.*?)</script>', rendered, re.S)
+    assert m is not None
+    embedded = json.loads(m[1])
+    assert embedded == json.loads(pg_bytes[0])
+    assert embedded["story"] == "Download https://example.com/item?token=…"
+    assert embedded["page_blocks"][0]["text"] == "Fetch https://s3.example.com/b/k?a=1&X-Amz-Signature=…"
+    assert embedded["page_blocks"][1]["text"] == "</script><script>alert(2)</script></SCRIPT><!-- comment -->\u2028\u2029"
+    assert embedded["page_blocks"][2] == {"kind": "text", "title": "Following section", "text": "Still intact."}
+    nonce_m = re.search(r'<script\b[^>]*\bsrc="/app\.js"[^>]*\bnonce="([^"]+)"[^>]*\bintegrity="sha256-([^"]+)"', rendered)
+    assert nonce_m is not None
+    csp = hdrs["Content-Security-Policy"]
+    assert csp == (
+        f"default-src 'none'; script-src 'nonce-{nonce_m[1]}'; style-src 'self' 'unsafe-inline'; "
+        "base-uri 'none'; form-action 'none'; frame-ancestors 'self'"
+    )
+    assert "'self'" not in csp.split("script-src", 1)[1].split(";", 1)[0]
+    assert "'unsafe-inline'" not in csp.split("script-src", 1)[1].split(";", 1)[0]
+    assert "'unsafe-eval'" not in csp
 
 
 @pytest.mark.anyio
