@@ -4971,7 +4971,8 @@ def _run_card_parity_flow(browser, origin: str, store: SyntheticStore, shot_dir:
         "url": "https://github.com/acme/widgets/pull/12",
         "recommended": "Approve",
         "reason": "Backwards-compatible alias keeps existing scripts working.",
-        "staging": "https://staging.example/should-not-appear",
+        "staging": "Verified on staging copy\n0 errors",
+        "stored": ["private/unrelated_path.db"],
     }
 
     for label, viewport, is_mobile in (
@@ -5176,7 +5177,7 @@ def _run_card_parity_flow(browser, origin: str, store: SyntheticStore, shot_dir:
         assert "Renames --old-flag to --widget-flag" in card_text and "Raw body superseded" not in card_text
         assert "Comment refresher: keeps existing scripts working" in card_text
         assert "Canary runs 24h before full cutover." in card_text
-        assert "staging.example" not in card_text and "should-not-appear" not in card_text
+        assert "Verified on staging copy 0 errors" in card_text and "unrelated_path.db" not in card_text
         assert "feat/widget-flag" in card_text and "main" in card_text
         assert "src/flags.py" in card_text and "checks" in card_text.lower()
         assert "Additional rollout context from page blocks." in card_text
@@ -5292,7 +5293,7 @@ def _run_card_parity_flow(browser, origin: str, store: SyntheticStore, shot_dir:
             raw_body_fold.locator("summary").click()
         assert _link_loc(ap_change, "/api/pages/page-report-1").inner_text() == "Rich benchmark report"
         assert ap_change.locator("a[href*='page-withdrawn'], button[data-cc-open*='page-withdrawn']").count() == 0
-        assert "staging.example" not in ap_text
+        assert "Verified on staging copy 0 errors" in ap_text and "unrelated_path.db" not in ap_text
         assert "src/flags.py" in ap_text and "checks" in ap_text.lower()
         assert "Backwards-compatible alias keeps existing scripts working." in ap_text
         assert page.locator(".approval-approve").count() == 0 and page.locator(".approval-hold").count() == 0

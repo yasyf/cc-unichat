@@ -6207,7 +6207,7 @@ async def test_scoped_change_detail_cards_approvals_isolation_redaction_stale_an
 
         sl_adapter = _slack.Slack(_fake_slack, tmp_path / "pics")
         p_full = Post(id="post-pr-full", wait=None, about=app_full, channel="C-a", doc=ap_full.doc, at=100.0)
-        p_norec = Post(id="post-pr-norec", wait=None, about=app_norec, channel="C-a", doc={"blocks": [{"kind": "change", "change": "acme/alpha#12"}, {"kind": "options", "options": [{"label": APPROVE}]}]}, at=100.0)
+        p_norec = Post(id="post-pr-norec", wait=None, about=app_norec, channel="C-a", doc={"blocks": [{"kind": "change", "change": "acme/alpha#12"}, {"kind": "options", "options": [{"label": APPROVE}, {"label": "Hold"}]}]}, at=100.0)
         st_sl = da.state.put(p_full, p_norec)
         await sl_adapter.draw(p_full, st_sl)
         await sl_adapter.draw(p_norec, st_sl)
