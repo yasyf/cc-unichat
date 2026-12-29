@@ -22,7 +22,7 @@ from cc_unichat.daemon import Daemon
 from cc_unichat.effects import EXECUTORS
 from cc_unichat.log import Log
 from cc_unichat.model import OWNER, Ask, Effect, Event, Lane, Run, State, Task
-from tests.test_run import ticking
+from tests.test_run import stub_remote_rpc, ticking
 
 
 @pytest.fixture(autouse=True)
@@ -1878,13 +1878,9 @@ async def test_remote_pi_builder_start_and_kept_session_resume(tmp_path: Path, m
     shm_dir = tmp_path / "box-shm"
 
     launched: list[tuple[list[str], bytes]] = []
-    fifo_writes: list[tuple[list[str], bytes]] = []
+    fifo_writes: list[tuple[list[str], list[dict[str, Any]]]] = []
     git_checks: list[list[str]] = []
-    watch_entries: dict[tuple[str, str], run.WatchEntry] = {}
-
-    async def fake_watch_add(host: str, step_id: str, pid: str, stream: Path, off: int) -> run.WatchEntry:
-        entry = watch_entries[(host, step_id)] = run.WatchEntry(stream, pid, off)
-        return entry
+    ack = stub_remote_rpc(monkeypatch, clear_packages=False)
 
     async def fake_spawned(*argv: str, stdin: str | bytes | None = None, **_: Any) -> tuple[int, str]:
         if "destroy" in argv:
@@ -1909,15 +1905,7 @@ async def test_remote_pi_builder_start_and_kept_session_resume(tmp_path: Path, m
                 raise RuntimeError(proc.stderr.strip())
             return 0, proc.stdout
         if argv[1:3] == ("step", "--stdin") and "sh" in argv:
-            raw = stdin if isinstance(stdin, bytes) else (stdin or "").encode()
-            fifo_writes.append((list(argv), raw))
-            entry = next(reversed(watch_entries.values()))
-            with entry.stream.open("ab") as out:
-                for ln in raw.decode().splitlines():
-                    req = json.loads(ln)
-                    resp = {"id": req["id"], "type": "response", "command": req["type"], "success": True, "data": {}}
-                    out.write((json.dumps(resp) + "\n").encode())
-            entry.changed.set()
+            fifo_writes.append((list(argv), ack(stdin)))
             return 0, ""
         if "git" in argv and "rev-parse" in argv:
             git_checks.append(list(argv))
@@ -1933,7 +1921,6 @@ async def test_remote_pi_builder_start_and_kept_session_resume(tmp_path: Path, m
     monkeypatch.setattr(run, "spawned", fake_spawned)
     monkeypatch.setattr(run, "remote", lambda *a: ["cc-remote", *a])
     monkeypatch.setattr(run, "identities", lambda: ("true", {}))
-    monkeypatch.setattr(run.WATCHER, "add", fake_watch_add)
 
     kind, _, data = await run.start("3.1", eff, s)
     assert kind == "run.started"
@@ -1949,11 +1936,8 @@ async def test_remote_pi_builder_start_and_kept_session_resume(tmp_path: Path, m
     fifo_path = Path(head["fifo"])
     assert stat.S_ISFIFO(fifo_path.stat().st_mode) and stat.S_IMODE(fifo_path.stat().st_mode) == 0o600
     assert (fifo_path.with_name("sys.md")).is_file()
-    assert len(fifo_writes) == 2 and all(b"sk-ant-box-secret" not in w[1] for w in fifo_writes)
-    assert [[json.loads(ln)["type"] for ln in w[1].decode().splitlines()] for w in fifo_writes] == [
-        ["get_state"],
-        ["prompt"],
-    ]
+    assert len(fifo_writes) == 2 and all("sk-ant-box-secret" not in json.dumps(w[1]) for w in fifo_writes)
+    assert [[r["type"] for r in w[1]] for w in fifo_writes] == [["get_state"], ["prompt"]]
     assert len(git_checks) == 1 and "0123456789abcdef0123456789abcdef01234567^{commit}" in git_checks[0]
     assert "CAPT_HOOK_PACKS=cc-notes@pi" in argv
 
@@ -2188,12 +2172,7 @@ async def test_remote_pi_implement_start_model_overrides_and_drive_propagation(
     prep_seen: list[dict[str, Any]] = []
     shell_cmds: list[str] = []
     launched: list[tuple[list[str], bytes]] = []
-    watch_entries: list[run.WatchEntry] = []
-
-    async def fake_watch_add(host: str, step_id: str, pid: str, stream: Path, off: int) -> run.WatchEntry:
-        entry = run.WatchEntry(stream, pid, off)
-        watch_entries.append(entry)
-        return entry
+    ack = stub_remote_rpc(monkeypatch)
 
     async def fake_claim(*args: Any, **kwargs: Any) -> dict[str, Any]:
         claims.append((args, kwargs))
@@ -2220,14 +2199,7 @@ async def test_remote_pi_implement_start_model_overrides_and_drive_propagation(
                 raise RuntimeError(proc.stderr.strip())
             return proc.stdout.encode()
         if argv[1:3] == ("step", "--stdin") and "sh" in argv:
-            raw = stdin if isinstance(stdin, bytes) else (stdin or "").encode()
-            entry = watch_entries[-1]
-            with entry.stream.open("ab") as out:
-                for ln in raw.decode().splitlines():
-                    req = json.loads(ln)
-                    resp = {"id": req["id"], "type": "response", "command": req["type"], "success": True, "data": {}}
-                    out.write((json.dumps(resp) + "\n").encode())
-            entry.changed.set()
+            ack(stdin)
             return b""
         if argv[1:3] == ("step", "--detach"):
             launched.append((list(argv), stdin if isinstance(stdin, bytes) else (stdin or "").encode()))
@@ -2241,7 +2213,6 @@ async def test_remote_pi_implement_start_model_overrides_and_drive_propagation(
     monkeypatch.setattr(run, "output", fake_output)
     monkeypatch.setattr(run, "remote", lambda *a: ["cc-remote", *a])
     monkeypatch.setattr(run, "identities", lambda: ("true", {}))
-    monkeypatch.setattr(run.WATCHER, "add", fake_watch_add)
 
     s = State()
     s, _ = step(s, 1, "budget.configured", spend.BUDGET, spend.DEFAULT | {"caps": 10})
