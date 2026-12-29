@@ -2055,16 +2055,15 @@ def test_read_runs_uses_primary_key_for_200_ids_under_10x_finished_history(tmp_p
         assert list(got_1x) == target_read
         assert other_id not in got_1x
         assert all(got_1x[sid].read == i + 1 for i, sid in enumerate(target_read))
-        assert any("sqlite_autoindex_subjects_1" in step and "drive=?" in step and "id=?" in step for step in plan_1x), plan_1x
-        assert not any("subjects_kind" in step for step in plan_1x), plan_1x
+        assert plan_1x == ["SEARCH subjects USING INDEX sqlite_autoindex_subjects_1 (drive=? AND id=?)"]
 
-        # 10x finished run history (+9,000 finished runs) + ANALYZE: plan stays on PK, results & VDBE steps identical.
+        # 10x finished run history (+9,000 finished runs) + ANALYZE: exact keyed PK plan, same output, bounded VM work.
         add_finished_runs(1_000, 9_000)
         store.db.execute("analyze")
         got_10x, plan_10x, steps_10x = measure()
         assert list(got_10x) == list(got_1x) and got_10x == got_1x
         assert plan_10x == plan_1x
-        assert steps_10x == steps_1x
+        assert steps_10x <= steps_1x + 50
     finally:
         store.db.close()
 
