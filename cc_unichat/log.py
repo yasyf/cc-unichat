@@ -1867,41 +1867,16 @@ def _write_private_json(path: Path, payload: Mapping[str, Any]) -> None:
         raise
 
 
-def _toml_val(v: Any) -> str:
-    if isinstance(v, bool):
-        return "true" if v else "false"
-    if isinstance(v, int | float):
-        return repr(v)
-    if isinstance(v, str):
-        return json.dumps(v)
-    if isinstance(v, list):
-        return "[" + ", ".join(_toml_val(x) for x in v) + "]"
-    if isinstance(v, Mapping):
-        return "{ " + ", ".join(f"{json.dumps(str(k))} = {_toml_val(val)}" for k, val in v.items()) + " }"
-    return json.dumps(str(v))
-
-
-def _budget_stub_toml(config_path: Path | str | None) -> str:
-    lines = ['owner = "U0"']
+def _load_budget_config(config_path: Path | str | None) -> dict[str, Any]:
     if config_path is None:
-        return lines[0] + "\n"
+        return {}
     try:
         raw = tomllib.loads(Path(config_path).read_text())
     except (OSError, ValueError) as e:
         raise StateError(
             f"OLD {OLD_RETURN_SHA} startup proof failed before activation: cannot read config {config_path}: {e}"
         ) from e
-    if isinstance(b := raw.get("budget"), Mapping):
-        lines.append("\n[budget]")
-        for k, v in b.items():
-            if not isinstance(v, Mapping):
-                lines.append(f"{json.dumps(str(k))} = {_toml_val(v)}")
-        for k, v in b.items():
-            if isinstance(v, Mapping):
-                lines.append(f"\n[budget.{json.dumps(str(k))}]")
-                for sk, sv in v.items():
-                    lines.append(f"{json.dumps(str(sk))} = {_toml_val(sv)}")
-    return "\n".join(lines) + "\n"
+    return dict(b) if isinstance(b := raw.get("budget"), Mapping) else {}
 
 
 def _prove_old_startup(
@@ -1911,9 +1886,10 @@ def _prove_old_startup(
     held_ids: Collection[str] = (),
     parked_ids: Collection[str] = (),
     paused_lanes: Collection[str] = (),
-) -> list[dict[str, Any]]:
+    dead_ids: Collection[str] = (),
+) -> None:
     repo = Path(__file__).resolve().parent.parent
-    stub_cfg = _budget_stub_toml(config_path)
+    budget_cfg = _load_budget_config(config_path)
     with tempfile.TemporaryDirectory(dir="/tmp", prefix="ccu-old-proof-") as td_str:
         td = Path(td_str)
         arc = subprocess.run(["git", "-C", str(repo), "archive", OLD_RETURN_SHA, "cc_unichat"], capture_output=True)
@@ -1928,38 +1904,36 @@ def _prove_old_startup(
         for d in (home_root, old_home, cfg_root / "unichat"):
             d.mkdir(parents=True, exist_ok=True)
         shutil.copy2(staged_tmp, old_home / "log.db")
-        (old_home / "config.toml").write_text(stub_cfg)
+        (old_home / "config.toml").write_text('owner = "U0"\n')
         env = {k: v for k, v in os.environ.items() if k not in ("CCU_URL", "CCU_RUN", "CCU_RUN_FILE", "CCU_DRIVE")} | {
             "HOME": str(home_root),
             "XDG_STATE_HOME": str(state_root),
             "XDG_CONFIG_HOME": str(cfg_root),
             "CCU_LOG_LOCK": str(old_home / "log.lock"),
         }
-        held_set, parked_set, paused_set = sorted(held_ids), sorted(parked_ids), sorted(paused_lanes)
+        held_set, parked_set, paused_set, dead_list = sorted(held_ids), sorted(parked_ids), sorted(paused_lanes), sorted(dead_ids)
         probe = textwrap.dedent(f"""
-            import asyncio, json, sys, tomllib
+            import asyncio, json, sys
             from pathlib import Path
             sys.path.insert(0, {str(td)!r})
             import cc_unichat
             assert Path(cc_unichat.__file__).resolve().is_relative_to(Path({str(td)!r}).resolve())
-            from cc_unichat import cci, hosts, intake, spend
+            from cc_unichat import cci, hosts, intake, reduce, spend
             from cc_unichat.daemon import Daemon
             from cc_unichat.effects import EXECUTORS
             from cc_unichat.log import Log
-            from cc_unichat.model import Ask, Post, Run, Task, Undo
+            from cc_unichat.model import Event, Lane, Run, Task
             from cc_unichat.run import replay_remembering_sent
 
             pi_cfg = hosts.PROFILES["pi"]
             assert pi_cfg["packages"] == [] and "pi-trial" not in json.dumps(hosts.PROFILES), pi_cfg
 
-            HELD, PARKED, PAUSED = set({held_set!r}), set({parked_set!r}), set({paused_set!r})
+            HELD, PARKED, PAUSED, DEAD = set({held_set!r}), set({parked_set!r}), set({paused_set!r}), {dead_list!r}
+            BUDGET_CFG = json.loads({json.dumps(budget_cfg)!r})
 
             async def main() -> None:
-                spawned = []
-                async def inert(eid, effect, state):
-                    spawned.append((eid, effect.kind, dict(effect.data)))
+                async def inert(*_):
                     await asyncio.Event().wait()
-                raw_cfg = tomllib.loads(Path({str(old_home / "config.toml")!r}).read_text())
                 lg = Log(Path({str(old_home / "log.db")!r}))
                 evs = lg.events()
                 at = max(1000.0, max((e.at for e in evs), default=1000.0) + 1.0)
@@ -1967,40 +1941,76 @@ def _prove_old_startup(
                 dm = Daemon(lg, execs, replay=replay_remembering_sent, now=lambda: at)
                 before_defects = dict(dm.state.defects)
                 before_tasks = {{t.id for t in dm.state.of(Task)}}
-                cfg = spend.DEFAULT | (raw_cfg.get("budget") or {{}})
                 dm.started()
-                dm.submit("budget.configured", spend.BUDGET, cfg)
+                dm.submit("budget.configured", spend.BUDGET, spend.DEFAULT | BUDGET_CFG)
                 spend.summary(dm.state, at)
                 dm.resume()
                 dm.submit("transport.start", intake.TRANSPORT, {{}})
                 for drv in cci.drives():
                     dm.submit("cci.start", f"cci:{{drv}}", {{}})
+                pre_dead = {{eff.data.get("run", "") for _, eff in lg.pending("run.start")}}
+                for rid in DEAD:
+                    if isinstance(r := dm.state.subjects.get(rid), Run) and r.open:
+                        dm.submit("run.ended", rid, {{"outcome": "lost", "result": "lost: proven dead"}})
+                after_dead = {{eff.data.get("run", "") for _, eff in lg.pending("run.start")}} - pre_dead
+                sched_ev = Event(dm.state.seq + 1, at, "probe.schedule", "daemon", {{}})
+                sched_state, sched_effs = reduce.schedule(dm.state, sched_ev)
+                news_effs = []
+                for ln in sched_state.of(Lane):
+                    if ln.run is None and ln.pending:
+                        sched_state, more = reduce.settle(sched_state, ln.id, sched_ev)
+                        news_effs.extend(more)
                 loop = asyncio.get_running_loop()
                 for _ in range(2):
                     tick = loop.create_future()
                     loop.call_soon(tick.set_result, None)
                     await tick
-                all_effs = list(spawned) + [(oid, eff.kind, dict(eff.data)) for oid, eff in lg.pending()]
-                starts, seen_s, bad_pub = [], set(), []
-                for _eid, kind, data in all_effs:
-                    if kind == "run.start":
-                        rid, role, lane, about = data.get("run", ""), data.get("role", ""), data.get("lane", ""), data.get("about", "")
-                        key = (rid, role, lane, about)
-                        if key in seen_s:
-                            continue
-                        seen_s.add(key)
-                        tags = []
-                        if rid in HELD:
-                            tags.append("held")
-                        if ".defect-" in str(about) or (str(about).startswith("task-") and about not in before_tasks and lane == hosts.META):
-                            tags.append("repair")
-                        if lane in PAUSED:
-                            tags.append("paused_drive")
-                        if not tags:
-                            tags.append("unexpected")
-                        starts.append({{"run": rid, "role": role, "lane": lane, "about": about, "reasons": tags}})
-                    elif kind == "publish" and data.get("post") in PARKED:
-                        bad_pub.append(data.get("post"))
+                starts, seen_s, bad_pub, auto_pub = [], set(), [], []
+                def record_start(data, *, queued=False, news=False):
+                    rid, role, lane, about = data.get("run", ""), data.get("role", ""), data.get("lane", ""), data.get("about", "")
+                    key = (rid, role, lane, about)
+                    if key in seen_s:
+                        return
+                    seen_s.add(key)
+                    tags = []
+                    if rid in HELD:
+                        tags.append("held")
+                    if rid in after_dead:
+                        tags.append("dead_retry")
+                    if role == hosts.JOB:
+                        tags.append("job")
+                    if ".defect-" in str(about) or (str(about).startswith("task-") and about not in before_tasks and lane == hosts.META):
+                        tags.append("repair")
+                    if lane in PAUSED:
+                        tags.append("paused_drive")
+                    if news:
+                        tags.append("queued_news")
+                    elif queued:
+                        tags.append("queued_schedule")
+                    if not tags:
+                        tags.append("unexpected")
+                    starts.append({{"run": rid, "role": role, "lane": lane, "about": about, "reasons": tags}})
+                def record_pub(data):
+                    pid = data.get("post", "")
+                    if pid in PARKED:
+                        bad_pub.append(pid)
+                    elif pid and pid not in auto_pub:
+                        auto_pub.append(pid)
+                for _oid, eff in lg.pending():
+                    if eff.kind == "run.start":
+                        record_start(eff.data)
+                    elif eff.kind == "publish":
+                        record_pub(eff.data)
+                for eff in sched_effs:
+                    if eff.kind == "run.start":
+                        record_start(eff.data, queued=True)
+                    elif eff.kind == "publish":
+                        record_pub(eff.data)
+                for eff in news_effs:
+                    if eff.kind == "run.start":
+                        record_start(eff.data, news=True)
+                    elif eff.kind == "publish":
+                        record_pub(eff.data)
                 for r in dm.state.live(Run):
                     if (r.lane or "") in PAUSED:
                         key = (r.id, r.role, r.lane or "", r.about)
@@ -2019,13 +2029,15 @@ def _prove_old_startup(
                     problems.append(f"new startup defects: {{dict(dm.state.defects)}} != {{before_defects}}")
                 if bad_pub:
                     problems.append(f"parked Post/Undo would auto-publish: {{sorted(set(bad_pub))}}")
+                if auto_pub:
+                    plines = [f"WOULD PUBLISH: post={{pid}} about={{getattr(dm.state.subjects.get(pid), 'about', '')}} [auto_card_edit]" for pid in auto_pub]
+                    problems.append(f"unexpected OLD automatic card edits ({{len(auto_pub)}}) until cleared on source:\\n" + "\\n".join(plines))
                 if starts:
                     lines = [f"WOULD START: run={{s['run']}} role={{s['role']}} lane={{s['lane']}} about={{s['about']}} [{{','.join(s['reasons'])}}]" for s in starts]
                     problems.append(f"unexpected OLD startup starts ({{len(starts)}}) until stopped on source:\\n" + "\\n".join(lines))
                 if problems:
                     sys.stderr.write("\\n".join(problems) + "\\n")
                     raise SystemExit(2)
-                print(json.dumps({{"would_start": starts}}))
 
             asyncio.run(main())
         """)
@@ -2036,7 +2048,6 @@ def _prove_old_startup(
         if res.returncode != 0:
             detail = (res.stderr or res.stdout).strip() or f"exit {res.returncode}"
             raise StateError(f"OLD {OLD_RETURN_SHA} startup proof failed before activation:\n{detail}")
-        return list(json.loads(res.stdout.strip().splitlines()[-1]).get("would_start", ()))
 
 
 def _unfence_drive_db(store: DriveLog | Path | str, src: Path, tbls: Collection[str]) -> None:
@@ -2656,7 +2667,7 @@ def _check_handoff(
 
 def _spend_review(
     merged_budget: Any, config_path: Path | str | None, notes: list[str],
-    active_states: Mapping[str, State] = (), *, at: float | None = None,
+    active_states: Mapping[str, State] = (),
 ) -> dict[str, Any]:
     from . import spend
 
@@ -2669,7 +2680,7 @@ def _spend_review(
             notes.append(f"saved budget missing rank ceiling ceilings.{rk}")
     pooled_changes: list[dict[str, Any]] = []
     if len(active_states) > 1:
-        now_at = time.time() if at is None else at
+        now_at = time.time()
         day = spend.today(now_at, merged_budget.zone)
         for rk in ("0", "1"):
             rank_int = int(rk)
@@ -3078,7 +3089,7 @@ def _inspect_carry_back(
         archive={"inert_drives": sorted(inerts), "carried_rows": len(crows), "carried": [{"drive": cdr, "row": crow, "why": cwhy} for cdr, crow, cwhy in crows], "duplicate_carried": dup_carried, "split_carried": bad_w, "queue_rows": arch_queues},
         queues={"deliveries": q_deliv, "unclaimed": q_uncl, "outbox": q_out, "inbox": q_in},
     )
-    return preflight, {"subs": subs, "states": states, "defects": defects, "sent": sent, "steers": steers, "return_outbox": return_outbox, "held_ids": held_ids, "parked_ids": parked_ids, "paused_lanes": sorted(paused_lanes)}
+    return preflight, {"subs": subs, "states": states, "defects": defects, "sent": sent, "steers": steers, "return_outbox": return_outbox, "held_ids": held_ids, "parked_ids": parked_ids, "paused_lanes": sorted(paused_lanes), "dead_ids": [r["run"] for r in dead_local]}
 
 
 def carry_back_preflight(
@@ -3161,6 +3172,7 @@ def carry_back(
                     held_ids=plan["held_ids"],
                     parked_ids=plan["parked_ids"],
                     paused_lanes=plan["paused_lanes"],
+                    dead_ids=plan["dead_ids"],
                 )
                 _write_private_json(handoff_out, preflight.to_dict() | {"formatted": preflight.format()})
                 _fence_drive_db(store, src, tbls, expected_stamp=read_stamp)

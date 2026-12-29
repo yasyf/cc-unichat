@@ -3061,7 +3061,7 @@ async def test_carry_back_quiet_round_trip_manual_handoff_fence_and_old_reader(
     ]
     tasks = [
         Task(id="task-10.w", wait=None, ask="ask-10", lane="lane-a", brief="work a", needs={"node": "work"}),
-        Task(id="task-20.w", wait=OWNER, ask="ask-20", lane="lane-b", brief="paused work b", needs={"node": "work"}),
+        Task(id="task-20.w", wait=None, ask="ask-20", lane="lane-b", brief="paused work b", needs={"node": "work"}),
     ]
     runs = [
         Run(id="run-a1", wait=None, role="builder", about="task-10.w", lane="lane-a", dollars=80.0, finished=at),
@@ -4292,19 +4292,26 @@ async def test_carry_back_liveness_dead_local_passthrough_and_old_startup(
         st.db.close()
         return p
 
-    # Positive: demonstrably dead non-Pi local coordinator + worker WITH REAL run.follow outbox rows pass UNCHANGED.
+    # Proven-dead local runs on ACTIVE work pass liveness preflight (no false blocker) but carry_back feeds
+    # run.ended(outcome='lost') through disposable OLD 04ee5bd6, lists every resulting retry WOULD START, and refuses
+    # BEFORE fencing source, creating dest, or touching any stream file!
     dead_c, dead_w = spawn_dead_pid(), spawn_dead_pid()
     c_stream = write_stream("coord-dead", {"type": "ccu.start", "host": "local"}, dead_c)
     w_stream = write_stream("work-dead", {"type": "ccu.start", "host": "local"}, dead_w)
+    j_stream = write_stream("job-dead", {"type": "ccu.start", "host": "local"}, dead_w)
+    c_before, w_before, j_before = c_stream.read_bytes(), w_stream.read_bytes(), j_stream.read_bytes()
     orig_coord = Run(id="run-11", wait=Wait(deadline=999.0), role="owner", about="lane-a", lane="lane-a", host="local", stream=str(c_stream), pid=dead_c)
     orig_work = Run(id="run-12", wait=Wait(deadline=999.0), role="find", about="task-1.loc", lane="lane-a", host="local", stream=str(w_stream), pid=dead_w)
+    orig_job = Run(id="run-30", wait=Wait(deadline=999.0), role="job", about="task-1.job", lane="lane-a", host="local", stream=str(j_stream), pid=dead_w)
     p_dead = make_liveness_db(
         "dead-local",
         [
             Lane(id="lane-a", wait=until("run-11"), channel="Ca", run="run-11"),
             Task(id="task-1.loc", wait=until("run-12"), ask="ask-1", lane="lane-a", role="find", brief="local lookup", needs={"node": "work"}),
+            Task(id="task-1.job", wait=until("run-30"), ask="ask-1", lane="lane-a", role="job", brief="local job", needs={"node": "work", "command": "echo hi", "host": "local"}),
             orig_coord,
             orig_work,
+            orig_job,
         ],
         outbox=[
             ("ask-1", "11.0", "run.follow", {"run": "run-11", "stream": str(c_stream), "offset": 0}),
@@ -4312,62 +4319,39 @@ async def test_carry_back_liveness_dead_local_passthrough_and_old_startup(
         ],
     )
     pre_dead = log.carry_back_preflight(p_dead, config_path=live_cfg)
-    assert pre_dead.ok and {r["run"] for r in pre_dead.dead_local_runs} == {"run-11", "run-12"}
+    assert pre_dead.ok and {r["run"] for r in pre_dead.dead_local_runs} == {"run-11", "run-12", "run-30"}
     assert "Dead local runs passing unchanged" in pre_dead.format()
     dest_dead = tmp_path / "dead-returned.db"
-    log.carry_back(p_dead, dest_dead, lock_path=tmp_path / "lk-dead", config_path=live_cfg)
-    with closing((ro := Log(dest_dead, readonly=True)).db):
+    with pytest.raises(StateError) as dead_err:
+        log.carry_back(p_dead, dest_dead, lock_path=tmp_path / "lk-dead", config_path=live_cfg)
+    dead_msg = str(dead_err.value)
+    assert re.search(r"WOULD START:.*role=owner lane=lane-a about=lane-a \[dead_retry\]", dead_msg)
+    assert re.search(r"WOULD START:.*role=find lane=lane-a about=task-1\.loc \[dead_retry\]", dead_msg)
+    assert re.search(r"WOULD START:.*role=job lane=lane-a about=task-1\.job \[dead_retry,job\]", dead_msg)
+    assert "host.lost:local" in dead_msg
+    assert not dest_dead.exists() and not log.DriveLog(p_dead, readonly=True).fenced()
+    assert c_stream.read_bytes() == c_before and w_stream.read_bytes() == w_before and j_stream.read_bytes() == j_before
+
+    # Proven-dead local runs on STOPPED/CLOSED lane/task produce zero unsafe starts in OLD and pass UNCHANGED!
+    p_dead_quiet = make_liveness_db(
+        "dead-local-quiet",
+        [
+            Lane(id="lane-a", wait=None, channel="Ca", run="run-11", stopped="done"),
+            Ask(id="ask-1", wait=None, words="w", source="Ca/1", lane="lane-a", stopped="done"),
+            Task(id="task-1.loc", wait=None, ask="ask-1", lane="lane-a", role="find", brief="stopped lookup", outcome="stopped", needs={"node": "work"}),
+            orig_coord,
+            orig_work,
+        ],
+    )
+    pre_dq = log.carry_back_preflight(p_dead_quiet, config_path=live_cfg)
+    assert pre_dq.ok and {r["run"] for r in pre_dq.dead_local_runs} == {"run-11", "run-12"}
+    dest_dq = tmp_path / "dead-quiet-returned.db"
+    log.carry_back(p_dead_quiet, dest_dq, lock_path=tmp_path / "lk-dq", config_path=live_cfg)
+    with closing((ro := Log(dest_dq, readonly=True)).db):
         st_d = ro.replay()
         assert st_d["run-11"] == orig_coord and st_d["run-12"] == orig_work
-        assert st_d["lane-a"].run == "run-11" and st_d["task-1.loc"].wait == until("run-12")
         assert not any(e.kind == "run.ended" for e in ro.events())
-
-    # Prove ACTUAL OLD cf85f5d6 startup + real OLD run.check ends and retries each dead local row ONCE!
-    with tempfile.TemporaryDirectory(dir="/tmp", prefix="ccu-old-dead-") as td_str:
-        td = Path(td_str)
-        _archive_old_package(td)
-        old_db = td / "log.db"
-        shutil.copy2(dest_dead, old_db)
-        probe = textwrap.dedent(f"""
-            import asyncio, sys
-            from pathlib import Path
-            sys.path.insert(0, {str(td)!r})
-            import cc_unichat
-            assert Path(cc_unichat.__file__).resolve().is_relative_to(Path({str(td)!r}).resolve())
-            from cc_unichat import run as old_run
-            from cc_unichat.daemon import Daemon
-            from cc_unichat.log import Log
-
-            async def main() -> None:
-                async def stall(*_):
-                    await asyncio.Event().wait()
-                lg = Log(Path({str(old_db)!r}))
-                execs = dict.fromkeys(["cci.follow", "cci.reads", "hear", "publish", "run.follow", "run.start", "run.steer", "subscribe"], stall)
-                dm = Daemon(lg, execs, now=lambda: 1000.0)
-                dm.started()
-                checks = [(oid, eff) for oid, eff in lg.pending("run.check")]
-                follows = [eff.data["run"] for _, eff in lg.pending("run.follow")]
-                assert {{eff.data["run"] for _, eff in checks}} == {{"run-11", "run-12"}}
-                assert set(follows) == {{"run-11", "run-12"}}
-                for oid, eff in checks:
-                    kind, subj, data = await old_run.check(oid, eff, dm.state)
-                    assert kind == "run.ended" and data["outcome"] == "lost"
-                    dm.submit(kind, subj, data, done=oid)
-                assert not dm.state["run-11"].open and dm.state["run-11"].outcome == "lost"
-                assert not dm.state["run-12"].open and dm.state["run-12"].outcome == "lost"
-                starts = [eff.data for _, eff in lg.pending("run.start")]
-                assert [s["role"] for s in starts if s["about"] == "lane-a"] == ["owner"]
-                assert [s["role"] for s in starts if s["about"] == "task-1.loc"] == ["find"]
-                if dm.timer:
-                    dm.timer.cancel()
-                for t in list(dm.running):
-                    t.cancel()
-                await asyncio.gather(*dm.running, return_exceptions=True)
-
-            asyncio.run(main())
-        """)
-        res = subprocess.run([sys.executable, "-c", probe], capture_output=True, text=True, env=_old_subprocess_env(td))
-        assert res.returncode == 0, res.stderr
+    assert c_stream.read_bytes() == c_before and w_stream.read_bytes() == w_before
 
     # Negative liveness regressions: live, reused PID, unknown, resident Pi (open run AND idle pi/*.json),
     # non-resident local Pi worker (not proven by 878586), mismatched run.follow, working/unreleased remote boxes,
@@ -4381,8 +4365,9 @@ async def test_carry_back_liveness_dead_local_passthrough_and_old_startup(
             log.carry_back(db_path, out, lock_path=tmp_path / f"lk-{name}", config_path=live_cfg, home=home)
         assert not out.exists() and db_path.read_bytes() == before
 
-    # 0. Proven-dead local Pi worker passes listed (probe first; no false stop) & mismatched run.follow row
+    # 0. Proven-dead local Pi worker on active task passes preflight listed, refused by OLD startup proof as dead_retry
     pi_w_stream = write_stream("pi-work-dead", {"type": "ccu.start", "driver": "pi", "host": "local", "pgid": dead_w}, dead_w)
+    pi_w_before = pi_w_stream.read_bytes()
     p_pi_work = make_liveness_db(
         "pi-worker-dead",
         [
@@ -4393,8 +4378,10 @@ async def test_carry_back_liveness_dead_local_passthrough_and_old_startup(
     )
     rep_pi_work = log.carry_back_preflight(p_pi_work, config_path=live_cfg)
     assert rep_pi_work.ok and any("Pi worker" in m for m in rep_pi_work.manual)
-    log.carry_back(p_pi_work, tmp_path / "pi-worker-out.db", lock_path=tmp_path / "lk-piw", config_path=live_cfg)
-    assert (tmp_path / "pi-worker-out.db").is_file()
+    with pytest.raises(StateError, match=r"WOULD START:.*role=find lane=lane-a about=task-1\.loc \[dead_retry\]"):
+        log.carry_back(p_pi_work, tmp_path / "pi-worker-out.db", lock_path=tmp_path / "lk-piw", config_path=live_cfg)
+    assert not (tmp_path / "pi-worker-out.db").exists() and not log.DriveLog(p_pi_work, readonly=True).fenced()
+    assert pi_w_stream.read_bytes() == pi_w_before
     p_bad_follow = make_liveness_db(
         "bad-follow",
         [
@@ -4492,13 +4479,16 @@ async def test_carry_back_liveness_dead_local_passthrough_and_old_startup(
     ])
     assert_blocked("rem-unrel", p_unrel, "unreleased remote box ws-2")
     side_stream = write_stream("side-dead", {"type": "ccu.start", "host": "local"}, dead_c)
+    side_before = side_stream.read_bytes()
     p_side = make_liveness_db("side-dead", [
         Run(id="run-28", wait=Wait(deadline=999.0), role="side", about="ask-1", lane="lane-a", host="local", stream=str(side_stream), pid=dead_c),
     ])
     rep_side = log.carry_back_preflight(p_side, config_path=live_cfg)
     assert rep_side.ok and any("unsupported role side" in m for m in rep_side.manual)
-    log.carry_back(p_side, tmp_path / "side-out.db", lock_path=tmp_path / "lk-side", config_path=live_cfg)
-    assert (tmp_path / "side-out.db").is_file()
+    with pytest.raises(StateError, match=r"WOULD START:.*role=owner lane=lane-a about=lane-a \[dead_retry\]"):
+        log.carry_back(p_side, tmp_path / "side-out.db", lock_path=tmp_path / "lk-side", config_path=live_cfg)
+    assert not (tmp_path / "side-out.db").exists() and not log.DriveLog(p_side, readonly=True).fenced()
+    assert side_stream.read_bytes() == side_before
     p_held = make_liveness_db("held-dead", [
         Lane(id="lane-a", wait=until("run-29"), channel="Ca", run="run-29"),
         Run(id="run-29", wait=Wait(deadline=999.0), role="owner", about="lane-a", lane="lane-a", host="local", stream=str(c_stream), pid=dead_c, held={"reason": "cap"}),
@@ -4706,11 +4696,10 @@ def test_carry_back_permits_simultaneous_manual_differences_with_handoff_and_enf
     shutil.copy2(src, src_mut)
     real_prove = log._prove_old_startup
 
-    def mutate_mid_return(staged_tmp: Path, **kw: Any) -> list[dict[str, Any]]:
-        res = real_prove(staged_tmp, **kw)
+    def mutate_mid_return(staged_tmp: Path, **kw: Any) -> None:
+        real_prove(staged_tmp, **kw)
         with closing(sqlite3.connect(src_mut, isolation_level=None)) as wdb:
             wdb.execute("insert into events values(99, 'ask-1', 99.0, 'problem', 'p', '{}')")
-        return res
 
     monkeypatch.setattr(log, "_prove_old_startup", mutate_mid_return)
     out_mut = tmp_path / "hard-write-out.db"
@@ -4760,15 +4749,44 @@ def test_carry_back_permits_simultaneous_manual_differences_with_handoff_and_enf
         s_paused = State(seq=10).put(
             Lane(id="lane-paused-work", wait=None, channel="Cs", paused="paused"),
             Ask(id="ask-paused", wait=OWNER, words="Paused synthetic drive", source="Cs/1", lane="lane-paused-work"),
-            Run(id="run-paused-1", wait=Wait(deadline=now_ts + 9999.0), role="builder", about="ask-paused", lane="lane-paused-work", held={"run": "run-paused-1", "role": "builder", "about": "ask-paused", "lane": "lane-paused-work"}),
+            Task(id="task-paused-1", wait=OWNER, ask="ask-paused", lane="lane-paused-work", role="builder", brief="queued without open run", needs={"node": "work"}),
             Follower(id="cci:ccu", wait=None, attempt=1, cursor=8),
             Budget(id=BUDGET, wait=None, ceilings={"0": 410.0, "1": 290.0, "2": 170.0}, meta=0.0, zone="UTC", drive=230.0, scoped=True),
         )
         sp.persist("ask-paused", State(), s_paused, {}, full=True)
     out_paused = tmp_path / "hard-paused-out.db"
-    with pytest.raises(StateError, match=r"WOULD START: run=run-paused-1.*held,paused_drive"):
+    with pytest.raises(StateError, match=r"WOULD START:.*role=builder lane=lane-paused-work about=task-paused-1 \[paused_drive,queued_schedule\]"):
         log.carry_back(src_paused_start, out_paused, lock_path=tmp_path / "lk-paused", handoff=empty_ho, config_path=ok_cfg, mail_source=auth_src)
     assert not out_paused.exists() and not log.DriveLog(src_paused_start, readonly=True).fenced()
+
+    # Queued news on a stopped-work drive (NOT paused) and OLD automatic card edit each refuse before fencing!
+    src_stopped_news = tmp_path / "hard-stopped-news.db"
+    shutil.copy2(src, src_stopped_news)
+    with closing((sn := log.DriveLog(src_stopped_news)).db):
+        s_news = State(seq=10).put(
+            Lane(id="lane-stopped-news", wait=None, channel="Cn", pending=(42,)),
+            Ask(id="ask-stopped-news", wait=None, words="Stopped synthetic drive", source="Cn/1", lane="lane-stopped-news", stopped="done"),
+            Follower(id="cci:ccu", wait=None, attempt=1, cursor=8),
+            Budget(id=BUDGET, wait=None, ceilings={"0": 410.0, "1": 290.0, "2": 170.0}, meta=0.0, zone="UTC", drive=230.0, scoped=True),
+        )
+        sn.persist("ask-stopped-news", State(), s_news, {}, full=True)
+    out_news = tmp_path / "hard-stopped-news-out.db"
+    with pytest.raises(StateError, match=r"WOULD START:.*role=owner lane=lane-stopped-news about=lane-stopped-news \[queued_news\]"):
+        log.carry_back(src_stopped_news, out_news, lock_path=tmp_path / "lk-news", handoff=empty_ho, config_path=ok_cfg, mail_source=auth_src)
+    assert not out_news.exists() and not log.DriveLog(src_stopped_news, readonly=True).fenced()
+
+    src_auto_card = tmp_path / "hard-auto-card.db"
+    shutil.copy2(src, src_auto_card)
+    with closing((sc := log.DriveLog(src_auto_card)).db):
+        sa_c = sc.load("ask-1").put(
+            Decision(id="dec-stale", wait=None, ask="ask-1", lane=META, doc={"title": "Stale", "blocks": []}, answer="Yes", answered_at=1.0),
+            Post(id="post-stale", wait=None, about="dec-stale", channel="Cm", doc={"title": "Stale", "blocks": []}, at=1.0, ref="Cm/99"),
+        )
+        sc.persist("ask-1", sc.load("ask-1"), sa_c, {})
+    out_card = tmp_path / "hard-auto-card-out.db"
+    with pytest.raises(StateError, match=r"WOULD PUBLISH: post=post-stale about=dec-stale \[auto_card_edit\]"):
+        log.carry_back(src_auto_card, out_card, lock_path=tmp_path / "lk-card", handoff=empty_ho, config_path=ok_cfg, mail_source=auth_src)
+    assert not out_card.exists() and not log.DriveLog(src_auto_card, readonly=True).fenced()
 
     # (d) Working remote box blocks independently without fencing source or creating destination.
     src_box = tmp_path / "hard-box.db"
