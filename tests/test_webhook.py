@@ -1217,11 +1217,17 @@ async def test_drives_close_stops_pending_inbox_callbacks_late_wakes_and_preserv
     """Deterministic real shutdown ordering: already-done inbox & drives.inbox callbacks, late thread wakes,
     and armed timers cannot respawn work or touch a closed DB; acknowledged writes & queued backlog survive
     reopen exact-once; real task errors are never swallowed."""
+    import types
+
     from cc_unichat.changes import Change
     from cc_unichat.model import OWNER, Ask, Lane
 
     db_path, key = tmp_path / "shutdown-race.db", b"shutdown-secret"
     loop = asyncio.get_running_loop()
+
+    @types.coroutine
+    def yield_once() -> Any:
+        yield
 
     async def next_tick() -> None:
         fut: asyncio.Future[None] = loop.create_future()
@@ -1303,10 +1309,8 @@ async def test_drives_close_stops_pending_inbox_callbacks_late_wakes_and_preserv
             dm1.wake_inbox()
             inbox_t = next(t for t in dm1.running if t.get_name() == "inbox")
             await asyncio.wait_for(applied_g1.wait(), 5.0)
-            for _ in range(10):
-                if inbox_t.done():
-                    break
-                await next_tick()
+            while not inbox_t.done():
+                await yield_once()
             assert inbox_t.done() and not inbox_t.cancelled() and inbox_t in dm1.running
 
             # Synchronously (no await!) queue backlog, arm timer, and schedule late wakes BEFORE done(inbox_t) executes.
@@ -1357,10 +1361,7 @@ async def test_drives_close_stops_pending_inbox_callbacks_late_wakes_and_preserv
             st1b.fan_out_delivery = lambda _ds: False  # type: ignore[method-assign]
             dr1b.wake_inbox()
             drives_t = next(t for t in dr1b.tasks if t.get_name() == "drives.inbox")
-            for _ in range(10):
-                if drives_t.done():
-                    break
-                await next_tick()
+            await yield_once()
             assert drives_t.done() and not drives_t.cancelled() and drives_t in dr1b.tasks
             st1b.fan_out_delivery = real_fan  # type: ignore[method-assign]
             loop.call_soon_threadsafe(dr1b.wake_inbox)
@@ -1420,10 +1421,8 @@ async def test_drives_close_stops_pending_inbox_callbacks_late_wakes_and_preserv
             bad = asyncio.create_task(boom(), name="boom")
             dr3.tasks.add(bad)
             bad.add_done_callback(dr3.tasks.discard)
-            for _ in range(10):
-                if bad.done():
-                    break
-                await next_tick()
+            await yield_once()
+            assert bad.done() and bad in dr3.tasks
             with pytest.raises(RuntimeError, match="shutdown-boom"):
                 await dr3.close()
             assert dr3.tasks == set() and dr3.daemons["drive-a"].running == set()
