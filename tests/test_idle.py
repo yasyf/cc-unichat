@@ -917,29 +917,28 @@ async def test_shared_lane_siblings_do_not_notify_while_drive_is_queued_or_runni
     }
     db_path = tmp_path / "shared-lane.db"
     d1 = Daemon(Log(db_path), execs, now=lambda: now[0])
-    d1.submit("budget.configured", BUDGET, DEFAULT | {"caps": 0})
-    spec_empty = {"deliverable": "Ship drive", "items": []}
+    d1.submit("budget.configured", BUDGET, DEFAULT)
+    spec = {"deliverable": "Ship drive", "items": [{"id": "w", "worker": "builder", "brief": "seed"}]}
+
+    async def open_idle_drive(lane: str, ch: str) -> str:
+        d1.submit("lane.configured", lane, {"channel": ch})
+        rep = d1.answer({"kind": "drive.started", "subject": lane, "data": {"drive": spec}})
+        w_run = next(r.id for r in d1.state.live(Run) if r.about == rep["tasks"]["w"])
+        await settle(d1)
+        d1.submit("run.ended", w_run, {"outcome": "ok"})
+        await settle(d1)
+        cr = d1.state[lane].run
+        assert cr is not None
+        d1.submit("run.ended", cr, {"outcome": "ok"})
+        await settle(d1)
+        return rep["ask"]
 
     # Window A: two drives with genuine impossible owner waits (no question, no running/queued work).
-    a_asks: list[str] = []
-    for lane, ch in (("lane-a1", "C1"), ("lane-a2", "C2")):
-        d1.submit("lane.configured", lane, {"channel": ch})
-        rep = d1.answer({"kind": "drive.started", "subject": lane, "data": {"drive": spec_empty}})
-        a_asks.append(rep["ask"])
-        await settle(d1)
-        if (cr := d1.state[lane].run) is not None:
-            d1.submit("run.ended", cr, {"outcome": "ok"})
-            await settle(d1)
-        assert d1.state[f"idle-{rep['ask']}"].open
+    a_asks = [await open_idle_drive("lane-a1", "C1"), await open_idle_drive("lane-a2", "C2")]
+    assert all(d1.state[f"idle-{aid}"].open for aid in a_asks)
 
     # Window B: synthetic shared lane with coordinator assigned to ask-0 and 3 waiting siblings with no own work.
-    d1.submit("lane.configured", "lane-b", {"channel": "C3"})
-    rep_b = d1.answer({"kind": "drive.started", "subject": "lane-b", "data": {"drive": spec_empty}})
-    ask0 = rep_b["ask"]
-    await settle(d1)
-    if (cr0 := d1.state["lane-b"].run) is not None:
-        d1.submit("run.ended", cr0, {"outcome": "ok"})
-        await settle(d1)
+    ask0 = await open_idle_drive("lane-b", "C3")
     siblings: list[str] = []
     for idx in range(1, 4):
         d1.submit("lane.asked", "lane-b", {"text": f"Sibling {idx}", "deliverable": f"Sibling goal {idx}"})
@@ -991,6 +990,7 @@ async def test_shared_lane_siblings_do_not_notify_while_drive_is_queued_or_runni
     assert not any(e.kind == "operator.tell" for e in effs_ord)
 
     # Queue a worker task under ask0 (caps=0 -> queued without a Run) and end coord_b: siblings stay queued, 0 notices.
+    d1.submit("budget.configured", BUDGET, DEFAULT | {"caps": 0})
     d1.submit("task", ask0, {"brief": "Build artifact", "role": "builder"})
     task_w = f"task-{d1.state.seq}"
     await settle(d1)
