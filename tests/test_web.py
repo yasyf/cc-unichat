@@ -2379,7 +2379,9 @@ async def test_scoped_drive_loaders_parity_ordering_closed_ancestors_and_plans(t
         # Non-alphabetical task bucket order: working -> stopped -> done -> failed (tests order by min(t.rowid)).
         da.submit("task", "ask-1", {"brief": "open working task", "role": "job"})
         da.submit("task", "ask-1", {"brief": "stopped task"})
-        da.submit("task.stopped", f"task-{da.state.seq}", {"why": "stop", "source": "web"})
+        t_stop, r_stop = f"task-{da.state.seq}", f"run-{da.state.seq}"
+        da.submit("task.stopped", t_stop, {"why": "stop", "source": "web"})
+        da.submit("run.ended", r_stop, {"outcome": "stopped"})
         da.submit("task", "ask-1", {"brief": "work done " + ("detail " * 200), "needs": {"node": "work", "criteria": [{"review": True}]}})
         t_work, r_work = f"task-{da.state.seq}", f"run-{da.state.seq}"
         da.submit("run.ended", r_work, {"outcome": "ok", "dollars": 2.5, "result": "completed successfully " + ("word " * 250)})
