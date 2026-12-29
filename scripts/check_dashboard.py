@@ -340,9 +340,22 @@ class SyntheticStore:
             self.post_delay_s = 0.0
             self.drive_delays_s: dict[str, float] = {}
             self.approvable = APPROVAL | {"lane_id": "approve-lane", "actions": ["approve"]}
+            self.extra_approvals: list[dict] = []
             self.approvals: list[dict[str, str]] = []
             self.approve_replies: list[str] = []
             self.approval_token: str | None = None
+            self.linked_pages: dict[tuple[str, str], dict] = {
+                ("orbiter", "page-dec-45"): {
+                    "id": "page-dec-45",
+                    "title": "Rollout checklist",
+                    "story": "Synthetic rollout checklist for US-West mirror.",
+                    "glance": {"tone": "info", "status": "Ready", "changed": "Verified mirror", "next": "Pick target"},
+                    "page_blocks": [{"kind": "text", "text": "Synthetic read-only page for page-dec-45"}],
+                    "links": {},
+                }
+            }
+            self.linked_page_delays_s: dict[tuple[str, str], float] = {}
+            self.linked_page_requests: list[str] = []
             self.stream_seq: dict[str, int] = {}
             self.stream_history: dict[str, list[dict]] = {}
             self.stream_requests: list[dict] = []
@@ -615,7 +628,19 @@ class SyntheticStore:
 
     def approval(self, key: tuple) -> dict | None:
         with self.lock:
-            return next((dict(a) for a in (APPROVAL, self.approvable) if key == (a["drive_id"], a["lane_id"], [a["approval"]])), None)
+            return next(
+                (copy.deepcopy(a) for a in (APPROVAL, self.approvable, *self.extra_approvals) if key == (a["drive_id"], a["lane_id"], [a["approval"]])),
+                None,
+            )
+
+    def linked_page(self, drive_id: str, page_id: str) -> dict | None:
+        with self.lock:
+            delay = self.linked_page_delays_s.get((drive_id, page_id), 0.0)
+        if delay > 0:
+            time.sleep(delay)
+        with self.lock:
+            item = self.linked_pages.get((drive_id, page_id))
+            return copy.deepcopy(item) if item is not None else None
 
     def set_approval_token(self, token: str | None) -> None:
         with self.lock:
@@ -635,8 +660,11 @@ class SyntheticStore:
         time.sleep(delay)
         with self.lock:
             self.approvals.append(dict(body))
-            a = self.approvable
-            if key != (a["drive_id"], a["lane_id"], [a["approval"]]):
+            a = next(
+                (cand for cand in (self.approvable, *self.extra_approvals) if key == (cand["drive_id"], cand["lane_id"], [cand["approval"]])),
+                None,
+            )
+            if a is None:
                 return 404, {"error": "not_found"}
             receipt = {"request_id": body["request_id"], "head": body["head"], "action": "approve", "approved": True}
             match self.approve_replies.pop(0) if self.approve_replies else "ok":
@@ -809,13 +837,42 @@ def _make_server(store: SyntheticStore) -> ThreadingHTTPServer:
                 else:
                     self._send_json(200, item)
                 return
-            if path.startswith("/api/pages/page-dec-") and path[20:].isdigit():
-                self._send(
-                    200,
-                    f"Synthetic read-only page for {path[11:]}\n".encode("utf-8"),
-                    "text/plain; charset=utf-8",
-                    {"Cache-Control": "no-store"},
-                )
+            if path.startswith("/api/pages/"):
+                page_id = unquote(path[11:])
+                qs = parse_qs(urlsplit(self.path).query, keep_blank_values=True)
+                qdrive = qs["drive"][0] if "drive" in qs else None
+                as_json = qs.get("format") == ["json"]
+                if not re.fullmatch(r"page-[A-Za-z0-9._-]+", page_id):
+                    self._send_json(404, {"error": "not_found"})
+                    return
+                if as_json:
+                    with store.lock:
+                        store.linked_page_requests.append(self.path)
+                    if qdrive is not None and not qdrive:
+                        self._send_json(400, {"error": "invalid_drive"})
+                        return
+                    item = store.linked_page(qdrive or "", page_id)
+                    if item is None:
+                        self._send_json(404, {"error": "not_found"})
+                    else:
+                        self._send(
+                            200,
+                            json.dumps(item).encode("utf-8"),
+                            "application/json; charset=utf-8",
+                            {"Cache-Control": "no-store", "X-Content-Type-Options": "nosniff"},
+                        )
+                    return
+                if (page_id.startswith("page-dec-") and page_id[9:].isdigit()) or (
+                    qdrive and store.linked_page(qdrive, page_id) is not None
+                ):
+                    self._send(
+                        200,
+                        f"<!doctype html><html><body><main><h1>Synthetic read-only page for {page_id}</h1></main></body></html>\n".encode("utf-8"),
+                        "text/html; charset=utf-8",
+                        {"Cache-Control": "no-store"},
+                    )
+                    return
+                self._send_json(404, {"error": "not_found"})
                 return
             if path == "/api" or path.startswith("/api/"):
                 self._send_json(404, {"error": "not_found"})
@@ -1084,22 +1141,26 @@ def _assert_orbiter_oldest_evidence(page, *, is_phone: bool) -> None:
 
 def _assert_inline_link_opens_without_submit(ctx, page, origin: str, store: SyntheticStore) -> None:
     calls_before = len(store.calls)
-    expected_url = f"{origin}/api/pages/page-dec-45"
     link = page.locator(".option-item[data-choice='US-West'] .option-consequence a.inline-page-link")
+    link.click()
+    page.locator("#linked-page-content .linked-page-title", has_text="Rollout checklist").wait_for(state="visible", timeout=5000)
+    assert "Synthetic read-only page for page-dec-45" in page.locator("#linked-page-content").inner_text()
+    assert len(store.calls) == calls_before, "Clicking inline page link must never submit an answer"
+    expected_html = f"{origin}/api/pages/page-dec-45?drive=orbiter"
     with ctx.expect_page() as popup_info:
-        link.click()
+        page.locator(".linked-page-html-link").click()
     popup = popup_info.value
     try:
-        popup.wait_for_url(expected_url, wait_until="domcontentloaded", timeout=5000)
+        popup.wait_for_url(expected_html, wait_until="domcontentloaded", timeout=5000)
     except PlaywrightTimeoutError as exc:
         raise AssertionError(
-            f"Popup did not reach {expected_url!r}; observed URL: {popup.url!r}"
+            f"Popup did not reach {expected_html!r}; observed URL: {popup.url!r}"
         ) from exc
-    assert popup.url == expected_url, f"Expected popup URL {expected_url!r}; observed URL: {popup.url!r}"
     assert "Synthetic read-only page for page-dec-45" in popup.locator("body").inner_text()
     popup.close()
-    assert len(store.calls) == calls_before, "Clicking inline page link must never submit an answer"
-    assert page.locator(".decision-title").inner_text() == "Pick staging region for synthetic rollout"
+    page.locator(".linked-page-back-link").click()
+    page.locator(".decision-title", has_text="Pick staging region for synthetic rollout").wait_for(state="visible", timeout=5000)
+    assert len(store.calls) == calls_before, "Navigating linked page must never submit an answer"
     assert page.locator("#status-banner").is_hidden()
 
 
@@ -4678,6 +4739,565 @@ def _run_shortcuts_flow(browser, origin: str, store: SyntheticStore, screenshots
             auth_ctx.close()
 
 
+def _run_card_parity_flow(browser, origin: str, store: SyntheticStore, shot_dir: Path | None) -> None:
+    """Change details on both entry points with approval top-level links and nonduplicated sections, distinct card text, full linked pages with read-only options, HTML fallback & isolation, and glance tone/changed."""
+    drive_id = "drive:parity"
+    other_id = "drive:other"
+    pr_head = "abcdef0123456789abcdef0123456789abcdef01"
+    pr_approval_id = "acme/widgets#12@abcdef0"
+    null_approval_id = "acme/widgets#13@1122334"
+    change_detail = {
+        "title": "Raw title superseded",
+        "body": "Raw body superseded by sections.description",
+        "sections": {
+            "title": "Rename synthetic widget flag",
+            "description": (
+                "Renames `--old-flag` to `--widget-flag` across CLI and tests.\n\n"
+                "- Preserves compatibility alias for one release\n"
+                "- Benchmarks documented in {page-report-1|Rich benchmark report}\n"
+                "- Archived note {page-withdrawn|Withdrawn note} stays plain"
+            ),
+            "refresher": "Comment refresher: keeps existing scripts working during the transition window.",
+        },
+        "files": ["src/flags.py", "tests/test_flags.py"],
+        "checks": {"unit": "pass", "lint": "pass", "smoke": "fail"},
+        "base": "main",
+        "branch": "feat/widget-flag",
+        "url": "https://github.com/acme/widgets/pull/12",
+        "recommended": "Approve",
+        "reason": "Backwards-compatible alias keeps existing scripts working.",
+        "staging": "https://staging.example/should-not-appear",
+    }
+
+    for label, viewport, is_mobile in (
+        ("phone", {"width": 390, "height": 844}, True),
+        ("desktop", {"width": 1280, "height": 800}, False),
+    ):
+        store.reset()
+        token = f"synthetic-parity-{secrets.token_hex(12)}"
+        store.set_approval_token(token)
+        with store.lock:
+            dec_change = {
+                "id": "dec-parity-1",
+                "title": "Merge synthetic widget flag rename?",
+                "story": "CLI flag cleanup ready for decision.",
+                "glance": {
+                    "tone": "warn",
+                    "status": "Ready for review",
+                    "changed": "Added smoke check coverage",
+                    "next": "Inspect {page-report-1|Rich benchmark report}",
+                },
+                "recommended": "Approve",
+                "reason": "Backwards-compatible alias keeps existing scripts working.",
+                "options": [_opt("opt-approve", "Approve"), _opt("opt-hold", "Hold")],
+                "since": 1700001000,
+                "revision": "rev-p1",
+                "card_blocks": [
+                    {"kind": "change", "change": "acme/widgets#12", "change_detail": change_detail},
+                    {"kind": "text", "title": "Canary constraint", "text": "Canary runs 24h before full cutover."},
+                    {"kind": "options", "recommended": "Approve", "reason": "Backwards-compatible alias keeps existing scripts working.", "options": [{"label": "Approve"}, {"label": "Hold"}]},
+                ],
+                "page_blocks": [
+                    {"kind": "text", "text": "Additional rollout context from page blocks."},
+                    {"kind": "visual", "visual": "mermaid", "source": "flowchart LR\n  CLI[CLI flag] --> Alias[Compat alias]", "caption": "Page flag flow"},
+                ],
+                "links": {
+                    "page-report-1": "/api/pages/page-report-1",
+                    "page-withdrawn": None,
+                },
+                "page_url": "/api/pages/page-dec-120",
+            }
+            dec_null = {
+                "id": "dec-parity-null",
+                "title": "Review change with unavailable detail",
+                "options": [_opt("opt-ok", "Acknowledge")],
+                "since": 1700002000,
+                "revision": "rev-p2",
+                "card_blocks": [
+                    {"kind": "change", "change": "acme/widgets#13", "change_detail": None},
+                    {"kind": "visual", "visual": "mermaid", "source": "flowchart LR\n  Draft[Draft PR] --> Review[Needs detail]", "caption": "Card flow visual"},
+                ],
+                "links": {},
+            }
+            store.items = {
+                drive_id: {
+                    "id": drive_id,
+                    "name": "Parity Drive",
+                    "waiting": 2,
+                    "active": True,
+                    "state": "waiting",
+                    "position": 10,
+                    "decisions": [dec_change, dec_null],
+                    "approvals": [
+                        {
+                            "id": "acme/widgets#12",
+                            "title": "Rename synthetic widget flag",
+                            "head": pr_head,
+                            "checks": "green",
+                            "approval": pr_approval_id,
+                            "lane": "parity-lane",
+                            "actions": ["approve"],
+                        }
+                    ],
+                    "counts": {"review": 1},
+                    "running": [],
+                    "spend": None,
+                },
+                other_id: {
+                    "id": other_id,
+                    "name": "Other Drive",
+                    "waiting": 0,
+                    "active": True,
+                    "state": "idle",
+                    "position": 3,
+                    "decisions": [],
+                    "counts": {},
+                    "running": [],
+                    "spend": None,
+                },
+            }
+            store.extra_approvals = [
+                {
+                    "drive_id": drive_id,
+                    "lane_id": "parity-lane",
+                    "lane_title": "Synthetic parity lane",
+                    "id": "acme/widgets#12",
+                    "title": "Rename synthetic widget flag",
+                    "head": pr_head,
+                    "checks": "green",
+                    "approval": pr_approval_id,
+                    "actions": ["approve"],
+                    "change_detail": copy.deepcopy(change_detail),
+                    "links": {
+                        "page-report-1": "/api/pages/page-report-1",
+                        "page-withdrawn": None,
+                    },
+                },
+                {
+                    "drive_id": drive_id,
+                    "lane_id": "null-lane",
+                    "lane_title": "Synthetic null detail lane",
+                    "id": "acme/widgets#13",
+                    "title": "Unavailable detail PR",
+                    "head": "11223344556677889900aabbccddeeff11223344",
+                    "checks": "pending",
+                    "approval": null_approval_id,
+                    "actions": ["approve"],
+                    "change_detail": None,
+                    "links": {},
+                },
+            ]
+            store.linked_pages[(drive_id, "page-report-1")] = {
+                "id": "page-report-1",
+                "title": "Rich benchmark report",
+                "story": "Benchmark walkthrough with {page-report-2|Appendix} and {page-withdrawn|Withdrawn note}.",
+                "glance": {
+                    "tone": "info",
+                    "status": "Complete",
+                    "changed": "Added throughput chart",
+                    "next": "Compare {page-report-2|Appendix}",
+                },
+                "page_blocks": [
+                    {"kind": "visual", "visual": "chart", "source": json.dumps({"data": [{"x": "Old", "y": 14}, {"x": "New", "y": 28}]}), "caption": "Throughput chart"},
+                    {"kind": "table", "title": "Metrics", "columns": ["Metric", "Value"], "rows": [["P95", "12 ms"]]},
+                    {
+                        "kind": "options",
+                        "recommended": "Keep alias",
+                        "reason": "Avoids breaking existing automation during rollout.",
+                        "options": [
+                            {"label": "Keep alias", "detail": "One-release compatibility shim.", "cost": "Zero downtime"},
+                            {"label": "Hard cutover", "detail": "Removes old flag immediately.", "cost": "Breaks old scripts"},
+                        ],
+                    },
+                    {"kind": "links", "title": "Related", "items": [
+                        {"label": "Docs", "target": "https://docs.example/run"},
+                        {"label": "Appendix", "target": "page-report-2"},
+                        {"label": "Withdrawn", "target": "page-withdrawn"},
+                        {"label": "Foreign", "target": "page-foreign"},
+                        {"label": "Unsafe", "href": "javascript:alert(1)"},
+                    ]},
+                ],
+                "links": {
+                    "page-report-2": "/api/pages/page-report-2",
+                    "page-withdrawn": None,
+                    "page-foreign": None,
+                    "https://docs.example/run": "https://docs.example/run",
+                },
+            }
+            store.linked_pages[(drive_id, "page-report-2")] = {
+                "id": "page-report-2",
+                "title": "Appendix",
+                "story": None,
+                "glance": None,
+                "page_blocks": [],
+                "links": {},
+            }
+            store.linked_pages[(drive_id, "page-slow")] = {
+                "id": "page-slow",
+                "title": "Slow synthetic page",
+                "story": "SHOULD_NOT_LEAK_AFTER_SWITCH",
+                "glance": {"tone": "bad", "status": "Delayed", "changed": "Late payload"},
+                "page_blocks": [{"kind": "text", "text": "LATE_BODY_SENTINEL"}],
+                "links": {},
+            }
+            store.linked_page_delays_s[(drive_id, "page-slow")] = 0.45
+
+        ctx = browser.new_context(viewport=viewport, is_mobile=is_mobile, has_touch=is_mobile)
+        page = ctx.new_page()
+        bad_requests, page_errors = _attach_guards(page, origin)
+
+        # 1. Decision card with kind:change, glance tone/changed, distinct extra card text, nonduplicated refresher, page_blocks, and visual
+        page.goto(f"{origin}/", wait_until="networkidle")
+        page.locator(".decision-title", has_text="Merge synthetic widget flag rename?").wait_for(state="visible", timeout=5000)
+        page.locator(".change-detail[data-change-id='acme/widgets#12']").wait_for(state="visible", timeout=5000)
+        glance = page.locator(".decision-glance .pb-glance")
+        assert glance.get_attribute("data-tone") == "warn"
+        glance_text = glance.inner_text()
+        assert "Ready for review" in glance_text and "Added smoke check coverage" in glance_text, glance_text
+        card_text = page.locator("#decision-content").inner_text()
+        assert "Rename synthetic widget flag" in card_text and "Raw title superseded" not in card_text
+        assert "Renames --old-flag to --widget-flag" in card_text and "Raw body superseded" not in card_text
+        assert "Comment refresher: keeps existing scripts working" in card_text
+        assert "Canary runs 24h before full cutover." in card_text
+        assert "staging.example" not in card_text and "should-not-appear" not in card_text
+        assert "feat/widget-flag" in card_text and "main" in card_text
+        assert "checks (2/3 passed, 1 failed)" in card_text.lower() and "src/flags.py" in card_text
+        assert "Additional rollout context from page blocks." in card_text
+        assert card_text.count("Backwards-compatible alias keeps existing scripts working.") == 1
+        assert page.locator(".change-detail .change-detail-recommendation").count() == 0
+        assert page.locator(".change-detail a.change-detail-url").get_attribute("href") == "https://github.com/acme/widgets/pull/12"
+        assert page.locator("#decision-content svg.pb-svg-diagram").count() >= 1
+        assert page.locator("#context-card .change-detail").count() == 0
+        assert page.evaluate("document.documentElement.scrollWidth <= document.documentElement.clientWidth")
+        if shot_dir:
+            page.screenshot(path=str(shot_dir / f"{label}-10-change-card-glance.png"), full_page=True)
+
+        # 2. Null change_detail on kind:change keeps change id and card visual
+        page.locator(".waiting-item[data-decision-id='dec-parity-null']").click()
+        null_card = page.locator(".change-detail[data-change-id='acme/widgets#13'][data-change-detail='unavailable']")
+        null_card.wait_for(state="visible", timeout=5000)
+        assert "acme/widgets#13" in null_card.inner_text()
+        assert "Change details unavailable." in null_card.inner_text()
+        assert page.locator("#decision-content svg.pb-svg-diagram").count() >= 1
+
+        # 3. Full linked page from decision glance/body + read-only options (no answer buttons) + nested links + null links + HTML fallback
+        page.locator(".waiting-item[data-decision-id='dec-parity-1']").click()
+        page.locator(".decision-glance a[href='/api/pages/page-report-1']").click()
+        page.locator("#linked-page-content .linked-page-title", has_text="Rich benchmark report").wait_for(state="visible", timeout=5000)
+        assert "/api/pages/page-report-1?drive=drive%3Aparity&format=json" in store.linked_page_requests
+        lp_glance = page.locator("#linked-page-content .pb-glance")
+        assert lp_glance.get_attribute("data-tone") == "info"
+        assert "Added throughput chart" in lp_glance.inner_text()
+        assert page.locator("#linked-page-content svg.pb-svg-chart rect").count() >= 2
+        assert "12 ms" in page.locator("#linked-page-content .evidence-table").inner_text()
+        ro_opts = page.locator("#linked-page-content .pb-readonly-options")
+        ro_opts.wait_for(state="visible", timeout=5000)
+        ro_text = ro_opts.inner_text()
+        assert "Keep alias" in ro_text and "One-release compatibility shim." in ro_text and "Zero downtime" in ro_text
+        assert "Avoids breaking existing automation during rollout." in ro_text
+        assert page.locator("#linked-page-content .option-btn, #linked-page-content .pb-readonly-options button").count() == 0
+        assert page.locator("#linked-page-content a[href='https://docs.example/run']").count() == 1
+        assert page.locator("#linked-page-content a[href^='javascript:']").count() == 0
+        assert page.locator("#linked-page-content a[href*='page-withdrawn'], #linked-page-content a[href*='page-foreign']").count() == 0
+        assert "Withdrawn note" in page.locator("#linked-page-content").inner_text()
+        assert page.evaluate("document.documentElement.scrollWidth <= document.documentElement.clientWidth")
+        if shot_dir:
+            page.screenshot(path=str(shot_dir / f"{label}-12-linked-page.png"), full_page=True)
+
+        # HTML fallback link omits format=json
+        html_link = page.locator(".linked-page-html-link")
+        assert html_link.get_attribute("href") == "/api/pages/page-report-1?drive=drive%3Aparity"
+        with ctx.expect_page() as popup_info:
+            html_link.click()
+        popup = popup_info.value
+        popup.wait_for_url(f"{origin}/api/pages/page-report-1?drive=drive%3Aparity", wait_until="domcontentloaded", timeout=5000)
+        assert "Synthetic read-only page for page-report-1" in popup.locator("body").inner_text()
+        popup.close()
+
+        # Nested linked page carries explicit encoded drive & format=json
+        page.locator("#linked-page-content .pb-links-list a[href='/api/pages/page-report-2']").click()
+        page.locator("#linked-page-content .linked-page-title", has_text="Appendix").wait_for(state="visible", timeout=5000)
+        assert "/api/pages/page-report-2?drive=drive%3Aparity&format=json" in store.linked_page_requests
+        assert "No additional details on this page." in page.locator("#linked-page-content").inner_text()
+
+        # Late response race: slow page replaced by fast page before slow resolves
+        page.evaluate("location.hash = '#/drives/drive%3Aparity/pages/page-slow'")
+        page.evaluate("location.hash = '#/drives/drive%3Aparity/pages/page-report-2'")
+        page.locator("#linked-page-content .linked-page-title", has_text="Appendix").wait_for(state="visible", timeout=5000)
+        time.sleep(0.55)
+        assert page.locator("#linked-page-content .linked-page-title").inner_text() == "Appendix"
+        assert "SHOULD_NOT_LEAK_AFTER_SWITCH" not in page.locator("main").inner_text()
+
+        # Drive-switch isolation: slow linked page on Parity Drive aborted/ignored when switching to Other Drive
+        page.evaluate("location.hash = '#/drives/drive%3Aparity/pages/page-slow'")
+        _switch_drive(page, other_id)
+        page.locator("#drive-name", has_text="Other Drive").wait_for(state="visible", timeout=5000)
+        time.sleep(0.55)
+        assert page.locator("#linked-page-content").count() == 0
+        assert "SHOULD_NOT_LEAK_AFTER_SWITCH" not in page.locator("main").inner_text()
+        assert "LATE_BODY_SENTINEL" not in page.locator("main").inner_text()
+
+        # 4. Scoped Approval detail GET with change_detail + top-level links (resolves mapped link, no raw {page-...}, null link stays plain)
+        approval_url = f"{origin}/#/drives/drive%3Aparity/lanes/parity-lane/approval?id={quote(pr_approval_id, safe='')}"
+        page.goto(approval_url, wait_until="networkidle")
+        page.locator(".approval-title", has_text="Rename synthetic widget flag").wait_for(state="visible", timeout=5000)
+        assert page.locator(".approval-facts td").all_inner_texts() == [
+            "Pull request", "acme/widgets#12", "Head", pr_head[:12], "Checks", "green",
+        ]
+        ap_text = page.locator("#decision-panel").inner_text()
+        assert ap_text.count("Rename synthetic widget flag") == 1
+        assert "Renames --old-flag to --widget-flag" in ap_text and "Raw body superseded" not in ap_text
+        assert "Comment refresher: keeps existing scripts working" in ap_text
+        assert "{page-report-1|" not in ap_text and "{page-withdrawn|" not in ap_text
+        assert "Withdrawn note" in ap_text
+        assert page.locator("#decision-panel .change-detail a[href='/api/pages/page-report-1']").inner_text() == "Rich benchmark report"
+        assert page.locator("#decision-panel .change-detail a[href*='page-withdrawn']").count() == 0
+        assert "staging.example" not in ap_text
+        assert "checks (2/3 passed, 1 failed)" in ap_text.lower() and "src/flags.py" in ap_text
+        assert "Backwards-compatible alias keeps existing scripts working." in ap_text
+        assert page.locator(".approval-approve").count() == 0
+        assert page.evaluate("document.documentElement.scrollWidth <= document.documentElement.clientWidth")
+        if shot_dir:
+            page.screenshot(path=str(shot_dir / f"{label}-11-approval-change-detail.png"), full_page=True)
+        # Clicking resolved page link inside approval opens scoped linked page
+        page.locator("#decision-panel .change-detail a[href='/api/pages/page-report-1']").click()
+        page.locator("#linked-page-content .linked-page-title", has_text="Rich benchmark report").wait_for(state="visible", timeout=5000)
+        assert not bad_requests and not page_errors, (bad_requests, page_errors)
+        ctx.close()
+
+        # Authorized approval path: single Approve button with head/auth guard + null change_detail approval
+        auth_ctx = browser.new_context(viewport=viewport, is_mobile=is_mobile, has_touch=is_mobile)
+        auth_ctx.add_init_script(
+            f"if (window === window.top && location.origin === {json.dumps(origin)}) "
+            f"window.__ccuTestApprovalToken = {json.dumps(token)};"
+        )
+        page = auth_ctx.new_page()
+        ap_bad, ap_errs = _attach_guards(page, origin)
+        page.goto(approval_url, wait_until="networkidle")
+        assert page.locator(".approval-approve").count() == 1
+        page.locator(".approval-approve").click()
+        page.locator(".approval-title ~ [role=status]", has_text=f"Approved head {pr_head[:12]}.").wait_for(timeout=5000)
+        assert page.locator(".approval-approve").count() == 0
+        assert len(store.approvals) == 1 and store.approvals[0]["head"] == pr_head
+
+        null_url = f"{origin}/#/drives/drive%3Aparity/lanes/null-lane/approval?id={quote(null_approval_id, safe='')}"
+        page.goto(null_url, wait_until="networkidle")
+        page.locator(".change-detail[data-change-detail='unavailable']").wait_for(state="visible", timeout=5000)
+        assert page.locator(".approval-approve").count() == 1
+        assert not ap_bad and not ap_errs, (ap_bad, ap_errs)
+        auth_ctx.close()
+
+
+def _run_diagram_parity_flow(browser, origin: str, store: SyntheticStore, screenshots_dir: Path | None = None) -> None:
+    """Architecture pictures preserve status/badges/groups via pinned cc-ui/arch-map, and public Mermaid flowcharts render as SVG."""
+    arch_doc = {
+        "arch": 1,
+        "name": "storage-pipeline",
+        "title": "Storage pipeline: settled core vs planned worker",
+        "groups": [
+            {"id": "edge", "label": "Edge zone", "kind": "zone"},
+            {"id": "host-a", "label": "Worker host", "kind": "machine"},
+            {"id": "proc-a", "label": "Compactor process", "kind": "process", "in": "host-a"},
+        ],
+        "nodes": [
+            {
+                "id": "api",
+                "kind": "service",
+                "name": "Write API",
+                "role": "Validates writes",
+                "group": "edge",
+                "status": "live",
+                "badges": [{"tone": "ok", "text": "Ruled"}],
+            },
+            {
+                "id": "wal",
+                "kind": "log",
+                "name": "Commit Log",
+                "role": "Appends segments",
+                "medium": "disk",
+                "tag": "NVME",
+                "group": "proc-a",
+                "status": "planned",
+                "badges": [{"tone": "ask", "text": "Open: trigger"}],
+            },
+            {
+                "id": "legacy",
+                "kind": "store",
+                "name": "Legacy Index",
+                "role": "Old host scan",
+                "medium": "disk",
+                "group": "host-a",
+                "status": "retired",
+                "badges": [{"tone": "warn", "text": "Retiring"}],
+            },
+        ],
+        "edges": [
+            {"from": "api", "to": "wal", "kind": "sync", "label": "append batch"},
+            {"from": "api", "to": "legacy", "kind": "control", "label": "shadow read"},
+        ],
+        "stories": [
+            {"id": "write", "label": "Write path", "steps": [{"from": "api", "to": "wal", "say": "Appends durable batch"}]},
+            {"id": "shadow", "label": "Shadow read", "steps": [{"from": "api", "to": "legacy", "say": "Checks old index parity", "mark": "risk"}]},
+        ],
+        "notes": [
+            {"on": "wal", "text": "Open: size vs time trigger"},
+            {"edge": {"from": "api", "to": "wal"}, "text": "Target: < 10ms fsync"},
+        ],
+    }
+    lr_flow_src = "\n".join([
+        "flowchart LR",
+        '  ingest["Ingest (TLS)<br/>edge"]:::live -- validate --> router{{"Route<br/>shard"}} -- write --> store[("NVMe Store")]',
+        "  classDef live fill:#eef",
+    ])
+    flow_src = "\n".join([
+        "flowchart TD",
+        "  %% Public synthetic flowchart forms",
+        '  client(["Browser (v2)<br/>client"]):::live;',
+        '  subgraph backend["Backend cluster"]',
+        '    gw["API [edge]"]:::live',
+        '    dec{"Quota ok?"}',
+        '    db[("Store (NVMe)")]',
+        '    audit[["Audit log"]]',
+        "  end",
+        "  client -- HTTPS --> gw; gw --> dec",
+        "  dec -->|Yes| db & audit",
+        "  dec -. 1.5s retry .-> retry([Retry queue])",
+        "  db ==>|flush| sink((Archive))",
+        "  classDef live fill:#eef",
+    ])
+    decision = {
+        "id": "d-diagrams",
+        "title": "Confirm synthetic pipeline diagram rollout",
+        "story": "Both the architecture map and request flowchart must show full details without falling back to raw text.",
+        "reason": "Keeps architecture statuses, badges, groups, and flowcharts legible offline.",
+        "consequences": {},
+        "page_url": None,
+        "since": 1700020000,
+        "options": [_opt("opt-ship", "Ship"), _opt("opt-hold", "Hold")],
+        "recommended": "Ship",
+        "blocking": 1,
+        "revision": "rev-diag-1",
+        "page_blocks": [
+            {"kind": "visual", "visual": "arch", "source": json.dumps(arch_doc), "caption": "Synthetic pipeline map"},
+            {"kind": "visual", "visual": "mermaid", "source": lr_flow_src, "caption": "Three-stage write path"},
+            {"kind": "visual", "visual": "mermaid", "source": flow_src, "caption": "Synthetic request flowchart"},
+        ],
+    }
+
+    for label, viewport, is_phone in (
+        ("phone", {"width": 390, "height": 844}, True),
+        ("desktop", {"width": 1280, "height": 800}, False),
+    ):
+        store.reset()
+        with store.lock:
+            store.items = {
+                "diagram-parity": {
+                    "id": "diagram-parity",
+                    "name": "Diagram parity",
+                    "waiting": 1,
+                    "active": True,
+                    "state": "waiting",
+                    "position": 1,
+                    "decisions": [decision],
+                    "counts": {"review": 1},
+                    "running": [],
+                    "spend": {"usd": 0.0, "window": "today Pacific"},
+                }
+            }
+        ctx_kwargs = {"viewport": viewport}
+        if is_phone:
+            ctx_kwargs.update({"is_mobile": True, "has_touch": True})
+        ctx = browser.new_context(**ctx_kwargs)
+        page = ctx.new_page()
+        bad_requests, page_errors = _attach_guards(page, origin)
+        try:
+            page.goto(f"{origin}/", wait_until="load")
+            page.locator(".decision-title", has_text="Confirm synthetic pipeline diagram rollout").wait_for(timeout=5000)
+
+            # 1. Architecture map mounts pinned cc-ui/arch-map with status, badges, groups, and story switching.
+            arch_host = page.locator(".pb-arch-map[data-arch-engine='cc-ui']")
+            arch_host.wait_for(state="visible", timeout=5000)
+            arch_svg = arch_host.locator(".smap svg.smap-svg")
+            arch_svg.wait_for(state="visible", timeout=5000)
+            arch_text = arch_svg.text_content() or ""
+            for expected in ("Edge zone", "Worker host", "Compactor process", "PLANNED", "RETIRED", "Ruled", "? Open: trigger", "Retiring"):
+                assert expected in arch_text, f"{label}: missing {expected!r} in arch map: {arch_text}"
+            arch_host.locator(".smap-bar .smap-chip[data-s='shadow']").click()
+            assert "Checks old index parity" in arch_host.locator(".smap-readout").inner_text()
+
+            # 2. 3-node LR Mermaid flowchart: visible horizontal scroll cue ONLY when overflowing (phone), hidden when fits (desktop), final node reachable by scrolling.
+            lr_fig = page.locator("figure[data-visual='mermaid']").nth(0)
+            lr_fig.wait_for(state="visible", timeout=5000)
+            assert lr_fig.locator(".pb-code").count() == 0, f"{label}: 3-node LR Mermaid fell back to raw source"
+            lr_svg = lr_fig.locator("svg.pb-svg-diagram")
+            lr_svg.wait_for(state="visible", timeout=5000)
+            page.evaluate("() => new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)))")
+            lr_cue = lr_fig.locator(".pb-diagram-scroll-cue")
+            if is_phone:
+                lr_cue.wait_for(state="visible", timeout=5000)
+                assert "Scroll" in lr_cue.inner_text()
+            else:
+                assert lr_cue.count() == 0, f"{label}: scroll cue must not appear when diagram fits"
+            lr_metrics = lr_fig.locator(".pb-diagram-stage").evaluate(
+                """stage => {
+                  const svg = stage.querySelector('svg.pb-svg-diagram');
+                  const vb = svg.viewBox.baseVal;
+                  const scale = svg.getBoundingClientRect().width / vb.width;
+                  const t = svg.querySelector('.pb-graph-node text');
+                  const fontPx = parseFloat(t.getAttribute('font-size') || '0') * scale;
+                  const overflows = stage.scrollWidth - stage.clientWidth > 2;
+                  const stageRect = stage.getBoundingClientRect();
+                  let scrolled = 0;
+                  if (overflows) {
+                    stage.scrollLeft = stage.scrollWidth;
+                    scrolled = stage.scrollLeft;
+                  }
+                  const lastRect = svg.querySelector(".pb-graph-node[data-node-id='store']").getBoundingClientRect();
+                  const lastVisible = lastRect.left >= stageRect.left - 1 && lastRect.right <= stageRect.right + 1;
+                  stage.scrollLeft = 0;
+                  return { scale, fontPx, overflows, scrolled, lastVisible, stageRight: stageRect.right, vw: window.innerWidth };
+                }"""
+            )
+            assert lr_metrics["scale"] >= 0.99 and lr_metrics["fontPx"] >= 12, (label, lr_metrics)
+            assert lr_metrics["lastVisible"], f"{label}: final LR node not reachable: {lr_metrics}"
+            assert lr_metrics["stageRight"] <= lr_metrics["vw"] + 1, (label, lr_metrics)
+            if is_phone:
+                assert lr_metrics["overflows"] and lr_metrics["scrolled"] > 0, (label, lr_metrics)
+                lr_cue.wait_for(state="visible", timeout=5000)
+            else:
+                assert not lr_metrics["overflows"], (label, lr_metrics)
+
+            # 3. Complex TD Mermaid flowchart renders as SVG (not raw code fallback) with inline group box and legible text.
+            flow_fig = page.locator("figure[data-visual='mermaid']").nth(1)
+            flow_fig.wait_for(state="visible", timeout=5000)
+            assert flow_fig.locator(".pb-code").count() == 0, f"{label}: Mermaid flowchart fell back to raw source"
+            flow_svg = flow_fig.locator("svg.pb-svg-diagram")
+            flow_svg.wait_for(state="visible", timeout=5000)
+            assert flow_svg.locator(".pb-graph-group[data-group-id='backend']").count() == 1
+            flow_text = flow_svg.text_content() or ""
+            for expected in ("Backend cluster", "Browser (v2)", "API [edge]", "Quota ok?", "1.5s retry", "HTTPS", "Archive"):
+                assert expected in flow_text, f"{label}: missing {expected!r} in flowchart SVG: {flow_text}"
+            flow_legibility = flow_fig.locator(".pb-diagram-stage").evaluate(
+                """stage => {
+                  const svg = stage.querySelector('svg.pb-svg-diagram');
+                  const vb = svg.viewBox.baseVal;
+                  const scale = svg.getBoundingClientRect().width / vb.width;
+                  const t = svg.querySelector('.pb-graph-node text');
+                  return { scale, fontPx: parseFloat(t.getAttribute('font-size') || '0') * scale, right: stage.getBoundingClientRect().right, vw: window.innerWidth };
+                }"""
+            )
+            assert flow_legibility["scale"] >= 0.99 and flow_legibility["fontPx"] >= 12, (label, flow_legibility)
+            assert flow_legibility["right"] <= flow_legibility["vw"] + 1, (label, flow_legibility)
+
+            page.evaluate("window.scrollTo(0, 0)")
+            _assert_layout_and_banner(page)
+            if screenshots_dir is not None:
+                page.screenshot(path=str(screenshots_dir / f"diagram-parity-{label}.png"), full_page=True)
+            assert not bad_requests and not page_errors, (bad_requests, page_errors)
+        finally:
+            ctx.close()
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="Verify dashboard/ on phone and desktop viewports.")
     parser.add_argument("--screenshots-dir", type=Path, default=None)
@@ -4726,12 +5346,14 @@ def main() -> int:
                 _run_undo_flow(browser, origin, store)
                 _run_qualifiers_flow(browser, origin, store, args.screenshots_dir)
                 _run_approval_flow(browser, origin, store, args.screenshots_dir)
+                _run_card_parity_flow(browser, origin, store, args.screenshots_dir)
                 _run_stream_flow(browser, origin, store)
                 _run_trial_contrast_flow(browser, origin, store)
                 _run_trial_dark_controls_flow(browser, origin, store)
                 _run_scoped_controls_flow(browser, origin, store, args.screenshots_dir)
                 _run_scoped_questions_flow(browser, origin, store, args.screenshots_dir)
                 _run_shortcuts_flow(browser, origin, store, args.screenshots_dir)
+                _run_diagram_parity_flow(browser, origin, store, args.screenshots_dir)
                 if args.timing:
                     store.reset()
                     with store.lock:

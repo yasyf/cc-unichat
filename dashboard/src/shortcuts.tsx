@@ -116,7 +116,7 @@ export function KeyboardShortcuts({ board }: { board: UseBoardResult }) {
       a.drive = board.selectedDriveId;
     }
     if (board.focusTitleSeq !== a.focusSeq) { a.focusSeq = board.focusTitleSeq; a.target = targetKey; setRefocusNote(null); }
-    if (pendingJumpRef.current && !board.driveLoading) {
+    if (pendingJumpRef.current && board.route.kind === "drive" && !board.driveLoading) {
       const pending = SHORTCUTS.find((s) => s.chord === pendingJumpRef.current);
       pendingJumpRef.current = null;
       if (pending) {
@@ -124,7 +124,7 @@ export function KeyboardShortcuts({ board }: { board: UseBoardResult }) {
         if (pending.ackOnJump) ackRef.current.target = targetKey;
       }
     }
-  }, [isApproval, apScope, board.selectedDriveId, board.driveData, board.driveLoading, board.focusTitleSeq, targetKey]);
+  }, [isApproval, apScope, board.route.kind, board.selectedDriveId, board.driveData, board.driveLoading, board.focusTitleSeq, targetKey]);
 
   const guardedClick = (el: HTMLElement | null, guard: RefocusGuard): boolean => {
     if (!isActionable(el) || !targetKey) return false;
@@ -151,7 +151,7 @@ export function KeyboardShortcuts({ board }: { board: UseBoardResult }) {
       }
       case "jump": {
         setRefocusNote(null);
-        const back = firstActionable(["#decision-panel .approval-back-link"]);
+        const back = firstActionable(["#decision-panel .approval-back-link", "#decision-panel .linked-page-back-link"]);
         if (back && def.chord) { pendingJumpRef.current = def.chord; back.click(); return true; }
         focusEl(firstVisible(def.selectors ?? []), Boolean(def.scrollTop));
         if (def.ackOnJump) ackRef.current.target = targetKey;

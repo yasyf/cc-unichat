@@ -2,9 +2,9 @@ import * as React from "react";
 import { flushSync } from "react-dom";
 import { createRoot } from "react-dom/client";
 import { ItemQuestionsSection, QuestionsCard, useScopedQuestions } from "./actions";
-import { Blocks, type LinkMap, type PageBlock } from "./blocks";
+import { Blocks, PageLinkProvider, type LinkMap, type PageBlock } from "./blocks";
 import { ApprovalView, DriveContext } from "./context";
-import { DecisionPanel, renderCustomTrial, WaitingList } from "./decision";
+import { DecisionPanel, LinkedPageView, renderCustomTrial, WaitingList } from "./decision";
 import { DriveHeader } from "./drive-header";
 import { KeyboardShortcuts } from "./shortcuts";
 import { isDrivePaused, isPositiveInt, nonEmptyText } from "./types";
@@ -70,6 +70,7 @@ export function DashboardApp(options: UseBoardOptions = {}) {
       <DriveHeader {...board.headerProps} />
       <KeyboardShortcuts board={board} />
 
+      <PageLinkProvider onOpenPage={board.openLinkedPage}>
       <main id="workspace" className="container workspace mx-auto grid w-full max-w-[66rem] grid-cols-1 items-start gap-2 px-2.5 pt-1.5 pb-5 sm:gap-3.5 sm:px-4 sm:pt-3 sm:pb-8 min-[860px]:grid-cols-[minmax(0,1fr)_19.5rem] min-[860px]:gap-5">
         {board.route.kind === "approval" ? (
           <>
@@ -83,6 +84,22 @@ export function DashboardApp(options: UseBoardOptions = {}) {
                 authorized={board.approval?.hasToken ?? false}
                 onApprove={board.postApproval}
                 onStale={(msg) => { void board.reloadApproval(msg); }}
+              />
+            </section>
+            <aside id="rail" className="rail" aria-label="Waiting decisions and drive context" hidden />
+          </>
+        ) : board.route.kind === "page" ? (
+          <>
+            <section id="decision-panel" className="panel decision-panel flex min-w-0 flex-col gap-1.5 sm:gap-2.5" aria-label="Linked page">
+              <LinkedPageView
+                driveId={board.linkedPage?.driveId ?? driveId}
+                driveName={driveName}
+                pageId={board.linkedPage?.pageId ?? ""}
+                page={board.linkedPage?.data ?? null}
+                loading={board.linkedPage?.loading ?? true}
+                errorStatus={board.linkedPage?.status ?? null}
+                error={board.linkedPage?.error ?? null}
+                onRetry={board.retryLinkedPage}
               />
             </section>
             <aside id="rail" className="rail" aria-label="Waiting decisions and drive context" hidden />
@@ -137,6 +154,7 @@ export function DashboardApp(options: UseBoardOptions = {}) {
           </>
         )}
       </main>
+      </PageLinkProvider>
     </>
   );
 }
