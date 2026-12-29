@@ -1500,17 +1500,35 @@ def update_task(state: State, event: Event) -> Result:
     return schedule(state.put(replace(state[event.subject], **fields)), event)
 
 
-def current_task_run(subjects: model.Subjects, task: Task) -> Run | None:
+def task_runs(subjects: Mapping[str, Subject], tid: str) -> list[Run]:
+    cand = (
+        (subjects[i] for i in sorted(subjects.links.get(("run_about", tid), ()), key=subjects.ordinal))
+        if isinstance(subjects, model.Subjects)
+        else (s for s in subjects.values() if isinstance(s, Run) and s.open and s.about == tid and s.role != "judge")
+    )
+    return [r for r in cand if isinstance(r, Run)]
+
+
+def current_task_run(subjects: Mapping[str, Subject], task: Task) -> Run | None:
     if not task.open:
         return None
     fence = task.needs.get("fence_seq", 0)
-    ids = [i for i in subjects.links.get(("run_about", task.id), ()) if seq(i) >= fence]
-    return subjects[max(ids, key=subjects.ordinal)] if ids else None
+    runs = [r for r in task_runs(subjects, task.id) if seq(r.id) >= fence]
+    return runs[-1] if runs else None
 
 
-def expected_run_refusal(subjects: model.Subjects, subject: str, data: Mapping[str, Any]) -> str | None:
-    if (expected := data.get("expected_run")) is None:
+def expected_run_refusal(
+    subjects: Mapping[str, Subject], subject: str, data: Mapping[str, Any], *, allow_queued: bool = False
+) -> str | None:
+    if "expected_run" not in data:
         return None
+    expected = data["expected_run"]
+    if expected is None and allow_queued:
+        if not (isinstance(t := subjects.get(subject), Task) and t.open):
+            return f"{subject} is not an open task"
+        if t.role == "parent":
+            return f"{subject} is a parent task"
+        return f"{subject} already has an active run, not queued" if task_runs(subjects, t.id) else None
     if not isinstance(expected, str) or not expected:
         return f"expected_run must be a non-empty run id, not {expected!r}"
     if not (isinstance(t := subjects.get(subject), Task) and t.open):
@@ -1520,18 +1538,18 @@ def expected_run_refusal(subjects: model.Subjects, subject: str, data: Mapping[s
     return None if cur.id == expected else f"{subject} is currently on {cur.id}, not {expected}"
 
 
-RULES["task.stopped"] = expected_run_refusal
+RULES["task.stopped"] = lambda s, sub, d: expected_run_refusal(s, sub, d, allow_queued=True)
 
 
 @on("task.stopped")
 def stop_task(state: State, event: Event) -> Result:
     if not (task := state[event.subject]).open:
         return state, []
-    runs = (
-        [state[expected]]
-        if (expected := event.data.get("expected_run")) is not None
-        else [r for r in state.live(Run) if r.about == task.id and r.role != "judge"]
-    )
+    if "expected_run" in event.data:
+        expected = event.data["expected_run"]
+        runs = [] if expected is None else [state[expected]]
+    else:
+        runs = [r for r in state.live(Run) if r.about == task.id and r.role != "judge"]
     lease = Wait(deadline=event.at + CHECK_LEASE)
     stopped = [replace(r, held=None, lapses=max(r.lapses, 1), wait=lease) for r in runs]
     state = state.put(replace(task, wait=None, outcome="stopped", why=event.data["why"]), *stopped)

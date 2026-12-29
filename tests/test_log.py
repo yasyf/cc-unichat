@@ -4285,3 +4285,60 @@ async def test_carry_back_liveness_dead_local_passthrough_and_old_startup(
     ])
     assert_blocked("held-dead", p_held, "run-29 \\(held\\)")
 
+
+def test_carry_back_preserves_question_stop_and_steer_receipts_and_refuses_unsafe(tmp_path: Path) -> None:
+    src_path = tmp_path / "receipts.db"
+    st = log.DriveLog(src_path)
+    sa = State().put(
+        Lane(id="lane-a", wait=None, channel="Ca", asks=frozenset({"ask-1"})),
+        Ask(id="ask-1", wait=OWNER, words="drive a", source="Ca/1", lane="lane-a"),
+        Task(id="task-1.q", wait=None, ask="ask-1", lane="lane-a", brief="queued work", needs={"node": "work"}),
+        Follower(id="cci:ccu", wait=None, attempt=1, cursor=5),
+        Budget(id=BUDGET, wait=None, ceilings={"0": 100.0}, zone="UTC", drive=50.0, scoped=True),
+    )
+    sb = State().put(
+        Lane(id="lane-b", wait=None, channel="Cb", asks=frozenset({"ask-2"})),
+        Ask(id="ask-2", wait=OWNER, words="drive b", source="Cb/1", lane="lane-b"),
+        Follower(id="cci:ccu", wait=None, attempt=1, cursor=5),
+        Budget(id=BUDGET, wait=None, ceilings={"0": 100.0}, zone="UTC", drive=50.0, scoped=True),
+    )
+    st.persist("ask-1", State(), sa, {}, full=True)
+    st.persist("ask-2", State(), sb, {}, full=True)
+    sa, _ = st.append("ask-1", st.load("ask-1"), 10.0, "owner.said", "web:q-1", {"text": "Why A?", "lane": "lane-a", "request_id": "q-1"})
+    sa, _ = st.append("ask-1", sa, 11.0, "task.stopped", "task-1.q", {"why": "skip", "expected_run": None, "request_id": "s-1"})
+    sa, _ = st.append("ask-1", sa, 12.0, "cci.record", "cci:ccu", {"seq": 5, "to": ["lane-a@ccu"], "text": "ping", "request_id": "r-1"})
+    # Settle any runs/outbox opened by owner.said/cci.record so return is quiet.
+    cur = st.load("ask-1")
+    for r in list(cur.live(Run)):
+        cur, _ = st.append("ask-1", cur, 13.0, "run.ended", r.id, {"outcome": "ok", "dollars": 0.0, "result": "", "consumed": list(r.inbox)})
+    st.db.execute("delete from outbox")
+    st.db.close()
+
+    # Duplicate question receipt across drives is refused without mutation.
+    dup_path = tmp_path / "dup-receipts.db"
+    shutil.copy2(src_path, dup_path)
+    with closing((dup := log.DriveLog(dup_path)).db):
+        raw_q = dup.db.execute("select value from state where drive = 'ask-1' and key = 'question:q-1'").fetchone()[0]
+        dup.db.execute(log.DRIVE_META, ("ask-2", "question:q-1", raw_q))
+    with pytest.raises(StateError, match="question receipt question:q-1 exists in multiple drives"):
+        log.carry_back(dup_path, tmp_path / "dup-out.db", lock_path=tmp_path / "lk-dup")
+    assert not (tmp_path / "dup-out.db").exists()
+
+    # Invalid stop receipt is refused without mutation.
+    bad_path = tmp_path / "bad-receipts.db"
+    shutil.copy2(src_path, bad_path)
+    with closing((bad := log.DriveLog(bad_path)).db):
+        bad.db.execute(log.DRIVE_META, ("ask-2", "stop:bad", json.dumps({"seq": "nope"})))
+    with pytest.raises(StateError, match="invalid stop receipt stop:bad"):
+        log.carry_back(bad_path, tmp_path / "bad-out.db", lock_path=tmp_path / "lk-bad")
+    assert not (tmp_path / "bad-out.db").exists()
+
+    # Clean carry_back preserves question:, stop:, and steer: receipts across reopen.
+    dest = tmp_path / "returned-receipts.db"
+    log.carry_back(src_path, dest, lock_path=tmp_path / "lk-ok")
+    with closing((ro := Log(dest, readonly=True)).db):
+        assert ro.receipt("question", "q-1")["text"] == "Why A?"
+        assert ro.receipt("stop", "s-1")["task"] == "task-1.q" and ro.receipt("stop", "s-1")["expected_run"] is None
+        assert ro.steer_receipt("r-1")["text"] == "ping"
+
+

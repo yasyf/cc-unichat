@@ -380,6 +380,11 @@ class Log:
         row_s = self.db.execute(f"select value from state where {on}key = 'seq'", d).fetchone()
         return int(json.loads(row_s[0])) if row_s is not None else 0
 
+    def spend_total(self) -> float:
+        on, d = self._on
+        q = f"select json_extract(data, '$.dollars') from subjects where {on}kind = 'Run' and json_valid(data) and json_extract(data, '$.held') is null and json_extract(data, '$.dollars') > 0"
+        return float(sum((_dec(float(v)) for (v,) in _indexed(self.db, "subjects_kind", q, d) if isinstance(v, int | float) and not isinstance(v, bool) and v > 0), Decimal("0")))
+
     def state(self, subs: Mapping[str, Subject], seq_n: int) -> State:
         on, d = self._on
         ids, ordered = list(subs), list[tuple[int, str]]()
@@ -461,6 +466,29 @@ class Log:
         params = (*d, start, end) if end is not None else (*d, start)
         q = f"select id, kind, data from subjects where {on}kind = 'Run' and json_valid(data) and json_extract(data, '$.finished') is not null and json_extract(data, '$.finished') >= ?{hi} order by rowid"
         return self.decode_rows(_indexed(self.db, "subjects_run_finished", q, params))
+
+    def has_finished_runs(self) -> bool:
+        on, d = self._on
+        q = (
+            f"select 1 from subjects where {on}kind = 'Run' and json_valid(data)"
+            " and json_extract(data, '$.finished') is not null and json_extract(data, '$.wait') is null"
+            " and coalesce(json_extract(data, '$.role'), '') != 'judge' limit 1"
+        )
+        return _indexed(self.db, "subjects_run_finished", q, d).fetchone() is not None
+
+    def finished_runs_page(self, limit: int, before: tuple[float, str] | None = None) -> list[Run]:
+        on, d = self._on
+        cond = " and json_extract(data, '$.finished') <= ? and (json_extract(data, '$.finished') < ? or id < ?)" if before is not None else ""
+        params: tuple[Any, ...] = (*d, before[0], before[0], before[1], limit) if before is not None else (*d, limit)
+        q = (
+            f"select id, kind, data from subjects where {on}kind = 'Run' and json_valid(data)"
+            " and json_extract(data, '$.finished') is not null and json_extract(data, '$.wait') is null"
+            f" and coalesce(json_extract(data, '$.role'), '') != 'judge'{cond}"
+            " order by json_extract(data, '$.finished') desc, id desc limit ?"
+        )
+        rows = _indexed(self.db, "subjects_run_finished", q, params).fetchall()
+        decoded = self.decode_rows(rows)
+        return [s for sid, _, _ in rows if isinstance(s := decoded.get(sid), Run)]
 
     def drive_work_rows(self) -> dict[str, Subject]:
         on, d = self._on
@@ -723,10 +751,18 @@ class Log:
         row = self.db.execute(q, (*d, request_id)).fetchone()
         return (row[0], row[1], json.loads(row[2])) if row else None
 
-    def steer_receipt(self, request_id: str) -> dict[str, Any] | None:
+    def receipt(self, prefix: str, request_id: str) -> dict[str, Any] | None:
         on, d = self._on
-        found = self.db.execute(f"select value from state where {on}key = ?", (*d, f"steer:{request_id}")).fetchone()
+        found = self.db.execute(f"select value from state where {on}key = ?", (*d, f"{prefix}:{request_id}")).fetchone()
         return json.loads(found[0]) if found else None
+
+    def receipts(self, prefix: str) -> list[dict[str, Any]]:
+        on, d = self._on
+        rows = self.db.execute(f"select value from state where {on}key >= ? and key < ?", (*d, f"{prefix}:", f"{prefix};")).fetchall()
+        return [json.loads(r[0]) for r in rows]
+
+    def steer_receipt(self, request_id: str) -> dict[str, Any] | None:
+        return self.receipt("steer", request_id)
 
     def enqueue(self, kind: str, subject: str, data: Mapping[str, Any]) -> None:
         _, d = self._on
@@ -803,9 +839,17 @@ class Log:
                 self.db.execute(f"delete from outbox where {on}id = ?", (*d, done))
                 self.db.execute(f"delete from inbox where {on}id = ?", (*d, queued))
                 self.persist(state, after, sent_map, _pre=pre)
-                if kind == "cci.record" and isinstance(rid := payload.get("request_id"), str):
-                    rec = json.dumps({"seq": seq, "lane": (payload.get("to") or [""])[0].partition("@")[0], "text": payload.get("text", "")})
-                    self.db.execute(DRIVE_META if d else UPSERT_META, (*d, f"steer:{rid}", rec))
+                if isinstance(rid := payload.get("request_id"), str):
+                    if kind == "cci.record":
+                        key, rec = f"steer:{rid}", {"seq": seq, "lane": (payload.get("to") or [""])[0].partition("@")[0], "text": payload.get("text", "")}
+                    elif kind == "owner.said":
+                        key, rec = f"question:{rid}", {"seq": seq, "ask": f"ask-{seq}", "source": subject, "about": payload.get("about"), "text": payload.get("text", ""), "request_id": rid}
+                    elif kind == "task.stopped":
+                        key, rec = f"stop:{rid}", {"seq": seq, "task": subject, "expected_run": payload.get("expected_run"), "why": payload.get("why", ""), "request_id": rid}
+                    else:
+                        key, rec = "", None
+                    if rec is not None:
+                        self.db.execute(DRIVE_META if d else UPSERT_META, (*d, key, json.dumps(rec)))
                 if d:
                     routed = self._route_refs(d[0], seq, state, after)
         finally:
@@ -1056,7 +1100,12 @@ class DriveLog:
             "last_at",
             "seq_at",
             "answer_request",
+            "receipt",
+            "receipts",
             "steer_receipt",
+            "spend_total",
+            "has_finished_runs",
+            "finished_runs_page",
             "archived_citations",
         ):
             return lambda drive, *a, **kw: getattr(self.of(drive), name)(*a, **kw)
@@ -2137,7 +2186,7 @@ def _inspect_carry_back(
     nu = db.execute("select count(*) from unclaimed where sent = 0").fetchone()[0] if "unclaimed" in tbls else 0
     note(nd, f"pending webhook deliveries ({nd}) must be drained before return to {OLD_RETURN_SHA}")
     note(nu, f"unsent unclaimed frames ({nu}) must be delivered before return")
-    note(extra := sorted(k for (k,) in db.execute("select distinct key from state") if k not in LEGACY_STATE_KEYS and not k.startswith(("sent:", "steer:"))), f"unsupported state keys: {', '.join(extra)}")
+    note(extra := sorted(k for (k,) in db.execute("select distinct key from state") if k not in LEGACY_STATE_KEYS and not k.startswith(("sent:", "steer:", "question:", "stop:"))), f"unsupported state keys: {', '.join(extra)}")
     inerts: set[str] = set()
     for d, raw_v in db.execute("select drive, value from state where key = 'inert'"):
         inerts.add(d) if raw_v.strip() == "true" else blockers.append(f"invalid inert flag on drive {d}")
@@ -2240,13 +2289,32 @@ def _inspect_carry_back(
     except StateError as e:
         sent, _ = {}, blockers.append(str(e))
     steers: dict[str, str] = {}
-    for k, raw_v in db.execute("select key, value from state where key like 'steer:%' order by rowid"):
+    for k, raw_v in db.execute("select key, value from state where key like 'steer:%' or key like 'question:%' or key like 'stop:%' order by rowid"):
+        prefix = k.partition(":")[0]
         try:
             rec = json.loads(raw_v)
-            ok = isinstance(rec, dict) and type(rec.get("seq")) is int and isinstance(rec.get("lane"), str) and isinstance(rec.get("text"), str)
+            if not isinstance(rec, dict) or type(rec.get("seq")) is not int:
+                ok = False
+            elif prefix == "steer":
+                ok = isinstance(rec.get("lane"), str) and isinstance(rec.get("text"), str)
+            elif prefix == "question":
+                ok = (
+                    isinstance(rec.get("ask"), str)
+                    and isinstance(rec.get("source"), str)
+                    and (rec.get("about") is None or isinstance(rec.get("about"), str))
+                    and isinstance(rec.get("text"), str)
+                    and isinstance(rec.get("request_id"), str)
+                )
+            else:
+                ok = (
+                    isinstance(rec.get("task"), str)
+                    and (rec.get("expected_run") is None or isinstance(rec.get("expected_run"), str))
+                    and isinstance(rec.get("why"), str)
+                    and isinstance(rec.get("request_id"), str)
+                )
         except ValueError:
             ok = False
-        if not note(k in steers, f"steer receipt {k} exists in multiple drives") and not note(not ok, f"invalid steer receipt {k}"):
+        if not note(k in steers, f"{prefix} receipt {k} exists in multiple drives") and not note(not ok, f"invalid {prefix} receipt {k}"):
             steers[k] = raw_v
     subs, owners, budgets, transports, followers = dict[str, Subject](), dict[str, str](), dict[str, Any](), dict[str, Any](), dict[str, dict[str, Any]]()
     legacy_fls = {f"cci:{d}" for d in LEGACY_CCI_DRIVES}

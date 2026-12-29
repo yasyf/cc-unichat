@@ -6,38 +6,43 @@ import concurrent.futures
 import hashlib
 import html
 import json
+import math
 import re
 import secrets
 import ssl
 import threading
+import uuid
 import zlib
 from collections import Counter, defaultdict
 from collections.abc import Coroutine, Iterable, Iterator, Mapping, Sequence
 from contextlib import ExitStack, contextmanager
+from decimal import Decimal
 from pathlib import Path
 from typing import Any
 from urllib.parse import parse_qs, quote, unquote
 
 from ccu.ro import read_db
 
-from . import config, context, effects, hosts, pages, prcard, spend, webhook
+from . import config, context, effects, hosts, pages, prcard, speak, spend, webhook
 from . import run as runner
 from .changes import APPROVE, PR_ID, Approval, Change, PastQueue, change_id, resolve_change, spawned
 from .daemon import STARTING, Daemon, Drives, _first, drive_ask
-from .doc import REF
+from .doc import REF, DocError
 from .effects import EXECUTORS, Outcome, Refused, executor
 from .hosts import META, seq
-from .log import DriveLog, Log
+from .log import DriveLog, DriveSlice, Log
 from .model import WEB, Ask, Decision, Effect, Event, Lane, Post, Record, Ruling, Run, State, Subject, Task, Wait
 from .picture import LOCAL, MODULES, SITE, TYPES, grammar, response
 from .reduce import (
     HANDLERS, JUDGE_LEASE, MAIN, RULES, Result, current_task_run, digest, drive_of, lane_of, on, owning, route,
-    stopped_msg, task_stopped, undo_until,
+    stopped_msg, task_runs, task_stopped, undo_until,
 )
 from .run import SECRET, steps, transcript, transcript_source
 from .threads import placed
 
-PORT, TOKEN, ASSET, PAGE, SCAN, HOLD_WAIT, MAX_HELD_TRANSCRIPTS = 41330, b"{{token}}", b"{{assets}}", 200, 5, 30.0, 64
+PORT, TOKEN, ASSET, PAGE, SCAN, HOLD_WAIT, MAX_HELD_TRANSCRIPTS, RUNS_PAGE, RUNS_MAX = (
+    41330, b"{{token}}", b"{{assets}}", 200, 5, 30.0, 64, 20, 100
+)
 BOARD = Path(__file__).parent / "dashboard"
 BOARD_ASSETS = {
     "/": ("index.html", "text/html; charset=utf-8"),
@@ -108,12 +113,25 @@ core_said = HANDLERS["owner.said"]
 core_publish, core_react = EXECUTORS["publish"], EXECUTORS["react"]
 
 
+def _question_target(state: State, about: str | None) -> tuple[Ask | None, str | None]:
+    if not about:
+        return None, None
+    sub = state.subjects.get(about)
+    under = (sub.id[5:] if sub.id.startswith("page-dec-") else sub.about) if isinstance(sub, pages.Page) else sub.about if isinstance(sub, Run) else None
+    home = owning(state, about) or (owning(state, under) if under else None)
+    lane = (
+        (home.lane if home is not None else None)
+        or (lane_of(state, about) if isinstance(sub, Decision | Task | Change | Run | Lane) else None)
+        or (lane_of(state, under) if under else None)
+    )
+    return home, lane
+
+
 @on("owner.said")
 def said(state: State, event: Event) -> Result:
     data, about = event.data, event.data.get("about")
-    home = owning(state, about) if about else None
-    card = state.subjects.get(about) if about else None
-    lane = home.lane if home is not None else lane_of(state, about) if isinstance(card, Decision) else None
+    home, lane = _question_target(state, about)
+    lane = lane or data.get("lane")
     if lane is None or any(ask.source == event.subject for ask in state.of(Ask)):
         return core_said(state, event)
     wait = Wait(deadline=event.at + JUDGE_LEASE)
@@ -1098,18 +1116,58 @@ def _page_content_bytes(
     *,
     archived: Mapping[str, tuple[str, Subject]] | None = None,
     drive_id: str | None = None,
+    standalone: bool = False,
 ) -> tuple[bytes, str] | None:
     head = pg.head or {}
     story = s.strip() if isinstance(s := head.get("summary"), str) and s.strip() else None
     rg = head.get("glance") if isinstance(head.get("glance"), Mapping) else None
-    glance = {k: v.strip() for k in ("status", "next") if rg and isinstance(v := rg.get(k), str) and v.strip()} or None
+    glance = {k: v.strip() for k in ("tone", "status", "next", "changed") if rg and isinstance(v := rg.get(k), str) and v.strip()} or None
     page_blks = list(pg.blocks)
-    if not (page_blks or story or glance):
+    if not standalone and not (page_blks or story or glance):
         return None
     links = _scoped_links(state, posts, [page_blks, story, glance], archived=archived, drive_id=drive_id)
-    payload = {"page_blocks": page_blks, "story": story, "glance": glance, "links": links}
+    body = {"page_blocks": page_blks, "story": story, "glance": glance, "links": links}
+    payload = ({"id": pg.id, "title": pg.title or pg.id} | body) if standalone else body
     raw = SECRET.sub(r"\1…", json.dumps(payload, separators=(",", ":"), ensure_ascii=False, default=sorted)).encode("utf-8")
     return raw, hashlib.sha256(raw).hexdigest()
+
+
+def _doc_recommendation(d: Decision | None) -> tuple[str | None, str | None]:
+    if d is None or not isinstance(d.doc, Mapping):
+        return None, None
+    for b in d.doc.get("blocks") or ():
+        if isinstance(b, Mapping) and b.get("kind") == "options":
+            opts = decision_options(d)
+            labels, by_id = {o["label"] for o in opts}, {o["id"]: o["label"] for o in opts}
+            rec = b.get("recommended")
+            lbl = rec if isinstance(rec, str) and rec in labels else by_id.get(rec) if isinstance(rec, str) else None
+            return (lbl if isinstance(lbl, str) and lbl.strip() else None), (r.strip() if isinstance(r := b.get("reason"), str) and r.strip() else None)
+    return None, None
+
+
+def _exact_approval(state: State, ch: Change, posts: Mapping[str, Sequence[Post]]) -> Approval | None:
+    if not ch.open or ch.status != "open" or not ch.head or not ch.approval or ch.approval != f"{ch.id}@{ch.head[:7]}":
+        return None
+    app = state.subjects.get(ch.approval)
+    return app if isinstance(app, Approval) and app.open and app.change == ch.id and not pages.rejected(state, app, posts) else None
+
+
+def _change_detail(ch: Change, app: Approval | None = None) -> dict[str, Any]:
+    sub = lambda s: SECRET.sub(r"\1…", s)
+    raw = prcard.row(ch.prs[0])
+    rec, reason = _doc_recommendation(app)
+    return {
+        "title": sub(ch.title) if isinstance(ch.title, str) else "",
+        "body": sub(ch.body) if isinstance(ch.body, str) else "",
+        "sections": {k: sub(v) for k in ("title", "description") if isinstance(v := raw.get(k), str) and v},
+        "files": [sub(f) for f in ch.files if isinstance(f, str)],
+        "checks": {sub(k): sub(v) for k, v in ch.checks.items() if isinstance(k, str) and isinstance(v, str)},
+        "base": sub(ch.base) if isinstance(ch.base, str) else "",
+        "branch": sub(ch.branch) if isinstance(ch.branch, str) else "",
+        "url": sub(ch.url) if isinstance(ch.url, str) else "",
+        "recommended": sub(rec) if rec is not None else None,
+        "reason": sub(reason) if reason is not None else None,
+    }
 
 
 def _decision_detail(
@@ -1129,6 +1187,9 @@ def _decision_detail(
             blk = {k: b[k] for k in ("kind", *fields) if k in b}
             if "options" in blk:
                 blk["options"] = [{k: o[k] for k in ("label", "detail", "cost") if k in o} for o in blk["options"] if isinstance(o, Mapping)]
+            elif kind == "change":
+                ch = state.subjects.get(cid) if isinstance(cid := b.get("change"), str) else None
+                blk["change_detail"] = _change_detail(ch, _exact_approval(state, ch, posts)) if isinstance(ch, Change) and _in_drive_asks(state, ch.ask) else None
             card_blks.append(blk)
         if kind == "text" and isinstance(t := b.get("text"), str) and t.strip():
             texts.append(t.strip())
@@ -1181,7 +1242,13 @@ def _decision_detail(
         "page_url": f"/api/pages/{pg.id}" if pg and split else None,
         "page_content_url": page_content_url,
         "card_blocks": card_blks,
-        "links": _scoped_links(state, posts, card_blks, archived=archived, drive_id=drive_id),
+        "links": _scoped_links(
+            state,
+            posts,
+            [{k: v for k, v in b.items() if k != "change_detail"} for b in card_blks],
+            archived=archived,
+            drive_id=drive_id,
+        ),
     }
 
 
@@ -1216,6 +1283,138 @@ def _approval_eligible(state: State, ch: Change, app: Approval, *, writable: boo
     )
 
 
+def _ask_coordinator(state: State, drive_id: str, *, writable: bool) -> str | None:
+    if not writable or (drv := drive_ask(state, drive_id)) is None or not (drv.open and drv.mail and drv.lane):
+        return None
+    return None if stopped_msg(state.subjects, drv.lane) else drv.lane
+
+
+def _question_lane(state: State, drive_id: str, about: str | None) -> str | None:
+    if about is not None:
+        sub = state.subjects.get(about)
+        if not isinstance(sub, Ask | Decision | Change | Task | Run | pages.Page | Lane):
+            return None
+        if (isinstance(sub, Ask) and sub.deleted) or (isinstance(sub, Decision) and pages.rejected(state, sub)):
+            return None
+        if isinstance(sub, pages.Page) and pages.withdrawn(state, sub):
+            return None
+        _, lane = _question_target(state, about)
+        if lane is not None:
+            ln = state.subjects.get(lane)
+            return ln.id if isinstance(ln, Lane) and ln.stopped is None else None
+    if (root := _drive_root(state, drive_id)) is not None and root.lane:
+        ln = state.subjects.get(root.lane)
+        return ln.id if isinstance(ln, Lane) and ln.stopped is None else None
+    lanes = sorted((ln for ln in state.of(Lane) if ln.stopped is None), key=lambda ln: (seq(ln.id), ln.id))
+    return lanes[0].id if lanes else None
+
+
+def _queued_stop_eligible(state: State, t: Task, *, writable: bool) -> bool:
+    return writable and t.open and t.role != "parent" and not task_runs(state.subjects, t.id)
+
+
+def _queued_stoppable(state: State, *, writable: bool) -> list[dict[str, str]]:
+    return [
+        {"task": t.id, "title": pages.heading(t.title, t.advances or t.needs.get("item") or t.brief, 120)}
+        for t in state.live(Task)
+        if _queued_stop_eligible(state, t, writable=writable)
+    ]
+
+
+def _post_text(doc: Mapping[str, Any]) -> str:
+    try:
+        return speak.flat(doc).strip()
+    except DocError:
+        return title(doc).strip()
+
+
+def _drive_questions(
+    state: State, posts: Mapping[str, Sequence[Post]], receipts: Sequence[Mapping[str, Any]]
+) -> list[dict[str, Any]]:
+    by_to: dict[str, list[Post]] = defaultdict(list)
+    for p in state.of(Post):
+        if p.to:
+            by_to[p.to].append(p)
+    rows: list[dict[str, Any]] = []
+    for rec in sorted(receipts, key=lambda r: (r.get("seq", 0), r.get("request_id", ""))):
+        req_id, ask_id = rec.get("request_id"), rec.get("ask")
+        if not isinstance(req_id, str) or not req_id:
+            continue
+        ask = state.subjects.get(ask_id) if isinstance(ask_id, str) else None
+        if isinstance(ask, Ask) and ask.deleted:
+            continue
+        src, about, text = (ask.source, ask.about, ask.words) if isinstance(ask, Ask) else (rec.get("source"), rec.get("about"), rec.get("text", ""))
+        cand = {
+            p.id: p
+            for p in (*(posts.get(ask_id, ()) if isinstance(ask_id, str) else ()), *(by_to.get(src, ()) if isinstance(src, str) else ()))
+            if p.ref and not (p.gone or p.folded or p.returned)
+        }
+        sup = {p.supersedes for p in cand.values() if p.supersedes}
+        live = sorted((p for p in cand.values() if p.id not in sup), key=lambda p: (p.at, seq(p.id), p.id))
+        reply = "\n\n".join(t for p in live if (t := _post_text(p.doc)))
+        row: dict[str, Any] = {"request_id": req_id, "text": text}
+        if isinstance(about, str) and about:
+            row["about"] = about
+        if reply:
+            row["reply"] = reply
+        rows.append(row)
+    return rows
+
+
+def _load_questions(ro: Log, subs: dict[str, Subject]) -> list[dict[str, Any]]:
+    recs = ro.receipts("question")
+    if not recs:
+        return []
+    q_asks = [r["ask"] for r in recs if isinstance(r.get("ask"), str)]
+    q_sources = [r["source"] for r in recs if isinstance(r.get("source"), str)]
+    if missing := [i for i in q_asks if i not in subs]:
+        subs.update(ro.by_ids(missing))
+    if q_asks:
+        subs.update(ro.by_field("about", q_asks, ("Post",)))
+    if q_sources:
+        subs.update(ro.by_field("to", q_sources, ("Post",)))
+    return recs
+
+
+def _stop_eligible(state: State, r: Run, *, writable: bool) -> bool:
+    t = state.subjects.get(r.about)
+    return (
+        writable
+        and r.open
+        and r.held is None
+        and r.role not in ("owner", "judge")
+        and not task_stopped(state, r)
+        and isinstance(t, Task)
+        and t.open
+        and t.role != "parent"
+        and current_task_run(state.subjects, t) == r
+    )
+
+
+def _run_label(subjects: Mapping[str, Subject], r: Run) -> str:
+    t = subjects.get(r.about)
+    tc = (t.title, t.advances, t.needs.get("item"), t.brief) if isinstance(t, Task) else ()
+    return next((pages.short(v, 120) for v in (r.title, *tc, pages.role_name(r.role)) if isinstance(v, str) and v.strip()), "A run")
+
+
+def _parse_runs_cursor(raw: str) -> tuple[float, str] | None:
+    ts_s, sep, rid = raw.partition(":")
+    if not sep or not rid or "\x00" in rid:
+        return None
+    try:
+        ts = float(ts_s)
+    except ValueError:
+        return None
+    return (ts, rid) if math.isfinite(ts) else None
+
+
+def _spend_today(state: State, at: float) -> dict[str, Any]:
+    zone = spend.budget(state).zone
+    today_runs = spend.spent(state, at, zone)
+    usd = float(sum((Decimal(str(r.dollars)) for r in today_runs if r.held is None and r.dollars > 0), Decimal("0")))
+    return {"usd": usd, "window": "today Pacific" if zone == "America/Los_Angeles" else f"today {zone}", "zone": zone}
+
+
 def drive_detail(
     drive_id: str,
     state: State,
@@ -1224,6 +1423,8 @@ def drive_detail(
     *,
     inert: bool = False,
     archived: Mapping[str, tuple[str, Subject]] | None = None,
+    has_finished_runs: bool | None = None,
+    question_receipts: Sequence[Mapping[str, Any]] = (),
 ) -> dict[str, Any]:
     name, posts, decs, apps, running_runs, open_tasks, st, active = _drive_core(drive_id, state, inert=inert)
     held, writable = holders(state), not inert and not any(ln.paused is not None for ln in state.of(Lane))
@@ -1240,23 +1441,19 @@ def drive_detail(
         }
         for c, a in apps
     ]
-
-    def run_label(r: Run) -> str:
-        t = state.subjects.get(r.about)
-        tc = (t.title, t.advances, t.needs.get("item"), t.brief) if isinstance(t, Task) else ()
-        return next((pages.short(v, 120) for v in (r.title, *tc, pages.role_name(r.role)) if isinstance(v, str) and v.strip()), "A run")
-
     running = [
-        {"id": r.id, "title": run_label(r), "about": r.about, "role": r.role, "model": spend.model_of(r), "started": r.started if isinstance(r.started, int | float) and r.started > 0 else None}
+        {"id": r.id, "title": _run_label(state.subjects, r), "about": r.about, "role": r.role, "model": spend.model_of(r), "started": r.started if isinstance(r.started, int | float) and r.started > 0 else None}
         for r in running_runs
     ]
-    work = [{"id": t.id, "title": pages.heading(t.title, t.advances or t.needs.get("item") or t.brief, 120), "status": "working"} for t in open_tasks]
+    running_tasks = {r.about for r in running_runs}
+    work = [
+        {"id": t.id, "title": pages.heading(t.title, t.advances or t.needs.get("item") or t.brief, 120), "status": "working" if t.id in running_tasks else "queued"}
+        for t in open_tasks
+    ]
     counts: dict[str, int] = defaultdict(int)
     for t in (t for t in state.of(Task) if t.open or t.outcome != "due"):
         sup = not t.open and t.outcome not in (*pages.OK, "stopped", "held") and isinstance(a := state.subjects.get(t.ask), Ask) and not a.open
         counts["working" if t.open else "stopped" if sup or t.outcome == "stopped" else "done" if t.outcome in pages.OK else "failed"] += 1
-    zone = spend.budget(state).zone
-    today_runs, win = spend.spent(state, at, zone), "today Pacific" if zone == "America/Los_Angeles" else f"today {zone}"
     past = [
         {"id": d.id, "title": title(d.doc) or d.title or "", "answer": pages.answer_label(d), "answer_seq": d.answer_seq, "undo_until": undo_until(state, d.id), "delivered_at": delivered_at(state, d)}
         for d in sorted(
@@ -1265,6 +1462,7 @@ def drive_detail(
             reverse=True,
         )[:PAGE]
     ]
+    has_fin = bool(has_finished_runs) if has_finished_runs is not None else any(not r.open and r.finished is not None and r.role != "judge" for r in state.of(Run))
     return {
         "id": drive_id,
         "name": name,
@@ -1272,13 +1470,18 @@ def drive_detail(
         "active": active,
         "waiting": len(decisions),
         "running_count": len(running),
+        "has_finished_runs": has_fin,
         "position": state.seq,
         "decisions": decisions,
         "approvals": approvals,
         "running": running,
+        "coordinator": _ask_coordinator(state, drive_id, writable=writable),
+        "stoppable": {r.id: r.about for r in running_runs if _stop_eligible(state, r, writable=writable)},
+        "queued_stoppable": _queued_stoppable(state, writable=writable),
+        "questions": _drive_questions(state, posts, question_receipts),
         "work": work,
         "counts": dict(counts),
-        "spend": {"usd": sum(r.dollars for r in today_runs), "window": win} if today_runs else None,
+        "spend": _spend_today(state, at),
         "progress": _drive_progress(state),
         "past_decisions": past,
         "history": list(hist["history"]),
@@ -1305,7 +1508,7 @@ def _load_drive_detail(ro: Log, drive_id: str, at: float, *, inert: bool = False
         plan = subs.get(spend.BUDGET)
         zone = plan.zone if isinstance(plan, spend.Budget) else spend.DEFAULT["zone"]
         subs.update(ro.open_subjects(("Run", "Undo")))
-        subs.update(ro.runs_finished(spend.bounds(at, zone)[0]))
+        subs.update(ro.runs_finished(*spend.bounds(at, zone)))
         if orig_runs := [d.run for d in subs.values() if isinstance(d, Decision) and not d.open and d.run and d.run not in subs]:
             subs.update(ro.by_ids(orig_runs))
         _load_posts(ro, subs, (s.id for s in subs.values() if isinstance(s, Decision)))
@@ -1319,8 +1522,52 @@ def _load_drive_detail(ro: Log, drive_id: str, at: float, *, inert: bool = False
         ref_payload = [*(d.doc for d in open_decs), *((p.blocks, p.head) for p in subs.values() if isinstance(p, pages.Page))]
         _load_ref_pages(ro, subs, ref_payload)
         archived = _load_archived_refs(ro, subs, ref_payload)
+        q_recs = _load_questions(ro, subs)
         hist = _load_page(ro, seq_n, drive=drive_id, multi=True)
-        return drive_detail(drive_id, ro.state(subs, seq_n), at, hist, inert=inert, archived=archived)
+        return drive_detail(
+            drive_id,
+            ro.state(subs, seq_n),
+            at,
+            hist,
+            inert=inert,
+            archived=archived,
+            has_finished_runs=ro.has_finished_runs(),
+            question_receipts=q_recs,
+        )
+
+
+def _load_drive_runs(ro: Log, limit: int = RUNS_PAGE, before: tuple[float, str] | None = None) -> dict[str, Any]:
+    with ro.snapshot():
+        found = ro.finished_runs_page(limit + 1, before)
+        page, more = found[:limit], len(found) > limit
+        abouts = ro.by_ids(r.about for r in page if r.about)
+        items = [
+            {
+                "id": r.id,
+                "title": _run_label(abouts, r),
+                "about": r.about,
+                "role": r.role,
+                "model": spend.model_of(r),
+                "lane": r.lane,
+                "outcome": r.outcome,
+                "started": r.started if isinstance(r.started, int | float) and r.started > 0 else None,
+                "finished": r.finished,
+                "has_steps": bool(r.stream),
+            }
+            for r in page
+        ]
+        cursor = f"{page[-1].finished!r}:{page[-1].id}" if more and page else None
+        return {"runs": items, "next_before": cursor}
+
+
+def _load_drive_spend(ro: Log, at: float) -> dict[str, Any]:
+    with ro.snapshot() as seq_n:
+        subs = ro.by_ids((spend.BUDGET,))
+        plan = subs.get(spend.BUDGET)
+        zone = plan.zone if isinstance(plan, spend.Budget) else spend.DEFAULT["zone"]
+        subs.update(ro.open_subjects(("Run",)))
+        subs.update(ro.runs_finished(*spend.bounds(at, zone)))
+        return _spend_today(ro.state(subs, seq_n), at) | {"all_time_usd": ro.spend_total()}
 
 
 def _load_live_page(
@@ -1355,12 +1602,16 @@ def _load_lane_approval(
             return None
         subs.update(ro.by_ids((app.change,)))
         ch = subs.get(app.change)
-        if not isinstance(ch, Change) or not ch.open or ch.status != "open" or ch.lane != lane_id or ch.approval != approval_id or approval_id != f"{ch.id}@{ch.head[:7]}":
+        if not isinstance(ch, Change) or not ch.open or ch.status != "open" or ch.lane != lane_id or not ch.head or ch.approval != approval_id or approval_id != f"{ch.id}@{ch.head[:7]}":
             return None
         subs.update(ro.by_kind("Ask"))
         _load_posts(ro, subs, (approval_id,))
+        detail = _change_detail(ch, app)
+        _load_ref_pages(ro, subs, detail)
+        archived = _load_archived_refs(ro, subs, detail)
         st = ro.state(subs, seq_n)
-        if not _in_drive_asks(st, ch.ask) or pages.rejected(st, app, pages.posts_by(st)):
+        posts = pages.posts_by(st)
+        if not _in_drive_asks(st, ch.ask) or pages.rejected(st, app, posts):
             return None
         return {
             "drive_id": drive_id,
@@ -1372,6 +1623,8 @@ def _load_lane_approval(
             "checks": ch.verdict or "pending",
             "approval": approval_id,
             "actions": ["approve"] if _approval_eligible(st, ch, app, writable=writable) else [],
+            "change_detail": detail,
+            "links": _scoped_links(st, posts, detail, archived=archived, drive_id=drive_id),
         }
 
 
@@ -1526,13 +1779,19 @@ def _load_project(
             subs.update(ro.by_ids(extra_refs))
     _load_lane_names(ro, subs, (s.id for s in subs.values() if isinstance(s, Lane)))
     _walk_refs(ro, subs)
-    view = project(ro.state(subs, seq_n), at, drive, about, **({"isolated": True} if isolated else {}))
+    q_recs = _load_questions(ro, subs) if isolated else []
+    st = ro.state(subs, seq_n)
+    view = project(st, at, drive, about, **({"isolated": True} if isolated else {}))
     for tid, (arch, sub) in archived_cites.items():
         if tid not in view["citations"] and isinstance(sub, Ruling | Record):
             view["citations"][tid] = citation(State(), sub) | {"archived": True, "archive": arch, "inert": True}
             if tid in doc_targets:
                 view["links"][tid] = f"#/item/{tid}"
     view["repos"] = ro.change_repos()
+    if isolated:
+        writable = not (isinstance(ro, DriveSlice) and ro.store.paused(ro.drive)) and not any(ln.paused is not None for ln in st.of(Lane))
+        view["questions"] = _drive_questions(st, pages.posts_by(st), q_recs)
+        view["queued_stoppable"] = _queued_stoppable(st, writable=writable)
     return view
 
 
@@ -1987,16 +2246,35 @@ class Web:
             if loaded is None or loaded[1] != sha:
                 return _json(404, {"error": "not_found"})
             return response(200, loaded[0], "application/json", accept, cache="private, max-age=31536000, immutable", headers=NOSNIFF)
-        if len(parts) != 1 or not (drive_id := unquote(parts[0])) or "/" in drive_id or "\x00" in drive_id:
+        if len(parts) not in (1, 2) or not (drive_id := unquote(parts[0])) or "/" in drive_id or "\x00" in drive_id or (len(parts) == 2 and parts[1] not in ("runs", "spend")):
             return _json(404, {"error": "not_found"})
+        sub = parts[1] if len(parts) == 2 else ""
         with self._ro_drives() as ro_store:
             _, err = self._ready_drive(drive_id, ro_store)
             if err:
                 return err
-            detail = _load_drive_detail(ro_store.of(drive_id), drive_id, self.daemon.now(), inert=ro_store.inert(drive_id))
-        return _json(200, detail, accept=accept, redact=True)
+            ro = ro_store.of(drive_id)
+            if sub == "runs":
+                raw_before, raw_limit = qs.get("before", []), qs.get("limit", [])
+                if len(raw_before) > 1 or len(raw_limit) > 1:
+                    return _json(400, {"error": "invalid_query"})
+                before = None
+                if raw_before and raw_before[0]:
+                    if (before := _parse_runs_cursor(raw_before[0])) is None:
+                        return _json(400, {"error": "invalid_cursor"})
+                limit = RUNS_PAGE
+                if raw_limit and raw_limit[0]:
+                    if not (raw_limit[0].isascii() and raw_limit[0].isdigit()) or (limit := int(raw_limit[0])) < 1:
+                        return _json(400, {"error": "invalid_limit"})
+                    limit = min(limit, RUNS_MAX)
+                out = _load_drive_runs(ro, limit, before)
+            elif sub == "spend":
+                out = _load_drive_spend(ro, self.daemon.now())
+            else:
+                out = _load_drive_detail(ro, drive_id, self.daemon.now(), inert=ro_store.inert(drive_id))
+        return _json(200, out, accept=accept, redact=True)
 
-    def page_html_api(self, path: str, qdrive: str | None, accept: str = "") -> bytes:
+    def page_html_api(self, path: str, qdrive: str | None, accept: str = "", *, as_json: bool = False) -> bytes:
         assert isinstance(self.daemon, Drives)
         page_id = unquote(path[11:])
         if not PAGE_REF_RE.fullmatch(page_id):
@@ -2014,8 +2292,11 @@ class Web:
                 drive_id = rows[0][0]
                 if (dm := self.daemon.daemons.get(drive_id)) is not None and not dm.ready:
                     return _json(503, {"error": STARTING})
-            if (loaded := _load_live_page(ro_store.of(drive_id), page_id)) is None:
+            if (loaded := _load_live_page(ro_store.of(drive_id), page_id, with_refs=as_json)) is None:
                 return _json(404, {"error": "not_found"})
+            if as_json:
+                pg_bytes = _page_content_bytes(loaded[1], loaded[0], loaded[2], archived=loaded[3], drive_id=drive_id, standalone=True)
+                return response(200, pg_bytes[0], "application/json", accept, cache="no-store", headers=NOSNIFF) if pg_bytes else _json(404, {"error": "not_found"})
             body = _render_page_html(loaded[0])
         return response(200, body, "text/html; charset=utf-8", accept, cache="no-store", headers=PAGE_HTML_HDRS)
 
@@ -2152,25 +2433,29 @@ class Web:
             elif method == "GET" and self.multi and (path == "/api/drives" or path.startswith("/api/drives/")):
                 reply = self.drives_api(path, qs, headers.get("accept-encoding", ""))
             elif method == "GET" and self.multi and path.startswith("/api/pages/"):
-                reply = self.page_html_api(path, qdrive, headers.get("accept-encoding", ""))
+                reply = self.page_html_api(path, qdrive, headers.get("accept-encoding", ""), as_json=qs.get("format") == ["json"])
             elif method == "GET" and path == "/stream":
                 return await self.stream(reader, writer, int(headers.get("last-event-id") or 0), query)
             elif method == "GET" and path == "/history":
                 reply = response(200, json.dumps(self.page(before=int(b) if (b := qs.get("before", [""])[0]) else None, drive=qdrive)).encode())
             elif method == "GET" and api:
                 out: dict[str, Any] | None = {"error": FORBIDDEN}
+                bad = False
                 if signed and path.startswith("/api/run/"):
-                    rid = unquote(path[9:-6])
-                    with self._reader(qdrive) as ro, ro.snapshot():
-                        r = ro.by_ids((rid,)).get(rid)
-                    p = Path(r.stream) if isinstance(r, Run) and r.stream else None
-                    out = steps(p, int(target.partition("after=")[2].split("&")[0] or 0)) if p and p.is_file() else None
+                    rid, raw_after = unquote(path[9:-6]), qs.get("after", [""])[0]
+                    if raw_after and not (raw_after.isascii() and raw_after.isdigit()):
+                        bad, out = True, {"error": "invalid_after"}
+                    else:
+                        with self._reader(qdrive) as ro, ro.snapshot():
+                            r = ro.by_ids((rid,)).get(rid)
+                        p = Path(r.stream) if isinstance(r, Run) and r.stream else None
+                        out = steps(p, int(raw_after or 0)) if p and p.is_file() else None
                 elif signed:
                     with self._reader(qdrive) as ro, ro.snapshot() as seq_n:
                         out = _load_item(ro, seq_n, unquote(path[10:]), self.daemon.now(), isolated=self.multi)
                 body = SECRET.sub(r"\1…", json.dumps(out, default=sorted)).encode() if out else b""
-                code = 403 if not signed else 200 if out else 404
-                reply = response(code, body, cache="no-store" if code != 200 else "no-cache")
+                code = 403 if not signed else 400 if bad else 200 if out else 404
+                reply = response(code, body, cache="no-store" if code != 200 else "no-cache", headers=NOSNIFF)
             elif method == "POST" and path == "/api/answers":
                 raw_body = await reader.readexactly(int(headers.get("content-length", "0")))
                 _, reply = await self._on_writer(self.answer_api(raw_body, same and signed))
@@ -2304,13 +2589,93 @@ class Web:
         dm = daemon or self.daemon
 
         def out(code: int, data: Mapping[str, Any]) -> tuple[int, bytes]:
-            return code, response(code, json.dumps(data).encode())
+            return code, response(
+                code,
+                json.dumps(data).encode(),
+                cache="no-store" if self.multi else "no-cache",
+                headers=NOSNIFF if self.multi else None,
+            )
 
         if not allowed or body.get("fromCustom"):
             return out(403, {"error": FORBIDDEN if not allowed else CUSTOM})
         if dm._is_paused():
             return out(409, {"error": f"drive {dm.drive} is paused"})
         action = body.get("action")
+        if self.multi and action == "question":
+            text, req_id, about = body.get("value"), body.get("request_id"), body.get("about")
+            if not isinstance(text, str) or not text.strip():
+                return out(400, {"error": "question text is required"})
+            if not isinstance(req_id, str) or not req_id.strip():
+                return out(400, {"error": "request_id is required"})
+            if about is not None and (not isinstance(about, str) or not about.strip()):
+                return out(400, {"error": "about must be a non-empty string"})
+            dm.flush(skip="github.delivery")
+            dm.drain()
+            if seen := dm.log.receipt("question", req_id):
+                if (seen.get("text"), seen.get("about")) == (text, about):
+                    return out(200, {"seq": seen["seq"], "request_id": req_id})
+                return out(409, {"error": f"request_id {req_id} already used for a different question"})
+            if (lane := _question_lane(dm.state, dm.drive, about)) is None:
+                msg = f"{about} is not an item in {dm.drive}" if about else f"drive {dm.drive} has no active lane"
+                return out(409, {"error": msg})
+            ev_data = {"text": text, "request_id": req_id, "lane": lane} | ({"about": about} if about is not None else {})
+            state = dm.submit("owner.said", f"{WEB}{uuid.uuid4()}", ev_data)
+            return out(200, {"seq": state.seq, "request_id": req_id})
+        if self.multi and isinstance(action, str) and (action == "ask" or action.startswith("ask:")):
+            text, req_id = body.get("value"), body.get("request_id")
+            if not isinstance(text, str) or not text.strip():
+                return out(400, {"error": "ask text is required"})
+            if not isinstance(req_id, str) or not req_id.strip():
+                return out(400, {"error": "request_id is required"})
+            explicit = action[4:] if action.startswith("ask:") else body.get("lane")
+            if explicit is not None and (not isinstance(explicit, str) or not explicit.strip()):
+                return out(400, {"error": "coordinator lane must be a non-empty string"})
+            dm.flush(skip="github.delivery")
+            dm.drain()
+            if (coord := _ask_coordinator(dm.state, dm.drive, writable=True)) is None:
+                return out(409, {"error": f"drive {dm.drive} has no active coordinator"})
+            target = explicit or coord
+            res = dm.answer({"kind": "steer", "subject": target, "data": {"text": text, "request_id": req_id}}, local=True)
+            if "refused" in res:
+                return out(409, {"error": res["refused"]})
+            return out(200, res | {"lane": target, "request_id": req_id})
+        if isinstance(action, str) and action.startswith("stop:") and (self.multi or "expected_run" in body):
+            task_id, why, has_exp, expected_run, req_id = (
+                action[5:],
+                body.get("value", ""),
+                "expected_run" in body,
+                body.get("expected_run"),
+                body.get("request_id"),
+            )
+            if not task_id.strip():
+                return out(400, {"error": "task id is required"})
+            if not isinstance(why, str):
+                return out(400, {"error": "stop reason must be a string"})
+            if not has_exp or (expected_run is not None and (not isinstance(expected_run, str) or not expected_run.strip())):
+                return out(400, {"error": "expected_run must be a non-empty run id or null"})
+            if expected_run is None:
+                if not why.strip():
+                    return out(400, {"error": "stop reason is required"})
+                if not isinstance(req_id, str) or not req_id.strip():
+                    return out(400, {"error": "request_id is required"})
+            elif req_id is not None and (not isinstance(req_id, str) or not req_id.strip()):
+                return out(400, {"error": "request_id must be a non-empty string"})
+            dm.flush(skip="github.delivery")
+            dm.drain()
+            if req_id is not None and (seen := dm.log.receipt("stop", req_id)):
+                if (seen.get("task"), seen.get("expected_run"), seen.get("why")) == (task_id, expected_run, why):
+                    return out(200, {"seq": seen["seq"], "task": task_id, "expected_run": expected_run, "request_id": req_id})
+                return out(409, {"error": f"request_id {req_id} already used for a different stop"})
+            if expected_run is not None:
+                t = dm.state.subjects.get(task_id)
+                cur = current_task_run(dm.state.subjects, t) if isinstance(t, Task) else None
+                if not isinstance(t, Task) or (t.open and cur is not None and cur.id == expected_run and not _stop_eligible(dm.state, cur, writable=True)):
+                    return out(409, {"error": f"{task_id} is not an eligible running worker task"})
+            data = {"why": why, "source": "web", "expected_run": expected_run} | ({"request_id": req_id} if req_id else {})
+            res = dm.answer({"kind": "task.stopped", "subject": task_id, "data": data}, local=True)
+            if "refused" in res:
+                return out(409, {"error": res["refused"]})
+            return out(200, res | {"task": task_id, "expected_run": expected_run} | ({"request_id": req_id} if req_id else {}))
         if isinstance(action, str) and action.startswith("steer:"):
             run_id, text = action[6:], body.get("value")
             if not isinstance(text, str) or not text.strip():
@@ -2318,18 +2683,7 @@ class Web:
             dm.flush(skip="github.delivery")
             dm.drain()
             r = dm.state.subjects.get(run_id)
-            t = dm.state.subjects.get(r.about) if isinstance(r, Run) else None
-            if not (
-                isinstance(r, Run)
-                and r.open
-                and r.held is None
-                and r.role not in ("owner", "judge")
-                and not task_stopped(dm.state, r)
-                and isinstance(t, Task)
-                and t.open
-                and t.role != "parent"
-                and current_task_run(dm.state.subjects, t) == r
-            ):
+            if not (isinstance(r, Run) and _stop_eligible(dm.state, r, writable=True)):
                 return out(409, {"error": f"{run_id} is not an active worker run"})
             steer_fn = dm.executors.get("run.steer")
             if steer_fn is None:
