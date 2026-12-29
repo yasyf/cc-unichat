@@ -3433,14 +3433,12 @@ async def test_carry_back_quiet_round_trip_manual_handoff_fence_and_old_reader(
                 rw = Log(Path({str(old_copy)!r}))
                 execs = dict.fromkeys(["cci.follow", "cci.reads", "hear", "publish", "run.start", "run.steer", "subscribe"], stall)
                 dm = Daemon(rw, execs, now=lambda: {at + 60!r})
-                def mailbox_count(s, lid):
-                    ln = s[lid]
-                    return len(ln.held) + len(ln.pending) + (len(s[ln.run].inbox) if ln.run else 0)
-                before_n = mailbox_count(dm.state, "lane-a")
+                assert dm.state["lane-a"].run is None
                 dm.submit("cci.record", "cci:ccu", {{"seq": 10, "to": ["lane-a@ccu"], "text": "old"}})
-                assert mailbox_count(dm.state, "lane-a") == before_n
+                assert dm.state["cci:ccu"].cursor == 10 and dm.state["lane-a"].run is None
                 dm.submit("cci.record", "cci:ccu", {{"seq": 11, "to": ["lane-a@ccu"], "text": "fresh"}})
-                assert dm.state["cci:ccu"].cursor == 11 and mailbox_count(dm.state, "lane-a") == before_n + 1
+                assert dm.state["cci:ccu"].cursor == 11 and (rid := dm.state["lane-a"].run) is not None
+                assert dm.state.seq in next(e.data["events"] for _, e in rw.pending("run.start") if e.data["run"] == rid)
                 # No repair recreation for isolated fault-mail defect-5.0 on OLD_RETURN_SHA.
                 assert not any(a.source == "defect-5.0" for a in dm.state.of(Ask))
                 # Prove OLD_RETURN_SHA lacks pause guards: Lane.paused is stripped and mail wakes lane-b.
@@ -3741,7 +3739,7 @@ async def test_carry_back_quiet_return_old_startup_proof(
         Ask(id="ask-20", wait=OWNER, words="quiet drive beta work", title="Quiet drive beta", title_digest=tdig, source="Cb/1", lane="lane-b", mail="ccu-ask-20", operator="op"),
         Ask(id="ask-40", wait=OWNER, words="quiet meta drive work", title="Quiet meta drive", title_digest=tdig, source="Cm/1", lane=META),
         Ask(id="ask-90", wait=None, words="archived drive work", title="Archived drive", title_digest=tdig, source="Cx/1", lane="lane-closed"),
-        Decision(id="dec-10", wait=Wait(owner=True, deadline=at + 7200.0), ask="ask-10", lane="lane-a", doc={"title": "Confirm alpha", "blocks": [{"kind": "options", "options": [{"label": "Yes", "quiet": True}]}]}),
+        Decision(id="dec-10", wait=Wait(owner=True, deadline=at + 7200.0), ask="ask-10", lane="lane-a", doc={"title": "Confirm alpha", "blocks": [{"kind": "options", "options": [{"label": "Yes", "quiet": True}, {"label": "No"}]}]}),
         Decision(id="dec-20", wait=Wait(owner=True, deadline=at + 7200.0), ask="ask-20", lane="lane-b", doc={"title": "Confirm beta", "blocks": [{"kind": "text", "text": "confirm"}]}),
         Task(id="task-10.w", wait=None, ask="ask-10", lane="lane-a", brief="finish alpha work", title="Finish alpha work", title_digest=tdig, needs={"node": "work", "limits": {"workers": 4}, "pool_limit": 4}),
         Task(id="task-20.w", wait=OWNER, ask="ask-20", lane="lane-b", after=("dec-20",), brief="hold beta work", title="Hold beta work", title_digest=tdig, needs={"node": "work", "limits": {"workers": 2, "jobs": 3}, "pool_limit": 2}),
