@@ -184,7 +184,7 @@ args = ["--no-approve", "--no-skills", "--no-context-files", "--no-prompt-templa
 packages = []
 local_packages = [
     { source = "git:github.com/yasyf/captain-hook@9fabd4661f5f4e5561c459cf2419bc562e8b40d6", skills = [] },
-    "git:github.com/yasyf/cc-notes@9ee480a803b786d906fc06fba8d8f577a25022c9",
+    "git:github.com/yasyf/cc-notes@a30463d2ba69316f1cdc530cf2e2266d657d46e6",
 ]
 local_plugin_packages = [
     "git:github.com/yasyf/cc-unichat@e305411d435e0e26fd41e27ba827d7854a0ca92b",
@@ -193,12 +193,12 @@ local_web_packages = [
     "npm:pi-web-access@0.49.0",
 ]
 remote_packages = [
-    "git:github.com/yasyf/cc-notes@9ee480a803b786d906fc06fba8d8f577a25022c9",
+    "git:github.com/yasyf/cc-notes@a30463d2ba69316f1cdc530cf2e2266d657d46e6",
     "git:github.com/yasyf/cc-context@772015ec067adbc52d5dfabd3ea2f05818131bc7",
     "git:github.com/yasyf/cc-unichat@e305411d435e0e26fd41e27ba827d7854a0ca92b",
     { source = "git:github.com/yasyf/cc-ui@b0cf807a1633dc2a20c1e502e14ed34cdb6dd4de", extensions = [], skills = ["skills/cc-ui"] },
     { source = "git:github.com/yasyf/captain-hook@9fabd4661f5f4e5561c459cf2419bc562e8b40d6", skills = [] },
-    "git:github.com/yasyf/pi-harness@b66d6e1bde7eb92ce17f3fa58a2110b96fd34079",
+    "git:github.com/yasyf/pi-harness@c7a5ce9b7889bef0cd3bb1ec423df0a638d60e5d",
 ]
 mcp = true
 exposure = "direct"
