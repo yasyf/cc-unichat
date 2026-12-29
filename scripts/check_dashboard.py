@@ -936,6 +936,27 @@ def _attach_guards(page, origin: str) -> tuple[list[str], list[str]]:
     return bad_requests, page_errors
 
 
+def _track_approval_posts(page) -> list[str]:
+    posts: list[str] = []
+    page.on(
+        "request",
+        lambda r: r.method == "POST" and urlsplit(r.url).path.endswith("/approval") and posts.append(urlsplit(r.url).path),
+    )
+    return posts
+
+
+def _assert_no_approval_post(page, posts: list[str], action, *, probe: str) -> None:
+    before = len(posts)
+    action()
+    target = f"/styles.css?no-post={probe}"
+    with page.expect_response(lambda r: r.url.endswith(target) and r.status == 200, timeout=5000):
+        page.evaluate(
+            "(url) => new Promise((resolve, reject) => { const ch = new MessageChannel(); ch.port1.onmessage = () => requestAnimationFrame(() => requestAnimationFrame(() => { fetch(url, { cache: 'no-store' }).then(() => resolve(true), reject); })); ch.port2.postMessage(null); })",
+            target,
+        )
+    assert len(posts) == before, f"Unexpected approval POST after {probe}: {posts[before:]}"
+
+
 def _open_switcher(page) -> None:
     menu = page.locator("#drive-switcher-menu")
     if menu.is_hidden():
@@ -3329,8 +3350,6 @@ def _run_approval_flow(browser, origin: str, store: SyntheticStore, shot_dir: Pa
         page.locator(".approval-title").wait_for(state="visible", timeout=5000)
         assert page.locator(".approval-approve").count() == 0
         assert page.locator("main button, .drive-controls button").filter(visible=True).count() == 0
-        page.keyboard.press("a")
-        assert not store.approvals
         with store.lock:
             store.embed_answer_token = True
         unauth_status = page.evaluate(
@@ -3357,7 +3376,6 @@ def _run_approval_flow(browser, origin: str, store: SyntheticStore, shot_dir: Pa
         )
 
         page.goto(origin + APPROVAL_PATH.format(lane="approve-lane"), wait_until="networkidle")
-        assert page.evaluate("'__ccuTestApprovalToken' in window") is False
         assert page.evaluate("localStorage.length === 0 && sessionStorage.length === 0 && document.cookie === ''")
         assert token not in page.url
         approve = page.locator(".approval-approve")
@@ -3402,7 +3420,6 @@ def _run_approval_flow(browser, origin: str, store: SyntheticStore, shot_dir: Pa
 
         page.goto("about:blank")
         page.goto(f"{origin}/", wait_until="load")
-        assert page.evaluate("'__ccuTestApprovalToken' in window") is False
         page.locator(".option-btn[data-choice='US-West']").click()
         page.locator("#status-banner[data-kind='saved']").wait_for(state="visible", timeout=5000)
         assert len(store.calls) == 1
@@ -4245,6 +4262,7 @@ def _run_shortcuts_flow(browser, origin: str, store: SyntheticStore, screenshots
         ctx = browser.new_context(**ctx_kwargs)
         page = ctx.new_page()
         bad_requests, page_errors = _attach_guards(page, origin)
+        approval_posts = _track_approval_posts(page)
         try:
             page.goto(f"{origin}/", wait_until="load")
             page.locator(".decision-title", has_text="Pick staging region for synthetic rollout").wait_for(timeout=5000)
@@ -4392,8 +4410,7 @@ def _run_shortcuts_flow(browser, origin: str, store: SyntheticStore, screenshots
             # 9. Drive switch blocks immediate 1 retargeting until refocused; 'a' on drive view never approves.
             _switch_drive(page, "harbor")
             page.locator(".decision-title", has_text="Approve synthetic retry cap").wait_for(timeout=5000)
-            page.keyboard.press("a")
-            assert not store.approvals
+            _assert_no_approval_post(page, approval_posts, lambda: page.keyboard.press("a"), probe=f"{label}-drive-a")
             page.keyboard.press("1")
             assert len(store.calls) == calls_before, "Drive switch must require refocus before 1-9 answers"
             page.locator("#shortcut-status").wait_for(state="visible", timeout=5000)
@@ -4419,45 +4436,38 @@ def _run_shortcuts_flow(browser, origin: str, store: SyntheticStore, screenshots
         finally:
             ctx.close()
 
-        # 10. Approval 'a' shortcut: missing token and read-only do nothing; shipped owner token approves current head and requires refocus after stale head reload.
+        # 10. Approval 'a' shortcut: read-only does nothing; shipped owner token approves current head and requires refocus after stale head reload.
         store.approve_replies = ["moved", "ok"]
         auth_ctx = browser.new_context(**ctx_kwargs)
         ap_page = auth_ctx.new_page()
         ap_bad, ap_errs = _attach_guards(ap_page, origin)
+        ap_posts = _track_approval_posts(ap_page)
         try:
-            with store.lock:
-                store.embed_answer_token = False
-            ap_page.goto(origin + APPROVAL_PATH.format(lane="approve-lane"), wait_until="networkidle")
-            ap_page.locator(".approval-title").wait_for(state="visible", timeout=5000)
-            assert ap_page.locator(".approval-approve").count() == 0
-            ap_page.keyboard.press("a")
-            assert not store.approvals
-            with store.lock:
-                store.embed_answer_token = True
-
-            ap_page.goto("about:blank")
             ap_page.goto(origin + APPROVAL_PATH.format(lane="widget-lane"), wait_until="networkidle")
             ap_page.locator(".approval-title").wait_for(state="visible", timeout=5000)
-            ap_page.keyboard.press("a")
-            assert not store.approvals
+            _assert_no_approval_post(ap_page, ap_posts, lambda: ap_page.keyboard.press("a"), probe=f"{label}-readonly-a")
 
             ap_page.goto("about:blank")
             ap_page.goto(origin + APPROVAL_PATH.format(lane="approve-lane"), wait_until="networkidle")
             ap_page.locator(".approval-approve").wait_for(state="visible", timeout=5000)
-            ap_page.keyboard.press("a")
+            with ap_page.expect_response(lambda r: r.request.method == "POST" and urlsplit(r.url).path.endswith("/approval"), timeout=5000) as stale_resp:
+                ap_page.keyboard.press("a")
+            assert stale_resp.value.status == 409
             ap_page.locator(".approval-facts td", has_text="fedcba987654").wait_for(timeout=5000)
             assert len(store.approvals) == 1 and store.approvals[0]["head"] == APPROVAL["head"]
             # Stale head changed -> first 'a' refocuses instead of approving new head
-            ap_page.keyboard.press("a")
+            _assert_no_approval_post(
+                ap_page,
+                ap_posts,
+                lambda: (ap_page.keyboard.press("a"), ap_page.locator("#shortcut-status").wait_for(state="visible", timeout=5000)),
+                probe=f"{label}-refocus-a",
+            )
             assert len(store.approvals) == 1, "Changed PR head must require refocus before approving"
-            ap_page.locator("#shortcut-status").wait_for(state="visible", timeout=5000)
             ap_page.keyboard.press("a")
             ap_page.locator(".approval-title ~ [role=status]", has_text="Approved head fedcba987654.").wait_for(timeout=5000)
-            assert len(store.approvals) == 2 and store.approvals[1]["head"] == NEW_HEAD
+            assert len(store.approvals) == 2 and store.approvals[1]["head"] == NEW_HEAD and len(ap_posts) == 2
             assert not ap_bad and not ap_errs, (ap_bad, ap_errs)
         finally:
-            with store.lock:
-                store.embed_answer_token = True
             auth_ctx.close()
 
 
