@@ -1855,16 +1855,26 @@ async def kept(
     try:
         await output(*remote("resume", prior.workspace))
     except RuntimeError as error:
-        with suppress(RuntimeError):
+        suspend_error: RuntimeError | None = None
+        try:
             await output(*remote("suspend", prior.workspace))
-        why = " ".join(SECRET.sub(r"\1…", str(error)).split())[:200]
+        except RuntimeError as err:
+            suspend_error = err
+        why = " ".join(SECRET.sub(r"\1…", str(error)).split())[-200:]
+        swhy = " ".join(SECRET.sub(r"\1…", str(suspend_error)).split())[-200:] if suspend_error else ""
         box = f"{prior.workspace} ({prior.host})" if prior.host and prior.host != prior.workspace else prior.workspace
         if emit := EMIT.get():
-            emit("host.released", f"release-{prior.id}", {"host": prior.host, "workspace": prior.workspace})
+            if suspend_error:
+                err_data = {"kind": "host.release", "host": prior.host, "workspace": prior.workspace}
+                emit("effect.failed", f"release-{prior.id}", err_data | {"error": swhy, "suspend_only": True})
+            else:
+                emit("host.released", f"release-{prior.id}", {"host": prior.host, "workspace": prior.workspace})
             if run_id:
-                emit("run.alive", run_id, {"progress": f"resume {box} failed: {why}"})
+                msg = f"resume {box} failed: {why}" + (f"; suspend {box} failed: {swhy}" if suspend_error else "")
+                emit("run.alive", run_id, {"progress": msg})
         if note is not None:
-            note.append(f"Previous box {box} failed to resume and was left stopped; any unpushed work is there.")
+            status = "could not be suspended (may still be running)" if suspend_error else "was left stopped"
+            note.append(f"Previous box {box} failed to resume and {status}; any unpushed work is there.")
         return None
     return {"host": prior.host, "workspace": prior.workspace, "step": None, "session": prior.session, "resumed": True}
 
@@ -1894,7 +1904,7 @@ class Host:
         return None
 
     async def release(
-        self, stream: Path, head: Mapping[str, Any], state: State, *, run: Run | None = None
+        self, stream: Path, head: Mapping[str, Any], state: State, *, run: Run | None = None, suspend_only: bool = False
     ) -> dict[str, Any]:
         return {"host": head.get("host"), "workspace": head.get("workspace")}
 
@@ -1995,10 +2005,11 @@ class BoxHost(Host):
         return None
 
     async def release(
-        self, stream: Path, head: Mapping[str, Any], state: State, *, run: Run | None = None
+        self, stream: Path, head: Mapping[str, Any], state: State, *, run: Run | None = None, suspend_only: bool = False
     ) -> dict[str, Any]:
         workspace = head.get("workspace")
-        shared, keep = reduce.workspace_held(state, workspace), bool(workspace) and reduce.keep_box(state, run)
+        shared = reduce.workspace_held(state, workspace)
+        keep = bool(workspace) and (suspend_only or reduce.keep_box(state, run))
         if workspace and not shared:
             try:
                 await output(*remote("suspend" if keep else "destroy", workspace))
@@ -2006,7 +2017,7 @@ class BoxHost(Host):
                 if any(w["name"] == workspace for w in await box_workspaces()):
                     raise
                 keep = False
-        flag = {"shared": True} if shared else {"kept": True} if keep else {}
+        flag = {"shared": True} if shared else {"kept": True} if keep and not suspend_only else {}
         return {"host": head.get("host"), "workspace": workspace} | flag
 
 
@@ -2202,7 +2213,10 @@ async def release(id: str, effect: Effect, state: State) -> Outcome:
     stream, head = (p := Path(effect.data["stream"])), header(p)[0]
     rid = effect.data["release"].removeprefix("release-")
     ended = sub if isinstance(sub := state.subjects.get(rid), Run) else None
-    return "host.released", effect.data["release"], await host_driver(head).release(stream, head, state, run=ended)
+    out = await host_driver(head).release(
+        stream, head, state, run=ended, suspend_only=bool(effect.data.get("suspend_only"))
+    )
+    return "host.released", effect.data["release"], out
 
 
 def read_pid(path: Path) -> int | None:

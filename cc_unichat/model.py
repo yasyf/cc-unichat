@@ -191,6 +191,7 @@ class Release(Subject):
     stream: str
     tries: int = 0
     release_after: float | None = None
+    suspend_only: bool = False
 
 
 @dataclass(frozen=True, kw_only=True)
