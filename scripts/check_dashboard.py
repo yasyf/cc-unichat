@@ -5592,7 +5592,7 @@ class _ScopedLiveHarness:
         import asyncio
         from dataclasses import replace as dc_replace
         from cc_unichat import log as ccu_log, pages as ccu_pages, web as ccu_web
-        from cc_unichat.changes import APPROVE, HOLD, Approval, Change
+        from cc_unichat.changes import APPROVE, HOLD, Approval, Change, offer
         from cc_unichat.daemon import Drives
         from cc_unichat.model import OWNER, Decision, Effect, Post, Run, State, Wait
 
@@ -5679,9 +5679,9 @@ class _ScopedLiveHarness:
                 app1, app2 = f"acme/synth#7@{h1[:7]}", f"acme/synth#8@{h2[:7]}"
                 self.app_ids = [app1, app2]
                 ch1 = Change(id="acme/synth#7", wait=OWNER, repo="acme/synth", number=7, ask=a1, lane="lane-1", head=h1, active=self.now_t[0], read=h1, ready=True, graded=h1, title="Enable shadow mirror flag", body="Adds mirror flag.", base="main", branch="feat/shadow", checks={"ci": "pass"}, files=("src/mirror.py",), verdict="green", approval=app1)
-                ap1 = Approval(id=app1, wait=OWNER, ask=a1, lane="lane-1", change="acme/synth#7", run="run-app-live", doc={"blocks": [{"kind": "options", "options": [{"label": APPROVE}, {"label": HOLD}]}]})
+                ap1 = Approval(id=app1, wait=OWNER, ask=a1, lane="lane-1", change="acme/synth#7", run="run-app-live", doc=offer(ch1))
                 ch2 = Change(id="acme/synth#8", wait=OWNER, repo="acme/synth", number=8, ask=a1, lane="lane-1", head=h2, active=self.now_t[0], read=h2, ready=True, graded=h2, title="Verify reconnect approval delivery", body="Verifies SSE reconnect.", base="main", branch="feat/reconn", checks={"ci": "pass"}, files=("src/reconn.py",), verdict="green", approval=app2)
-                ap2 = Approval(id=app2, wait=OWNER, ask=a1, lane="lane-1", change="acme/synth#8", run="run-app-reconn", doc={"blocks": [{"kind": "options", "options": [{"label": APPROVE}, {"label": HOLD}]}]})
+                ap2 = Approval(id=app2, wait=OWNER, ask=a1, lane="lane-1", change="acme/synth#8", run="run-app-reconn", doc=offer(ch2))
                 dec_runs = (
                     (dc_replace(da.state[self.dec_ids[15]], run="run-dec-reconn"), dc_replace(da.state[self.dec_ids[16]], run="run-dec-live"))
                     if len(self.dec_ids) > 16
