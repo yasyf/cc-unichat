@@ -2407,13 +2407,27 @@ def measure_open(ctx, label: str, idx: int) -> dict:
         polling="raf", timeout=15000,
     ).json_value(), 1)
     wall_ms = round((time.perf_counter() - t0) * 1000.0, 1)
+    phases = page.evaluate("""() => {
+        const pick = (re) => {
+            const e = performance.getEntriesByType('resource').find((r) => re.test(new URL(r.name).pathname));
+            return e ? { start: Math.round(e.startTime * 10) / 10, dur: Math.round(e.duration * 10) / 10, end: Math.round(e.responseEnd * 10) / 10 } : null;
+        };
+        const nav = performance.getEntriesByType('navigation')[0];
+        return {
+            doc_end_ms: nav ? Math.round(nav.responseEnd * 10) / 10 : null,
+            app_js: pick(/^\\/app\\.js$/),
+            drives_api: pick(/^\\/api\\/drives$/),
+            drive_detail: pick(/^\\/api\\/drives\\/[^/]+$/),
+            page_fetch: pick(/^\\/api\\/drives\\/[^/]+\\/pages\\//),
+        };
+    }""")
     title = page.locator(".decision-title").inner_text()
     assert not errors, errors
     signal(f"after_{label}_{idx}.json", {
-        "drive_ms": drive_ms, "decision_ms": decision_ms, "page_ms": page_ms, "wall_ms": wall_ms, "title": title,
+        "drive_ms": drive_ms, "decision_ms": decision_ms, "page_ms": page_ms, "wall_ms": wall_ms, "phases": phases, "title": title,
     })
     wait_go(f"done_{label}_{idx}")
-    return page, {"drive_ms": drive_ms, "decision_ms": decision_ms, "page_ms": page_ms, "wall_ms": wall_ms}
+    return page, {"drive_ms": drive_ms, "decision_ms": decision_ms, "page_ms": page_ms, "wall_ms": wall_ms, "phases": phases}
 
 exe = shutil.which("google-chrome") or shutil.which("chromium") or shutil.which("chromium-browser")
 launch = {"headless": True, **({"executable_path": exe} if exe else {})}
@@ -2450,8 +2464,9 @@ with sync_playwright() as p:
         signal("interactive_done.json", {"ok": True})
         wait_go("go_live_update")
 
-        # Live update pushed via notify stream adds decision #26 without manual refresh
+        # Live update pushed via notify stream adds decision #26 and updates mutated deferred page #15
         keep_page.locator(".waiting-item", has_text="Live follow-up decision?").wait_for(state="visible", timeout=10000)
+        keep_page.locator(".decision-blocks", has_text="Updated note 15").wait_for(state="visible", timeout=10000)
         signal("live_seen.json", {"ok": True})
 
         # Switch to drive-2 -> single build renders drive-2 decision
@@ -2668,20 +2683,27 @@ async def test_first_open_single_build_defers_unopened_pages_and_history_without
                     "detail_builds": len(stats["detail"]),
                     "history_loads": stats["history"],
                     "page_builds": len(stats["pages"]),
-                    **{k: res[k] for k in ("drive_ms", "decision_ms", "page_ms", "wall_ms")},
+                    **{k: res[k] for k in ("drive_ms", "decision_ms", "page_ms", "wall_ms", "phases")},
                 })
                 (gate_dir / f"done_{label}_{i}").write_text("done")
 
         await wait_gate("interactive_done.json")
         assert stats["history"] >= 1 and f"page-{dec_ids[15]}" in stats["pages"]
 
-        # Live update via notify stream: flush() does 0 detail builds; browser refetches once on notification.
+        # Live update via notify stream: mutate deferred page #15 + add decision #26; flush() does 0 detail builds.
         stats["detail"].clear()
+        old_pg15 = da.state[f"page-{dec_ids[15]}"]
+        mut_pg15 = replace(old_pg15, blocks=({"kind": "text", "text": "Updated note 15 after mutation."},))
+        st_mut = da.state.put(mut_pg15)
+        store.of("drive-1").persist(da.state, st_mut, {})
+        da.state = st_mut
         da.submit("decide", a1, {"doc": QUESTION | {"title": "Live follow-up decision?"}})
         channel.flush()
         (gate_dir / "go_live_update").write_text("go")
         await wait_gate("live_seen.json")
         assert len(stats["detail"]) == 1
+        c_old_imm, h_old_imm, _ = await raw_get(imm_url)
+        assert c_old_imm == 404 and h_old_imm["cache-control"] == "no-store"
 
         # Drive switch: single build for drive-2.
         stats["detail"].clear()
