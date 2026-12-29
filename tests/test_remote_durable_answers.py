@@ -255,7 +255,7 @@ async def test_remote_first_launch_drive_isolation_no_override_and_real_cli_wire
         queried.append(argv[2])
         if argv[2] == str(notes_a):
             return 0, json.dumps([_ans("aaaa1111", "Drive A", "Only drive A", 4.0)])
-        return 0, json.dumps([_ans("bbbb2222", "Drive B", "Leak forbidden", 9.0)]) if argv[2] == str(notes_b) else (0, "[]")
+        return 0, (json.dumps([_ans("bbbb2222", "Drive B", "Leak forbidden", 9.0)]) if argv[2] == str(notes_b) else "[]")
 
     monkeypatch.setattr(run, "spawned", spy)
     s, eff = _task_state("Check rule", role="implement", repo="acme/app")
