@@ -108,7 +108,7 @@ jobs:
           if-no-files-found: ignore
 
       - name: Build + smoke-test wheel in a fresh venv
-        if: matrix.shard == 'rest'
+        if: ${{ !cancelled() && matrix.shard == 'rest' }}
         run: |
           uv build
           rm -rf .wheel-smoke
