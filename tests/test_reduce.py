@@ -166,6 +166,17 @@ def test_an_ask_the_lanes_live_coordinator_opens_itself_joins_its_next_turn_with
     assert story.state["ask-3"].open and "ask-3" not in story.state["lane-a"].asks
 
 
+def test_a_worker_on_an_ask_its_lane_opened_reports_with_tell_and_only_the_coordinator_posts() -> None:
+    story = routed()
+    story("lane.asked", "lane-a", text="Operator 1: fix it", run="run-2")
+    story("task", "ask-3", brief="fix it")
+    story("task", "ask-1", brief="build it")
+    pairs = [("task-4", "run-4"), ("ask-3", "run-2"), ("task-5", "run-5")]
+    said = [refusal(story.state, {"kind": "say", "subject": s, "data": {"run": r, "doc": SAID}}) for s, r in pairs]
+    tell = "ask-3 is not the owner's ask, so only its coordinator posts on it: report with ccu tell instead"
+    assert said == [tell, None, None]
+
+
 def test_a_task_runs_a_builder_and_its_end_wakes_the_owner() -> None:
     story = routed()
     effects = story("task", "ask-1", brief="build it")

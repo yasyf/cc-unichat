@@ -1,6 +1,6 @@
 {
   "stamp": "ccui-writer-r3b",
-  "package": "/Users/yasyf/repos/claude/worktrees/cc-unichat/ccui-writer",
+  "package": "/path/to/cc-unichat/ccui-writer",
   "repeat": 3,
   "cases": [
     "status-at-a-glance"

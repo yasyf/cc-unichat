@@ -452,6 +452,11 @@ def hook_packs(profile: Mapping[str, Any], *, is_pi: bool) -> str:
     return os.pathsep.join((*PROFILES["session"]["pi_packs" if is_pi else "packs"], *more))
 
 
+def hook_packs(profile: Mapping[str, Any], *, is_pi: bool) -> str:
+    more = ("ccu@pi" if is_pi else str(PLUGIN),) if profile.get("plugin") else ()
+    return os.pathsep.join((*PROFILES["session"]["pi_packs" if is_pi else "packs"], *more))
+
+
 async def environment(
     run: str,
     role: str,

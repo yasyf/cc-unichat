@@ -104,7 +104,7 @@ def local_source(spec: str) -> bool:
     return not (spec.lower().startswith(("npm:", "git:", "builtin:", "github:")) or "://" in spec)
 
 
-def validate_package(entry: Any) -> str | dict[str, Any]:
+def validate_package(entry: object) -> str | dict[str, Any]:
     src = entry if isinstance(entry, str) else entry.get("source") if isinstance(entry, Mapping) else None
     if not isinstance(src, str) or not (spec := src.strip()):
         raise ValueError("pi package source must be a non-empty string")
@@ -203,9 +203,10 @@ def remote_prepare(
 def prepare_home(
     home: Path, role: str, profile: Mapping[str, Any], verbs: Sequence[str], *, python: str = sys.executable
 ) -> tuple[Path, Path]:
-    agent_dir, sess_dir, pkgs, h = home / "agents" / role, home / "sessions", resolve_packages(profile), Path.home()
+    agent_dir, sess_dir, pkgs = home / "agents" / role, home / "sessions", resolve_packages(profile)
+    user = Path.home()
     missing = [
-        f"~/{p.relative_to(h)}" if p.is_relative_to(h) else str(p)
+        f"~/{p.relative_to(user)}" if p.is_relative_to(user) else str(p)
         for e in pkgs
         if local_source(s := e if isinstance(e, str) else e["source"]) and not (p := Path(s).expanduser()).exists()
     ]
@@ -255,6 +256,12 @@ def pi_argv(
     return [*cmd, *(a for flag, val in (*pairs, ("--session", resume)) if val for a in (flag, str(val))), *extra]
 
 
+def iter_ndjson(raw: bytes) -> Iterator[dict[str, Any]]:
+    for part in raw.split(b"\n"):
+        if line := part.removesuffix(b"\r"):
+            yield parse_json(line)
+
+
 def consumed_seqs(event: Mapping[str, Any]) -> list[int]:
     if event.get("type") != "message_end" or not isinstance(msg := event.get("message"), Mapping):
         return []
@@ -280,20 +287,6 @@ def write_meta(home: Path, lane: str, data: Mapping[str, Any], drive: str = "") 
     return p
 
 
-def _ndjson_offsets(raw: bytes) -> Iterator[tuple[int, dict[str, Any]]]:
-    pos, total = 0, len(raw)
-    for part in raw.split(b"\n"):
-        if not part and pos >= total:
-            break
-        pos += len(part) + (1 if pos + len(part) < total else 0)
-        if line := part.removesuffix(b"\r"):
-            yield pos, parse_json(line)
-
-
-def iter_ndjson(raw: bytes) -> Iterator[dict[str, Any]]:
-    return (ev for _, ev in _ndjson_offsets(raw))
-
-
 def span_lines(stream: Path, *, limit: int | None = None) -> tuple[dict[str, Any], list[dict[str, Any]], int]:
     if not stream.is_file():
         return {}, [], 0
@@ -304,8 +297,13 @@ def span_lines(stream: Path, *, limit: int | None = None) -> tuple[dict[str, Any
         base, events, ended, size = int(head.get("offset", 0)), [head], False, 0
         if (rp := Path(res)).is_file():
             chunk = rp.read_bytes()[base:limit]
-            for size, ev in _ndjson_offsets(chunk):
-                events.append(ev)
+            for part in chunk.split(b"\n"):
+                if not part and size >= len(chunk):
+                    break
+                size = min(len(chunk), size + len(part) + 1)
+                if not (line := part.removesuffix(b"\r")):
+                    continue
+                events.append(ev := parse_json(line))
                 k = ev.get("type")
                 handled = ev.get("command") == "prompt" and (
                     not ev.get("success") or (ev.get("data") or {}).get("disposition") == "handled"
@@ -350,7 +348,8 @@ def ccu_pid(out_file: Path) -> int | None:
 
 def err_tail(out_file: Path, fallback: str = "pi exited") -> str:
     err = out_file.with_suffix(".log")
-    return (err.read_text(errors="replace").strip().splitlines() or [fallback])[-1] if err.is_file() else fallback
+    tail = err.read_text(errors="replace").strip().splitlines() if err.is_file() else []
+    return tail[-1] if tail else fallback
 
 
 async def fifo_write(fifo: Path, data: bytes, *, timeout: float = 15.0) -> bool:
@@ -442,7 +441,7 @@ def tool_args(name: str, args: Mapping[str, Any]) -> dict[str, Any]:
     return out
 
 
-def content_text(raw: Any) -> str:
+def content_text(raw: object) -> str:
     if isinstance(raw, list):
         return "\n".join(str(b.get("text", "")) for b in raw if isinstance(b, Mapping) and b.get("type") == "text")
     return raw if isinstance(raw, str) else ""
