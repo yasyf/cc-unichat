@@ -6143,8 +6143,8 @@ async def test_readonly_decision_page_html_complete_scoped_safe_and_rendered_pro
             ),
         )
         linked_a = pages.Page(id="page-linked", wait=None, about=ask_a, lane="lane-a", title="Alpha linked appendix", at=102.0, blocks=({"kind": "text", "text": "Alpha drive scoped body."},))
-        wd_dec = Decision(id="dec-withdrawn", wait=OWNER, ask=ask_a, lane="lane-a", doc=_choice_doc("Withdrawn?", [{"label": "Yes"}, {"label": "No"}]))
-        wd_post = Post(id="post-wd", wait=None, about="dec-withdrawn", channel="C1", ref="C1/9", doc=wd_dec.doc, at=99.0, gone=True)
+        wd_dec = Decision(id="dec-withdrawn", wait=None, ask=ask_a, lane="lane-a", doc=_choice_doc("Withdrawn?", [{"label": "Yes"}, {"label": "No"}]))
+        wd_post = Post(id="post-wd", wait=None, about="dec-withdrawn", channel="C1", doc=wd_dec.doc, at=99.0, returned=("withdrawn",))
         wd_page = pages.Page(id="page-dec-withdrawn", wait=None, about="dec-withdrawn", lane="lane-a", post="post-wd", title="Withdrawn page", at=99.0, blocks=({"kind": "text", "text": "Must not serve."},))
         _persist_subjects(store, "drive:a", rich_page, linked_a, wd_dec, wd_post, wd_page, ch_a, ap_a)
         da.state = store.load("drive:a")
