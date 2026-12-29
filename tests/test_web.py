@@ -2220,6 +2220,8 @@ async def test_api_steps_and_board_redact_tokens_and_query_secrets(tmp_path: Pat
 
 
 def test_render_page_shell_redacts_escapes_closing_tags_and_pins_bundled_script() -> None:
+    import re
+
     pg = pages.Page(
         id="page-dec-1",
         wait=None,
