@@ -17,11 +17,11 @@ from typing import Any
 import pytest
 from click.testing import CliRunner
 
-from cc_unichat import changes, cli, config, effects, hosts, pi, reduce, run, spend
+from cc_unichat import changes, cli, config, effects, hosts, pi, reduce, run, spend, web
 from cc_unichat.daemon import Daemon
 from cc_unichat.effects import EXECUTORS
 from cc_unichat.log import Log
-from cc_unichat.model import OWNER, Ask, Effect, Event, Lane, Run, State, Task
+from cc_unichat.model import OWNER, Ask, Effect, Event, Lane, Run, State, Task, Wait
 from tests.test_run import stub_remote_rpc, ticking
 
 
@@ -2621,3 +2621,170 @@ async def test_local_pi_verifies_git_package_checkouts_before_execution(
         await wait_until(lambda: not run.living(rows_res[-1]["pid"]))
     finally:
         await cleanup_daemon(d, home, lane_id)
+
+
+async def test_pi_bash_start_and_auto_retry_progress_without_leaking_sensitive_text(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(run, "ALIVE", 0.08)
+    monkeypatch.setattr(run, "STEP", 0.02)
+
+    claude_bash = {
+        "type": "assistant",
+        "message": {"content": [{"type": "tool_use", "name": "Bash", "input": {"command": "gh run watch 9"}}]},
+    }
+    assert run.summary(claude_bash) is None
+    assert (
+        run.summary({"type": "tool_execution_start", "toolName": "bash", "args": {"command": "echo SECRET_TOKEN"}})
+        == "Running command"
+    )
+    for cmd in (
+        "gh run watch 42 --repo o/secret-repo --exit-status",
+        "gh pr checks 7 --watch",
+        "while true; do gh run list; sleep 15; done",
+    ):
+        assert (
+            run.summary({"type": "tool_execution_start", "toolName": "bash", "args": {"command": cmd}})
+            == "Waiting for CI"
+        )
+    assert (
+        run.summary(
+            {"type": "tool_execution_start", "toolName": "bash", "args": {"command": "pytest", "description": "Tests"}}
+        )
+        is None
+    )
+    assert run.summary({"type": "tool_execution_start", "toolName": "read", "args": {"path": "a.py"}}) is None
+    assert (
+        run.summary(
+            {"type": "auto_retry_start", "attempt": 1, "maxAttempts": 3, "errorMessage": "headers timeout SECRET_ERR"}
+        )
+        == "Model retry 1 of 3"
+    )
+    assert run.summary({"type": "auto_retry_start", "errorMessage": "SECRET_ERR"}) == "Model retry"
+
+    head = {"type": "ccu.start", "driver": pi.DRIVER, "host": "local", "run": "run-1"}
+    stream = tmp_path / "run-1.jsonl"
+
+    def write(ev: dict[str, Any]) -> None:
+        with stream.open("ab") as out:
+            out.write((json.dumps(ev) + "\n").encode())
+
+    write(head)
+    write(
+        {
+            "type": "message_end",
+            "message": {
+                "role": "assistant",
+                "content": [{"type": "toolCall", "id": "c1", "name": "edit", "arguments": {"path": "a.py"}}],
+            },
+        }
+    )
+    write({"type": "tool_execution_start", "toolCallId": "c1", "toolName": "edit", "args": {"path": "a.py"}})
+    assert run.inspect_stream(stream)[4] == "Edit a.py"
+
+    ev = asyncio.Event()
+
+    async def wake() -> None:
+        await ev.wait()
+        ev.clear()
+
+    r0 = Run(
+        id="run-1",
+        wait=Wait(deadline=999.0),
+        role="implement",
+        about="task-1",
+        lane="lane-a",
+        stream=str(stream),
+        driver=pi.DRIVER,
+        started=100.0,
+        progress="Edit a.py",
+        stepped=100.0,
+    )
+    state = State().put(
+        Lane(id="lane-a", wait=None),
+        Ask(id="ask-1", wait=OWNER, words="ship fix", source="ask-1", lane="lane-a"),
+        Task(id="task-1", wait=Wait(until=("run-1",)), ask="ask-1", lane="lane-a", role="implement", brief="fix"),
+        r0,
+    )
+
+    async def poll(off: int, at: float) -> tuple[int, dict[str, Any]]:
+        nonlocal state
+        with stream.open("rb") as fh:
+            kind, _, data = await asyncio.wait_for(run.appended(fh, state["run-1"], off, wake, head=head), 1.0)
+        assert kind == "run.alive"
+        state, _ = reduce.apply(state, Event(seq=state.seq + 1, at=at, kind=kind, subject="run-1", data=data))
+        return data["offset"], data
+
+    off = stream.stat().st_size
+    write(
+        {
+            "type": "tool_execution_start",
+            "toolCallId": "c2",
+            "toolName": "bash",
+            "args": {"command": "gh run watch 999 --repo o/private-secret"},
+        }
+    )
+    off, d1 = await poll(off, 200.0)
+    assert d1["progress"] == "Waiting for CI"
+    assert (state["run-1"].progress, state["run-1"].stepped) == ("Waiting for CI", 200.0)
+    assert "private-secret" not in d1["progress"] and "999" not in d1["progress"]
+
+    # Heartbeat without a new step and duplicate probe progress must not advance stepped.
+    write({"type": "tool_execution_update", "toolCallId": "c2", "toolName": "bash", "args": {"command": "gh run watch"}})
+    off, d2 = await poll(off, 260.0)
+    assert "progress" not in d2 and (state["run-1"].progress, state["run-1"].stepped) == ("Waiting for CI", 200.0)
+    probe_ev = Event(
+        seq=state.seq + 1, at=300.0, kind="run.alive", subject="run-1", data={"progress": run.inspect_stream(stream)[4]}
+    )
+    state, _ = reduce.apply(state, probe_ev)
+    assert (state["run-1"].progress, state["run-1"].stepped) == ("Waiting for CI", 200.0)
+
+    write(
+        {
+            "type": "auto_retry_start",
+            "attempt": 1,
+            "maxAttempts": 3,
+            "delayMs": 2000,
+            "errorMessage": "headers timeout secret-key-99",
+        }
+    )
+    off, d3 = await poll(off, 360.0)
+    assert d3["progress"] == "Model retry 1 of 3"
+    assert (state["run-1"].progress, state["run-1"].stepped) == ("Model retry 1 of 3", 360.0)
+    assert "headers timeout" not in d3["progress"] and "secret-key-99" not in d3["progress"]
+
+    write({"type": "auto_retry_end", "success": True, "attempt": 1})
+    write(
+        {
+            "type": "message_end",
+            "message": {"role": "assistant", "stopReason": "stop", "content": [{"type": "text", "text": "Done"}]},
+        }
+    )
+    write({"type": "agent_settled", "aborted": False})
+    write({"type": "ccu.exit", "code": 0})
+    ended = run.ended_from(state["run-1"], run.inspect_stream(stream), stream)
+    assert ended is not None and ended[2]["outcome"] == "ok" and ended[2]["result"] == "Done"
+
+    now = time.time()
+    live_state = state.put(replace(state["run-1"], progress="Waiting for CI", stepped=now - 305))
+    row = next(r for r in web.project(live_state, now)["runs"] if r["id"] == "run-1")
+    assert (row["progress"], row["stepped"]) == ("Waiting for CI", now - 305)
+    site = (web.SITE / "app.js").read_text()
+
+    def fn(name: str) -> str:
+        return f"function {name}" + site.split(f"\nfunction {name}", 1)[1].split("\n\n", 1)[0]
+
+    script = "\n".join(
+        [
+            "const esc = (v) => String(v ?? ''), link = (_h, t) => t, itemHref = (x) => x, lanePageHref = (x) => x;",
+            "const roleLabel = (r) => r, statusDot = (s) => s, headingCase = (s) => s, money = (n) => `$${n}`;",
+            "const errorFold = () => '', workstreamLabel = (l) => l, view = { tasks: {} };",
+            fn("relative"),
+            fn("runChip"),
+            fn("runRowHTML"),
+            f"const r = {json.dumps(row)};",
+            "console.log(JSON.stringify({ chip: runChip(r), row: runRowHTML(r) }));",
+        ]
+    )
+    got = json.loads(subprocess.run(["bun", "-e", script], text=True, capture_output=True, check=True).stdout)
+    assert "Waiting for CI · 5m" in got["chip"] and "Waiting for CI · 5m" in got["row"]
