@@ -69,8 +69,9 @@ export function formatTimestampSec(v: unknown): { label: string; iso: string } |
   return Number.isNaN(d.getTime()) ? null : { label: DATE_FMT.format(d), iso: d.toISOString() };
 }
 
-export function readCcuToken(explicitToken?: string): string {
-  const raw = explicitToken ?? (typeof document !== "undefined" ? document.querySelector('meta[name="ccu-token"]')?.getAttribute("content") ?? "" : "");
+export function readCcuToken(): string {
+  if (typeof window !== "undefined" && window !== window.top) return "";
+  const raw = typeof document !== "undefined" ? document.querySelector('meta[name="ccu-token"]')?.getAttribute("content") ?? "" : "";
   const token = raw.trim();
   return token && token !== "{{token}}" && !/[\r\n]/.test(token) ? token : "";
 }

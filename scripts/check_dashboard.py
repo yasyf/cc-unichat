@@ -329,7 +329,6 @@ class SyntheticStore:
             self.approvable = APPROVAL | {"lane_id": "approve-lane", "actions": ["approve"]}
             self.approvals: list[dict[str, str]] = []
             self.approve_replies: list[str] = []
-            self.approval_token: str | None = None
             self.embed_answer_token = True
             self.stream_seq: dict[str, int] = {}
             self.stream_history: dict[str, list[dict]] = {}
@@ -607,17 +606,8 @@ class SyntheticStore:
         with self.lock:
             return next((dict(a) for a in (APPROVAL, self.approvable) if key == (a["drive_id"], a["lane_id"], [a["approval"]])), None)
 
-    def set_approval_token(self, token: str | None) -> None:
-        with self.lock:
-            self.approval_token = token
-
     def check_answer_token(self, token: str | None) -> bool:
         return bool(token and secrets.compare_digest(token, self.answer_token))
-
-    def check_approval_token(self, token: str | None) -> bool:
-        with self.lock:
-            expected = self.approval_token
-        return bool(expected and token and secrets.compare_digest(token, expected))
 
     def approve(self, key: tuple, body: dict[str, str]) -> tuple[int, dict]:
         with self.lock:
@@ -841,21 +831,17 @@ def _make_server(store: SyntheticStore) -> ThreadingHTTPServer:
                 return
             length = int(self.headers.get("Content-Length") or "-1")
             body = json.loads(self.rfile.read(length).decode("utf-8"))
+            origins = self.headers.get_all("Origin") or []
+            tokens = self.headers.get_all("X-CCU-Token") or []
+            if len(origins) != 1 or len(tokens) != 1 or not store.check_answer_token(tokens[0]):
+                self._send_json(403, {"error": "forbidden"})
+                return
             if approving:
-                tokens = self.headers.get_all("X-CCU-Token") or []
-                if len(tokens) != 1 or not store.check_approval_token(tokens[0]):
-                    self._send_json(403, {"error": "forbidden"})
-                    return
                 ok = isinstance(body, dict) and body.keys() == APPROVE_KEYS and body["action"] == "approve"
                 if not ok or not all(isinstance(v, str) and v for v in body.values()):
                     self._send_json(400, {"error": "invalid_body"})
                     return
                 self._send_json(*store.approve(_approval_key(self.path), body))
-                return
-            origins = self.headers.get_all("Origin") or []
-            tokens = self.headers.get_all("X-CCU-Token") or []
-            if len(origins) != 1 or len(tokens) != 1 or not store.check_answer_token(tokens[0]):
-                self._send_json(403, {"error": "forbidden"})
                 return
             if path == "/act":
                 is_undo = (
@@ -3343,10 +3329,10 @@ def _run_approval_flow(browser, origin: str, store: SyntheticStore, shot_dir: Pa
         page.locator(".approval-title").wait_for(state="visible", timeout=5000)
         assert page.locator(".approval-approve").count() == 0
         assert page.locator("main button, .drive-controls button").filter(visible=True).count() == 0
+        page.keyboard.press("a")
+        assert not store.approvals
         with store.lock:
             store.embed_answer_token = True
-        token = f"synthetic-{secrets.token_hex(16)}"
-        store.set_approval_token(token)
         unauth_status = page.evaluate(
             """async ([url, head]) => (await fetch(url, {
                 method: "POST",
@@ -3360,11 +3346,8 @@ def _run_approval_flow(browser, origin: str, store: SyntheticStore, shot_dir: Pa
         assert not bad_requests and not page_errors, (bad_requests, page_errors)
         ctx.close()
 
+        token = store.answer_token
         auth_ctx = browser.new_context(viewport=viewport, is_mobile=is_mobile, has_touch=is_mobile)
-        auth_ctx.add_init_script(
-            f"if (window === window.top && location.origin === {json.dumps(origin)}) "
-            f"window.__ccuTestApprovalToken = {json.dumps(token)};"
-        )
         page = auth_ctx.new_page()
         bad_requests, page_errors = _attach_guards(page, origin)
         token_requests: list[tuple[str, str]] = []
@@ -3423,7 +3406,7 @@ def _run_approval_flow(browser, origin: str, store: SyntheticStore, shot_dir: Pa
         page.locator(".option-btn[data-choice='US-West']").click()
         page.locator("#status-banner[data-kind='saved']").wait_for(state="visible", timeout=5000)
         assert len(store.calls) == 1
-        assert token_requests == [("POST", approve_api)] * 4, token_requests
+        assert token_requests == [("POST", approve_api)] * 4 + [("POST", "/api/answers")], token_requests
         assert not bad_requests and not page_errors, (bad_requests, page_errors)
         auth_ctx.close()
 
@@ -4436,18 +4419,23 @@ def _run_shortcuts_flow(browser, origin: str, store: SyntheticStore, screenshots
         finally:
             ctx.close()
 
-        # 10. Approval 'a' shortcut: read-only does nothing; authorized approves current head and requires refocus after stale head reload.
-        token = f"synthetic-{secrets.token_hex(16)}"
-        store.set_approval_token(token)
+        # 10. Approval 'a' shortcut: missing token and read-only do nothing; shipped owner token approves current head and requires refocus after stale head reload.
         store.approve_replies = ["moved", "ok"]
         auth_ctx = browser.new_context(**ctx_kwargs)
-        auth_ctx.add_init_script(
-            f"if (window === window.top && location.origin === {json.dumps(origin)}) "
-            f"window.__ccuTestApprovalToken = {json.dumps(token)};"
-        )
         ap_page = auth_ctx.new_page()
         ap_bad, ap_errs = _attach_guards(ap_page, origin)
         try:
+            with store.lock:
+                store.embed_answer_token = False
+            ap_page.goto(origin + APPROVAL_PATH.format(lane="approve-lane"), wait_until="networkidle")
+            ap_page.locator(".approval-title").wait_for(state="visible", timeout=5000)
+            assert ap_page.locator(".approval-approve").count() == 0
+            ap_page.keyboard.press("a")
+            assert not store.approvals
+            with store.lock:
+                store.embed_answer_token = True
+
+            ap_page.goto("about:blank")
             ap_page.goto(origin + APPROVAL_PATH.format(lane="widget-lane"), wait_until="networkidle")
             ap_page.locator(".approval-title").wait_for(state="visible", timeout=5000)
             ap_page.keyboard.press("a")
@@ -4468,6 +4456,8 @@ def _run_shortcuts_flow(browser, origin: str, store: SyntheticStore, screenshots
             assert len(store.approvals) == 2 and store.approvals[1]["head"] == NEW_HEAD
             assert not ap_bad and not ap_errs, (ap_bad, ap_errs)
         finally:
+            with store.lock:
+                store.embed_answer_token = True
             auth_ctx.close()
 
 

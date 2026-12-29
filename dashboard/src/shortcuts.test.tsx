@@ -1,5 +1,6 @@
 import { expect, test } from "bun:test";
 import { renderToStaticMarkup } from "react-dom/server";
+import { readCcuToken } from "./types";
 import {
   CHORD_WINDOW_MS,
   SHORTCUT_HELP_ITEMS,
@@ -58,4 +59,25 @@ test("target keys detect drive, decision, revision, title, option, and approval 
   expect(approvalTargetKey("orbiter", { ...ap, head: "fedcba987654" })).not.toBe(a0);
   expect(approvalTargetKey("harbor", ap)).not.toBe(a0);
   expect(approvalTargetKey("orbiter", null)).toBe("");
+});
+
+test("readCcuToken reads shipped meta token only on top-level window", () => {
+  const g = globalThis as { document?: unknown; window?: unknown };
+  const prevDoc = g.document, prevWin = g.window;
+  let content = "tok-real-1";
+  g.document = { querySelector: (sel: string) => (sel === 'meta[name="ccu-token"]' ? { getAttribute: () => content } : null) };
+  try {
+    const topWin: Record<string, unknown> = {};
+    topWin.top = topWin;
+    g.window = topWin;
+    expect(readCcuToken()).toBe("tok-real-1");
+    content = "{{token}}";
+    expect(readCcuToken()).toBe("");
+    content = "tok-real-1";
+    g.window = { top: topWin };
+    expect(readCcuToken()).toBe("");
+  } finally {
+    if (prevDoc === undefined) delete g.document; else g.document = prevDoc;
+    if (prevWin === undefined) delete g.window; else g.window = prevWin;
+  }
 });

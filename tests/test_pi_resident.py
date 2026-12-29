@@ -2708,8 +2708,8 @@ async def test_local_pi_verifies_git_package_checkouts_before_execution(
 
 
 _BROWSER_ARRIVAL_SCRIPT = r"""
-import importlib.util, json, pathlib, shutil, sys, time
-from urllib.parse import quote
+import importlib.util, json, pathlib, re, shutil, sys, time
+from urllib.parse import quote, urlsplit
 from playwright.sync_api import sync_playwright
 
 cfg = json.loads(pathlib.Path(sys.argv[1]).read_text())
@@ -2820,13 +2820,97 @@ with sync_playwright() as p:
                 "drive_state_after": deliv_state, "drive_waiting_after": "0 waiting",
             })
         else:
-            url = f"{cfg['origin']}/#/drives/{quote(cfg['drive'], safe='')}/lanes/{quote(cfg['lane'], safe='')}/approval?id={quote(cfg['approval_id'], safe='')}"
-            page.goto(url, wait_until="load")
-            res = ev.approve_pr_on_page(page, expected_head=cfg["head"], timeout_ms=10000)
+            def app_url(aid):
+                return f"{cfg['origin']}/#/drives/{quote(cfg['drive'], safe='')}/lanes/{quote(cfg['lane'], safe='')}/approval?id={quote(aid, safe='')}"
+
+            def is_app_post(r):
+                return r.request.method == "POST" and urlsplit(r.url).path.startswith("/api/drives/") and urlsplit(r.url).path.endswith("/approval")
+
+            app_posts = []
+            page.on("request", lambda r: r.method == "POST" and urlsplit(r.url).path.endswith("/approval") and app_posts.append(urlsplit(r.url).path))
+
+            # 1. Stale head opened before PR moves -> pressing 'a' is refused (409), reloads to 404, and never approves stale head.
+            page.goto(app_url(cfg["stale_approval_id"]), wait_until="load")
+            page.locator(".approval-approve").wait_for(state="visible", timeout=10000)
+            assert cfg["stale_head"][:12] in page.locator(".approval-facts").inner_text()
+            assert page.evaluate("'__ccuTestApprovalToken' in window") is False
+            write_gate("stale_open.json", {"approval_id": cfg["stale_approval_id"], "head": cfg["stale_head"]})
+            wait_gate("stale_moved.go")
+            with page.expect_response(is_app_post, timeout=10000) as stale_info:
+                page.keyboard.press("a")
+            stale_resp = stale_info.value
+            stale_req = json.loads(stale_resp.request.post_data or "{}")
+            assert stale_resp.status == 409 and stale_req.get("head") == cfg["stale_head"], (stale_resp.status, stale_req)
+            page.locator(".state-title", has_text="Not open in this lane").wait_for(timeout=10000)
+            assert page.locator(".approval-approve").count() == 0
+            posts_after_stale = len(app_posts)
+            page.keyboard.press("a")
+            assert len(app_posts) == posts_after_stale
+
+            # 2. Missing owner token -> no approve control, 'a' sends zero POSTs, and direct POST without X-CCU-Token is refused (403).
+            no_tok_page = ctx.new_page()
+            no_tok_page.on("pageerror", lambda err: page_errors.append(str(err)))
+            no_tok_posts = []
+            no_tok_page.on("request", lambda r: r.method == "POST" and urlsplit(r.url).path.endswith("/approval") and no_tok_posts.append(urlsplit(r.url).path))
+            def strip_token(route):
+                resp = route.fetch()
+                body = re.sub(r'(<meta name="ccu-token" content=")[^"]*(")', r"\1{{token}}\2", resp.text(), count=1)
+                assert "{{token}}" in body
+                hdrs = {k: v for k, v in resp.headers.items() if k.lower() not in ("content-encoding", "content-length")}
+                route.fulfill(status=resp.status, headers=hdrs, body=body)
+            no_tok_page.route(f"{cfg['origin']}/", strip_token)
+            no_tok_page.goto(app_url(cfg["approval_id"]), wait_until="load")
+            no_tok_page.locator(".approval-title").wait_for(state="visible", timeout=10000)
+            assert no_tok_page.locator(".approval-approve").count() == 0
+            assert "approval authorization is required" in no_tok_page.locator("#decision-panel").inner_text().lower()
+            no_tok_page.keyboard.press("a")
+            assert no_tok_posts == []
+            target_api = f"/api/drives/{quote(cfg['drive'], safe='')}/lanes/{quote(cfg['lane'], safe='')}/approval?id={quote(cfg['approval_id'], safe='')}"
+            unauth_status = no_tok_page.evaluate(
+                'async ([url, head]) => (await fetch(url, {method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify({action: "approve", head, request_id: "req-missing-token"})})).status',
+                [target_api, cfg["head"]],
+            )
+            assert unauth_status == 403, unauth_status
+            no_tok_page.close()
+
+            # 3. Real served approval view with shipped owner token (no injection): modal blocks 'a', then 'a' approves focused current head once.
+            page.goto("about:blank")
+            page.goto(app_url(cfg["approval_id"]), wait_until="load")
+            page.locator(".approval-approve").wait_for(state="visible", timeout=10000)
+            assert cfg["head"][:12] in page.locator(".approval-facts").inner_text()
+            assert page.evaluate("'__ccuTestApprovalToken' in window") is False
+            page.keyboard.press("?")
+            page.locator("#keys-dialog").wait_for(state="visible", timeout=5000)
+            page.keyboard.press("a")
+            assert len(app_posts) == posts_after_stale
+            page.keyboard.press("Escape")
+            page.locator("#keys-dialog").wait_for(state="hidden", timeout=5000)
+            with page.expect_response(is_app_post, timeout=10000) as resp_info:
+                page.keyboard.press("a")
+            resp = resp_info.value
+            req_body = json.loads(resp.request.post_data or "{}")
+            assert resp.status == 200, f"Approval POST returned HTTP {resp.status}"
+            resp_body = resp.json()
+            assert req_body.get("action") == "approve" and req_body.get("head") == cfg["head"] and req_body.get("request_id"), req_body
+            assert (
+                resp_body.get("approved") is True
+                and resp_body.get("action") == "approve"
+                and resp_body.get("request_id") == req_body["request_id"]
+                and resp_body.get("head") == cfg["head"]
+            ), resp_body
             status_el = page.locator(".approval-title ~ [role=status]")
+            status_el.filter(has_text=f"Approved head {cfg['head'][:12]}.").wait_for(state="visible", timeout=10000)
+            assert page.locator(".approval-approve").count() == 0
+            posts_after_approve = len(app_posts)
+            page.keyboard.press("a")
+            assert len(app_posts) == posts_after_approve
+            res = {
+                "action": "approve", "head": req_body["head"], "request_id": req_body["request_id"],
+                "approved": True, "visible_receipt": status_el.inner_text().strip(),
+            }
             assert status_el.get_attribute("data-delivered") == "false"
             assert "delivered" not in res["visible_receipt"].lower() and "merged" not in res["visible_receipt"].lower(), res["visible_receipt"]
-            write_gate("browser_picked.json", {"result": res})
+            write_gate("browser_picked.json", {"result": res, "stale_status": stale_resp.status, "unauth_status": unauth_status})
             wait_gate("wait_checked.go")
             still_waiting = status_el.inner_text().strip()
             assert status_el.get_attribute("data-delivered") == "false", still_waiting
@@ -2837,8 +2921,8 @@ with sync_playwright() as p:
             delivered_text = status_el.inner_text().strip()
             assert f"Approved head {cfg['head'][:12]}." in delivered_text and "delivered to run." in delivered_text.lower() and "merged" not in delivered_text.lower(), delivered_text
             deliv_shots = capture_both(page, "approval", "delivered", full_page=True)
-            uncorr_url = f"{cfg['origin']}/#/drives/{quote(cfg['drive'], safe='')}/lanes/{quote(cfg['lane'], safe='')}/approval?id={quote(cfg['uncorr_approval_id'], safe='')}"
-            page.goto(uncorr_url, wait_until="load")
+            # 4. Preserve normal click path coverage on an uncorrelated approval.
+            page.goto(app_url(cfg["uncorr_approval_id"]), wait_until="load")
             ev.approve_pr_on_page(page, expected_head=cfg["head"], timeout_ms=10000)
             uncorr_text = status_el.inner_text().strip()
             assert "waiting for run" not in uncorr_text.lower() and "delivered" not in uncorr_text.lower() and "merged" not in uncorr_text.lower(), uncorr_text
@@ -2897,11 +2981,15 @@ async def test_joined_browser_answer_arrival_decision_and_approval(
     synth_repo = tmp_path / "synth-repo"
     synth_repo.mkdir()
     subprocess.run(["git", "init", "-q"], cwd=synth_repo, check=True)
-    (synth_repo / "flag.txt").write_text("synthetic\n")
+    (synth_repo / "flag.txt").write_text("synthetic v1\n")
     subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@t", "add", "flag.txt"], cwd=synth_repo, check=True)
     subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "-m", "init"], cwd=synth_repo, check=True)
+    stale_head = subprocess.run(["git", "rev-parse", "HEAD"], cwd=synth_repo, check=True, capture_output=True, text=True).stdout.strip()
+    (synth_repo / "flag.txt").write_text("synthetic v2\n")
+    subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@t", "add", "flag.txt"], cwd=synth_repo, check=True)
+    subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "-m", "update"], cwd=synth_repo, check=True)
     head_sha = subprocess.run(["git", "rev-parse", "HEAD"], cwd=synth_repo, check=True, capture_output=True, text=True).stdout.strip()
-    assert len(head_sha) == 40
+    assert len(stale_head) == 40 and len(head_sha) == 40 and stale_head[:7] != head_sha[:7]
 
     external_writes: list[str] = []
 
@@ -2911,7 +2999,7 @@ async def test_joined_browser_answer_arrival_decision_and_approval(
 
     async def fake_change_read(_id: str, effect: Effect, _state: State) -> tuple[str, str, dict[str, Any]]:
         return "change.read", effect.data["change"], {
-            "asked": effect.data["head"], "head": head_sha, "title": "Synthetic flag cleanup",
+            "asked": effect.data["head"], "head": effect.data["head"], "title": "Synthetic flag cleanup",
             "body": "Synthetic PR body", "state": "open", "base": "main", "branch": "feat/synth",
             "files": ["flag.txt"], "comments": [], "checks": {"ci": "success"},
         }
@@ -2984,7 +3072,7 @@ async def test_joined_browser_answer_arrival_decision_and_approval(
                 }],
             }
         else:
-            spec_obj = {"kind": "approval", "ccu_cmd": ccu_cmd, "subject": "acme/synth#42", "head": head_sha}
+            spec_obj = {"kind": "approval", "ccu_cmd": ccu_cmd, "subject": "acme/synth#42", "head": stale_head}
         spec_path.write_text(json.dumps(spec_obj))
 
         da.submit("task", ask_id, {"brief": f"ASK_ARRIVAL:{spec_path} wait for browser answer", "role": "find"})
@@ -3022,8 +3110,9 @@ async def test_joined_browser_answer_arrival_decision_and_approval(
                 "eval_path": str(Path(__file__).resolve().parents[1] / "scripts" / "eval_dashboard.py"),
             }
         else:
+            stale_id = f"acme/synth#42@{stale_head[:7]}"
             target_id = f"acme/synth#42@{head_sha[:7]}"
-            await wait_until(lambda: (a := da.state.subjects.get(target_id)) is not None and a.open and a.run == asking_run.id and a.request_id is None)
+            await wait_until(lambda: (a := da.state.subjects.get(stale_id)) is not None and a.open and a.run == asking_run.id and a.request_id is None)
             uncorr_id = f"acme/synth#43@{head_sha[:7]}"
             st_u = da.state.put(
                 changes.Change(id="acme/synth#43", wait=OWNER, repo="acme/synth", number=43, ask=ask_id, lane=lane_id, head=head_sha, active=100.0, read=head_sha, title="Ordinary uncorrelated PR", verdict="green", fresh=True, ready=True, approval=uncorr_id),
@@ -3033,9 +3122,10 @@ async def test_joined_browser_answer_arrival_decision_and_approval(
             da.state = st_u
             detail = await asyncio.to_thread(lambda: json.loads(urlopen(f"{origin}/api/drives/{drive_id}", timeout=5).read()))
             assert detail["waiting"] == 0 and detail["state"] == "approval waiting", detail
-            assert any(a["approval"] == target_id and a["actions"] == ["approve"] for a in detail["approvals"]), detail["approvals"]
+            assert any(a["approval"] == stale_id and a["actions"] == ["approve"] for a in detail["approvals"]), detail["approvals"]
             browser_cfg = {
                 "kind": "approval", "origin": origin, "drive": drive_id, "lane": lane_id,
+                "stale_approval_id": stale_id, "stale_head": stale_head,
                 "approval_id": target_id, "uncorr_approval_id": uncorr_id, "head": head_sha,
                 "gate_dir": str(gate_dir), "shots_dir": str(shots_dir),
                 "eval_path": str(Path(__file__).resolve().parents[1] / "scripts" / "eval_dashboard.py"),
@@ -3067,7 +3157,28 @@ async def test_joined_browser_answer_arrival_decision_and_approval(
                 await asyncio.sleep(0.02)
             raise AssertionError(f"timed out waiting for {name}")
 
+        if kind == "approval":
+            await wait_browser_gate("stale_open.json", timeout=45.0)
+            da.submit("change.read", "acme/synth#42", {
+                "asked": stale_head, "head": head_sha, "title": "Synthetic flag cleanup",
+                "body": "Synthetic PR body", "state": "open", "base": "main", "branch": "feat/synth",
+                "files": ["flag.txt"], "comments": [], "checks": {"ci": "success"},
+            })
+            await wait_until(
+                lambda: (a := da.state.subjects.get(target_id)) is not None
+                and a.open and a.run == asking_run.id and a.request_id is None
+                and (ch := da.state.subjects.get("acme/synth#42")) is not None
+                and ch.head == head_sha and ch.read == head_sha and ch.graded == head_sha and ch.verdict == "green"
+                and not da.state[stale_id].open
+            )
+            (gate_dir / "stale_moved.go").write_text("go")
+
         picked_data = await wait_browser_gate("browser_picked.json", timeout=45.0)
+        if kind == "approval":
+            assert picked_data["stale_status"] == 409 and picked_data["unauth_status"] == 403, picked_data
+            assert da.state[stale_id].answer is None and da.state["acme/synth#42"].approved == head_sha
+            app_answers = [e for e in store.of(drive_id).events(after=0) if e.kind == "decision.answered" and e.subject.startswith("acme/synth#42@")]
+            assert len(app_answers) == 1 and app_answers[0].subject == target_id and app_answers[0].data["head"] == head_sha and app_answers[0].data["answer"] == changes.APPROVE, app_answers
         ans_seq = da.state[target_id].answer_seq
         assert isinstance(ans_seq, int)
         assert da.state[asking_run.id].inbox.count(ans_seq) == 1 and ans_seq in da.state[asking_run.id].wakes
@@ -3131,6 +3242,12 @@ async def test_joined_browser_answer_arrival_decision_and_approval(
             assert picked_data["waiting_after"] == "0 waiting" and picked_data["state_after"] not in ("waiting on you", "approval waiting")
         else:
             assert echo["head"] == head_sha and echo["change"] == "acme/synth#42" and echo["answer"] == changes.APPROVE and browser_res["head"] == head_sha
+            assert da.state[stale_id].answer is None
+            all_answers = [e for e in store.of(drive_id).events(after=0) if e.kind == "decision.answered"]
+            assert [(e.subject, e.data.get("head"), e.data.get("answer")) for e in all_answers] == [
+                (target_id, head_sha, changes.APPROVE),
+                (uncorr_id, head_sha, changes.APPROVE),
+            ], all_answers
             assert "waiting for run" in wait_conf["visible_receipt_waiting"].lower()
             assert "waiting for run" not in done_browser["uncorr_receipt"].lower()
             assert external_writes == ["enqueue"] or external_writes == []  # inert adapter only, zero live writes

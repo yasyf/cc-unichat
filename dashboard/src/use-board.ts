@@ -48,7 +48,6 @@ interface BoardState {
   pendingRetry: PendingRetry | null; notice: BoardNotice | null; approval: ApprovalViewState | null;
   focusTitleSeq: number; scrollReceiptSeq: number;
 }
-export interface UseBoardOptions { initialApprovalToken?: string; }
 
 interface InternalRefs {
   mounted: boolean; rowOrder: string[]; pageCacheVersion: number;
@@ -56,7 +55,7 @@ interface InternalRefs {
   pageFetchSeq: number; pageAbort: AbortController | null;
   stream: EventSource | null; streamDriveId: string | null; streamSawSnapshot: boolean;
   streamLastEventId: string; streamPendingDriveId: string | null;
-  approvalSeq: number; approvalToken: string;
+  approvalSeq: number;
   approvalRoute: { drive: string; lane: string; id: string } | null;
 }
 
@@ -131,9 +130,9 @@ function stabilizeOrder(decisions: readonly Decision[], prev: readonly string[])
   return { ordered, order: ordered.map((d) => d.id) };
 }
 
-function buildAuthJsonHeaders(explicitToken?: string): Record<string, string> {
+function buildAuthJsonHeaders(): Record<string, string> {
   const headers: Record<string, string> = { "Content-Type": "application/json" };
-  const token = readCcuToken(explicitToken);
+  const token = readCcuToken();
   if (token) headers["X-CCU-Token"] = token;
   return headers;
 }
@@ -142,28 +141,17 @@ export function streamMessageHasUpdate(msg: Record<string, unknown>): boolean {
   return (isRecord(msg.view) && Object.keys(msg.view).length > 0) || (Array.isArray(msg.moments) && msg.moments.length > 0);
 }
 
-function takeTestApprovalToken(override?: string): string {
-  if (typeof override === "string" && override.trim() && !/[\r\n]/.test(override)) return override.trim();
-  if (typeof window !== "undefined" && window === window.top) {
-    const win = window as Window & { __ccuTestApprovalToken?: unknown };
-    const raw = win.__ccuTestApprovalToken;
-    try { delete win.__ccuTestApprovalToken; } catch {}
-    if (typeof raw === "string" && raw.trim() && !/[\r\n]/.test(raw)) return raw.trim();
-  }
-  return readCcuToken();
-}
-
-async function postJson(url: string, body: unknown, explicitToken?: string): Promise<{ status: number; ok: boolean; data: Record<string, unknown> | null } | null> {
+async function postJson(url: string, body: unknown): Promise<{ status: number; ok: boolean; data: Record<string, unknown> | null } | null> {
   try {
     return await fetchJson<Record<string, unknown>>(url, {
-      method: "POST", headers: buildAuthJsonHeaders(explicitToken), body: JSON.stringify(body),
+      method: "POST", headers: buildAuthJsonHeaders(), body: JSON.stringify(body),
     });
   } catch {
     return null;
   }
 }
 
-export function useBoard(options: UseBoardOptions = {}) {
+export function useBoard() {
   const stateRef = React.useRef<BoardState | null>(null);
   if (!stateRef.current) {
     stateRef.current = {
@@ -182,8 +170,7 @@ export function useBoard(options: UseBoardOptions = {}) {
     rtRef.current = {
       mounted: true, rowOrder: [], pageCacheVersion: 0, drivesListSeq: 0, driveFetchSeq: 0, driveAbort: null,
       pageFetchSeq: 0, pageAbort: null, stream: null, streamDriveId: null, streamSawSnapshot: false,
-      streamLastEventId: "", streamPendingDriveId: null, approvalSeq: 0,
-      approvalToken: takeTestApprovalToken(options.initialApprovalToken), approvalRoute: null,
+      streamLastEventId: "", streamPendingDriveId: null, approvalSeq: 0, approvalRoute: null,
     };
   }
 
@@ -560,7 +547,7 @@ export function useBoard(options: UseBoardOptions = {}) {
       closeStream(); rt.driveAbort?.abort(); rt.driveAbort = null; cancelPageFetch();
       rt.drivesListSeq += 1; rt.driveFetchSeq += 1; rt.approvalRoute = { drive, lane, id };
       const driveId = safeDecode(drive);
-      patch({ approval: { loading: true, status: null, data: null, notice: initialNotice, hasToken: Boolean(rt.approvalToken), driveId, deliveredAt: null } });
+      patch({ approval: { loading: true, status: null, data: null, notice: initialNotice, hasToken: Boolean(readCcuToken()), driveId, deliveredAt: null } });
 
       let result: { ok: boolean; status: number; data: ApprovalDetail | null };
       try { result = await fetchJson<ApprovalDetail>(approvalUrl(drive, lane, id)); } catch { result = { ok: false, status: 0, data: null }; }
@@ -571,7 +558,7 @@ export function useBoard(options: UseBoardOptions = {}) {
           status: result.ok && result.data ? null : result.status,
           data: result.ok && result.data ? result.data : null,
           notice: initialNotice,
-          hasToken: Boolean(rt.approvalToken),
+          hasToken: Boolean(readCcuToken()),
           driveId,
           deliveredAt: null,
         },
@@ -579,12 +566,12 @@ export function useBoard(options: UseBoardOptions = {}) {
     };
 
     const postApproval = async (payload: ApproveRequest): Promise<ApproveResult> => {
-      const ar = rt.approvalRoute, token = rt.approvalToken;
-      if (!ar || !token) return { status: 403, data: null };
+      const ar = rt.approvalRoute;
+      if (!ar || !readCcuToken()) return { status: 403, data: null };
       const url = approvalUrl(ar.drive, ar.lane, ar.id);
       const flight: InFlightAction = { kind: "approve", url, head: payload.head, request_id: payload.request_id };
       patch({ inFlight: flight });
-      const res = await postJson(url, payload, token);
+      const res = await postJson(url, payload);
       finishSubmit(flight);
       if (rt.mounted && res && res.status === 200 && res.data?.approved === true && res.data?.waiting_for_run === true) {
         connectApprovalStream(safeDecode(ar.drive), safeDecode(ar.id));

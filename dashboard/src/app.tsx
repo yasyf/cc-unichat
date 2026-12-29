@@ -9,7 +9,7 @@ import { DriveHeader } from "./drive-header";
 import { KeyboardShortcuts, type QuestionComposerHandle } from "./shortcuts";
 import { TrialFrame, type TrialBlock } from "./trial";
 import { isPositiveInt, nonEmptyText } from "./types";
-import { useBoard, type UseBoardOptions } from "./use-board";
+import { useBoard } from "./use-board";
 
 const renderCustomTrial = (block: PageBlock): React.ReactNode => <TrialFrame block={block as TrialBlock} />;
 
@@ -25,8 +25,8 @@ export function renderBlocks(blocks: readonly PageBlock[], opts?: { links?: Link
   return frag;
 }
 
-export function DashboardApp(options: UseBoardOptions = {}) {
-  const board = useBoard(options);
+export function DashboardApp() {
+  const board = useBoard();
   const retainedForPanel = React.useMemo(
     () => (board.retainedAnswer ? { ...board.retainedAnswer, decision: board.activeDecision } : null),
     [board.retainedAnswer, board.activeDecision],
@@ -171,9 +171,9 @@ export function DashboardApp(options: UseBoardOptions = {}) {
   );
 }
 
-export function mountDashboard(container: HTMLElement, options: UseBoardOptions = {}): () => void {
+export function mountDashboard(container: HTMLElement): () => void {
   const root = createRoot(container);
-  root.render(<DashboardApp {...options} />);
+  root.render(<DashboardApp />);
   return () => root.unmount();
 }
 
