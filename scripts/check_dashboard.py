@@ -5767,6 +5767,38 @@ def _run_scoped_handler_proof(browser, screenshots_dir: Path | None) -> None:
                 assert _link_loc(page.locator(".decision-blocks"), "https://docs.example/spec-15").inner_text() == "Spec 15"
                 snap("deferred-decision")
 
+                # 2b. Actual card link click ("Open read-only decision page") on real browser: check scoped destination, strict nonced CSP, rendered standalone content, and zero unintended writes.
+                h.reset_stats()
+                click_resps: list[tuple[str, int, dict[str, str]]] = []
+                click_errs: list[str] = []
+                click_console_errs: list[str] = []
+                with ctx.expect_page(timeout=10000) as pop_info:
+                    press(page.locator("a.decision-page-link"))
+                pop = pop_info.value
+                try:
+                    pop.on("pageerror", lambda e: click_errs.append(str(e)))
+                    pop.on("console", lambda m: click_console_errs.append(m.text) if m.type == "error" else None)
+                    pop.on("response", lambda r: click_resps.append((urlsplit(r.url).path, r.status, dict(r.headers))))
+                    pop.wait_for_load_state("load", timeout=10000)
+                    pop_parts = urlsplit(pop.url)
+                    pop_drive = parse_qs(pop_parts.query).get("drive")
+                    pop_status = next((st for p, st, _ in click_resps if p == f"/api/pages/page-{d15}"), None)
+                    pop_hdrs = next(({k.lower(): v for k, v in hd.items()} for p, _, hd in click_resps if p == f"/api/pages/page-{d15}"), {})
+                    assert h.answer_seq_of(d15) is None, "Card link click must not submit an answer"
+                    assert pop_parts.path == f"/api/pages/page-{d15}" and pop_drive == ["drive-1"], (
+                        f"Card link click opened unscoped destination on {label}: url={pop.url!r} (expected ?drive=drive-1)"
+                    )
+                    pop.locator("#standalone-page[data-readonly-page='true'] cc-page[data-cc-page='standalone']").wait_for(state="visible", timeout=10000)
+                    _wait_deep_text(pop, "#standalone-page", "First paragraph of deferred decision", timeout=10000)
+                    assert pop.locator('meta[name="ccu-token"]').count() == 0
+                    assert pop.locator(".option-btn, .approval-approve, .approval-hold, .cc-choices button, button[data-cc-answer]").count() == 0
+                    assert pop.locator("a[href='/#/drives/drive-1']").count() >= 1
+                    assert not click_errs and not click_console_errs, (click_errs, click_console_errs)
+                    assert h.stats["detail"] == [] and h.stats["history"] == 0, h.stats
+                    assert pop_status in (None, 200) and (not pop_hdrs or "script-src 'nonce-" in pop_hdrs.get("content-security-policy", ""))
+                finally:
+                    pop.close()
+
                 # 3. SAME decision d15: Saved before disconnect -> silent plain heartbeat -> provably disconnected -> consumed while disconnected -> Delivered after reconnect.
                 press(page.locator(".option-btn", has_text="Stage shadow"))
                 rec15 = page.locator(f".decision-receipt[data-decision-id='{d15}']")
