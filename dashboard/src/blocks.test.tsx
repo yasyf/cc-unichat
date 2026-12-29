@@ -416,7 +416,7 @@ test("DecisionPanel paints enabled answer buttons before deferred cc-ui arch dra
     expect(hostIdx).toBeGreaterThan(btnIdx);
     const btnTag = html.match(/<button[^>]*data-option-id="o-fast"[^>]*>/)?.[0] ?? "";
     expect(btnTag).not.toBe("");
-    expect(btnTag).not.toContain("disabled");
+    expect(btnTag).not.toMatch(/\sdisabled(?:=|\s|>)/);
     expect(html).toContain('data-arch-engine="cc-ui"></div>');
 
     // Deterministic scheduler: commit -> rAF (before paint) -> paint -> user input -> post-paint arch mount
