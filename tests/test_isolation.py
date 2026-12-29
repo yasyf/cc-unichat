@@ -6030,7 +6030,13 @@ async def test_linked_page_shell_isolation_closing_tags_redaction_links_and_csp(
         da.submit("lane.configured", "lane-a", {"channel": "C1"})
         da.submit("lane.asked", "lane-a", {"text": "Root ask A"})
         ask_a = f"ask-{da.state.seq}"
-        da.submit("decide", ask_a, {"doc": _choice_doc("Adopt shell?", [{"label": "Yes"}, {"label": "No"}])})
+        da.submit("decide", ask_a, {"doc": {
+            "title": "Adopt shell?",
+            "blocks": [
+                {"kind": "text", "text": "See {#/page/page-linked|Hash linked}, {#/page/page-foreign|Hash foreign}, {#/page/page-dec-withdrawn|Hash withdrawn}, {#/page/../bad|Bad hash}."},
+                {"kind": "options", "options": [{"label": "Yes"}, {"label": "No"}]},
+            ],
+        }})
         dec_id = f"dec-{da.state.seq}"
         page_id = f"page-{dec_id}"
 
@@ -6043,7 +6049,7 @@ async def test_linked_page_shell_isolation_closing_tags_redaction_links_and_csp(
             title="Shell </title><script>alert(1)</script> proof",
             at=101.0,
             head={
-                "summary": "See {page-linked|Linked}, {ruling-arch-1|Rule}, {page-dec-withdrawn|Withdrawn}, {page-foreign|Foreign}, and Authorization: Bearer secretbearer999.",
+                "summary": "See {page-linked|Linked}, {#/page/page-linked|Hash linked}, {ruling-arch-1|Rule}, {page-dec-withdrawn|Withdrawn}, {#/page/page-dec-withdrawn|Hash withdrawn}, {page-foreign|Foreign}, {#/page/page-foreign|Hash foreign}, and Authorization: Bearer secretbearer999.",
                 "glance": {"tone": "info", "status": "Ready", "changed": "Embedded shell", "next": "Verify CSP", "secret_key": "DROP_GLANCE_SECRET"},
                 "internal": "DROP_HEAD_SECRET",
             },
@@ -6161,9 +6167,20 @@ async def test_linked_page_shell_isolation_closing_tags_redaction_links_and_csp(
         assert embedded == json_doc
         assert embedded["links"] == {
             "page-linked": "/api/pages/page-linked",
+            "#/page/page-linked": "/api/pages/page-linked",
             "ruling-arch-1": "/api/drives/drive%3Aa/citations/ruling-arch-1",
             "page-dec-withdrawn": None,
+            "#/page/page-dec-withdrawn": None,
             "page-foreign": None,
+            "#/page/page-foreign": None,
+        }
+        c_drv, _, b_drv = await http_get_full(port, "/api/drives/drive%3Aa")
+        assert c_drv == 200
+        assert json.loads(b_drv)["decisions"][0]["links"] == {
+            "#/page/page-linked": "/api/pages/page-linked",
+            "#/page/page-foreign": None,
+            "#/page/page-dec-withdrawn": None,
+            "#/page/../bad": None,
         }
         for bad in ("topsecret123", "deadbeef0123456789", "secretbearer999", "ghp_1234567890abcdef", "DROP_GLANCE_SECRET", "DROP_HEAD_SECRET", "post-shell-secret", "Foreign secret body", "</script><script>", "</ScRiPt>", "<!-- comment -->"):
             assert bad not in html_text, bad

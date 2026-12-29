@@ -522,6 +522,11 @@ def _collect_targets(payload: Any) -> list[str]:
     return list(found)
 
 
+def _page_ref_id(target: str) -> str:
+    raw = target.removeprefix("#/page/")
+    return raw if raw.startswith("page-") else f"page-{raw}"
+
+
 def _board_href(
     target: str,
     state: State,
@@ -532,7 +537,7 @@ def _board_href(
 ) -> str | None:
     if target.startswith("https://"):
         return target
-    pid = target if target.startswith("page-") else f"page-{target}"
+    pid = _page_ref_id(target)
     if PAGE_REF_RE.fullmatch(pid) and isinstance(p := state.subjects.get(pid), pages.Page) and not pages.withdrawn(state, p, posts):
         return f"/api/pages/{pid}"
     if archived and drive_id and (found := archived.get(target)) is not None and isinstance(found[1], Ruling | Record):
@@ -555,7 +560,7 @@ def _load_archived_refs(ro: Log, subs: Mapping[str, Subject], payload: Any) -> d
     missing = [
         t
         for t in _collect_targets(payload)
-        if not t.startswith("https://") and t not in subs and (t if t.startswith("page-") else f"page-{t}") not in subs
+        if not t.startswith("https://") and t not in subs and _page_ref_id(t) not in subs
     ]
     return ro.archived_citations(missing) if missing else {}
 
@@ -564,7 +569,7 @@ def _load_ref_pages(ro: Log, subs: dict[str, Subject], payload: Any) -> None:
     pids = [
         pid
         for t in _collect_targets(payload)
-        if not t.startswith("https://") and PAGE_REF_RE.fullmatch(pid := t if t.startswith("page-") else f"page-{t}") and pid not in subs
+        if not t.startswith("https://") and PAGE_REF_RE.fullmatch(pid := _page_ref_id(t)) and pid not in subs
     ]
     if pids:
         loaded = ro.by_ids(pids)
