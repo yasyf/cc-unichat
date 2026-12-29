@@ -153,7 +153,7 @@ def main() -> None:
     """Answer a read on its own, or hand any other command line to the full program."""
     verb, *argv = sys.argv[1:] or [""]
     if verb not in READS or (got := parsed(verb, argv)) is None:
-        from cc_unichat.cli import main as program
+        from .cli import main as program
 
         return program()
     for line in read(verb, *got):
