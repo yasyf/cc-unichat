@@ -5101,6 +5101,7 @@ def _run_card_parity_flow(browser, origin: str, store: SyntheticStore, shot_dir:
         with store.lock:
             store.embed_answer_token = False
         approval_url = f"{origin}/#/drives/drive%3Aparity/lanes/parity-lane/approval?id={quote(pr_approval_id, safe='')}"
+        page.goto("about:blank")
         page.goto(approval_url, wait_until="networkidle")
         page.locator(".approval-title", has_text="Rename synthetic widget flag").wait_for(state="visible", timeout=5000)
         assert page.locator(".approval-facts td").all_inner_texts() == [

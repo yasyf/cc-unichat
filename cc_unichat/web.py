@@ -230,6 +230,11 @@ def blocking(held: Mapping[str, set[str]], id: str) -> set[str]:
     return hosts.reachable(held.get(id, ()), lambda u: held.get(u, ()))
 
 
+def rank(state: State, ask: Ask | None) -> int:
+    lanes = [state.subjects.get(id) for id in (ask.lane, *ask.priorities) if id] if ask else []
+    return min((lane.rank for lane in lanes if isinstance(lane, Lane)), default=2)
+
+
 def title(doc: Mapping[str, Any]) -> str:
     if doc.get("title"):
         return doc["title"]
