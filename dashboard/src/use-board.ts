@@ -403,19 +403,48 @@ export function useBoard() {
       });
     };
 
-    const connectApprovalStream = (driveId: string, approvalId: string) => {
+    const checkApprovalDelivery = async (driveId: string, approvalId: string, source: EventSource) => {
+      let res: { ok: boolean; data: Record<string, unknown> | null };
+      try {
+        res = await fetchJson<Record<string, unknown>>(`/api/drives/${encodeURIComponent(driveId)}`, { headers: { "X-CCU-Defer": "history" } });
+      } catch {
+        return;
+      }
+      if (!rt.mounted || rt.stream !== source || s.route.kind !== "approval" || !res.ok || !isRecord(res.data)) return;
+      const delivery = isRecord(res.data.approval_delivery) ? res.data.approval_delivery : null;
+      const row = delivery && isRecord(delivery[approvalId]) ? delivery[approvalId] : null;
+      if (row && isPositiveSec(row.delivered_at) && s.approval && s.approval.deliveredAt !== row.delivered_at) {
+        patch({ approval: { ...s.approval, deliveredAt: row.delivered_at } });
+      }
+    };
+
+    const connectApprovalStream = (driveId: string, approvalId: string, since: number | null = null) => {
       closeStream();
       if (!driveId || !approvalId || typeof EventSource !== "function") return;
-      const source = new EventSource(`/stream?drive=${encodeURIComponent(driveId)}`);
+      const qs = since !== null ? `&since=${since}` : "";
+      const source = new EventSource(`/stream?drive=${encodeURIComponent(driveId)}&mode=notify${qs}`);
       rt.stream = source; rt.streamDriveId = driveId;
       source.addEventListener("message", (ev: MessageEvent) => {
         if (rt.stream !== source || s.route.kind !== "approval" || typeof ev.data !== "string") return;
         let msg: unknown;
         try { msg = JSON.parse(ev.data); } catch { return; }
-        const delivery = isRecord(msg) && isRecord(msg.view) && isRecord(msg.view.approval_delivery) ? msg.view.approval_delivery : null;
+        if (!isRecord(msg)) return;
+        const delivery = isRecord(msg.view) && isRecord(msg.view.approval_delivery) ? msg.view.approval_delivery : null;
         const row = delivery && isRecord(delivery[approvalId]) ? delivery[approvalId] : null;
-        if (row && isPositiveSec(row.delivered_at) && s.approval && s.approval.deliveredAt !== row.delivered_at) {
-          patch({ approval: { ...s.approval, deliveredAt: row.delivered_at } });
+        if (row && isPositiveSec(row.delivered_at)) {
+          if (s.approval && s.approval.deliveredAt !== row.delivered_at) {
+            patch({ approval: { ...s.approval, deliveredAt: row.delivered_at } });
+          }
+          return;
+        }
+        const prevId = rt.streamLastEventId, nextId = typeof ev.lastEventId === "string" && ev.lastEventId ? ev.lastEventId : "";
+        if (nextId) rt.streamLastEventId = nextId;
+        if ("changed" in msg) {
+          const wasOpen = rt.streamSawSnapshot;
+          rt.streamSawSnapshot = true;
+          if (msg.changed === true || (wasOpen && (!prevId || !nextId || nextId !== prevId))) {
+            void checkApprovalDelivery(driveId, approvalId, source);
+          }
         }
       });
     };
@@ -751,7 +780,8 @@ export function useBoard() {
       finishSubmit(flight);
       const confirmed = payload.action === "hold" ? res?.data?.held === true && res?.data?.approved !== true : res?.data?.approved === true && res?.data?.held !== true;
       if (rt.mounted && res && res.status === 200 && confirmed && res.data?.action === payload.action && res.data?.waiting_for_run === true) {
-        connectApprovalStream(safeDecode(ar.drive), safeDecode(ar.id));
+        const receipt = isPositiveInt(res.data.receipt) ? res.data.receipt : null;
+        connectApprovalStream(safeDecode(ar.drive), safeDecode(ar.id), receipt);
       }
       return res ? { status: res.status, data: res.data } : { status: 0, data: null };
     };
