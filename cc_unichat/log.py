@@ -724,12 +724,18 @@ class Log:
         on, d = self._on
         self.db.execute(f"delete from outbox where {on}id in ({', '.join('?' * len(ids))})", (*d, *ids))
 
+    def next_seq(self, seq: int) -> int:
+        return seq + 1
+
 
 class DriveSlice(Log):
     """One drive's Log view over a DriveLog; every read and write is bound to that drive."""
 
     def __init__(self, store: DriveLog, drive: str) -> None:
         self.store, self.drive, self._on, self.path, self.db = store, drive, ("drive = ? and ", (drive,)), store.path, store.db
+
+    def next_seq(self, seq: int) -> int:
+        return max(seq, int(self.db.execute("select coalesce(max(seq), 0) from events").fetchone()[0])) + 1
 
     def replay(self, *, rebuild: bool = False) -> State:
         return self.store.load(self.drive)
@@ -834,6 +840,9 @@ class DriveLog:
     def run_drives(self, run_id: str) -> list[tuple[str, dict[str, Any]]]:
         q = "select drive, data from subjects where id = ? and kind = 'Run'"
         return [(dr, json.loads(raw)) for dr, raw in self.db.execute(q, (run_id,))]
+
+    def subject_drives(self, id: str) -> list[tuple[str, str]]:
+        return [(dr, kind) for dr, kind in self.db.execute("select drive, kind from subjects where id = ?", (id,))]
 
     def load(self, drive: str) -> State:
         loaded, saved, current, _ = load_state(self.db, drive)

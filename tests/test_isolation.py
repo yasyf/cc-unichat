@@ -2833,3 +2833,156 @@ async def test_pre_transfer_legacy_worker_calls_without_drive_through_adoption(
         await pi.terminate_residents(home)
         for p in (home / "runs").glob("*.pid"):
             await pi.terminate_group(_run.read_pid(p))
+
+
+@pytest.mark.anyio
+async def test_scoped_serve_new_drive_create_start_once_and_reopen(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import contextlib
+
+    from click.testing import CliRunner
+
+    legacy_path, db_path = tmp_path / "legacy.db", tmp_path / "log.db"
+    legacy = Log(legacy_path)
+    st, _ = legacy.append(State(), 1.0, "lane.configured", "lane-a", {"channel": "C1"})
+    st, out = legacy.append(st, 2.0, "lane.asked", "lane-a", {"text": "Existing work"})
+    ask_a = f"ask-{st.seq}"
+    out_id, run_a = next((i, e.data["run"]) for i, e in out if e.kind == "run.start")
+    st, _ = legacy.append(st, 3.0, "run.started", run_a, {"stream": "/s/a.jsonl", "pid": 1}, done=out_id)
+    st, _ = legacy.append(st, 4.0, "run.ended", run_a, {"outcome": "ok"})
+    st, _ = legacy.append(st, 5.0, "lane.configured", "lane-archived", {"channel": "C9"})
+    legacy.db.close()
+
+    store = log.DriveLog(db_path)
+    log.carry(Log(legacy_path, readonly=True), store, {"lane-a": ask_a}, archive="archive")
+    store.db.close()
+
+    (tmp_path / "config.toml").write_text('owner = "U1"\n')
+    defn = {"deliverable": "Ship new drive", "items": [{"id": "w1", "worker": "builder", "brief": "first unit"}]}
+    defn_path = tmp_path / "defn.json"
+    defn_path.write_text(json.dumps(defn))
+
+    starts, follows = list[str](), list[str]()
+    follow_hit = asyncio.Event()
+
+    async def inert_start(_id: str, effect: Effect, _state: State) -> tuple[str, str, dict[str, Any]]:
+        starts.append(rid := effect.data["run"])
+        return "run.started", rid, {"host": "bx-1", "stream": str(tmp_path / f"{rid}.jsonl"), "pid": 42}
+
+    async def inert_follow(_id: str, effect: Effect, _state: State) -> None:
+        follows.append(effect.data["run"])
+        follow_hit.set()
+        await asyncio.sleep(60)
+
+    async def noop(*_: Any) -> None:
+        return None
+
+    for name in ("CCU_URL", "CCU_RUN", "CCU_RUN_FILE", "CCU_DRIVE"):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setattr(cli, "HOME", tmp_path)
+    monkeypatch.setattr(cli, "EXECUTORS", dict.fromkeys(cli.EXECUTORS, noop) | {"run.start": inert_start, "run.follow": inert_follow})
+    monkeypatch.setattr(cli.changes, "REPOS", {})
+    monkeypatch.setattr(cli.cci, "drives", set)
+    monkeypatch.setattr(cli.intake, "subscriber", lambda *_: noop)
+    monkeypatch.setattr(cli.cci, "follower", lambda *_: noop)
+    monkeypatch.setattr(web.Web, "listen", lambda *_, **__: asyncio.sleep(0, result=[]))
+    monkeypatch.setenv("CCU_LOG_LOCK", str(tmp_path / "log.lock"))
+
+    async def run_entry() -> tuple[asyncio.Task[None], Drives]:
+        ready: asyncio.Future[Drives] = asyncio.get_running_loop().create_future()
+
+        async def on_webhook(d: Any, *_: Any) -> contextlib.AbstractAsyncContextManager[None]:
+            ready.set_result(d)
+            return contextlib.nullcontext()
+
+        monkeypatch.setattr(cli.webhook, "listen", on_webhook)
+        task = asyncio.create_task(cli.serve())
+        return task, await asyncio.wait_for(ready, 5.0)
+
+    async def run_cli(args: list[str], *, env: dict[str, str] | None = None) -> Any:
+        return await asyncio.to_thread(CliRunner().invoke, cli.main, args, env=env)
+
+    t1, dr1 = await run_entry()
+    try:
+        sock = tmp_path / "ccu.sock"
+        assert dr1.store.drives() == [ask_a] and list(dr1.daemons) == [ask_a]
+
+        # Normal command path: configure new lane before plan start, dry-run check, then start while running.
+        r_cfg1 = await run_cli(["lane", "lane-new", "--model", "opus", "--brief", "Initial goal"])
+        assert r_cfg1.exit_code == 0 and json.loads(r_cfg1.output)["drive"] == "lane-new", r_cfg1.output
+        assert "lane-new" in dr1.daemons
+
+        r_cfg2 = await run_cli(["lane", "lane-new", "--ledger", "configured before start"])
+        assert r_cfg2.exit_code == 0 and json.loads(r_cfg2.output)["drive"] == "lane-new", r_cfg2.output
+
+        r_chk = await run_cli(["drive", "check", "lane-new", str(defn_path)])
+        assert r_chk.exit_code == 0 and r_chk.output.startswith("ok: 1 item") and starts == [], r_chk.output
+
+        r_start = await run_cli(["drive", "start", "lane-new", str(defn_path)])
+        assert r_start.exit_code == 0, r_start.output
+        started = json.loads(r_start.output)
+        assert started["drive"] == "lane-new" and started["ask"] != ask_a
+        new_ask, new_task = started["ask"], started["tasks"]["w1"]
+        await asyncio.wait_for(follow_hit.wait(), 5.0)
+        new_run = next(r.id for r in dr1.daemons["lane-new"].state.live(Run) if r.about == new_task)
+        assert starts == [new_run] and follows == [new_run]
+        assert dr1.store.pending("lane-new", "run.start") == [] and len(dr1.store.pending("lane-new", "run.follow")) == 1
+
+        # Preserve isolation: no implicit default, no auto-creation, one lane per drive, no remote creation.
+        assert (await _unix_rpc(sock, {"kind": "show", "subject": new_ask})) == {"refused": "drive id is required"}
+        assert (await _unix_rpc(sock, {"drive": "ghost", "kind": "show", "subject": ""})) == {"refused": "unknown drive ghost"}
+        assert (await _unix_rpc(sock, {"drive": "ghost", "kind": "drive.started", "subject": "lane-ghost", "data": {"drive": defn}})) == {
+            "refused": "unknown drive ghost"
+        }
+        assert (await _unix_rpc(sock, {"kind": "drive.started", "subject": "lane-unconfigured", "data": {"drive": defn}})) == {
+            "refused": "drive id is required"
+        }
+        assert (await _unix_rpc(sock, {"kind": "lane.configured", "subject": "lane-a", "data": {"brief": "no"}})) == {
+            "refused": "drive id is required"
+        }
+        assert (await _unix_rpc(sock, {"kind": "lane.configured", "subject": "lane-new", "data": {"brief": "no"}})) == {
+            "refused": "drive id is required"
+        }
+        assert "one lane per drive" in (
+            await _unix_rpc(sock, {"drive": ask_a, "kind": "lane.configured", "subject": "lane-second", "data": {"brief": "no"}})
+        ).get("refused", "")
+        assert "is inert" in (
+            await _unix_rpc(sock, {"kind": "lane.configured", "subject": "lane-archived", "data": {"brief": "no"}})
+        ).get("refused", "")
+        assert "is inert" in (
+            await _unix_rpc(sock, {"drive": "archive", "kind": "lane.configured", "subject": "lane-z", "data": {"brief": "no"}})
+        ).get("refused", "")
+        assert "unknown model" in (
+            await _unix_rpc(sock, {"kind": "lane.configured", "subject": "lane-bad", "data": {"model": "bogus"}})
+        ).get("refused", "")
+        assert dr1.answer({"kind": "lane.configured", "subject": "lane-rem", "data": {"brief": "no"}}, local=False) == {
+            "refused": "drive id is required"
+        }
+        assert (await _unix_rpc(sock, {"drive": ask_a, "kind": "show", "subject": new_ask})) == {"unknown": new_ask}
+        assert (await _unix_rpc(sock, {"drive": "lane-new", "kind": "show", "subject": ask_a})) == {"unknown": ask_a}
+        assert sorted(dr1.daemons) == sorted([ask_a, "lane-new"])
+    finally:
+        t1.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await t1
+
+    # Reopen through actual entry: saved identity survives, ZERO second start, ONE follow adopted.
+    follow_hit.clear()
+    t2, dr2 = await run_entry()
+    try:
+        await asyncio.wait_for(follow_hit.wait(), 5.0)
+        assert sorted(dr2.store.drives()) == sorted([ask_a, "lane-new"])
+        assert sorted(dr2.daemons) == sorted([ask_a, "lane-new"])
+        assert starts == [new_run] and follows == [new_run, new_run]
+        assert [e.subject for e in dr2.store.events("lane-new") if e.kind == "run.started" and e.subject == new_run] == [new_run]
+        assert dr2.store.pending("lane-new", "run.start") == [] and len(dr2.store.pending("lane-new", "run.follow")) == 1
+        r_re = await run_cli(["lane", "lane-new", "--brief", "phase 2"], env={"CCU_DRIVE": "lane-new"})
+        assert r_re.exit_code == 0 and json.loads(r_re.output)["drive"] == "lane-new", r_re.output
+        r_dup = await run_cli(["drive", "check", "lane-new", str(defn_path)], env={"CCU_DRIVE": "lane-new"})
+        assert r_dup.exit_code != 0 and "already has an active drive" in r_dup.output
+    finally:
+        t2.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await t2
+
