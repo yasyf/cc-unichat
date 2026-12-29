@@ -2181,6 +2181,13 @@ async def test_scoped_drive_loaders_match_full_state_and_use_field_indexes(tmp_p
                 for r in ro_store.db.execute(f"explain query plan {q}")
             )
             assert "subjects_about" in plans and "subjects_post_to" in plans and "subjects_ask_source" in plans
+            for sample in (
+                "clean payload task-12345",
+                "https://x.test/?token=abc123&sig=xyz",
+                "Authorization: Bearer topsecretvalue",
+                "ghp_1234567890abcdef sk-1234567890abcdef xoxb-1234567890abcdef",
+            ):
+                assert web._redact(sample) == run.SECRET.sub(r"\1…", sample)
         finally:
             ro_store.db.close()
         cleanup_drives(store, drives)

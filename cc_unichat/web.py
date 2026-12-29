@@ -88,6 +88,18 @@ ANSWER_FIELDS = frozenset("drive id option_id revision request_id".split())
 APPROVE_FIELDS = frozenset("action head request_id".split())
 
 
+_SECRET_CS = ("ghp_", "gho_", "ghs_", "ghu_", "ghr_", "github_pat_", "xoxb-", "xoxp-", "xapp-")
+_SECRET_CI = ("token=", "sig=", "signature=", "x-amz-credential=", "authorization", "x-ccu-token")
+_SK_RE = re.compile(r"sk-[A-Za-z0-9_-]{10,}")
+
+
+def _redact(text: str) -> str:
+    if any(k in text for k in _SECRET_CS) or _SK_RE.search(text) is not None:
+        return SECRET.sub(r"\1…", text)
+    low = text.lower()
+    return SECRET.sub(r"\1…", text) if any(k in low for k in _SECRET_CI) else text
+
+
 class WebError(ValueError): ...
 
 
@@ -828,8 +840,18 @@ def _render_page_html(pg: pages.Page) -> bytes:
     return SECRET.sub(r"\1…", doc).encode("utf-8")
 
 
+def _moments_sql(ro: Log) -> str:
+    on = "s.drive = events.drive and " if ro._on[1] else ""
+    return (
+        f"({MOMENTS}) and not ("
+        f"kind = 'run.ended' and exists ("
+        f"select 1 from subjects s where {on}s.id = events.subject and s.kind = 'Run' "
+        "and json_valid(s.data) and json_extract(s.data, '$.role') = 'owner'))"
+    )
+
+
 def _load_page(ro: Log, seq_n: int, after: int = 0, before: int | None = None) -> dict[str, Any]:
-    cursor, full = before or seq_n + 1, False
+    cursor, full, where = before or seq_n + 1, False, _moments_sql(ro)
     subs: dict[str, Subject] = {}
     subs.update(ro.by_kind("Lane"))
     subs.update(ro.open_subjects(("Ask", "Run")))
@@ -838,7 +860,7 @@ def _load_page(ro: Log, seq_n: int, after: int = 0, before: int | None = None) -
     _walk_refs(ro, subs, seen=walked)
     rows: dict[str | int, dict[str, Any]] = {}
     for _ in range(SCAN):
-        if len(rows) >= PAGE or not (chunk := ro.page(MOMENTS, after, cursor, PAGE)):
+        if len(rows) >= PAGE or not (chunk := ro.page(where, after, cursor, PAGE)):
             break
         cursor, full = chunk[0].seq, len(chunk) == PAGE
         ids, sources, nums = list[str](), list[str](), list[tuple[str, int]]()
@@ -880,7 +902,7 @@ def _load_page(ro: Log, seq_n: int, after: int = 0, before: int | None = None) -
     hist = sorted(rows.values(), key=lambda m: m["seq"])
     extra = len(hist) > PAGE
     hist = hist[-PAGE:]
-    has_older = extra or (full and bool(ro.page(MOMENTS, after, cursor, 1)))
+    has_older = extra or (full and bool(ro.page(where, after, cursor, 1)))
     more = (hist[0]["seq"] if extra else cursor) if has_older else None
     lo, hi = (hist[0]["at"], hist[-1]["at"]) if hist else (None, None)
     span = {"from": lo, "to": hi, "complete": more is None}
@@ -1251,7 +1273,7 @@ class Web:
                 ids = sorted((set(ro_store.drives()) | set(self.daemon.daemons)) - archives)
                 items = [_load_drive_summary(ro_store.of(did), did) for did in ids]
             items.sort(key=lambda d: (0 if d["waiting"] else 1 if d["running_count"] else 2, -d["waiting"], -d["running_count"], d["id"]))
-            body = SECRET.sub(r"\1…", json.dumps({"drives": items}, default=sorted)).encode()
+            body = _redact(json.dumps({"drives": items}, default=sorted)).encode()
             return response(200, body, accept=accept, cache="no-store", headers=NOSNIFF)
         parts = path[12:].split("/")
         if len(parts) == 4 and parts[1] == "lanes" and parts[3] == "approval":
@@ -1298,7 +1320,7 @@ class Web:
         with self._ro_drives() as ro_store:
             inert = ro_store.inert(drive_id)
             detail = _load_drive_detail(ro_store.of(drive_id), drive_id, self.daemon.now(), inert=inert)
-        body = SECRET.sub(r"\1…", json.dumps(detail, default=sorted)).encode()
+        body = _redact(json.dumps(detail, default=sorted)).encode()
         return response(200, body, accept=accept, cache="no-store", headers=NOSNIFF)
 
     def page_html_api(self, path: str, qdrive: str | None, accept: str = "") -> bytes:
@@ -1470,7 +1492,7 @@ class Web:
             elif method == "GET" and path == "/history":
                 assert qdrive is not None
                 hist = self.page(before=int(b) if (b := qs.get("before", [""])[0]) else None, drive=qdrive)
-                reply = response(200, SECRET.sub(r"\1…", json.dumps(hist)).encode())
+                reply = response(200, _redact(json.dumps(hist)).encode())
             elif method == "GET" and is_steps:
                 out: dict[str, Any] | None = {"error": FORBIDDEN}
                 if signed:
@@ -1700,7 +1722,7 @@ class Web:
         return out(200, {"seq": state.seq})
 
     async def stream(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter, after: int, drive: str) -> None:
-        woke, pending, gz = asyncio.Event(), {}, zlib.compressobj(4, wbits=31)
+        woke, pending, gz = asyncio.Event(), {}, zlib.compressobj(1, wbits=31)
         now = self.daemon.now()
         with self._ro_drives() as ro_store:
             inert, ro = ro_store.inert(drive), ro_store.of(drive)
@@ -1708,7 +1730,7 @@ class Web:
                 view, hist = _load_drive_detail_at(ro, seq_n, drive, now, inert=inert)
                 page = _load_page(ro, seq_n, after) if after else hist
         shown = fingerprints(view)
-        payload = SECRET.sub(r"\1…", json.dumps({"view": view, **page}, default=sorted))
+        payload = _redact(json.dumps({"view": view, **page}, default=sorted))
         digests, raw = [shown, shown], f"id: {seq_n}\ndata: {payload}\n\n".encode()
         writer.write(
             b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n"
@@ -1726,7 +1748,7 @@ class Web:
                 if eof.done():
                     return
                 woke.clear()
-                data = SECRET.sub(r"\1…", json.dumps(pending, default=sorted))
+                data = _redact(json.dumps(pending, default=sorted))
                 raw = f"id: {pending['seq']}\ndata: {data}\n\n".encode()
                 pending.clear()
                 digests[0] = digests[1]
