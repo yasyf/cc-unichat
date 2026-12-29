@@ -27,7 +27,7 @@ from pathlib import Path
 from typing import Any, BinaryIO
 
 from . import codex, config, context, drive, effects, hosts, pi, reduce, spend
-from .changes import CHANGE_ID, NO_CLONE, PRE_PUSH, REPOS, Approval, Change, identities, push_guard, repo, spawned
+from .changes import CHANGE_ID, DRIVE_NOTES, HEX_ID_RE, NO_CLONE, PRE_PUSH, REPOS, Approval, Change, identities, push_guard, repo, spawned
 from .effects import HOME, Outcome, Refused, executor
 from .hosts import BOX, JOB, PROFILES, lane_caps, parse_json, seq
 from .log import DriveLog, Log, is_drive_log
@@ -629,7 +629,6 @@ def prompt_body(
 
 
 NOTES_MATCH_LIMIT, NOTES_MATCH_TIMEOUT = 8, 10.0
-HEX_ID_RE = re.compile(r"\b[0-9a-fA-F]{7,40}\b")
 DURABLE_ANSWERS_HEADING = (
     "Durable answers already given on this branch or on what this prompt names; "
     "honor them instead of asking again. `cc-notes answer show <id>` has the full record:"
@@ -638,38 +637,6 @@ DURABLE_ANSWERS_HEADING = (
 
 def _notes_error(label: str, why: str) -> None:
     print(f"{time.strftime('%Y-%m-%d %H:%M:%S %Z')} ccu: durable answers lookup failed ({label}): {why}", file=sys.stderr, flush=True)
-
-
-def _drive_notes(repo_name: str | None, drive_id: str) -> tuple[list[Path], list[str]]:
-    cfg: dict[str, Any] = {}
-    if (cfg_path := HOME / "config.toml").is_file():
-        try:
-            cfg = tomllib.loads(cfg_path.read_text())
-        except (OSError, tomllib.TOMLDecodeError) as error:
-            _notes_error("config", type(error).__name__)
-
-    def table(parent: Mapping[str, Any], key: str, why: str) -> Mapping[str, Any]:
-        if (val := parent.get(key)) is None or isinstance(val, Mapping):
-            return val or {}
-        return _notes_error("config", why) or {}
-
-    def str_list(parent: Mapping[str, Any], key: str) -> list[str]:
-        if (val := parent.get(key)) is None:
-            return []
-        if not isinstance(val, list):
-            return _notes_error("config", f"invalid {key}") or []
-        out = [s for e in val if isinstance(e, str) and (s := e.strip())]
-        if len(out) != len(val):
-            _notes_error("config", f"invalid {key} entry")
-        return out
-
-    drives = table(table(cfg, "notes", "invalid notes"), "drives", "invalid notes.drives")
-    drive_cfg = table(drives, drive_id, "invalid drive notes") if drive_id else {}
-    raw = [r.clone] if repo_name and (r := REPOS.get(repo_name)) and r.clone else []
-    raw += [r.clone if (r := REPOS.get(e)) and r.clone else Path(e).expanduser() for e in str_list(drive_cfg, "repos")]
-    stores = list({p.expanduser().resolve(strict=False): p for p in raw}.values())
-    standing = list(dict.fromkeys(s.lower() for s in str_list(drive_cfg, "standing") if HEX_ID_RE.fullmatch(s)))
-    return stores, standing
 
 
 async def _run_cc_notes(label: str, argv: tuple[str, ...], stdin: str | None = None) -> list[dict[str, Any]]:
@@ -725,7 +692,9 @@ def _merge_durable_answers(
 
 
 async def durable_answers_for(brief: str, repo_name: str | None, drive_id: str) -> str:
-    stores, standing = _drive_notes(repo_name, drive_id)
+    drive_repos, standing = DRIVE_NOTES.get(drive_id, ((), ())) if drive_id else ((), ())
+    task_clone = [r.clone.expanduser().resolve(strict=False)] if repo_name and (r := REPOS.get(repo_name)) and r.clone else []
+    stores = list(dict.fromkeys([*task_clone, *drive_repos]))
     cited = list(dict.fromkeys(m.group(0).lower() for m in HEX_ID_RE.finditer(brief or "")))
     if not stores or not ((brief or "").strip() or standing):
         return ""

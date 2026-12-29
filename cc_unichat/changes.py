@@ -64,6 +64,8 @@ CHANGE_ID = re.compile(rf"{PR_REPO}#[1-9]\d*(?:\.[1-9]\d*)?")
 REPORT_KEYS = ("run", "head", "port_of", "lead", "staging", "stored", "ready", "why", "past_queue", "request_id")
 PR_HINT = "expected owner/repo#number or https://github.com/owner/repo/pull/number"
 MERGES: dict[str, str] = {}
+DRIVE_NOTES: dict[str, tuple[tuple[Path, ...], tuple[str, ...]]] = {}
+HEX_ID_RE = re.compile(r"\b[0-9a-fA-F]{7,40}\b")
 NO_CLONE = f"{{}} has no clone under [repos] in {HOME}/config.toml; use --host box"
 
 
@@ -343,11 +345,58 @@ async def plugin(name: str, clone: Path) -> Repo:
     return made(name, config, clone)
 
 
+async def _load_drive_notes(
+    notes: Any, repos: Mapping[str, Repo]
+) -> dict[str, tuple[tuple[Path, ...], tuple[str, ...]]]:
+    if notes is None:
+        return {}
+    if not isinstance(notes, Mapping) or (extra := set(notes) - {"drives"}):
+        raise ValueError(f"[notes] invalid config{f': unexpected keys {sorted(extra)}' if extra else ''}")
+    if (drives := notes.get("drives")) is None:
+        return {}
+    if not isinstance(drives, Mapping):
+        raise ValueError("[notes.drives] must be a table")
+    out: dict[str, tuple[tuple[Path, ...], tuple[str, ...]]] = {}
+    for drive_id, cfg in drives.items():
+        if not isinstance(drive_id, str) or not drive_id.strip():
+            raise ValueError("[notes.drives] drive key must be a nonblank string")
+        if not isinstance(cfg, Mapping) or (bad := set(cfg) - {"repos", "standing"}):
+            raise ValueError(f"[notes.drives.{drive_id}] invalid config{f': unexpected keys {sorted(bad)}' if bad else ''}")
+        raw_repos, raw_standing = cfg.get("repos", []), cfg.get("standing", [])
+        if not isinstance(raw_repos, list) or not isinstance(raw_standing, list):
+            raise ValueError(f"[notes.drives.{drive_id}] repos and standing must be lists")
+        paths: list[Path] = []
+        for item in raw_repos:
+            if not isinstance(item, str) or not (s := item.strip()):
+                raise ValueError(f"[notes.drives.{drive_id}] repos entries must be nonblank strings")
+            cand = r.clone if (r := repos.get(s)) and r.clone else Path(s).expanduser()
+            if not cand.is_absolute():
+                raise ValueError(f"[notes.drives.{drive_id}] repo path must be absolute")
+            try:
+                resolved = cand.resolve(strict=True)
+            except OSError as error:
+                raise ValueError(f"[notes.drives.{drive_id}] repo path does not exist") from error
+            if not resolved.is_dir() or (await spawned("git", "-C", str(resolved), "rev-parse", "--git-dir"))[0] != 0:
+                raise ValueError(f"[notes.drives.{drive_id}] repo path is not a git repository")
+            paths.append(resolved)
+        standing: list[str] = []
+        for item in raw_standing:
+            if not isinstance(item, str) or not HEX_ID_RE.fullmatch(s := item.strip()):
+                raise ValueError(f"[notes.drives.{drive_id}] standing entries must be 7-40 hex answer IDs")
+            standing.append(s.lower())
+        out[drive_id] = (tuple(dict.fromkeys(paths)), tuple(dict.fromkeys(standing)))
+    return out
+
+
 async def load(config: Path) -> None:
     raw = tomllib.loads(config.read_text()) if config.exists() else {}
-    REPOS.update({n: await plugin(n, Path(c).expanduser()) for n, c in raw.get("repos", {}).items()})
+    loaded = {n: await plugin(n, Path(c).expanduser()) for n, c in raw.get("repos", {}).items()}
+    notes = await _load_drive_notes(raw.get("notes"), loaded)
+    REPOS.update(loaded)
     MERGES.clear()
     MERGES.update(raw.get("merge", {}))
+    DRIVE_NOTES.clear()
+    DRIVE_NOTES.update(notes)
 
 
 def named(state: State, repo: str, facts: Mapping[str, Any]) -> list[Change]:

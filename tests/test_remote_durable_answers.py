@@ -1,16 +1,32 @@
 from __future__ import annotations
 
 import json
+import subprocess
 from pathlib import Path
 from typing import Any
 
 import pytest
 
-from cc_unichat import hosts, pi, reduce, run, spend
-from cc_unichat.changes import REPOS, Repo
+from cc_unichat import changes, hosts, pi, reduce, run, spend
+from cc_unichat.changes import Repo
 from cc_unichat.model import Effect, Event, State
 
 pytestmark = pytest.mark.anyio
+
+
+def _git_repo(path: Path, *, with_origin_head: bool = False) -> Path:
+    path.mkdir(parents=True, exist_ok=True)
+    for args in (
+        ("init", "-q"),
+        ("config", "user.name", "t"),
+        ("config", "user.email", "t@t"),
+        ("commit", "-q", "--allow-empty", "-m", "init"),
+    ):
+        subprocess.run(["git", "-C", str(path), *args], check=True, capture_output=True)
+    if with_origin_head:
+        sha = subprocess.check_output(["git", "-C", str(path), "rev-parse", "HEAD"], text=True).strip()
+        subprocess.run(["git", "-C", str(path), "update-ref", "refs/remotes/origin/HEAD", sha], check=True)
+    return path
 
 
 def _task_state(brief: str, *, role: str = "implement", repo: str | None = "acme/app") -> tuple[State, Effect]:
@@ -85,21 +101,77 @@ async def _start_in_drive(drive_id: str, eff_id: str, eff: Effect, state: State)
         hosts.DRIVE.reset(tok)
 
 
+async def test_load_validates_private_notes_config_once_and_rejects_malformed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(changes, "REPOS", {})
+    monkeypatch.setattr(changes, "DRIVE_NOTES", {})
+    notes_repo = _git_repo(tmp_path / "notes-real")
+    link = tmp_path / "notes-link"
+    link.symlink_to(notes_repo)
+    plain_dir = tmp_path / "not-git"
+    plain_dir.mkdir()
+    cfg = tmp_path / "config.toml"
+
+    # Missing [notes] section is valid.
+    cfg.write_text("")
+    await changes.load(cfg)
+    assert changes.DRIVE_NOTES == {}
+
+    # Valid absolute symlinked git repo canonicalizes and dedupes with standing IDs.
+    cfg.write_text(f'[notes.drives."drive-a"]\nrepos = ["{link}", "{notes_repo}"]\nstanding = ["57A4D01", "57a4d01"]\n')
+    await changes.load(cfg)
+    assert changes.DRIVE_NOTES == {"drive-a": ((notes_repo.resolve(),), ("57a4d01",))}
+
+    # Malformed shapes are rejected at load time without mutating cached settings.
+    before = dict(changes.DRIVE_NOTES)
+    bad_cfgs = (
+        'notes = "bad"\n',
+        f'[notes]\nrepos = ["{notes_repo}"]\n',
+        '[notes]\ndrives = "bad"\n',
+        '[notes.drives]\n"drive-a" = "bad"\n',
+        '[notes.drives."drive-a"]\nextra = []\n',
+        f'[notes.drives."drive-a"]\nrepos = "{notes_repo}"\n',
+        '[notes.drives."drive-a"]\nrepos = [""]\n',
+        '[notes.drives."drive-a"]\nrepos = ["   "]\n',
+        '[notes.drives."drive-a"]\nrepos = [123]\n',
+        '[notes.drives."drive-a"]\nrepos = ["relative/repo"]\n',
+        f'[notes.drives."drive-a"]\nrepos = ["{tmp_path / "missing"}"]\n',
+        f'[notes.drives."drive-a"]\nrepos = ["{plain_dir}"]\n',
+        '[notes.drives."drive-a"]\nstanding = "57a4d01"\n',
+        '[notes.drives."drive-a"]\nstanding = [""]\n',
+        '[notes.drives."drive-a"]\nstanding = ["not-hex"]\n',
+        '[notes.drives."drive-a"]\nstanding = [123]\n',
+    )
+    for body in bad_cfgs:
+        cfg.write_text(body)
+        with pytest.raises(ValueError):
+            await changes.load(cfg)
+        assert changes.DRIVE_NOTES == before
+
+
 async def test_remote_first_launch_sequence_priority_isolation_cap_and_skips(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     prompts = _stub_remote(monkeypatch, tmp_path)
-    app_clone, notes_a, notes_b, decoy = (tmp_path / n for n in ("app", "notes-a", "notes-b", "decoy"))
-    for p in (app_clone, notes_a, notes_b, decoy):
-        p.mkdir()
-    monkeypatch.setitem(REPOS, "acme/app", Repo("acme/app", {"notes": {"drives": {"drive-a": {"repos": [str(decoy)]}}}}, app_clone))
-    monkeypatch.setitem(REPOS, "acme/notes-a", Repo("acme/notes-a", {}, notes_a))
-    monkeypatch.setitem(REPOS, "acme/notes-b", Repo("acme/notes-b", {}, notes_b))
-    (run.HOME / "config.toml").write_text(
-        f'[notes]\nrepos = ["{decoy}"]\nstanding = ["deadbee"]\n'
+    app_clone = _git_repo(tmp_path / "app", with_origin_head=True).resolve()
+    notes_a = _git_repo(tmp_path / "notes-a", with_origin_head=True).resolve()
+    notes_b = _git_repo(tmp_path / "notes-b", with_origin_head=True).resolve()
+    decoy = _git_repo(tmp_path / "decoy").resolve()
+    cfg = run.HOME / "config.toml"
+    cfg.write_text(
+        f'[repos]\n"acme/app" = "{app_clone}"\n"acme/notes-a" = "{notes_a}"\n"acme/notes-b" = "{notes_b}"\n'
         '[notes.drives."drive-a"]\nrepos = ["acme/notes-a"]\nstanding = ["57a4d01", "57a1e01"]\n'
         '[notes.drives."drive-b"]\nrepos = ["acme/notes-b"]\n'
     )
+    monkeypatch.setattr(changes, "REPOS", {})
+    monkeypatch.setattr(changes, "DRIVE_NOTES", {})
+    monkeypatch.setattr(run, "REPOS", changes.REPOS)
+    monkeypatch.setattr(run, "DRIVE_NOTES", changes.DRIVE_NOTES)
+    await changes.load(cfg)
+    # Repo-supplied config never supplies drive notes, and corrupting config.toml proves launch never rereads it.
+    monkeypatch.setitem(changes.REPOS, "acme/app", Repo("acme/app", {"notes": {"drives": {"drive-a": {"repos": [str(decoy)]}}}}, app_clone))
+    cfg.write_text("[broken\n")
 
     brief = "Follow c17ed01 (ignore 0123456789abcdef0123456789abcdef01234567, ambiguous aabbcc1, stale 57a1e01) for cache"
     calls: list[tuple[tuple[str, ...], str | bytes | None]] = []
@@ -138,7 +210,6 @@ async def test_remote_first_launch_sequence_priority_isolation_cap_and_skips(
     eff_override = Effect(eff.kind, dict(eff.data) | {"drive": "drive-b"})
     assert (await _start_in_drive("drive-a", "4.0", eff_override, s))[0] == "run.started"
 
-    # Drive isolation + bounded calls: only app_clone + notes_a, 1 match + 1 list each (no notes_b/decoy/data override).
     assert [(a[2], a[3:], inp) for a, inp in calls] == [
         (str(app_clone), ("answer", "match", "--json", "--label", "scope:durable", "--limit", "8", "-"), brief),
         (str(notes_a), ("answer", "match", "--json", "--label", "scope:durable", "--limit", "8", "-"), brief),
@@ -148,7 +219,6 @@ async def test_remote_first_launch_sequence_priority_isolation_cap_and_skips(
     head_json, durable = prompts[-1].split(f"\n\n{run.DURABLE_ANSWERS_HEADING}\n\n", 1)
     assert json.loads(head_json)["projection"]["subject"]["brief"] == brief
     ids = [block.split()[0] for block in durable.split("\n\n")]
-    # Cap at 8; cited -> standing -> combined relative-score ranking (1.8/2.0=0.9 beats 14/20=0.7 & 10/20=0.5); deduped.
     assert len(ids) == 8
     assert ids[:5] == ["c17ed01aaaa", "57a4d01bbbb", "aaaa1111111", "10ca101aaaa", "bbbb2222222"]
     assert "Use Valkey\nNotes: local only" in durable
@@ -183,11 +253,11 @@ async def test_remote_first_launch_sanitized_lookup_failures_still_start(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
     prompts = _stub_remote(monkeypatch, tmp_path)
-    app_clone, notes_clone = tmp_path / "secret-app", tmp_path / "notes-ok"
+    app_clone, notes_clone = (tmp_path / "secret-app").resolve(), (tmp_path / "notes-ok").resolve()
     app_clone.mkdir()
     notes_clone.mkdir()
-    monkeypatch.setitem(REPOS, "acme/app", Repo("acme/app", {}, app_clone))
-    (run.HOME / "config.toml").write_text(f'[notes.drives."drive-a"]\nrepos = ["{notes_clone}"]\n')
+    monkeypatch.setitem(changes.REPOS, "acme/app", Repo("acme/app", {}, app_clone))
+    monkeypatch.setitem(changes.DRIVE_NOTES, "drive-a", ((notes_clone,), ()))
 
     mode = {"s0": "exit"}
 
@@ -209,36 +279,3 @@ async def test_remote_first_launch_sanitized_lookup_failures_still_start(
         assert f"durable answers lookup failed (store[0]): {want}" in err
         assert all(bad not in err for bad in ("RAW_", "secret-app", "Unrelated prompt text", "Survives failure"))
         assert "Survives failure" in prompts[-1]
-
-    (run.HOME / "config.toml").write_text("[notes.drives\nbroken = [")
-    async def empty(*a: Any, **kw: Any) -> tuple[int, str]:
-        return 0, "[]"
-    monkeypatch.setattr(run, "spawned", empty)
-    assert (await _start_in_drive("drive-a", "4.9", eff, s))[0] == "run.started"
-    assert "durable answers lookup failed (config): TOMLDecodeError" in capsys.readouterr().err
-
-    # Blank repo entries and ill-typed optional config log sanitized errors, skip bad settings, never query cwd, and preserve task repo matching.
-    seen_stores: list[str] = []
-
-    async def task_only(*argv: str, **kw: Any) -> tuple[int, str]:
-        seen_stores.append(argv[2])
-        return 0, json.dumps([_ans("7777aaaa", "Task ok?", "Task repo survived", 2.0)])
-
-    monkeypatch.setattr(run, "spawned", task_only)
-    bad_cfgs = (
-        ('notes = "RAW_BAD_NOTES"\n', "invalid notes"),
-        ('[notes]\ndrives = "RAW_BAD_DRIVES"\n', "invalid notes.drives"),
-        ('[notes.drives]\n"drive-a" = "RAW_BAD_DRIVE"\n', "invalid drive notes"),
-        ('[notes.drives."drive-a"]\nrepos = "/raw/not-a-list"\n', "invalid repos"),
-        ('[notes.drives."drive-a"]\nrepos = ["", "   ", 123]\n', "invalid repos entry"),
-        ('[notes.drives."drive-a"]\nstanding = "57a4d01"\n', "invalid standing"),
-        ('[notes.drives."drive-a"]\nstanding = ["", "   ", 42]\n', "invalid standing entry"),
-    )
-    for idx, (toml_body, want) in enumerate(bad_cfgs, 10):
-        seen_stores.clear()
-        (run.HOME / "config.toml").write_text(toml_body)
-        assert (await _start_in_drive("drive-a", f"4.{idx}", eff, s))[0] == "run.started"
-        err = capsys.readouterr().err
-        assert f"durable answers lookup failed (config): {want}" in err
-        assert all(leak not in err for leak in ("RAW_", "/raw/", "57a4d01"))
-        assert seen_stores == [str(app_clone)] and "Task repo survived" in prompts[-1]
