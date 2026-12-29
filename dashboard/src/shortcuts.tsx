@@ -22,6 +22,7 @@ export interface ShortcutDef {
 }
 
 const FOCUSED_ROW_SEL = "#context-card .running-item, #context-card .queued-item, #context-card .approval-item, #context-card .past-decision-item, #waiting-card .waiting-item";
+const MODAL_DIALOG_SEL = 'dialog[open], [role="dialog"][aria-modal="true"]';
 
 export const SHORTCUTS: readonly ShortcutDef[] = [
   { keys: "?", label: "Show keyboard shortcuts", kind: "dialog", key: "?", selectors: ["#keys-dialog"] },
@@ -59,6 +60,18 @@ const isOnScreen = (el: HTMLElement): boolean => {
   return r.width > 0 && r.height > 0 && r.bottom > 0 && r.right > 0 && r.top < window.innerHeight && r.left < window.innerWidth;
 };
 const queryVisible = <T extends HTMLElement>(sel: string, root: ParentNode = document): T[] => Array.from(root.querySelectorAll<T>(sel)).filter(isVisible);
+
+export function hasOpenModalDialog(root: ParentNode = document): boolean {
+  const stack: ParentNode[] = [root];
+  while (stack.length > 0) {
+    const cur = stack.pop()!;
+    if (queryVisible(MODAL_DIALOG_SEL, cur).length > 0) return true;
+    for (const el of cur.querySelectorAll("*")) {
+      if (el.shadowRoot) stack.push(el.shadowRoot);
+    }
+  }
+  return false;
+}
 const queryActionable = <T extends HTMLElement>(sel: string, root: ParentNode = document): T[] => queryVisible<T>(sel, root).filter(isEnabled);
 const firstVisible = (sels: readonly string[], root: ParentNode = document): HTMLElement | null => sels.map((s) => root.querySelector(s)).find(isVisible) ?? null;
 const firstActionable = (sels: readonly string[], root: ParentNode = document): HTMLElement | null => sels.flatMap((s) => queryActionable(s, root))[0] ?? null;
@@ -224,7 +237,7 @@ export function KeyboardShortcuts({ board }: { board: UseBoardResult }) {
 
   const onKeyDown = React.useEffectEvent((ev: KeyboardEvent) => {
     if (ev.defaultPrevented || ev.repeat) return;
-    if (queryVisible('dialog[open], [role="dialog"][aria-modal="true"]').length > 0) return;
+    if (hasOpenModalDialog()) { goAtRef.current = 0; return; }
     const origin = (typeof ev.composedPath === "function" ? ev.composedPath()[0] : null) ?? ev.target;
     const editable = origin instanceof Element ? origin.closest('input, textarea, select, [contenteditable=""], [contenteditable="true"]') : null;
     const hasMod = ev.metaKey || ev.ctrlKey;

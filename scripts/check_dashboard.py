@@ -4971,7 +4971,8 @@ def _run_card_parity_flow(browser, origin: str, store: SyntheticStore, shot_dir:
         "url": "https://github.com/acme/widgets/pull/12",
         "recommended": "Approve",
         "reason": "Backwards-compatible alias keeps existing scripts working.",
-        "staging": "https://staging.example/should-not-appear",
+        "staging": "Verified on staging copy\n0 errors",
+        "stored": ["private/unrelated_path.db"],
     }
 
     for label, viewport, is_mobile in (
@@ -5176,7 +5177,7 @@ def _run_card_parity_flow(browser, origin: str, store: SyntheticStore, shot_dir:
         assert "Renames --old-flag to --widget-flag" in card_text and "Raw body superseded" not in card_text
         assert "Comment refresher: keeps existing scripts working" in card_text
         assert "Canary runs 24h before full cutover." in card_text
-        assert "staging.example" not in card_text and "should-not-appear" not in card_text
+        assert "Verified on staging copy 0 errors" in card_text and "unrelated_path.db" not in card_text
         assert "feat/widget-flag" in card_text and "main" in card_text
         assert "src/flags.py" in card_text and "checks" in card_text.lower()
         assert "Additional rollout context from page blocks." in card_text
@@ -5292,7 +5293,7 @@ def _run_card_parity_flow(browser, origin: str, store: SyntheticStore, shot_dir:
             raw_body_fold.locator("summary").click()
         assert _link_loc(ap_change, "/api/pages/page-report-1").inner_text() == "Rich benchmark report"
         assert ap_change.locator("a[href*='page-withdrawn'], button[data-cc-open*='page-withdrawn']").count() == 0
-        assert "staging.example" not in ap_text
+        assert "Verified on staging copy 0 errors" in ap_text and "unrelated_path.db" not in ap_text
         assert "src/flags.py" in ap_text and "checks" in ap_text.lower()
         assert "Backwards-compatible alias keeps existing scripts working." in ap_text
         assert page.locator(".approval-approve").count() == 0 and page.locator(".approval-hold").count() == 0
@@ -5594,7 +5595,7 @@ class _ScopedLiveHarness:
         from cc_unichat import log as ccu_log, pages as ccu_pages, web as ccu_web
         from cc_unichat.changes import APPROVE, Approval, Change
         from cc_unichat.daemon import Drives
-        from cc_unichat.model import OWNER, Decision, Effect, Post, Run, State, Wait
+        from cc_unichat.model import OWNER, Decision, Effect, Post, Ruling, Run, State, Task, Wait, until
 
         self._asyncio, self._web, self._replace = asyncio, ccu_web, dc_replace
         self.root, self.now_t = root, [1_700_010_000.0]
@@ -5629,6 +5630,7 @@ class _ScopedLiveHarness:
             da.ready = db.ready = True
             da.submit("owner.said", "web/d1", {"text": "Alpha drive"})
             a1 = f"ask-{da.state.seq}"
+            self.a1_id = a1
             da.submit("judge.answered", a1, {"question": "route", "lane": "lane-1", "channel": None})
             da.submit("task", a1, {"brief": "Run synthetic worker"})
             da.submit("run.started", f"run-{da.state.seq}", {"host": "local", "stream": ""})
@@ -5662,6 +5664,7 @@ class _ScopedLiveHarness:
             if with_receipts:
                 wall_now = time.time()
                 linked_pg = ccu_pages.Page(id="page-linked", wait=None, about=a1, lane="lane-1", title="Linked brief", at=self.now_t[0], blocks=({"kind": "text", "text": "Same-drive linked brief."},))
+                lane_pg = ccu_pages.Page(id="page-lane-1", wait=None, about="lane-1", lane="lane-1", title="Lane status", at=self.now_t[0], blocks=({"kind": "text", "text": "Lane overview body."},))
                 wd_dec = Decision(id="dec-withdrawn", wait=None, ask=a1, lane="lane-1", doc=choice_doc | {"title": "Withdrawn?"})
                 wd_post = Post(id="post-wd", wait=None, about="dec-withdrawn", channel="C1", doc=wd_dec.doc, at=self.now_t[0], returned=("withdrawn",))
                 wd_pg = ccu_pages.Page(id="page-withdrawn", wait=None, about="dec-withdrawn", lane="lane-1", post="post-wd", title="Withdrawn page", at=self.now_t[0], blocks=({"kind": "text", "text": "WITHDRAWN_SECRET_BODY"},))
@@ -5672,11 +5675,20 @@ class _ScopedLiveHarness:
                 r_a2 = Run(id="run-app-reconn", wait=Wait(deadline=self.now_t[0] + 600.0), role="find", about=a1, lane="lane-1", inbox=(), read=0)
                 app1, app2 = f"acme/synth#7@{h1[:7]}", f"acme/synth#8@{h2[:7]}"
                 self.app_ids = [app1, app2]
-                ch1 = Change(id="acme/synth#7", wait=OWNER, repo="acme/synth", number=7, ask=a1, lane="lane-1", head=h1, active=self.now_t[0], read=h1, title="Enable shadow mirror flag", body="Adds mirror flag.", base="main", branch="feat/shadow", checks={"ci": "pass"}, files=("src/mirror.py",), verdict="green", approval=app1)
+                ch1 = Change(id="acme/synth#7", wait=OWNER, repo="acme/synth", number=7, ask=a1, lane="lane-1", head=h1, active=self.now_t[0], read=h1, title="Enable shadow mirror flag", body="Adds mirror flag.", base="main", branch="feat/shadow", staging="Verified on staging copy\n0 errors", stored=("private/unrelated_migration.db",), checks={"ci": "pass"}, files=("src/mirror.py",), verdict="green", approval=app1)
                 ap1 = Approval(id=app1, wait=OWNER, ask=a1, lane="lane-1", change="acme/synth#7", run="run-app-live", doc={"blocks": [{"kind": "options", "options": [{"label": APPROVE}]}]})
-                ch2 = Change(id="acme/synth#8", wait=OWNER, repo="acme/synth", number=8, ask=a1, lane="lane-1", head=h2, active=self.now_t[0], read=h2, title="Verify reconnect approval delivery", body="Verifies SSE reconnect.", base="main", branch="feat/reconn", checks={"ci": "pass"}, files=("src/reconn.py",), verdict="green", approval=app2)
+                ch2 = Change(id="acme/synth#8", wait=OWNER, repo="acme/synth", number=8, ask=a1, lane="lane-1", head=h2, active=self.now_t[0], read=h2, title="Verify reconnect approval delivery", body="Verifies SSE reconnect.", base="main", branch="feat/reconn", staging="", stored=("private/omit_migration.db",), checks={"ci": "pass"}, files=("src/reconn.py",), verdict="green", approval=app2)
                 ap2 = Approval(id=app2, wait=OWNER, ask=a1, lane="lane-1", change="acme/synth#8", run="run-app-reconn", doc={"blocks": [{"kind": "options", "options": [{"label": APPROVE}]}]})
-                st_r = da.state.put(linked_pg, wd_dec, wd_post, wd_pg, r_step, r_d15, r_d16, r_a1, r_a2, dc_replace(da.state[self.dec_ids[15]], run="run-dec-reconn"), dc_replace(da.state[self.dec_ids[16]], run="run-dec-live"), ch1, ap1, ch2, ap2)
+                r_job = Run(id="run-job-busy", wait=Wait(deadline=wall_now + 3600.0), role="job", about="task-job-busy", lane="lane-1", host="local")
+                t_job_busy = Task(id="task-job-busy", wait=until("run-job-busy"), ask=a1, lane="lane-1", role="job", brief="Active job worker")
+                t_job_slot = Task(id="task-job-slot", wait=until("run-job-busy"), ask=a1, lane="lane-1", role="job", brief="Queued job waiting for slot", needs={"limits": {"jobs": 1}})
+                t_fail_dep = Task(id="task-fail-dep", wait=None, ask=a1, lane="lane-1", role="builder", brief="Failed upstream step", outcome="failed", why="boom")
+                t_dep_wait = Task(id="task-dep-wait", wait=OWNER, ask=a1, lane="lane-1", role="builder", brief="Queued task waiting on dep", after=("task-fail-dep",))
+                t_due_wait = Task(id="task-due-wait", wait=Wait(deadline=wall_now + 3600.0), ask=a1, lane="lane-1", role="builder", brief="Scheduled follow-up check")
+                dec_closed_wd = Decision(id="dec-closed-wd", wait=None, ask=a1, lane="lane-1", doc=choice_doc | {"title": "Withdrawn rollout"}, closed="Superseded by plan B", closed_at=self.now_t[0] - 600.0)
+                post_closed_wd = Post(id="post-closed-wd", wait=None, about="dec-closed-wd", channel="C1", ref="C1/999", doc={"title": "Withdrawn rollout"}, at=self.now_t[0] - 1200.0)
+                page_closed_wd = ccu_pages.Page(id="page-dec-closed-wd", wait=None, about="dec-closed-wd", lane="lane-1", title="Withdrawn rollout", at=self.now_t[0] - 1200.0, head={"summary": "CLOSED_WD_SECRET_STORY", "glance": {"status": "CLOSED_WD_SECRET_GLANCE"}}, blocks=({"kind": "text", "text": "CLOSED_WD_SECRET_BODY"},))
+                st_r = da.state.put(linked_pg, lane_pg, wd_dec, wd_post, wd_pg, r_step, r_d15, r_d16, r_a1, r_a2, dc_replace(da.state[self.dec_ids[15]], run="run-dec-reconn"), dc_replace(da.state[self.dec_ids[16]], run="run-dec-live"), ch1, ap1, ch2, ap2, r_job, t_job_busy, t_job_slot, t_fail_dep, t_dep_wait, t_due_wait, dec_closed_wd, post_closed_wd, page_closed_wd)
                 self.store.of("drive-1").persist(da.state, st_r, {})
                 da.state = st_r
             db.submit("owner.said", "web/d2", {"text": "Beta drive"})
@@ -5691,7 +5703,9 @@ class _ScopedLiveHarness:
             try:
                 if len(self.dec_ids) > 15:
                     d2_pages.append(ccu_pages.Page(id=f"page-{self.dec_ids[15]}", wait=None, about=a2, lane="lane-2", title="Drive 2 Colliding Page", at=self.now_t[0], blocks=({"kind": "text", "text": "Drive 2 colliding d15 body."},)))
-                    st1_dup = da.state.put(ccu_pages.Page(id=f"page-{d2}", wait=None, about=a1, lane="lane-1", title="Drive 1 Colliding Page", at=self.now_t[0], blocks=({"kind": "text", "text": "Drive 1 colliding dec-3 body."},)))
+                    r_amb = Ruling(id="ruling-ambig", wait=None, scope="ops", words="Shared rule", source="web/dup", at=self.now_t[0])
+                    d2_pages.append(r_amb)
+                    st1_dup = da.state.put(ccu_pages.Page(id=f"page-{d2}", wait=None, about=a1, lane="lane-1", title="Drive 1 Colliding Page", at=self.now_t[0], blocks=({"kind": "text", "text": "Drive 1 colliding dec-3 body."},)), r_amb)
                     self.store.of("drive-1").persist(da.state, st1_dup, {})
                     da.state = st1_dup
                 st2 = db.state.put(*d2_pages)
@@ -5880,7 +5894,8 @@ def _run_scoped_handler_proof(browser, screenshots_dir: Path | None) -> None:
                     assert "Drive 2 colliding d15 body." not in pop_txt
                     assert pop.locator('meta[name="ccu-token"]').count() == 0
                     assert pop.locator(".option-btn, .approval-approve, .approval-hold, .cc-choices button, button[data-cc-answer]").count() == 0
-                    assert pop.locator("a[href='/#/drives/drive-1']").count() >= 1
+                    assert pop.locator(f"a.standalone-live-decision-link[href='/#/drives/drive-1/decisions/{d15}']").count() == 1
+                    assert pop.locator("a.standalone-back-link").count() == 0
                     assert _link_loc(pop.locator("#standalone-page"), "/api/pages/page-linked?drive=drive-1").inner_text() == "Linked brief"
                     assert not click_errs and not click_console_errs, (click_errs, click_console_errs)
                     assert not any((p.startswith("/api/") and p != f"/api/pages/page-{d15}") or p == "/stream" for p, _, _ in click_resps), click_resps
@@ -5946,6 +5961,10 @@ def _run_scoped_handler_proof(browser, screenshots_dir: Path | None) -> None:
                 try:
                     page.goto(f"{h.origin}/#/drives/drive-1/lanes/lane-1/approval?id={quote(app1, safe='')}", wait_until="load")
                     page.locator(".approval-approve").wait_for(state="visible", timeout=10000)
+                    assert page.locator(".approval-hold").is_visible()
+                    _wait_deep_text(page, ".approval-change-detail", "Verified on staging copy 0 errors", timeout=10000)
+                    ap1_txt = _deep_text(page.locator(".approval-change-detail"))
+                    assert "Staging" in ap1_txt and "unrelated_migration.db" not in ap1_txt, ap1_txt
                     press(page.locator(".approval-approve"))
                     ar1 = page.locator(".approval-receipt")
                     ar1.wait_for(state="visible", timeout=10000)
@@ -5965,6 +5984,9 @@ def _run_scoped_handler_proof(browser, screenshots_dir: Path | None) -> None:
 
                     page.goto(f"{h.origin}/#/drives/drive-1/lanes/lane-1/approval?id={quote(app2, safe='')}", wait_until="load")
                     page.locator(".approval-approve").wait_for(state="visible", timeout=10000)
+                    _wait_deep_text(page, ".approval-change-detail", "Verifies SSE reconnect.", timeout=10000)
+                    ap2_txt = _deep_text(page.locator(".approval-change-detail"))
+                    assert "Staging" not in ap2_txt and "omit_migration.db" not in ap2_txt, ap2_txt
                     press(page.locator(".approval-approve"))
                     page.locator(".approval-receipt[data-delivered='false']").wait_for(state="visible", timeout=10000)
                     app2_seq = h.answer_seq_of(app2)
@@ -6016,7 +6038,8 @@ def _run_scoped_handler_proof(browser, screenshots_dir: Path | None) -> None:
                     assert p2_parts.path == f"/api/pages/page-{h.d2_id}" and parse_qs(p2_parts.query).get("drive") == ["drive-2"], pop2.url
                     _wait_deep_text(pop2, "#standalone-page", "Second drive page body.", timeout=10000)
                     assert "Drive 1 colliding dec-3 body." not in _deep_text(pop2.locator("#standalone-page"))
-                    assert pop2.locator("a[href='/#/drives/drive-2']").count() >= 1
+                    assert pop2.locator(f"a.standalone-live-decision-link[href='/#/drives/drive-2/decisions/{h.d2_id}']").count() == 1
+                    assert pop2.locator("a.standalone-back-link").count() == 0
                     assert pop2.locator('meta[name="ccu-token"]').count() == 0
                     assert pop2.locator(".option-btn, .approval-approve, .approval-hold, .cc-choices button, button[data-cc-answer]").count() == 0
                     assert not pop2_errs and not any((p.startswith("/api/") and p != f"/api/pages/page-{h.d2_id}") or p == "/stream" for p, _ in pop2_resps), pop2_resps
@@ -6156,6 +6179,121 @@ def _run_scoped_handler_proof(browser, screenshots_dir: Path | None) -> None:
                             p_bad.close()
                 finally:
                     sl_ctx.close()
+
+                # 9. Parity checks (page.old-links, page.wait-reason, page.withdrawn-reason, empty #/page/ -> drive list) on phone & desktop.
+                par_ctx = browser.new_context(viewport=vp, is_mobile=is_mobile, has_touch=is_mobile)
+                try:
+                    pp = par_ctx.new_page()
+                    p_errs: list[str] = []
+                    pp.on("pageerror", lambda e: p_errs.append(str(e)))
+
+                    # 9a. page.wait-reason: stored no slot, specific task dependency, and next check time on drive-1.
+                    pp.goto(f"{h.origin}/#/drives/drive-1", wait_until="load")
+                    pp.locator(".queued-item[data-task-id='task-job-slot'] .queued-wait-reason", has_text="Waiting for a job slot, all 1 in use").wait_for(state="visible", timeout=10000)
+                    pp.locator(".queued-item[data-task-id='task-dep-wait'] .queued-wait-reason", has_text="Blocked by task-fail-dep (failed)").wait_for(state="visible", timeout=10000)
+                    pp.locator(".queued-item[data-task-id='task-due-wait'] .queued-wait-reason", has_text="looks again ").wait_for(state="visible", timeout=10000)
+                    assert not pp.evaluate("document.documentElement.scrollWidth > document.documentElement.clientWidth")
+
+                    # 9b. page.old-links: #/queue, #/now, and empty #/page/ open drive list with no specific drive or card selected.
+                    for list_hash in ("#/queue", "#/now", "#/page/"):
+                        pp.goto(f"{h.origin}/{list_hash}", wait_until="load")
+                        pp.locator("#drive-list-view").wait_for(state="visible", timeout=10000)
+                        pp.locator("#drive-list-items a[data-drive-id='drive-1']").wait_for(state="visible", timeout=10000)
+                        pp.locator("#drive-list-items a[data-drive-id='drive-2']").wait_for(state="visible", timeout=10000)
+                        assert pp.locator(".option-btn, #decision-content, .approval-approve, .approval-hold").count() == 0, list_hash
+                        assert not pp.evaluate("document.documentElement.scrollWidth > document.documentElement.clientWidth"), list_hash
+                    press(pp.locator("#drive-list-items a[data-drive-id='drive-2']"))
+                    pp.locator(".decision-title", has_text="Second drive choice?").wait_for(state="visible", timeout=10000)
+                    assert pp.evaluate("location.hash") == "#/drives/drive-2"
+
+                    # 9c. Saved #/lane and #/item resolve unique stored drive and show requested item; refuse ambiguity & unknown without guessing.
+                    pp.goto(f"{h.origin}/#/lane/lane-2", wait_until="load")
+                    pp.locator("#focused-item-banner[data-item-id='lane-2']").wait_for(state="visible", timeout=10000)
+                    pp.locator(".decision-title", has_text="Second drive choice?").wait_for(state="visible", timeout=10000)
+                    assert pp.evaluate("location.hash") == "#/drives/drive-2"
+
+                    pp.goto(f"{h.origin}/#/item/task-dep-wait", wait_until="load")
+                    pp.locator("#focused-item-banner[data-item-id='task-dep-wait']").wait_for(state="visible", timeout=10000)
+                    assert "Blocked by task-fail-dep (failed)" in pp.locator("#focused-item-banner").inner_text()
+                    pp.locator(".queued-item[data-task-id='task-dep-wait'][data-highlighted='true']").wait_for(state="visible", timeout=10000)
+                    assert pp.evaluate("location.hash") == "#/drives/drive-1"
+
+                    pp.goto(f"{h.origin}/#/item/{h.d2_id}", wait_until="load")
+                    pp.locator(".decision-title", has_text="Second drive choice?").wait_for(state="visible", timeout=10000)
+                    assert pp.evaluate("location.hash") == "#/drives/drive-2"
+
+                    pp.goto(f"{h.origin}/#/item/ruling-ambig", wait_until="load")
+                    pp.locator("#resolved-link-view .state-title", has_text="Ambiguous link").wait_for(state="visible", timeout=10000)
+                    assert pp.locator(".option-btn, #decision-content, .approval-approve, .approval-hold").count() == 0
+
+                    pp.goto(f"{h.origin}/#/item/missing-999", wait_until="load")
+                    pp.locator("#resolved-link-view .state-title", has_text="Page not found").wait_for(state="visible", timeout=10000)
+                    assert pp.locator(".option-btn, #decision-content, .approval-approve, .approval-hold").count() == 0
+
+                    # 9d. page.withdrawn-reason: one line on withdrawn card page (linked & standalone HTML); zero withdrawn content, strict CSP.
+                    pp.goto(f"{h.origin}/#/drives/drive-1/pages/page-dec-closed-wd", wait_until="load")
+                    pp.locator("#linked-page-content .withdrawn-reason", has_text="Superseded by plan B").wait_for(state="visible", timeout=10000)
+                    wd_linked_txt = _deep_text(pp.locator("#linked-page-content"))
+                    assert "CLOSED_WD_SECRET_BODY" not in wd_linked_txt and "CLOSED_WD_SECRET_STORY" not in wd_linked_txt and "CLOSED_WD_SECRET_GLANCE" not in wd_linked_txt
+
+                    wd_resp = pp.goto(f"{h.origin}/api/pages/page-dec-closed-wd?drive=drive-1", wait_until="load")
+                    assert wd_resp is not None and wd_resp.status == 200
+                    assert "default-src 'none'" in wd_resp.headers.get("content-security-policy", "")
+                    pp.locator("#standalone-page .withdrawn-reason", has_text="Superseded by plan B").wait_for(state="visible", timeout=10000)
+                    wd_ro_txt = _deep_text(pp.locator("#standalone-page"))
+                    assert "CLOSED_WD_SECRET_BODY" not in wd_ro_txt and "CLOSED_WD_SECRET_STORY" not in wd_ro_txt and "CLOSED_WD_SECRET_GLANCE" not in wd_ro_txt
+                    assert pp.locator(".option-btn, .approval-approve, .approval-hold").count() == 0
+                    assert pp.locator("a.standalone-live-decision-link").count() == 0
+                    assert not pp.evaluate("document.documentElement.scrollWidth > document.documentElement.clientWidth")
+                    assert not p_errs, p_errs
+                finally:
+                    par_ctx.close()
+
+                # 10. command.page standalone decision shell: one link to actual live decision in stored drive, replacement, one answer save on live card only, no lane Waiting on you.
+                d14 = h.dec_ids[14]
+                h.submit_da("page", d14, {"title": "Replaced standalone spec", "blocks": [{"kind": "text", "text": "Replaced standalone body."}]})
+                h.submit_da("decide", h.a1_id, {"replaces": d14, "doc": {"title": "Replaced live choice?", "blocks": [{"kind": "options", "options": [{"label": "Ship replaced"}, {"label": "Keep waiting"}]}]}})
+                dec_ctx = browser.new_context(viewport=vp, is_mobile=is_mobile, has_touch=is_mobile)
+                try:
+                    dp = dec_ctx.new_page()
+                    dp_errs: list[str] = []
+                    dp_posts: list[dict[str, Any]] = []
+                    dp_reqs: list[str] = []
+                    dp.on("pageerror", lambda e: dp_errs.append(str(e)))
+                    dp.on("request", lambda r: (dp_reqs.append(urlsplit(r.url).path), dp_posts.append(json.loads(r.post_data)) if r.method == "POST" and urlsplit(r.url).path == "/api/answers" and r.post_data else None))
+                    # Unscoped standalone decision page resolves stored drive-1, stays read-only, renders ONE live-decision link.
+                    dp.goto(f"{h.origin}/api/pages/page-{d14}", wait_until="load")
+                    dp.locator("#standalone-page[data-readonly-page='true']").wait_for(state="visible", timeout=10000)
+                    _wait_deep_text(dp, "#standalone-page", "Replaced standalone body.", timeout=10000)
+                    assert dp.locator('meta[name="ccu-token"]').count() == 0
+                    assert dp.locator(".option-btn, .approval-approve, .approval-hold, .cc-choices button, button[data-cc-answer]").count() == 0
+                    live_link = dp.locator("a.standalone-live-decision-link")
+                    assert live_link.count() == 1 and live_link.get_attribute("href") == f"/#/drives/drive-1/decisions/{d14}"
+                    assert dp.locator("a.standalone-back-link").count() == 0
+                    assert "Waiting on you" not in _deep_text(dp.locator("#standalone-page"))
+                    assert not any(p.startswith("/api/drives") or p == "/api/answers" for p in dp_reqs), dp_reqs
+                    assert not dp_posts
+                    # Clicking the single link navigates to drive-1's exact replaced live card (not oldest choice 0) and saves ONE answer on d14 only.
+                    press(live_link)
+                    dp.locator(".decision-title", has_text="Replaced live choice?").wait_for(state="visible", timeout=10000)
+                    assert dp.evaluate("location.hash") == f"#/drives/drive-1/decisions/{d14}"
+                    press(dp.locator(".option-btn", has_text="Ship replaced"))
+                    dp.locator(f".decision-receipt[data-decision-id='{d14}']").wait_for(state="visible", timeout=10000)
+                    assert len(dp_posts) == 1 and dp_posts[0]["drive"] == "drive-1" and dp_posts[0]["id"] == d14, dp_posts
+                    assert h.answer_seq_of(d14) is not None and h.answer_seq_of(h.dec_ids[0]) is None
+                    # Re-opening standalone decision shell after answering stays read-only with NO live-decision link.
+                    dp.goto(f"{h.origin}/api/pages/page-{d14}?drive=drive-1", wait_until="load")
+                    _wait_deep_text(dp, "#standalone-page", "Replaced standalone body.", timeout=10000)
+                    assert dp.locator("a.standalone-live-decision-link").count() == 0
+                    # Lane standalone page renders read-only with NO live-decision link and NO "Waiting on you" section.
+                    dp.goto(f"{h.origin}/api/pages/page-lane-1?drive=drive-1", wait_until="load")
+                    _wait_deep_text(dp, "#standalone-page", "Lane overview body.", timeout=10000)
+                    assert dp.locator("a.standalone-live-decision-link").count() == 0
+                    assert "Waiting on you" not in _deep_text(dp.locator("#standalone-page"))
+                    assert not dp.evaluate("document.documentElement.scrollWidth > document.documentElement.clientWidth")
+                    assert not dp_errs, dp_errs
+                finally:
+                    dec_ctx.close()
                 assert not errors and not bad, (errors, bad)
                 ctx.close()
             finally:

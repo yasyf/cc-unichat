@@ -6,7 +6,7 @@ import {
 } from "./cc-page";
 import { DecisionBlockers, getBlockingCount, type BlockerInput } from "./context";
 import { TrialFrame, type TrialBlock } from "./trial";
-import { formatTimestampSec, isPositiveInt, isPositiveSec, isRecord, nonEmptyText, revealElement } from "./types";
+import { formatTimestampSec, isDriveActive, isPositiveInt, isPositiveSec, isRecord, nonEmptyText, partitionDrives, revealElement, type DriveSummaryItem } from "./types";
 
 export { type DecisionGlance, type LinkedPageData };
 export interface DecisionOption { id: string; label: string }
@@ -595,13 +595,14 @@ export function LinkedPageView({
   ) : null;
 
   const title = page ? nonEmptyText(page.title) || nonEmptyText(page.id) || "Page" : "";
+  const withdrawnReason = nonEmptyText(page?.withdrawn_reason);
   const hasContent = React.useMemo(() => {
-    if (!page) return false;
+    if (!page || withdrawnReason) return false;
     const rawBlocks = Array.isArray(page.page_blocks) ? page.page_blocks : [];
     if (rawBlocks.some((b) => b && typeof b === "object" && b.kind === "custom")) return true;
     const doc = toCcPageDoc(page);
     return Boolean(doc.summary || doc.glance || doc.blocks.length > 0);
-  }, [page]);
+  }, [page, withdrawnReason]);
 
   return (
     <Card id="linked-page-content" className="decision-card linked-page-card min-w-0 gap-[0.55rem]! px-3 py-2.5! sm:gap-3! sm:px-5 sm:py-4! md:px-[1.375rem]" data-page-id={safeId || undefined} data-drive-id={driveId || undefined}>
@@ -615,6 +616,12 @@ export function LinkedPageView({
           {onRetry && errorStatus !== 404 && <Button type="button" onClick={onRetry}>Try again</Button>}
           {errorStatus !== 404 && htmlLink}
         </div>
+      ) : withdrawnReason ? (
+        <>
+          <h2 className={`${CLS.title} linked-page-title`}>{title}</h2>
+          <p className="withdrawn-reason m-0 text-sm text-muted-foreground [overflow-wrap:anywhere]">{withdrawnReason}</p>
+          {htmlLink}
+        </>
       ) : (
         <>
           <h2 className={`${CLS.title} linked-page-title`}>{title}</h2>
@@ -628,6 +635,102 @@ export function LinkedPageView({
           {htmlLink}
         </>
       )}
+    </Card>
+  );
+}
+
+export interface FocusedItem {
+  driveId: string; id: string; kind: string; title: string; status?: string | null; reason?: string | null;
+}
+
+export function DriveListView({
+  drives, loading = false, error = null, onSelectDrive, onRetry,
+}: {
+  drives: readonly DriveSummaryItem[]; loading?: boolean; error?: string | null;
+  onSelectDrive: (driveId: string) => void; onRetry?: () => void;
+}) {
+  const { waiting, active, older } = partitionDrives(drives);
+  const all = [...waiting, ...active, ...older];
+  return (
+    <Card id="drive-list-view" role="region" aria-labelledby="drive-list-heading" className="decision-card drive-list-card min-w-0 gap-3! px-3 py-3! sm:px-5 sm:py-4! md:px-[1.375rem]">
+      <div className="flex items-center justify-between gap-2">
+        <h2 id="drive-list-heading" className={`${CLS.title} m-0`}>Drives</h2>
+        <Badge variant="secondary">{drives.length}</Badge>
+      </div>
+      {loading && drives.length === 0 ? (
+        <p className="muted-state m-0 text-sm text-muted-foreground">Loading drives…</p>
+      ) : error ? (
+        <div className="empty-state flex flex-col items-start gap-2">
+          <p className="muted-state m-0 text-sm text-muted-foreground">{error}</p>
+          {onRetry && <Button type="button" onClick={onRetry}>Try again</Button>}
+        </div>
+      ) : all.length === 0 ? (
+        <p className="muted-state m-0 text-sm text-muted-foreground">No drives found.</p>
+      ) : (
+        <ul id="drive-list-items" className="m-0 flex list-none flex-col gap-1.5 p-0">
+          {all.map((drv) => {
+            const hasWaiting = isPositiveInt(drv.waiting);
+            const isActive = isDriveActive(drv);
+            return (
+              <li key={drv.id}>
+                <a
+                  href={`#/drives/${encodeURIComponent(drv.id)}`}
+                  data-drive-id={drv.id}
+                  className="drive-list-option flex min-h-11 w-full items-center justify-between gap-2 rounded-lg border border-border bg-card px-3 py-2 text-left text-[0.9375rem] font-medium text-foreground no-underline hover:bg-secondary"
+                  onClick={(ev) => { ev.preventDefault(); onSelectDrive(drv.id); }}
+                >
+                  <span className="min-w-0 flex-1 break-words">{nonEmptyText(drv.name) || drv.id}</span>
+                  <span className="inline-flex shrink-0 items-center gap-1.5">
+                    {hasWaiting && <Badge variant="waiting">{drv.waiting} waiting</Badge>}
+                    <Badge variant="secondary">{nonEmptyText(drv.state) || (isActive ? "Active" : "Older")}</Badge>
+                  </span>
+                </a>
+              </li>
+            );
+          })}
+        </ul>
+      )}
+    </Card>
+  );
+}
+
+export function ResolvedLinkView({
+  loading, status, error, targetId, onRetry,
+}: {
+  loading: boolean; status: number | null; error: string | null; targetId: string; onRetry?: () => void;
+}) {
+  const title = status === 409 ? "Ambiguous link" : status === 404 ? "Page not found" : "Could not open link";
+  return (
+    <Card id="resolved-link-view" className="decision-card min-w-0 gap-2.5! px-3 py-3! sm:px-5 sm:py-4! md:px-[1.375rem]" data-target-id={targetId || undefined}>
+      <a className="linked-page-back-link inline-flex min-h-11 items-center gap-1.5 self-start text-[0.9375rem] font-semibold text-primary underline underline-offset-4 hover:opacity-80" href="#/queue">
+        ← Back to drives
+      </a>
+      {loading ? (
+        <p className="muted-state m-0 text-sm text-muted-foreground">Resolving saved link…</p>
+      ) : (
+        <div className="empty-state flex flex-col items-start gap-2">
+          <h2 className="state-title m-0 text-lg font-semibold">{title}</h2>
+          <p className="muted-state m-0 text-sm text-muted-foreground">{error || "This saved link could not be resolved."}</p>
+          {onRetry && status !== 404 && status !== 409 && <Button type="button" onClick={onRetry}>Try again</Button>}
+        </div>
+      )}
+    </Card>
+  );
+}
+
+export function FocusedItemBanner({ item, onDismiss }: { item: FocusedItem; onDismiss: () => void }) {
+  return (
+    <Card id="focused-item-banner" role="region" aria-label="Linked item" className="min-w-0 gap-1! border-primary/40 px-3 py-2.5! sm:px-4" data-item-id={item.id} data-item-kind={item.kind}>
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <div className="flex min-w-0 flex-wrap items-center gap-2">
+          <Badge variant="secondary">{item.kind}</Badge>
+          <span className="focused-item-title text-sm font-semibold text-foreground [overflow-wrap:anywhere]">{item.title}</span>
+          <code className="text-xs text-muted-foreground">{item.id}</code>
+          {item.status && <Badge variant="outline">{item.status}</Badge>}
+        </div>
+        <Button type="button" variant="ghost" size="sm" className="h-7 px-2 text-xs" onClick={onDismiss}>Dismiss</Button>
+      </div>
+      {item.reason && <p className="focused-item-reason m-0 text-xs text-muted-foreground [overflow-wrap:anywhere]">{item.reason}</p>}
     </Card>
   );
 }

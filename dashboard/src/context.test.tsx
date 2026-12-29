@@ -222,3 +222,36 @@ test("ApprovalView renders Hold beside Approve only when authorized and resolveA
     phase: "retry", message: "Hold not confirmed. Retry sends the same request, so it cannot hold twice.",
   });
 });
+
+test("parseRoute handles legacy #/queue, #/now, empty #/page/, #/item, and #/lane and DriveContext renders queued wait_reason", () => {
+  expect(parseRoute("#/queue")).toEqual({ kind: "drives" });
+  expect(parseRoute("#/now")).toEqual({ kind: "drives" });
+  expect(parseRoute("#/page/")).toEqual({ kind: "drives" });
+  expect(parseRoute("#/page")).toEqual({ kind: "drives" });
+  expect(parseRoute("#/page/page-dec-9")).toEqual({ kind: "page", drive: null, pageId: "page-dec-9" });
+  expect(parseRoute("#/drives/drive%3Aa/pages/")).toEqual({ kind: "page", drive: "drive%3Aa", pageId: "" });
+  expect(parseRoute("#/item/task-42")).toEqual({ kind: "resolve", targetKind: "item", targetId: "task-42" });
+  expect(parseRoute("#/lane/lane-alpha")).toEqual({ kind: "resolve", targetKind: "lane", targetId: "lane-alpha" });
+  expect(parseRoute("#/queue/dec-7")).toEqual({ kind: "resolve", targetKind: "queue", targetId: "dec-7" });
+  expect(parseRoute("#/item/")).toEqual({ kind: "resolve", targetKind: "item", targetId: "" });
+
+  const ctxHtml = renderToStaticMarkup(
+    <DriveContext
+      highlightedItemId="task-dep"
+      drive={{
+        id: "drive:a",
+        name: "Alpha",
+        active: true,
+        work: [
+          { id: "task-slot", title: "Slot wait", status: "queued", wait_reason: "Waiting for an agent slot, all 5 in use" },
+          { id: "task-dep", title: "Dep wait", status: "queued", wait_reason: "Blocked by task-10 (failed)" },
+          { id: "task-due", title: "Timer wait", status: "queued", wait_reason: "looks again at 3:15 PM" },
+        ],
+      }}
+    />,
+  );
+  expect(ctxHtml).toContain("Waiting for an agent slot, all 5 in use");
+  expect(ctxHtml).toContain("Blocked by task-10 (failed)");
+  expect(ctxHtml).toContain("looks again at 3:15 PM");
+  expect(ctxHtml).toContain('data-task-id="task-dep" data-highlighted="true"');
+});

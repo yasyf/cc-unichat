@@ -6,10 +6,13 @@ import { project as projectArch, validate as validateArch, type ArchDoc } from "
 import { bootApp } from "./app";
 import {
   readStandalonePage,
+  resolveLiveDecisionHref,
   resolveStandaloneHref,
   StandalonePageApp,
   toCcPageDoc,
 } from "./cc-page";
+import { LinkedPageView } from "./decision";
+import { parseRoute } from "./use-board";
 
 function fakeDoc(scriptText: string | null, type = "application/json") {
   const scriptEl = scriptText === null
@@ -89,6 +92,23 @@ test("bootApp detects inert #ccu-page JSON before startBoardBoot with zero fetch
 
   const backHtml = renderToStaticMarkup(<StandalonePageApp page={{ id: "page-dec-77", title: "Brief", story: null, glance: null, page_blocks: [], links: {} }} search="?drive=drive%3Aa" />);
   expect(backHtml).toContain('href="/#/drives/drive%3Aa"');
+  expect(backHtml).not.toContain("standalone-live-decision-link");
+  const liveDecHtml = renderToStaticMarkup(
+    <StandalonePageApp
+      page={{ id: "page-dec-77", title: "Brief", story: null, glance: null, page_blocks: [], links: {}, live_decision_href: "/#/drives/drive%3Aa/decisions/dec-77" }}
+      search="?drive=drive%3Aa"
+    />,
+  );
+  expect(liveDecHtml).toContain('class="standalone-live-decision-link');
+  expect(liveDecHtml).toContain('href="/#/drives/drive%3Aa/decisions/dec-77"');
+  expect(liveDecHtml).not.toContain("standalone-back-link");
+  expect(liveDecHtml).not.toContain("<button");
+  expect(liveDecHtml).not.toContain("<form");
+  expect(liveDecHtml).not.toContain("Waiting on you");
+  expect(resolveLiveDecisionHref("/#/drives/drive%3Aa/decisions/dec-77")).toBe("/#/drives/drive%3Aa/decisions/dec-77");
+  expect(resolveLiveDecisionHref("javascript:alert(1)")).toBeNull();
+  expect(resolveLiveDecisionHref("/#/drives/drive-1/pages/page-1")).toBeNull();
+  expect(parseRoute("#/drives/drive%3Aa/decisions/dec-77")).toEqual({ kind: "drive", driveId: "drive:a", decisionId: "dec-77" });
   expect(resolveStandaloneHref("/api/pages/page-dec-78", "?drive=drive%3Aa")).toBe("/api/pages/page-dec-78?drive=drive%3Aa");
   expect(resolveStandaloneHref("/api/drives/drive%3Aa/citations/r1", "?drive=drive%3Aa")).toBe("/api/drives/drive%3Aa/citations/r1");
   expect(resolveStandaloneHref("https://docs.example/spec", "?drive=drive%3Aa")).toBe("https://docs.example/spec");
@@ -228,4 +248,48 @@ test("bundled app.js inlines cc-ui built-in flowchart renderer with zero runtime
   expect(js).toContain("cc-flow-svg");
   expect(js).not.toMatch(/\bimport\s*\(/);
   expect(js).not.toMatch(/https?:\/\/(cdn\.|unpkg\.com|esm\.sh|cdn\.jsdelivr\.net)/);
+});
+
+test("withdrawn card page renders one-line withdrawn_reason and never exposes withdrawn content", () => {
+  const payload = {
+    id: "page-dec-77",
+    title: "Withdrawn rollout",
+    story: "SECRET WITHDRAWN STORY",
+    glance: { tone: "warn", status: "SECRET GLANCE" },
+    page_blocks: [{ kind: "text", text: "SECRET WITHDRAWN BODY" }],
+    links: { "page-1": "/api/pages/page-1" },
+    withdrawn_reason: "Closed 2:15 PM: Superseded by plan B",
+  };
+  const parsed = readStandalonePage(fakeDoc(JSON.stringify(payload)));
+  expect(parsed.found).toBe(true);
+  if (!parsed.found || !parsed.page) throw new Error("expected parsed page");
+  expect(parsed.page.page_blocks).toEqual([]);
+  expect(parsed.page.story).toBeNull();
+  expect(parsed.page.withdrawn_reason).toBe("Closed 2:15 PM: Superseded by plan B");
+
+  const standaloneHtml = renderToStaticMarkup(<StandalonePageApp page={parsed.page} search="?drive=drive%3Aa" />);
+  expect(standaloneHtml).toContain("Closed 2:15 PM: Superseded by plan B");
+  expect(standaloneHtml).not.toContain("SECRET WITHDRAWN");
+
+  const linkedHtml = renderToStaticMarkup(
+    <LinkedPageView driveId="drive:a" driveName="Alpha" pageId="page-dec-77" page={parsed.page} />,
+  );
+  expect(linkedHtml).toContain("Closed 2:15 PM: Superseded by plan B");
+  expect(linkedHtml).not.toContain("SECRET WITHDRAWN");
+});
+
+test("toCcPageDoc forwards captioned blank diagrams while dropping uncaptioned blank diagrams", () => {
+  const doc = toCcPageDoc({
+    id: "page-blank-diag",
+    title: "Diagram blanks",
+    page_blocks: [
+      { kind: "visual", visual: "mermaid", source: "   ", caption: "Pending flowchart" },
+      { kind: "diagram", format: "dot", source: "", caption: "Pending graph" },
+      { kind: "diagram", format: "mermaid", source: "   " },
+    ],
+  });
+  expect(doc.blocks).toEqual([
+    { kind: "diagram", format: "mermaid", source: "   ", caption: "Pending flowchart" },
+    { kind: "diagram", format: "dot", source: "", caption: "Pending graph" },
+  ]);
 });
