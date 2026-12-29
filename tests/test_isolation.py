@@ -2131,14 +2131,20 @@ def test_scoped_serve_subprocess_startup_read_and_durable_write_timings_and_no_h
         launcher.write_text(
             textwrap.dedent(
                 """
-                import asyncio, contextlib, json, sys, time
+                import sys, time
+                t_child_mono, t_child0 = time.monotonic(), time.perf_counter()
+                parent_mono = float(sys.argv[2])
+                import asyncio, contextlib, json
                 from pathlib import Path
                 from cc_unichat import cli, log, web
 
                 report_path = Path(sys.argv[1])
-                phases, ev_queries, db_ref = {}, [], []
                 t_start = time.perf_counter()
-                real_dl = cli.DriveLog
+                phases, ev_queries, db_ref = {
+                    "spawn_to_child_ms": round((t_child_mono - parent_mono) * 1000, 1),
+                    "child_import_ms": round((t_start - t_child0) * 1000, 1),
+                }, [], []
+                real_dl, real_drives = cli.DriveLog, cli.Drives
 
                 def traced_dl(path, *a, **kw):
                     t0 = time.perf_counter()
@@ -2146,7 +2152,44 @@ def test_scoped_serve_subprocess_startup_read_and_durable_write_timings_and_no_h
                     db_ref.append(dl.db)
                     phases["open_store_ms"] = round((time.perf_counter() - t0) * 1000, 1)
                     dl.db.set_trace_callback(lambda sql: ev_queries.append(sql) if "from events" in sql.lower() else None)
+                    real_of = dl.of
+
+                    def traced_of(drive):
+                        sl = real_of(drive)
+                        real_append = sl.append
+
+                        def traced_append(state, at, kind, subject, data, *args, **kwargs):
+                            if kind == "task.updated":
+                                tc0 = time.perf_counter()
+                                out = real_append(state, at, kind, subject, data, *args, **kwargs)
+                                phases["daemon_commit_ms"] = round((time.perf_counter() - tc0) * 1000, 2)
+                                return out
+                            return real_append(state, at, kind, subject, data, *args, **kwargs)
+
+                        sl.append = traced_append
+                        return sl
+
+                    dl.of = traced_of
                     return dl
+
+                class _TracedDrives(real_drives):
+                    async def respond(self, request, *, local=True):
+                        if isinstance(request, dict) and request.get("kind") == "task.updated":
+                            tr0 = time.perf_counter()
+                            out = await super().respond(request, local=local)
+                            phases["daemon_respond_ms"] = round((time.perf_counter() - tr0) * 1000, 2)
+                            phases["daemon_write_count"] = phases.get("daemon_write_count", 0) + 1
+                            return out
+                        return await super().respond(request, local=local)
+
+                    async def handle(self, reader, writer):
+                        th0 = time.perf_counter()
+                        before = phases.get("daemon_write_count", 0)
+                        try:
+                            await super().handle(reader, writer)
+                        finally:
+                            if phases.get("daemon_write_count", 0) > before:
+                                phases["daemon_ack_ms"] = round((time.perf_counter() - th0) * 1000, 2)
 
                 def is_indexed_max_seq(db, sql):
                     if " ".join(sql.lower().split()) not in {
@@ -2159,6 +2202,7 @@ def test_scoped_serve_subprocess_startup_read_and_durable_write_timings_and_no_h
                     return "Last" in ops and "Rewind" not in ops and "Next" not in ops and "SCAN" not in plan.upper()
 
                 cli.DriveLog = traced_dl
+                cli.Drives = _TracedDrives
                 cli.EXECUTORS = dict.fromkeys(cli.EXECUTORS, lambda *_: asyncio.sleep(0))
                 cli.changes.REPOS = {}
                 cli.cci.drives = set
@@ -2180,7 +2224,6 @@ def test_scoped_serve_subprocess_startup_read_and_durable_write_timings_and_no_h
                         phases["startup_event_queries"] = len(bad)
                         if bad:
                             phases["startup_bad_queries"] = bad
-                        report_path.write_text(json.dumps(phases))
                         stopper = asyncio.create_task(asyncio.to_thread(sys.stdin.readline))
                         stopper.add_done_callback(lambda _: task.cancel())
                         return contextlib.nullcontext()
@@ -2194,6 +2237,7 @@ def test_scoped_serve_subprocess_startup_read_and_durable_write_timings_and_no_h
                     finally:
                         if stopper is not None:
                             stopper.cancel()
+                        report_path.write_text(json.dumps(phases))
 
                 asyncio.run(run_entry())
                 """
@@ -2208,9 +2252,9 @@ def test_scoped_serve_subprocess_startup_read_and_durable_write_timings_and_no_h
 
         def measure(label: str, prio: int) -> dict[str, Any]:
             rep = root / f"{label}.json"
-            t0 = _time.perf_counter()
+            t0, t0_mono = _time.perf_counter(), _time.monotonic()
             proc = subprocess.Popen(
-                [sys.executable, str(launcher), str(rep)],
+                [sys.executable, str(launcher), str(rep), repr(t0_mono)],
                 env=env,
                 stdin=subprocess.PIPE,
                 stdout=subprocess.PIPE,
@@ -2228,29 +2272,42 @@ def test_scoped_serve_subprocess_startup_read_and_durable_write_timings_and_no_h
                     {"drive": ask_a, "kind": "task.updated", "subject": task_a, "data": {"priority": prio}}
                 ).encode() + b"\n"
                 receipt: dict[str, Any] | None = None
+                poll_connect_errors, write_attempts, starting_up_refusals = 0, 0, 0
+                t_req0 = t_connected = t_req1 = t0
                 deadline = t0 + 10.0
                 while _time.perf_counter() < deadline:
                     if proc.poll() is not None:
                         raise AssertionError(f"daemon exited ({proc.returncode}): {proc.stderr.read()}")
                     try:
+                        t_req0 = _time.perf_counter()
                         with socket.socket(socket.AF_UNIX) as client:
                             client.settimeout(1.0)
                             client.connect(str(home / "ccu.sock"))
+                            t_connected = _time.perf_counter()
+                            write_attempts += 1
                             client.sendall(write_req)
                             line = client.makefile().readline().strip()
+                        t_req1 = _time.perf_counter()
                         if line:
                             ans = json.loads(line)
                             if "seq" in ans:
                                 receipt = ans
                                 break
-                            if "refused" in ans and "starting up" not in ans["refused"]:
+                            if "refused" in ans and "starting up" in ans["refused"]:
+                                starting_up_refusals += 1
+                            elif "refused" in ans:
                                 raise AssertionError(f"{label}: unexpected refusal: {ans}")
                     except OSError:
+                        poll_connect_errors += 1
                         _time.sleep(0.01)
-                write_ms = round((_time.perf_counter() - t0) * 1000, 1)
+                write_ms = round((t_req1 - t0) * 1000, 1)
+                setup_before_write_ms = round((t_req0 - t0) * 1000, 1)
+                client_connect_ms = round((t_connected - t_req0) * 1000, 2)
+                client_write_ms = round((t_req1 - t_req0) * 1000, 2)
                 assert receipt is not None, f"{label}: no task.updated receipt within 10s"
 
                 # 3. Verify receipt against owning drive's committed event in SQLite.
+                t_obs0 = _time.perf_counter()
                 ro_store = log.DriveLog(home / "log.db", readonly=True)
                 try:
                     row = ro_store.db.execute(
@@ -2260,19 +2317,31 @@ def test_scoped_serve_subprocess_startup_read_and_durable_write_timings_and_no_h
                     assert json.loads(row[3])["priority"] == prio
                 finally:
                     ro_store.db.close()
+                t_verify1 = _time.perf_counter()
 
-                # Wait briefly for phase report then cleanly stop daemon.
-                for _ in range(200):
-                    if rep.is_file():
-                        break
-                    _time.sleep(0.01)
-                phases = json.loads(rep.read_text()) if rep.is_file() else {}
+                # Cleanly stop daemon and read final phase report (written on exit after durable ack).
                 assert proc.stdin is not None
                 proc.stdin.write("stop\n")
                 proc.stdin.flush()
                 proc.stdin.close()
                 assert proc.wait(timeout=15) == 0, proc.stderr.read()
-                return {"label": label, "cli_read_ms": read_ms, "durable_write_ms": write_ms, **phases}
+                phases = json.loads(rep.read_text()) if rep.is_file() else {}
+                t_stop1 = _time.perf_counter()
+                return {
+                    "label": label,
+                    "cli_read_ms": read_ms,
+                    "durable_write_ms": write_ms,
+                    "setup_before_write_ms": setup_before_write_ms,
+                    "poll_connect_errors": poll_connect_errors,
+                    "write_attempts": write_attempts,
+                    "starting_up_refusals": starting_up_refusals,
+                    "client_connect_ms": client_connect_ms,
+                    "client_write_ms": client_write_ms,
+                    "observe_verify_ms": round((t_verify1 - t_obs0) * 1000, 2),
+                    "observe_stop_ms": round((t_stop1 - t_verify1) * 1000, 2),
+                    "observe_total_ms": round((t_stop1 - t_obs0) * 1000, 2),
+                    **phases,
+                }
             finally:
                 if proc.poll() is None:
                     proc.kill()
@@ -2282,8 +2351,15 @@ def test_scoped_serve_subprocess_startup_read_and_durable_write_timings_and_no_h
         reopen = measure("reopen", 2)
         with capsys.disabled():
             print(f"\nSCOPED_STARTUP_TIMINGS={json.dumps({'first': first, 'reopen': reopen})}", flush=True)
-        assert first["startup_event_queries"] == 0 and reopen["startup_event_queries"] == 0
-        assert first["durable_write_ms"] < 2000.0 and reopen["durable_write_ms"] < 2000.0
+        for sample in (first, reopen):
+            assert sample["startup_event_queries"] == 0
+            assert sample["write_attempts"] == 1 and sample["starting_up_refusals"] == 0
+            assert sample["daemon_write_count"] == 1
+            assert sample["cli_read_ms"] <= 100.0
+            assert sample["client_write_ms"] <= 100.0
+            assert sample["daemon_ack_ms"] <= 100.0
+            assert sample["daemon_commit_ms"] <= 100.0
+            assert sample["durable_write_ms"] < 2000.0
 
 
 @pytest.mark.anyio
