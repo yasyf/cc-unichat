@@ -3782,7 +3782,7 @@ async def test_scoped_change_detail_cards_approvals_isolation_redaction_stale_an
         )
         ap_full = Approval(
             id=app_full, wait=OWNER, ask=ask_a, lane="lane-a", change="acme/alpha#11",
-            doc={"blocks": [{"kind": "change", "change": "acme/alpha#11"}, {"kind": "options", "options": [{"label": APPROVE}, {"label": "Hold"}], "recommended": "Hold", "reason": "ci/lint failed with X-CCU-Token: tokensecret99; see {dec-valid|Baseline}"}]},
+            doc={"blocks": [{"kind": "change", "change": "acme/alpha#11"}, {"kind": "options", "options": [{"label": APPROVE}, {"label": "Hold"}], "recommended": "Hold", "reason": "ci/lint failed with X-CCU-Token: tokensecret99 — see {dec-valid|Baseline}"}]},
         )
         ch_norec = Change(id="acme/alpha#12", wait=OWNER, repo="acme/alpha", number=12, ask=ask_a, lane="lane-a", head=h2, read=h2, active=100.0, staging="https://staging.example/omit", verdict="green", approval=app_norec)
         ap_norec = Approval(id=app_norec, wait=OWNER, ask=ask_a, lane="lane-a", change="acme/alpha#12", doc={"blocks": [{"kind": "options", "options": [{"label": APPROVE}]}]})
@@ -3830,7 +3830,7 @@ async def test_scoped_change_detail_cards_approvals_isolation_redaction_stale_an
             "branch": "feat/change-detail",
             "url": "https://github.com/acme/alpha/pull/11",
             "recommended": "Hold",
-            "reason": "ci/lint failed with X-CCU-Token: …; see {dec-valid|Baseline}",
+            "reason": "ci/lint failed with X-CCU-Token: … — see {dec-valid|Baseline}",
         }
         forbidden_bytes = (
             b"ghp_1234567890abcdef",
