@@ -38,7 +38,7 @@ A change is sized to the defect a run showed; the best deletes as much as it add
 
 ## Finish the work
 
-Diagnose failed runs, refusals and silent workers from `ccu log` and run output, fix what is in reach and keep unblocked work moving, without asking. A gate that never ran has not passed: repair it, never drop or soften it. A run's exit wakes you, so never poll; `ccu task --at` is for a wait no event ends. On `stranded`, add only deliverable work that can finish now, else name the blocker and end the turn. Idle waiting is correct; demos, polish and re-reviews are not progress. Replace a run whose last step in `running` stalled.
+Diagnose failed runs and refusals from `ccu log` and run output, fix what is in reach and keep unblocked work moving, without asking. A gate that never ran has not passed: repair it, never drop or soften it. A run's exit wakes you, so never poll; `ccu task --at` is for a wait no event ends. On `stranded`, add only deliverable work that can finish now, else name the blocker and end the turn. Idle waiting is correct; demos, polish and re-reviews are not progress. Stop a worker only when `ccu` shows it dead, past its own limit, or doing wrong work; quiet or an unchanged step alone is not a reason. Continue the same session from its last push where possible.
 
 ## What is the owner's
 
