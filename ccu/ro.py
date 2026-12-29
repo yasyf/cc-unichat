@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import math
 import os
 import re
 import sqlite3
@@ -13,12 +14,14 @@ from collections.abc import Callable, Iterable, Mapping, Sequence
 from contextlib import closing, contextmanager
 from datetime import datetime, timedelta
 from datetime import time as clock_time
+from decimal import Decimal, InvalidOperation, localcontext
 from itertools import takewhile
 from pathlib import Path
 from typing import Any
 from zoneinfo import ZoneInfo
 
 META, BUDGET, JOB, BOX, HOLD_BOX = "lane-meta", "budget", "job", "box", "hold-box"
+SPEND_BUCKET = 900
 DECISIONS = frozenset(("Decision", "Approval", "PastQueue", "Raise"))
 RANKS = {"0": "incident", "1": "priority", "2": "other", "meta": "meta"}
 RED = frozenset({"failure", "error", "cancelled", "timed_out", "action_required", "startup_failure"})
@@ -173,9 +176,19 @@ def default_budget(b: Mapping[str, Any]) -> dict[str, Any]:
     return {"id": BUDGET, "ceilings": ceilings, "meta": b["meta"], "zone": b["zone"], **floats}
 
 
-def _budget(db: sqlite3.Connection, prof: Mapping[str, Any], on: str = "", d: tuple[str, ...] = ()) -> dict[str, Any]:
+def _budget(db: sqlite3.Connection, prof: Mapping[str, Any] | None, on: str = "", d: tuple[str, ...] = ()) -> dict[str, Any]:
     row = db.execute(f"select data from subjects where {on}id = ?", (*d, BUDGET)).fetchone()
-    return dec(json.loads(row[0])) if row is not None else default_budget(prof["budget"])
+    return dec(json.loads(row[0])) if row is not None else default_budget((prof or profiles())["budget"])
+
+
+def _dec_sum(vals: Iterable[Decimal]) -> Decimal:
+    with localcontext() as ctx:
+        ctx.prec = 50
+        return sum(vals, Decimal("0"))
+
+
+def _pos_dec(v: Any) -> Decimal:
+    return Decimal(str(float(v))) if isinstance(v, int | float) and not isinstance(v, bool) and math.isfinite(v) and v > 0 else Decimal("0")
 
 
 def bounds(at: float, zone: str) -> tuple[float, float]:
@@ -510,12 +523,15 @@ def _teardowns(db: sqlite3.Connection, lane_id: str, on: str = "", d: tuple[str,
     return {(w["ask"], td) for w in works if w["id"] in ran and not (w.get("needs") or {}).get("dropped") and (td := (w.get("needs") or {}).get("teardown"))}
 
 
-def _runs_today(db: sqlite3.Connection, start: float, on: str = "", d: tuple[str, ...] = ()) -> list[dict[str, Any]]:
+def _runs_today(
+    db: sqlite3.Connection, start: float, on: str = "", d: tuple[str, ...] = (), *, end: float | None = None
+) -> list[dict[str, Any]]:
+    hi = " and json_extract(data, '$.finished') < ?" if end is not None else ""
     q_idx = (
         f"select rowid, data from subjects indexed by subjects_open where {on}json_valid(data) and json_extract(data, '$.wait') is not null and kind = 'Run' "
-        f"union select rowid, data from subjects indexed by subjects_run_finished where {on}kind = 'Run' and json_valid(data) and json_extract(data, '$.finished') is not null and json_extract(data, '$.finished') >= ? order by 1"
+        f"union select rowid, data from subjects indexed by subjects_run_finished where {on}kind = 'Run' and json_valid(data) and json_extract(data, '$.finished') is not null and json_extract(data, '$.finished') >= ?{hi} order by 1"
     )
-    params = (*d, *d, start)
+    params = (*d, *d, start, *((end,) if end is not None else ()))
     try:
         rows = db.execute(q_idx, params)
     except sqlite3.OperationalError:
@@ -800,24 +816,107 @@ def read_show(
     return {"text": _live(db, at, prof, on, d) if data.get("full") else _attention(db, prof, 10, on, d)}
 
 
+def _spend_agg_ok(db: sqlite3.Connection, d: tuple[str, ...]) -> bool:
+    if not d:
+        return False
+    try:
+        return (
+            db.execute(
+                "select 1 from spend_agg a join state s on s.drive = a.drive and s.key = 'seq' "
+                "where a.drive = ? and a.seq = cast(s.value as integer)",
+                d,
+            ).fetchone()
+            is not None
+        )
+    except sqlite3.OperationalError:
+        return False
+
+
+def _local_runs(
+    db: sqlite3.Connection,
+    open_rows: Sequence[tuple[int, dict[str, Any]]],
+    start: float,
+    end: float,
+    roles: Mapping[str, Any],
+    on: str,
+    d: tuple[str, ...],
+) -> list[dict[str, Any]]:
+    by_rid: dict[int, dict[str, Any]] = {}
+    for rowid, r in open_rows:
+        if role_host(r["role"], r.get("host"), roles) == "local" and r.get("started") is not None and r["started"] < end and (r.get("finished") or end) >= start:
+            by_rid[rowid] = r
+    local_roles = {k for k, cfg in roles.items() if isinstance(cfg, Mapping) and cfg.get("host") == "local"}
+    if local_roles <= {"owner", "side", "operator", "find", "research", "review"}:
+        q = (
+            f"select rowid, data from subjects where {on}kind = 'Run' and json_valid(data) "
+            "and json_extract(data, '$.finished') is not null and json_extract(data, '$.started') is not null "
+            "and (json_extract(data, '$.host') = 'local' or json_extract(data, '$.role') in ('owner', 'side', 'operator', 'find', 'research', 'review')) "
+            "and json_extract(data, '$.finished') >= ? and json_extract(data, '$.started') < ? order by rowid"
+        )
+        rows = _indexed(db, "subjects_run_local", q, (*d, start, end))
+    else:
+        q = (
+            f"select rowid, data from subjects where {on}kind = 'Run' and json_valid(data) "
+            "and json_extract(data, '$.finished') is not null and json_extract(data, '$.started') is not null "
+            "and json_extract(data, '$.finished') >= ? and json_extract(data, '$.started') < ? order by rowid"
+        )
+        rows = _indexed(db, "subjects_run_finished", q, (*d, start, end))
+    for rowid, raw in rows:
+        if rowid not in by_rid:
+            r = dec(json.loads(raw))
+            if role_host(r["role"], r.get("host"), roles) == "local" and r.get("started") is not None and r["started"] < end and (r.get("finished") or end) >= start:
+                by_rid[rowid] = r
+    return [
+        {"run": r["id"], "role": r["role"], "about": r["about"], "started": r.get("started"), "finished": r.get("finished")}
+        for _, r in sorted(by_rid.items())
+    ]
+
+
 def read_spend(
     db: sqlite3.Connection,
     at: float,
-    prof: Mapping[str, Any],
+    prof: Mapping[str, Any] | None,
     *,
     subject: str = "",
+    brief: bool = False,
     on: str = "",
     d: tuple[str, ...] = (),
 ) -> dict[str, Any]:
-    plan, roles = _budget(db, prof, on, d), prof["role"]
+    plan = _budget(db, prof, on, d)
     zone = plan["zone"]
     start, end = bounds(at, zone)
-    all_runs = _runs_today(db, start, on, d)
-    runs = _spent_runs(all_runs, start, end)
+    b0, b1 = math.floor(start) // SPEND_BUCKET, math.floor(end) // SPEND_BUCKET
+    use_agg = bool(d) and start == b0 * SPEND_BUCKET and end == b1 * SPEND_BUCKET and _spend_agg_ok(db, d)
+    open_rows: list[tuple[int, dict[str, Any]]] = []
+    roll_rows: list[tuple[str, str, str, str, str]] = []
+    all_runs: list[dict[str, Any]] = []
+    if use_agg:
+        open_rows = [(int(rid), dec(json.loads(raw))) for rid, raw in _open_rows(db, "rowid, data", " and kind = 'Run' order by rowid", (), on, d)]
+        runs: list[Mapping[str, Any]] = [
+            r for _, r in open_rows if r.get("held") is None and (r.get("finished") is None or start <= r["finished"] < end)
+        ]
+        try:
+            roll_rows = db.execute(
+                "select lane, role, model, scope, dollars from spend_roll where drive = ? and bucket >= ? and bucket < ?",
+                (d[0], b0, b1),
+            ).fetchall()
+        except sqlite3.OperationalError:
+            use_agg = False
+    if not use_agg:
+        all_runs = _runs_today(db, start, on, d, end=end if subject else None)
+        runs = _spent_runs(all_runs, start, end)
+        roll_rows = []
     subs: dict[str, tuple[str, dict[str, Any]]] = {r["id"]: ("Run", r) for r in runs}
     need: set[str] = {META, *(k for k in plan["ceilings"] if k not in RANKS), *([subject] if subject else ())}
     for r in runs:
         need.update(x for x in (r.get("lane"), r.get("about"), *(r.get("asks") or ())) if x)
+    for lane_ref, _, _, scope, _ in roll_rows:
+        if lane_ref:
+            need.add(lane_ref[1:] if lane_ref.startswith("?") else lane_ref)
+        if scope.startswith("L:"):
+            need.update(x for x in json.loads(scope[2:]) if isinstance(x, str) and x)
+        elif len(scope) > 2:
+            need.add(scope[2:])
     while need:
         before = set(subs)
         _by_ids(db, need, subs, on, d)
@@ -831,21 +930,66 @@ def read_spend(
         return {"unknown": subject}
     wq = f"select 1 from subjects where {on}kind = 'Task' and json_valid(data) and json_extract(data, '$.needs.node') = 'work' and json_extract(data, '$.ask') = ? limit 1"
     works = {sid for sid, (k, _) in subs.items() if k == "Ask" and _indexed(db, "subjects_work", wq, (*d, sid)).fetchone()}
-    by_key: dict[str, float] = defaultdict(float)
-    by: dict[str, dict[str, float]] = {k: defaultdict(float) for k in ("lane", "role", "model", "class", "ask")}
-    total, kinds = sum(r.get("dollars", 0.0) for r in runs), defaultdict(int)
+    by_key_d: dict[str, list[Decimal]] = defaultdict(list)
+    by_d: dict[str, dict[str, list[Decimal]]] = {k: defaultdict(list) for k in ("lane", "role", "model", "class", "ask")}
+    total_parts: list[Decimal] = []
+    kinds: dict[str, int] = defaultdict(int)
+    ans_cache: dict[str, bool] = {}
+
+    def is_ans_card(ask: Mapping[str, Any]) -> bool:
+        aid = ask["id"]
+        if (hit := ans_cache.get(aid)) is None:
+            hit = ans_cache[aid] = _answered_card(db, subs, ask, on, d) is not None
+        return hit
+
+    for lane_ref, role, model, scope, raw_usd in roll_rows:
+        try:
+            usd = Decimal(raw_usd)
+        except InvalidOperation:
+            continue
+        if usd <= 0:
+            continue
+        total_parts.append(usd)
+        lane = _lane_of(subs, lane_ref[1:]) if lane_ref.startswith("?") else (lane_ref or None)
+        found_ln = subs.get(lane or "")
+        rk = str(found_ln[1].get("rank", 2)) if found_ln and found_ln[0] == "Lane" else "0" if lane is None and role == "judge" else "2"
+        if scope.startswith("L:"):
+            asks = json.loads(scope[2:])
+            found_a = [subs[aid][1] for aid in asks if aid in subs and subs[aid][0] == "Ask"]
+            real_a = [a for a in found_a if not is_ans_card(a)] or found_a
+            ask_id = real_a[0]["id"] if len(real_a) == 1 else None
+            if rk != "2" or not works:
+                key = rk
+            else:
+                drv_ids = {dr for aid in asks if (dr := _ask_drive(subs, works, aid))}
+                key = next(iter(drv_ids)) if len(drv_ids) == 1 else rk
+        else:
+            aid = scope[2:] or None
+            ask_id = aid if aid and aid in subs and subs[aid][0] == "Ask" else None
+            key = rk if rk != "2" or not works else (_ask_drive(subs, works, ask_id) or rk)
+        by_key_d[key].append(usd)
+        if lane == META:
+            by_key_d["meta"].append(usd)
+        cols = {"lane": lane, "role": role, "model": model or None, "class": "meta" if lane == META else "product", "ask": ask_id}
+        for k, v in cols.items():
+            by_d[k][v or "unknown"].append(usd)
     for r in runs:
-        if usd := r.get("dollars", 0.0):
+        if usd := _pos_dec(r.get("dollars", 0.0)):
+            total_parts.append(usd)
             lane = _lane_of(subs, r["id"])
             for k in (_key_of(db, subs, r, works, on, d), *(("meta",) if lane == META else ())):
-                by_key[k] += usd
+                by_key_d[k].append(usd)
             cols = {"lane": lane, "role": r["role"], "model": pick_model(r.get("model"), r.get("tokens")), "class": "meta" if lane == META else "product", "ask": _ask_of(db, subs, r["id"], on, d)}
             for k, v in cols.items():
-                by[k][v or "unknown"] += usd
+                by_d[k][v or "unknown"].append(usd)
         for key, count in (r.get("tokens") or {}).items():
             kinds[key.rpartition("/")[2]] += count
+    by_key = {k: float(_dec_sum(vs)) for k, vs in by_key_d.items()}
+    by = {dim: {k: float(_dec_sum(vs)) for k, vs in m.items()} for dim, m in by_d.items()}
+    total = float(_dec_sum(total_parts))
     day, adds = today(at, zone), defaultdict(float)
-    for (raw,) in db.execute(f"select data from subjects where {on}kind = 'Raise'", d):
+    rq = f"select data from subjects where {on}kind = 'Raise' and json_valid(data) and json_extract(data, '$.day') = ?"
+    for (raw,) in _indexed(db, "subjects_raise_day", rq, (*d, day)):
         r = dec(json.loads(raw))
         if r.get("day") == day and (m := RAISED.fullmatch(r.get("answer") or "")):
             adds[r["key"]] += r["amount"] if r["answer"] == r["label"] else float(m[1].replace(",", ""))
@@ -866,7 +1010,7 @@ def read_spend(
         return (a.get("title") or a["words"]).strip().split("\n", 1)[0]
 
     if subject:
-        return {"drive": subject, "name": dname(subject), "day": day, "dollars": by_key[subject], "ceiling": ceiling(subject)}
+        return {"drive": subject, "name": dname(subject), "day": day, "dollars": by_key.get(subject, 0.0), "ceiling": ceiling(subject)}
 
     mq = f"select count(*) from subjects where {on}kind = 'Change' and json_valid(data) and json_extract(data, '$.status') = 'merged' and json_extract(data, '$.active') >= ? and json_extract(data, '$.active') < ?"
     merged = _indexed(db, "subjects_merged", mq, (*d, start, end)).fetchone()[0]
@@ -875,12 +1019,32 @@ def read_spend(
     product, meta = by["class"].get("product", 0.0), by["class"].get("meta", 0.0)
     meta_key = ("meta",) if has_meta else ()
     caps = {
-        RANKS[k] if k in RANKS else f"drive {dname(k)} ({k})": [by_key[k], ceiling(k)]
+        RANKS[k] if k in RANKS else f"drive {dname(k)} ({k})": [by_key.get(k, 0.0), ceiling(k)]
         for k in (*plan["ceilings"], *sorted((k for k in by_key if k not in RANKS), key=seq), *meta_key)
     }
-    out: dict[str, Any] = {"day": day, "dollars": total, "by": {k: dict(v) for k, v in by.items()}, "tokens": dict(kinds)}
+    out: dict[str, Any] = {"day": day, "dollars": total, "by": by}
     out |= {"ceilings": caps, "per_merged_change": product / merged if merged else None, "per_answered_ask": product / answered if answered else None}
-    return out | {"meta_share": meta / total if total else 0.0, **_hosts_of(all_runs, runs, start, end, roles)}
+    out |= {"meta_share": meta / total if total else 0.0}
+    if brief:
+        return out
+    roles = (prof or profiles())["role"]
+    if use_agg:
+        released = sum(
+            1 for r in runs if r.get("finished") is not None and r.get("stream") and role_host(r["role"], r.get("host"), roles) in ("remote", BOX)
+        )
+        for mk, k, cnt in db.execute(
+            "select kind, k, count from spend_meta where drive = ? and bucket >= ? and bucket < ?",
+            (d[0], b0, b1),
+        ):
+            if mk == "t":
+                kinds[k] += int(cnt)
+            elif mk == "r":
+                r_role, _, r_host = k.partition("\x00")
+                if role_host(r_role, r_host or None, roles) in ("remote", BOX):
+                    released += int(cnt)
+        held = sorted(r["id"] for _, r in open_rows if r.get("held") is not None)
+        return out | {"tokens": dict(kinds), "released": released, "held": held, "local": _local_runs(db, open_rows, start, end, roles, on, d)}
+    return out | {"tokens": dict(kinds), **_hosts_of(all_runs, runs, start, end, roles)}
 
 
 def read_log(
@@ -994,15 +1158,15 @@ def read_db(
         else:
             on, d = "", ()
         with _snapshot(db, on, d) as saved_seq:
-            if prof is None and ((local and data.get("run")) or kind == "spend" or (kind == "show" and not data.get("list"))):
+            need_prof = (local and data.get("run")) or (kind == "show" and not data.get("list")) or (kind == "spend" and not subject and not data.get("brief"))
+            if prof is None and need_prof:
                 prof = profiles()
             if prof is not None and (why := _caller_refused(db, data, prof, local, on, d)):
                 return {"refused": why}
             if kind == "log":
                 return read_log(db, subject, data, saved_seq, on, d)
             if kind == "spend":
-                assert prof is not None
-                return read_spend(db, at, prof, subject=subject, on=on, d=d)
+                return read_spend(db, at, prof, subject=subject, brief=bool(data.get("brief")), on=on, d=d)
             return read_show(db, subject, data, at, prof, on, d)
     except RuntimeError as error:
         return {"refused": str(error)}

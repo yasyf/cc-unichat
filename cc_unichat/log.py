@@ -4,6 +4,7 @@ import dataclasses
 import fcntl
 import hashlib
 import json
+import math
 import os
 import re
 import shutil
@@ -16,10 +17,12 @@ import time
 import tomllib
 from collections.abc import Callable, Collection, Iterable, Iterator, Mapping, Sequence
 from contextlib import closing, contextmanager, nullcontext, suppress
-from decimal import ROUND_FLOOR, ROUND_HALF_UP, Decimal
+from decimal import ROUND_FLOOR, ROUND_HALF_UP, Decimal, InvalidOperation
 from pathlib import Path
 from types import MappingProxyType
 from typing import Any
+
+from ccu.ro import SPEND_BUCKET, _dec_sum, _pos_dec, pick_model
 
 from . import clock, doc, meta
 from .model import (
@@ -62,6 +65,8 @@ create index if not exists subjects_lane on subjects (json_extract(data, '$.lane
 create index if not exists subjects_ask on subjects (json_extract(data, '$.ask'), kind) where json_valid(data) and json_extract(data, '$.ask') is not null;
 create index if not exists subjects_about on subjects (json_extract(data, '$.about'), kind) where json_valid(data) and json_extract(data, '$.about') is not null;
 create index if not exists subjects_run_finished on subjects (json_extract(data, '$.finished')) where kind = 'Run' and json_valid(data) and json_extract(data, '$.finished') is not null;
+create index if not exists subjects_run_local on subjects (json_extract(data, '$.finished')) where kind = 'Run' and json_valid(data) and json_extract(data, '$.finished') is not null and json_extract(data, '$.started') is not null and (json_extract(data, '$.host') = 'local' or json_extract(data, '$.role') in ('owner', 'side', 'operator', 'find', 'research', 'review'));
+create index if not exists subjects_raise_day on subjects (json_extract(data, '$.day')) where kind = 'Raise' and json_valid(data);
 create index if not exists subjects_work on subjects (json_extract(data, '$.ask')) where kind = 'Task' and json_valid(data) and json_extract(data, '$.needs.node') = 'work';
 create index if not exists subjects_task_state on subjects (coalesce(json_type(data, '$.wait'), 'null'), data ->> '$.outcome', data ->> '$.ask') where kind = 'Task' and json_valid(data);
 create index if not exists subjects_dec_answered on subjects (coalesce(json_extract(data, '$.answered_at'), 0.0) desc, coalesce(json_extract(data, '$.answer_seq'), 0) desc, id desc) where kind in ('Decision', 'Raise') and json_valid(data) and json_extract(data, '$.wait') is null and json_extract(data, '$.answer') is not null;
@@ -107,6 +112,8 @@ create index if not exists subjects_lane on subjects (drive, json_extract(data, 
 create index if not exists subjects_ask on subjects (drive, json_extract(data, '$.ask'), kind) where json_valid(data) and json_extract(data, '$.ask') is not null;
 create index if not exists subjects_about on subjects (drive, json_extract(data, '$.about'), kind) where json_valid(data) and json_extract(data, '$.about') is not null;
 create index if not exists subjects_run_finished on subjects (drive, json_extract(data, '$.finished')) where kind = 'Run' and json_valid(data) and json_extract(data, '$.finished') is not null;
+create index if not exists subjects_run_local on subjects (drive, json_extract(data, '$.finished')) where kind = 'Run' and json_valid(data) and json_extract(data, '$.finished') is not null and json_extract(data, '$.started') is not null and (json_extract(data, '$.host') = 'local' or json_extract(data, '$.role') in ('owner', 'side', 'operator', 'find', 'research', 'review'));
+create index if not exists subjects_raise_day on subjects (drive, json_extract(data, '$.day')) where kind = 'Raise' and json_valid(data);
 create index if not exists subjects_work on subjects (drive, json_extract(data, '$.ask')) where kind = 'Task' and json_valid(data) and json_extract(data, '$.needs.node') = 'work';
 create index if not exists subjects_task_state on subjects (drive, coalesce(json_type(data, '$.wait'), 'null'), data ->> '$.outcome', data ->> '$.ask') where kind = 'Task' and json_valid(data);
 create index if not exists subjects_task_bucket on subjects (drive, {TASK_BUCKET_EXPR}) where kind = 'Task' and json_valid(data);
@@ -148,6 +155,16 @@ create index if not exists task_ask_min on task_ask (drive, ask_closed, min_rowi
 create table if not exists task_progress (drive text not null check (drive != ''), ask text not null,
     work text not null, node text not null, check_id text not null, demand integer not null, passed integer not null,
     primary key (drive, ask, work, node, check_id)) without rowid;
+create table if not exists spend_agg (drive text primary key check (drive != ''), seq integer not null,
+    all_time text not null) without rowid;
+create table if not exists spend_bucket (drive text not null check (drive != ''), bucket integer not null,
+    total text not null, primary key (drive, bucket)) without rowid;
+create table if not exists spend_roll (drive text not null check (drive != ''), bucket integer not null,
+    lane text not null, role text not null, model text not null, scope text not null, dollars text not null,
+    primary key (drive, bucket, lane, role, model, scope)) without rowid;
+create table if not exists spend_meta (drive text not null check (drive != ''), bucket integer not null,
+    kind text not null, k text not null, count integer not null,
+    primary key (drive, bucket, kind, k)) without rowid;
 create virtual table if not exists search using fts5(drive, data, content='', tokenize='trigram case_sensitive 1');
 """
 DRIVE_SUB = (
@@ -157,7 +174,10 @@ DRIVE_META = "insert into state values(?,?,?) on conflict(drive, key) do update 
 OWNING = tuple("asks parent about ask change decision run release record target source lane scope".split())
 LISTENER_OUTBOX = frozenset({"subscribe", "cci.follow", "hear", "cci.reads"})
 DRIVE_TABLES = frozenset("events outbox subjects state inbox carried".split())
-FENCE_TABLES = ("events", "outbox", "subjects", "state", "inbox", "deliveries", "heard", "unclaimed", "refs", "carried", "task_agg", "task_ask", "task_progress")
+FENCE_TABLES = (
+    "events", "outbox", "subjects", "state", "inbox", "deliveries", "heard", "unclaimed", "refs", "carried",
+    "task_agg", "task_ask", "task_progress", "spend_agg", "spend_bucket", "spend_roll", "spend_meta",
+)
 FENCE_CHECK = "select 1 from sqlite_schema where type = 'trigger' and name = 'fence_events_i'"
 LEGACY_CCI_DRIVES = frozenset("ccu context github trunk".split())
 ZEROED_OLD_FOLLOWERS = frozenset({"cci:github", "cci:trunk"})
@@ -282,6 +302,174 @@ def _rebuild_task_agg(db: sqlite3.Connection, drive: str, seq_n: int) -> None:
         "seq=excluded.seq, working=excluded.working, stopped=excluded.stopped, done=excluded.done, "
         "failed=excluded.failed, proven=excluded.proven, remaining=excluded.remaining",
         (drive, seq_n, counts["working"], counts["stopped"], counts["done"], counts["failed"], proven, remaining),
+    )
+
+
+SpendParts = tuple[
+    Decimal,
+    tuple[int, Decimal] | None,
+    tuple[int, str, str, str, str, Decimal] | None,
+    tuple[tuple[int, str, int], ...],
+    tuple[int, str] | None,
+]
+ZERO_SPEND: SpendParts = (Decimal("0"), None, None, (), None)
+_SubLookup = Callable[[str], tuple[str, Mapping[str, Any]] | None]
+
+
+def _dec_str(v: Decimal) -> str:
+    return "0" if v == 0 else str(v)
+
+
+def _raw_asks(v: Any) -> list[str]:
+    if isinstance(v, Mapping) and len(v) == 1:
+        k, inner = next(iter(v.items()))
+        if k in ("~s", "~t") and isinstance(inner, list):
+            v = inner
+    return sorted(str(x) for x in v) if isinstance(v, list | tuple | set | frozenset) else []
+
+
+def _raw_tokens(v: Any) -> Mapping[str, int]:
+    if isinstance(v, Mapping) and len(v) == 1 and "~d" in v and isinstance(v["~d"], Mapping):
+        return v["~d"]
+    return v if isinstance(v, Mapping) else {}
+
+
+def _about_scope(get_sub: _SubLookup, about: str, asks: Any) -> str:
+    if not about:
+        return "A:"
+    if (first := get_sub(about)) is not None and first[0] == "Lane":
+        return "L:" + json.dumps(_raw_asks(asks), separators=(",", ":"))
+    cur, seen = about, set[str]()
+    while cur and cur not in seen and (entry := get_sub(cur)) is not None:
+        seen.add(cur)
+        kind, s = entry
+        if kind == "Ask":
+            return f"A:{cur}"
+        if kind == "Run" and isinstance(ab := s.get("about"), str) and (ae := get_sub(ab)) is not None and ae[0] == "Lane":
+            return "L:" + json.dumps(_raw_asks(s.get("asks")), separators=(",", ":"))
+        if isinstance(nxt := s.get("about"), str) and nxt:
+            cur = nxt
+            continue
+        if isinstance(aid := s.get("ask"), str) and aid:
+            return f"A:{aid}" if (ae := get_sub(aid)) is not None and ae[0] == "Ask" else "A:"
+        return "A:"
+    return "A:"
+
+
+def _spend_parts(
+    is_open: bool, held: Any, dollars: Any, finished: Any, lane: Any, about: Any, role: Any, model: Any,
+    tokens: Any, asks: Any, stream: Any, host: Any, get_sub: _SubLookup,
+) -> SpendParts:
+    usd, unheld = _pos_dec(dollars), held is None
+    all_u = usd if unheld else Decimal("0")
+    if is_open or not (isinstance(finished, int | float) and not isinstance(finished, bool) and math.isfinite(finished)):
+        return all_u, None, None, (), None
+    b, tok_map = math.floor(float(finished)) // SPEND_BUCKET, _raw_tokens(tokens)
+    toks: dict[str, int] = {}
+    for tk, tc in tok_map.items():
+        if isinstance(tc, int) and not isinstance(tc, bool) and tc:
+            kk = str(tk).rpartition("/")[2]
+            toks[kk] = toks.get(kk, 0) + tc
+    role_s, host_s, about_s = (v if isinstance(v, str) else "" for v in (role, host, about))
+    fin_b = (b, usd) if unheld and usd else None
+    if usd:
+        lane_ref = f"?{about_s}" if lane is None and about_s else (lane if isinstance(lane, str) else "")
+        mdl = pick_model(model if isinstance(model, str) else None, tok_map) or ""
+        roll_i: tuple[int, str, str, str, str, Decimal] | None = (b, lane_ref, role_s, mdl, _about_scope(get_sub, about_s, asks), usd)
+    else:
+        roll_i = None
+    return all_u, fin_b, roll_i, tuple((b, kk, tc) for kk, tc in sorted(toks.items())), (b, f"{role_s}\x00{host_s}") if stream else None
+
+
+def _spend_parts_raw(kind: str, raw_s: str, get_sub: _SubLookup) -> SpendParts:
+    if kind != "Run":
+        return ZERO_SPEND
+    try:
+        raw = json.loads(raw_s)
+    except ValueError:
+        return ZERO_SPEND
+    if not isinstance(raw, dict):
+        return ZERO_SPEND
+    g = raw.get
+    return _spend_parts(
+        g("wait") is not None, g("held"), g("dollars"), g("finished"), g("lane"), g("about"), g("role"), g("model"),
+        g("tokens"), g("asks"), g("stream"), g("host"), get_sub,
+    )
+
+
+def _spend_parts_sub(sub: Subject | None, get_sub: _SubLookup) -> SpendParts:
+    if not isinstance(sub, Run):
+        return ZERO_SPEND
+    return _spend_parts(
+        sub.open, sub.held, sub.dollars, sub.finished, sub.lane, sub.about, sub.role, sub.model,
+        sub.tokens, sub.asks, sub.stream, sub.host, get_sub,
+    )
+
+
+def _db_sub_lookup(db: sqlite3.Connection, drive: str) -> _SubLookup:
+    cache: dict[str, tuple[str, dict[str, Any]] | None] = {}
+
+    def get_sub(sid: str) -> tuple[str, Mapping[str, Any]] | None:
+        if sid in cache:
+            return cache[sid]
+        got = db.execute("select kind, data from subjects where drive = ? and id = ?", (drive, sid)).fetchone()
+        if got is None:
+            cache[sid] = None
+            return None
+        try:
+            raw = json.loads(got[1])
+            val = (got[0], raw) if isinstance(raw, dict) else None
+        except ValueError:
+            val = None
+        cache[sid] = val
+        return val
+
+    return get_sub
+
+
+def _mem_sub_lookup(subs: Mapping[str, Subject]) -> _SubLookup:
+    def get_sub(sid: str) -> tuple[str, Mapping[str, Any]] | None:
+        if (s := subs.get(sid)) is None:
+            return None
+        return type(s).__name__, {"about": getattr(s, "about", None), "ask": getattr(s, "ask", None), "asks": getattr(s, "asks", ())}
+
+    return get_sub
+
+
+def _rebuild_spend_agg(db: sqlite3.Connection, drive: str, seq_n: int) -> None:
+    db.execute("delete from spend_bucket where drive = ?", (drive,))
+    db.execute("delete from spend_roll where drive = ?", (drive,))
+    db.execute("delete from spend_meta where drive = ?", (drive,))
+    get_sub = _db_sub_lookup(db, drive)
+    all_vals: list[Decimal] = []
+    buckets: dict[int, list[Decimal]] = {}
+    rolls: dict[tuple[int, str, str, str, str], list[Decimal]] = {}
+    meta_c: dict[tuple[int, str, str], int] = {}
+    for (raw_s,) in db.execute(
+        "select data from subjects where drive = ? and kind = 'Run' and json_valid(data)", (drive,)
+    ):
+        all_u, fin_b, roll_i, tok_is, rel_i = _spend_parts_raw("Run", raw_s, get_sub)
+        if all_u:
+            all_vals.append(all_u)
+        if fin_b is not None:
+            buckets.setdefault(fin_b[0], []).append(fin_b[1])
+        if roll_i is not None:
+            rolls.setdefault(roll_i[:5], []).append(roll_i[5])
+        for b, tk, tc in tok_is:
+            k = (b, "t", tk)
+            meta_c[k] = meta_c.get(k, 0) + tc
+        if rel_i is not None:
+            k = (rel_i[0], "r", rel_i[1])
+            meta_c[k] = meta_c.get(k, 0) + 1
+    if b_rows := [(drive, b, _dec_str(t)) for b, vs in buckets.items() if (t := _dec_sum(vs)) > 0]:
+        db.executemany("insert into spend_bucket values(?,?,?)", b_rows)
+    if r_rows := [(drive, *k, _dec_str(t)) for k, vs in rolls.items() if (t := _dec_sum(vs)) > 0]:
+        db.executemany("insert into spend_roll values(?,?,?,?,?,?,?)", r_rows)
+    if m_rows := [(drive, *k, c) for k, c in meta_c.items() if c > 0]:
+        db.executemany("insert into spend_meta values(?,?,?,?,?)", m_rows)
+    db.execute(
+        "insert into spend_agg values(?,?,?) on conflict(drive) do update set seq=excluded.seq, all_time=excluded.all_time",
+        (drive, seq_n, _dec_str(_dec_sum(all_vals))),
     )
 
 
@@ -512,10 +700,35 @@ class Log:
         row_s = self.db.execute(f"select value from state where {on}key = 'seq'", d).fetchone()
         return int(json.loads(row_s[0])) if row_s is not None else 0
 
-    def spend_total(self) -> float:
+    def _spend_agg(self) -> Decimal | None:
+        _, d = self._on
+        if not d:
+            return None
+        try:
+            got = self.db.execute(
+                "select a.all_time "
+                "from spend_agg a join state s on s.drive = a.drive and s.key = 'seq' "
+                "where a.drive = ? and a.seq = cast(s.value as integer)",
+                d,
+            ).fetchone()
+        except sqlite3.OperationalError:
+            return None
+        if got is None:
+            return None
+        try:
+            return Decimal(got[0])
+        except InvalidOperation:
+            return None
+
+    def _spend_total_scan(self) -> float:
         on, d = self._on
         q = f"select json_extract(data, '$.dollars') from subjects where {on}kind = 'Run' and json_valid(data) and json_extract(data, '$.held') is null and json_extract(data, '$.dollars') > 0"
-        return float(sum((_dec(float(v)) for (v,) in _indexed(self.db, "subjects_kind", q, d) if isinstance(v, int | float) and not isinstance(v, bool) and v > 0), Decimal("0")))
+        return float(_dec_sum(_pos_dec(v) for (v,) in _indexed(self.db, "subjects_kind", q, d)))
+
+    def spend_total(self) -> float:
+        if (agg := self._spend_agg()) is not None:
+            return float(agg)
+        return self._spend_total_scan()
 
     def order_subs(self, subs: Mapping[str, Subject]) -> dict[str, Subject]:
         if len(subs) <= 1:
@@ -701,7 +914,7 @@ class Log:
                 pass
         return self._task_counts_scan()
 
-    def spend_finished(self, start: float, end: float) -> Decimal:
+    def _spend_finished_scan(self, start: float, end: float) -> Decimal:
         on, d = self._on
         q = (
             f"select json_extract(data, '$.dollars') from subjects where {on}kind = 'Run' and json_valid(data) "
@@ -711,7 +924,24 @@ class Log:
             "and json_extract(data, '$.dollars') > 0"
         )
         rows = _indexed(self.db, "subjects_run_finished", q, (*d, start, end))
-        return sum((_dec(float(v)) for (v,) in rows if isinstance(v, int | float) and not isinstance(v, bool) and v > 0), Decimal("0"))
+        return _dec_sum(_pos_dec(v) for (v,) in rows)
+
+    def spend_finished(self, start: float, end: float) -> Decimal:
+        if not (math.isfinite(start) and math.isfinite(end)) or start >= end:
+            return Decimal("0")
+        _, d = self._on
+        if d:
+            b0, b1 = math.floor(start) // SPEND_BUCKET, math.floor(end) // SPEND_BUCKET
+            if start == b0 * SPEND_BUCKET and end == b1 * SPEND_BUCKET and self._spend_agg() is not None:
+                try:
+                    rows = self.db.execute(
+                        "select total from spend_bucket where drive = ? and bucket >= ? and bucket < ?",
+                        (d[0], b0, b1),
+                    ).fetchall()
+                    return _dec_sum(Decimal(v) for (v,) in rows)
+                except (sqlite3.OperationalError, InvalidOperation):
+                    pass
+        return self._spend_finished_scan(start, end)
 
     def _drive_progress_scan(self) -> dict[str, int] | None:
         on, d = self._on
@@ -1092,6 +1322,167 @@ class Log:
         elif after.seq != int(cur[0]):
             self.db.execute("update task_agg set seq = ? where drive = ?", (after.seq, drive))
 
+    def _spend_sync_base(
+        self, drive: str, before: State, after: State, ids: Sequence[str], full: bool
+    ) -> tuple[int, Decimal, list[str], dict[str, SpendParts]] | None:
+        if full or not before.subjects:
+            return None
+        cur = self.db.execute(
+            "select a.seq, a.all_time "
+            "from spend_agg a join state s on s.drive = a.drive and s.key = 'seq' "
+            "where a.drive = ? and a.seq = cast(s.value as integer)",
+            (drive,),
+        ).fetchone()
+        if cur is None:
+            return None
+        try:
+            agg_seq, all_time = int(cur[0]), Decimal(cur[1])
+        except (ValueError, InvalidOperation):
+            return None
+        bsub, asub = before.subjects, after.subjects
+        run_ids: list[str] = []
+        for i in ids:
+            old, new = bsub.get(i), asub.get(i)
+            if isinstance(old, Run) or isinstance(new, Run):
+                run_ids.append(i)
+            elif old is not None and (
+                (new is None and isinstance(old, Lane | Ask | Task | Decision | Post) or (new is None and type(old).__name__ == "Change"))
+                or (new is not None and (type(old) is not type(new) or getattr(old, "ask", None) != getattr(new, "ask", None) or getattr(old, "about", None) != getattr(new, "about", None)))
+            ):
+                return None
+        prev: dict[str, SpendParts] = {}
+        if run_ids:
+            get_sub = _db_sub_lookup(self.db, drive)
+            for off in range(0, len(run_ids), 400):
+                chunk = run_ids[off : off + 400]
+                q = f"select id, kind, data from subjects where drive = ? and id in ({','.join('?' * len(chunk))})"
+                for sid, kind, raw_s in self.db.execute(q, (drive, *chunk)):
+                    prev[sid] = _spend_parts_raw(kind, raw_s, get_sub)
+        return agg_seq, all_time, run_ids, prev
+
+    def _sync_spend_agg(
+        self,
+        drive: str,
+        after: State,
+        base: tuple[int, Decimal, list[str], dict[str, SpendParts]] | None,
+    ) -> None:
+        if base is None:
+            _rebuild_spend_agg(self.db, drive, after.seq)
+            return
+        agg_seq, all_time, run_ids, prev = base
+        if not run_ids:
+            if after.seq != agg_seq:
+                self.db.execute("update spend_agg set seq = ? where drive = ?", (after.seq, drive))
+            return
+        asub, get_sub = after.subjects, _mem_sub_lookup(after.subjects)
+        all_deltas: list[Decimal] = []
+        bkt_d: dict[int, list[Decimal]] = {}
+        roll_d: dict[tuple[int, str, str, str, str], list[Decimal]] = {}
+        meta_d: dict[tuple[int, str, str], int] = {}
+        for i in run_ids:
+            old_p = prev.get(i, ZERO_SPEND)
+            new_p = _spend_parts_sub(asub.get(i), get_sub)
+            if old_p == new_p:
+                continue
+            o_all, o_bkt, o_roll, o_toks, o_rel = old_p
+            n_all, n_bkt, n_roll, n_toks, n_rel = new_p
+            if o_all != n_all:
+                all_deltas.extend((n_all, -o_all))
+            if o_bkt != n_bkt:
+                if o_bkt is not None:
+                    bkt_d.setdefault(o_bkt[0], []).append(-o_bkt[1])
+                if n_bkt is not None:
+                    bkt_d.setdefault(n_bkt[0], []).append(n_bkt[1])
+            if o_roll != n_roll:
+                if o_roll is not None:
+                    roll_d.setdefault(o_roll[:5], []).append(-o_roll[5])
+                if n_roll is not None:
+                    roll_d.setdefault(n_roll[:5], []).append(n_roll[5])
+            if o_toks != n_toks:
+                for b, tk, tc in o_toks:
+                    k = (b, "t", tk)
+                    meta_d[k] = meta_d.get(k, 0) - tc
+                for b, tk, tc in n_toks:
+                    k = (b, "t", tk)
+                    meta_d[k] = meta_d.get(k, 0) + tc
+            if o_rel != n_rel:
+                if o_rel is not None:
+                    k = (o_rel[0], "r", o_rel[1])
+                    meta_d[k] = meta_d.get(k, 0) - 1
+                if n_rel is not None:
+                    k = (n_rel[0], "r", n_rel[1])
+                    meta_d[k] = meta_d.get(k, 0) + 1
+        all_delta = _dec_sum(all_deltas) if all_deltas else Decimal("0")
+        if all_delta:
+            all_time = _dec_sum((all_time, all_delta))
+            if all_time < 0:
+                _rebuild_spend_agg(self.db, drive, after.seq)
+                return
+        for b, ds in bkt_d.items():
+            if not (delta := _dec_sum(ds)):
+                continue
+            row_b = self.db.execute("select total from spend_bucket where drive = ? and bucket = ?", (drive, b)).fetchone()
+            nxt = _dec_sum((Decimal(row_b[0]) if row_b is not None else Decimal("0"), delta))
+            if nxt < 0:
+                _rebuild_spend_agg(self.db, drive, after.seq)
+                return
+            if nxt == 0:
+                self.db.execute("delete from spend_bucket where drive = ? and bucket = ?", (drive, b))
+            else:
+                self.db.execute(
+                    "insert into spend_bucket values(?,?,?) on conflict(drive, bucket) do update set total=excluded.total",
+                    (drive, b, _dec_str(nxt)),
+                )
+        for rk, ds in roll_d.items():
+            if not (delta := _dec_sum(ds)):
+                continue
+            row_r = self.db.execute(
+                "select dollars from spend_roll where drive = ? and bucket = ? and lane = ? and role = ? and model = ? and scope = ?",
+                (drive, *rk),
+            ).fetchone()
+            nxt = _dec_sum((Decimal(row_r[0]) if row_r is not None else Decimal("0"), delta))
+            if nxt < 0:
+                _rebuild_spend_agg(self.db, drive, after.seq)
+                return
+            if nxt == 0:
+                self.db.execute(
+                    "delete from spend_roll where drive = ? and bucket = ? and lane = ? and role = ? and model = ? and scope = ?",
+                    (drive, *rk),
+                )
+            else:
+                self.db.execute(
+                    "insert into spend_roll values(?,?,?,?,?,?,?) "
+                    "on conflict(drive, bucket, lane, role, model, scope) do update set dollars=excluded.dollars",
+                    (drive, *rk, _dec_str(nxt)),
+                )
+        for mk, dc in meta_d.items():
+            if not dc:
+                continue
+            row_m = self.db.execute(
+                "select count from spend_meta where drive = ? and bucket = ? and kind = ? and k = ?",
+                (drive, *mk),
+            ).fetchone()
+            nxt_c = (int(row_m[0]) if row_m is not None else 0) + dc
+            if nxt_c < 0:
+                _rebuild_spend_agg(self.db, drive, after.seq)
+                return
+            if nxt_c == 0:
+                self.db.execute(
+                    "delete from spend_meta where drive = ? and bucket = ? and kind = ? and k = ?",
+                    (drive, *mk),
+                )
+            else:
+                self.db.execute(
+                    "insert into spend_meta values(?,?,?,?,?) "
+                    "on conflict(drive, bucket, kind, k) do update set count=excluded.count",
+                    (drive, *mk, nxt_c),
+                )
+        if all_delta or after.seq != agg_seq:
+            self.db.execute(
+                "update spend_agg set seq = ?, all_time = ? where drive = ?",
+                (after.seq, _dec_str(all_time), drive),
+            )
+
     def persist(
         self,
         before: State,
@@ -1103,6 +1494,7 @@ class Log:
     ) -> None:
         on, d = self._on
         upserts, gone, ids, meta_rows = self._diff(before, after, sent, full, refresh)
+        spend_base = self._spend_sync_base(d[0], before, after, ids, full) if d else None
         if full:
             self.db.execute(f"delete from subjects where {on}1", d)
             self.db.execute(f"delete from state where {on}key like 'sent:%'", d)
@@ -1116,6 +1508,7 @@ class Log:
             self._sync_refs(d[0], before.subjects, after.subjects, ids, full)
         if d:
             self._sync_task_agg(d[0], before, after, ids, full)
+            self._sync_spend_agg(d[0], after, spend_base)
         self.db.executemany(DRIVE_META if d else UPSERT_META, meta_rows)
 
     def replay(self, *, rebuild: bool = False) -> State:
@@ -1343,16 +1736,14 @@ class DriveLog:
                 self.db.close()
                 raise StateError(f"{self.path} is fenced after carry_back and cannot be opened for writing")
             self.db.executescript(DRIVE_SCHEMA)
-            self._ensure_task_agg()
+            self._ensure_aggs()
 
-    def _ensure_task_agg(self) -> None:
+    def _stale_drives(self, table: str) -> list[tuple[str, int]]:
         stale = self.db.execute(
-            "select s.drive, s.value from state s "
-            "left join task_agg a on a.drive = s.drive "
+            f"select s.drive, s.value from state s "
+            f"left join {table} a on a.drive = s.drive "
             "where s.key = 'seq' and (a.drive is null or a.seq != cast(s.value as integer))"
         ).fetchall()
-        if not stale:
-            return
         ready: list[tuple[str, int]] = []
         for dr, raw_v in stale:
             try:
@@ -1360,12 +1751,18 @@ class DriveLog:
                     ready.append((dr, seq_n))
             except ValueError:
                 continue
-        if not ready:
+        return ready
+
+    def _ensure_aggs(self) -> None:
+        t_ready, s_ready = self._stale_drives("task_agg"), self._stale_drives("spend_agg")
+        if not (t_ready or s_ready):
             return
         self.db.execute("begin immediate")
         with self.db:
-            for dr, seq_n in ready:
+            for dr, seq_n in t_ready:
                 _rebuild_task_agg(self.db, dr, seq_n)
+            for dr, seq_n in s_ready:
+                _rebuild_spend_agg(self.db, dr, seq_n)
 
     _committed, _tx = Log._committed, Log._tx
 
