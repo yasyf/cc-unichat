@@ -14,7 +14,7 @@ import tempfile
 import textwrap
 import time
 import warnings
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from contextlib import closing
 from dataclasses import dataclass, field, replace
 from pathlib import Path
@@ -5001,4 +5001,196 @@ def test_carry_back_permits_simultaneous_manual_differences_with_handoff_and_enf
     out_clean = tmp_path / "clean-out.db"
     log.carry_back(clean, out_clean, lock_path=tmp_path / "lk-clean", handoff=good_ho, config_path=good_cfg, mail_source=auth_src)
     assert out_clean.is_file()
+
+
+def test_carry_back_allows_finished_kept_boxes_and_exact_proven_live_follow_only(tmp_path: Path) -> None:
+    cfg = tmp_path / "old-ret.toml"
+    cfg.write_text(
+        'owner = "U1"\n[budget]\nmeta = 0.0\nzone = "UTC"\ndrive = 200.0\n[budget.ceilings]\n0 = 400.0\n1 = 200.0\n2 = 100.0\n'
+    )
+    bud = Budget(
+        id=BUDGET,
+        wait=None,
+        ceilings={"0": 400.0, "1": 200.0, "2": 100.0},
+        meta=0.0,
+        zone="UTC",
+        drive=200.0,
+        scoped=True,
+    )
+
+    def make_db(
+        name: str,
+        drive_id: str,
+        extra: Sequence[Subject],
+        *,
+        outbox: Sequence[tuple[str, str, str, dict[str, Any]]] = (),
+    ) -> Path:
+        p = tmp_path / f"{name}.db"
+        st = log.DriveLog(p)
+        base = State(seq=10).put(
+            Lane(id="lane-a", wait=None, channel="Ca", asks=frozenset({drive_id})),
+            Ask(id=drive_id, wait=OWNER, words="drive", source="Ca/1", lane="lane-a"),
+            bud,
+            *extra,
+        )
+        st.persist(drive_id, State(), base, {}, full=True)
+        for dr, oid, kind, data in outbox:
+            st.db.execute("insert into outbox values (?, ?, ?, ?)", (dr, oid, kind, json.dumps(data)))
+        st.db.commit()
+        st.db.close()
+        return p
+
+    # 1. Positive: finished pi_kept (ok + failed) and finished pi/stopped with session & no stream pass & retain released=False.
+    kept_ok = Run(
+        id="run-kept-1", wait=None, role="builder", about="task-1", lane="lane-a",
+        host="box-1", workspace="ws-kept-1", session="sess-1", driver="pi",
+        stream=str(tmp_path / "k1.jsonl"), finished=100.0, outcome="ok", released=False,
+    )
+    kept_fail = Run(
+        id="run-kept-2", wait=None, role="builder", about="task-2", lane="lane-a",
+        host="box-1", workspace="ws-kept-2", session="sess-2", driver="pi",
+        stream=str(tmp_path / "k2.jsonl"), finished=101.0, outcome="failed", released=False,
+    )
+    kept_stopped_nostream = Run(
+        id="run-kept-3", wait=None, role="builder", about="task-3", lane="lane-a",
+        host="box-1", workspace="ws-kept-3", session="sess-3", driver="pi",
+        stream=None, finished=102.0, outcome="stopped", released=False,
+    )
+    p_kept = make_db("kept-ok", "ask-1", [kept_ok, kept_fail, kept_stopped_nostream])
+    pre_kept = log.carry_back_preflight(p_kept, config_path=cfg)
+    assert pre_kept.ok and pre_kept.blockers == ()
+    out_kept = tmp_path / "kept-ok-out.db"
+    log.carry_back(p_kept, out_kept, lock_path=tmp_path / "lk-kept", config_path=cfg)
+    with closing((leg := Log(out_kept, readonly=True)).db):
+        loaded, _, _, _ = log.load_state(leg.db)
+        assert loaded is not None
+        for rid in ("run-kept-1", "run-kept-2", "run-kept-3"):
+            assert loaded[rid].released is False
+
+    # 2. Near-misses on finished released=False: lost retry, missing session, stopped with stream, stopped no session,
+    #    pending Release, and active workspace holder MUST ALL STILL BLOCK.
+    for tag, extra, pat in (
+        (
+            "lost-retry",
+            [Run(id="run-nm-1", wait=None, role="builder", about="t1", lane="lane-a", host="box-1", workspace="ws-nm-1", session="s1", driver="pi", finished=100.0, outcome="lost", released=False)],
+            "unreleased remote box ws-nm-1",
+        ),
+        (
+            "ok-no-session",
+            [Run(id="run-nm-2", wait=None, role="builder", about="t2", lane="lane-a", host="box-1", workspace="ws-nm-2", session=None, driver="pi", finished=100.0, outcome="ok", released=False)],
+            "unreleased remote box ws-nm-2",
+        ),
+        (
+            "stopped-with-stream",
+            [Run(id="run-nm-3", wait=None, role="builder", about="t3", lane="lane-a", host="box-1", workspace="ws-nm-3", session="s3", driver="pi", stream=str(tmp_path / "s3.jsonl"), finished=100.0, outcome="stopped", released=False)],
+            "unreleased remote box ws-nm-3",
+        ),
+        (
+            "stopped-no-session",
+            [Run(id="run-nm-4", wait=None, role="builder", about="t4", lane="lane-a", host="box-1", workspace="ws-nm-4", session=None, driver="pi", stream=None, finished=100.0, outcome="stopped", released=False)],
+            "unreleased remote box ws-nm-4",
+        ),
+        (
+            "pending-release",
+            [
+                kept_ok,
+                Release(id="release-run-kept-1", wait=Wait(deadline=999.0), stream=str(tmp_path / "k1.jsonl")),
+            ],
+            "box release\\(s\\) in flight",
+        ),
+        (
+            "active-holder",
+            [
+                kept_ok,
+                Run(id="run-holder", wait=Wait(deadline=999.0), role="builder", about="task-1", lane="lane-a", host="box-1", workspace="ws-kept-1"),
+            ],
+            "unreleased remote box ws-kept-1",
+        ),
+    ):
+        p_nm = make_db(f"nm-{tag}", "ask-1", extra)
+        rep_nm = log.carry_back_preflight(p_nm, config_path=cfg)
+        assert not rep_nm.ok and any(re.search(pat, b) for b in rep_nm.blockers), (tag, rep_nm.blockers)
+
+    # 3. Exact ask-835074:run-866403 proven live local follow with warned=True: allowed + OLD startup proof passes.
+    dead_proc = subprocess.Popen([sys.executable, "-c", "pass"])
+    dead_proc.wait(timeout=10)
+    dead_pid = dead_proc.pid
+
+    live_stream = tmp_path / "job-live.jsonl"
+    live_gate = live_stream.with_suffix(".pid")
+    live_proc = subprocess.Popen(["sh", "-c", "sleep 60", str(live_gate)], start_new_session=True)
+    reuse_proc = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"])
+    try:
+        live_stream.write_text(json.dumps({"type": "ccu.start", "host": "local"}) + "\n")
+        live_gate.write_text(f"{live_proc.pid}\n")
+        job_task = Task(
+            id="task-job-1", wait=until("run-866403"), ask="ask-835074", lane="lane-a",
+            role="job", brief="follow job", needs={"host": "local"},
+        )
+        live_job = Run(
+            id="run-866403", wait=Wait(deadline=time.time() + 600.0), role="job", about="task-job-1",
+            lane="lane-a", host="local", stream=str(live_stream), pid=live_proc.pid, warned=True,
+        )
+        p_ok_job = make_db(
+            "job-live-ok",
+            "ask-835074",
+            [job_task, live_job],
+            outbox=[("ask-835074", "10.0", "run.follow", {"run": "run-866403", "stream": str(live_stream), "offset": 0})],
+        )
+        pre_job = log.carry_back_preflight(p_ok_job, config_path=cfg)
+        assert pre_job.ok and pre_job.blockers == ()
+        assert any("live local follow-only job ask-835074:run-866403 (warned=True)" in m for m in pre_job.manual)
+        assert not any("pending outbox action" in m for m in pre_job.manual)
+        out_job = tmp_path / "job-live-out.db"
+        log.carry_back(p_ok_job, out_job, lock_path=tmp_path / "lk-job", config_path=cfg)
+        with closing((leg_j := Log(out_job, readonly=True)).db):
+            st_j, _, _, _ = log.load_state(leg_j.db)
+            assert st_j is not None and st_j["run-866403"].open and st_j["run-866403"].warned is True
+
+        # 4. Near-misses on live follow: warned=False, wrong drive, wrong run, wrong role, unknown/reused liveness -> BLOCK.
+        p_unwarned = make_db("job-unwarned", "ask-835074", [job_task, replace(live_job, warned=False)])
+        rep_unw = log.carry_back_preflight(p_unwarned, config_path=cfg)
+        assert not rep_unw.ok and any("live: pid" in b for b in rep_unw.blockers)
+
+        p_wrong_dr = make_db("job-wrong-dr", "ask-other", [replace(job_task, ask="ask-other"), live_job])
+        assert not log.carry_back_preflight(p_wrong_dr, config_path=cfg).ok
+
+        p_wrong_run = make_db(
+            "job-wrong-run",
+            "ask-835074",
+            [replace(job_task, wait=until("run-866404")), replace(live_job, id="run-866404")],
+        )
+        assert not log.carry_back_preflight(p_wrong_run, config_path=cfg).ok
+
+        p_wrong_role = make_db("job-wrong-role", "ask-835074", [job_task, replace(live_job, role="owner")])
+        assert not log.carry_back_preflight(p_wrong_role, config_path=cfg).ok
+
+        p_unk = make_db("job-unk", "ask-835074", [job_task, replace(live_job, stream=str(tmp_path / "missing.jsonl"))])
+        rep_unk = log.carry_back_preflight(p_unk, config_path=cfg)
+        assert not rep_unk.ok and any("unknown liveness" in b for b in rep_unk.blockers)
+
+        reuse_stream = tmp_path / "job-reused.jsonl"
+        reuse_stream.write_text(json.dumps({"type": "ccu.start", "host": "local"}) + "\n")
+        reuse_stream.with_suffix(".pid").write_text(f"{reuse_proc.pid}\n")
+        p_reused = make_db(
+            "job-reused", "ask-835074", [job_task, replace(live_job, stream=str(reuse_stream), pid=reuse_proc.pid)]
+        )
+        rep_reused = log.carry_back_preflight(p_reused, config_path=cfg)
+        assert not rep_reused.ok and any("reused: reused PID" in b for b in rep_reused.blockers)
+
+        # Dead ask-835074:run-866403 follows ordinary dead_local path (NOT live follow-only).
+        dead_stream = tmp_path / "job-dead.jsonl"
+        dead_stream.write_text(json.dumps({"type": "ccu.start", "host": "local"}) + "\n")
+        dead_stream.with_suffix(".pid").write_text(f"{dead_pid}\n")
+        p_dead = make_db(
+            "job-dead", "ask-835074", [job_task, replace(live_job, stream=str(dead_stream), pid=dead_pid)]
+        )
+        rep_dead = log.carry_back_preflight(p_dead, config_path=cfg)
+        assert rep_dead.ok and any(r["run"] == "run-866403" for r in rep_dead.dead_local_runs)
+        assert not any("live local follow-only job" in m for m in rep_dead.manual)
+    finally:
+        live_proc.terminate()
+        live_proc.wait(timeout=10)
+        reuse_proc.terminate()
+        reuse_proc.wait(timeout=10)
 

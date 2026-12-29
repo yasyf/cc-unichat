@@ -170,6 +170,7 @@ ARCHIVE_REF = "archive"
 CITED_RULING = re.compile(r"(?<![A-Za-z0-9_/-])ruling-[0-9]+(?![A-Za-z0-9_/-])")
 LEGACY_STATE_KEYS = frozenset("seq schema defects inert source_log search.below".split())
 OLD_RETURN_SHA = "04ee5bd6342dedb1e74465ddd931fd7926bc3655"
+PROVEN_LIVE_FOLLOW_ONLY = ("ask-835074", "run-866403")
 RANKS = frozenset({"0", "1", "2", "meta"})
 REQUIRED_RANK_CEILINGS = ("0", "1", "2")
 CREATED = re.compile(r"[a-z]+-(\d+)")
@@ -2821,9 +2822,12 @@ def _check_run_liveness(d: str, r: Run, st: State, inerts: Collection[str]) -> t
             pids[key] = pids.get(key, False) or is_grp
     if not pids:
         return False, f"{tag} (unknown liveness: no pid)", None, ""
-    for p, grp in pids.items():
-        if (st_p := _probe_pid(p, [*gates, stream], check_group=grp))[0] != "dead":
+    probed = {p: _probe_pid(p, [*gates, stream], check_group=grp) for p, grp in pids.items()}
+    for st_p in probed.values():
+        if st_p[0] not in ("dead", "live"):
             return False, f"{tag} ({st_p[0]}: {st_p[1]})", None, ""
+    if live_p := next(((p, st_p) for p, st_p in probed.items() if st_p[0] == "live"), None):
+        return False, f"{tag} (live: {live_p[1][1]})", live_p[0], ""
     notes: list[str] = []
     if d in inerts:
         notes.append("inert drive")
@@ -2847,6 +2851,40 @@ def _check_run_liveness(d: str, r: Run, st: State, inerts: Collection[str]) -> t
             notes.append("Pi worker")
     note_txt = "; ".join(notes)
     return True, f"{tag} (dead local{f': {note_txt}' if note_txt else ''})", r.pid if isinstance(r.pid, int) else next(iter(pids)), note_txt
+
+
+def _finished_kept_box(st: State, r: Run, active_ws: Collection[str]) -> bool:
+    if r.open or r.released is not False or r.finished is None or r.driver != "pi" or not r.session:
+        return False
+    if r.workspace and r.workspace in active_ws:
+        return False
+    if isinstance(rel := st.subjects.get(f"release-{r.id}"), Release) and rel.open:
+        return False
+    if r.id in st.linked("pi_kept", ""):
+        return True
+    return r.outcome == "stopped" and r.stream is None and bool(r.workspace or r.host)
+
+
+def _is_proven_live_follow(
+    d: str, r: Run, st: State, inerts: Collection[str], ok_dead: bool, detail: str, pid: int | None
+) -> bool:
+    from . import hosts
+    from .reduce import task_stopped
+
+    if (d, r.id) != PROVEN_LIVE_FOLLOW_ONLY or d in inerts or ok_dead or pid is None:
+        return False
+    if not (detail.startswith(f"{d}:{r.id} (live:") and r.open and r.held is None and r.role == hosts.JOB and r.warned and r.stream):
+        return False
+    ln, task = st.subjects.get(r.lane or ""), st.subjects.get(r.about)
+    return (
+        isinstance(ln, Lane)
+        and ln.stopped is None
+        and ln.paused is None
+        and isinstance(task, Task)
+        and task.open
+        and task.lane == ln.id
+        and not task_stopped(st, r)
+    )
 
 
 def _check_resident_pi_dir(pi_dir: Path, blockers: list[str]) -> None:
@@ -3408,12 +3446,14 @@ def _inspect_carry_back(
     if crows:
         unrep.append(f"carried provenance table ({len(crows)} row(s)) has no legacy table on OLD {OLD_RETURN_SHA[:12]}")
     open_runs, dead_local, held_runs, held_ids, ref_runs, box_releases, repairs, inflight, paused = [], [], [], [], [], [], [], [], []
+    live_follow_streams: dict[tuple[str, str], str] = {}
     paused_lanes: set[str] = set()
     cursors, lanes_by_drive, lane_to_drive, ops_by_drive, by_id = dict[str, int](), dict[str, set[str]](), dict[str, str](), dict[str, set[str]](), dict[str, dict[str, Subject]]()
     indep_mbs: dict[str, dict[str, Any]] = {}
     sig_defects: dict[str, list[str]] = {}
     for d, st in states.items():
         rids = {r.id for r in st.of(Run) if r.open}
+        active_ws = {r.workspace for r in st.of(Run) if r.open and r.workspace}
         for r in sorted((r for r in st.of(Run) if r.open), key=lambda x: x.id):
             if r.held is not None and d not in inerts:
                 held_runs.append(f"{d}:{r.id} (held)")
@@ -3424,9 +3464,15 @@ def _inspect_carry_back(
                 dead_local.append({"drive": d, "run": r.id, "role": r.role, "about": r.about, "lane": r.lane, "pid": pid, "stream": r.stream, **({"note": note_txt} if note_txt else {})})
                 if note_txt:
                     manual.append(f"dead local run {detail}: OLD {OLD_RETURN_SHA[:12]} daemon_started will run.check/run.stop unless unsafe start")
+            elif _is_proven_live_follow(d, r, st, inerts, ok_dead, detail, pid):
+                assert r.stream is not None
+                live_follow_streams[(d, r.id)] = r.stream
+                manual.append(f"live local follow-only job {d}:{r.id} (warned=True): OLD {OLD_RETURN_SHA[:12]} follows live stream without starting new runs")
             else:
                 open_runs.append(detail)
         for r in sorted((r for r in st.of(Run) if not r.open and r.released is False and (r.workspace or hosts.boxed(r))), key=lambda x: x.id):
+            if _finished_kept_box(st, r, active_ws):
+                continue
             open_runs.append(f"{d}:{r.id} (unreleased remote box {r.workspace or r.host or 'remote'})")
         ref_runs.extend(f"{d}:{ln.id}->{ln.run}" for ln in st.of(Lane) if ln.run is not None and ln.run not in rids)
         ref_runs.extend(f"{d}:{a.id}->{a.front}" for a in st.of(Ask) if a.front is not None and a.front not in rids)
@@ -3511,7 +3557,10 @@ def _inspect_carry_back(
                 pdata = json.loads(raw_d)
             except ValueError:
                 pdata = None
-            if isinstance(pdata, dict) and dead_local_streams.get((dr, pdata.get("run"))) == pdata.get("stream"):
+            if isinstance(pdata, dict) and (
+                dead_local_streams.get((dr, pdata.get("run"))) == pdata.get("stream")
+                or live_follow_streams.get((dr, pdata.get("run"))) == pdata.get("stream")
+            ):
                 continue
         tag = " [inert/undrainable]" if dr in inerts else ""
         msg = f"pending outbox action(s): {dr}:{oid}({kind}){tag}"
