@@ -3468,76 +3468,76 @@ async def test_carry_back_joined_round_trip_new_drive_budgets_steer_receipts_han
             if kind == "cci.record":
                 assert sub == "cci:ccu" and "seq" in json.loads(raw_d)
 
-    # 2) When OLD_RETURN_SHA is in the local git object store, execute the ACTUAL 14c08725b2b272297ee0b177d40253a895d5009f
-    #    reader & daemon in a subprocess against `dest` AND prove why 14c08725b2b272297ee0b177d40253a895d5009f lacks pause.
-    has_old = subprocess.run(
-        ["git", "cat-file", "-e", f"{log.OLD_RETURN_SHA}^{{commit}}"], capture_output=True
-    ).returncode == 0
-    if has_old:
-        old_copy = tmp_path / "old-run.db"
-        shutil.copy2(dest, old_copy)
-        old_paused = tmp_path / "old-paused.db"
-        shutil.copy2(dest, old_paused)
-        # Inject paused="paused" onto lane-b in scratch copy to prove old reader strips it and wakes lane-b.
-        with closing(sqlite3.connect(old_paused, isolation_level=None)) as pdb:
-            raw_lb = json.loads(pdb.execute("select data from subjects where id = 'lane-b'").fetchone()[0])
-            raw_lb["paused"] = "paused"
-            pdb.execute("update subjects set data = ? where id = 'lane-b'", (json.dumps(raw_lb),))
-        with tempfile.TemporaryDirectory() as td:
-            arc = subprocess.run(["git", "archive", log.OLD_RETURN_SHA, "cc_unichat"], capture_output=True, check=True)
-            subprocess.run(["tar", "-x", "-C", td], input=arc.stdout, check=True)
-            probe = textwrap.dedent(f"""
-                import asyncio, sys
-                sys.path.insert(0, {td!r})
-                from pathlib import Path
-                from cc_unichat import spend
-                from cc_unichat.daemon import Daemon
-                from cc_unichat.log import Log
-                from cc_unichat.model import Run
+    # 2) Execute the ACTUAL OLD_RETURN_SHA (14c08725b2b272297ee0b177d40253a895d5009f) reader & daemon
+    #    in a subprocess against `dest` AND prove why 14c08725b2b272297ee0b177d40253a895d5009f lacks pause.
+    #    Fails loudly if OLD_RETURN_SHA is missing from the local git object store (never silently skipped).
+    old_copy = tmp_path / "old-run.db"
+    shutil.copy2(dest, old_copy)
+    old_paused = tmp_path / "old-paused.db"
+    shutil.copy2(dest, old_paused)
+    # Inject paused="paused" onto lane-b in scratch copy to prove old reader strips it and wakes lane-b.
+    with closing(sqlite3.connect(old_paused, isolation_level=None)) as pdb:
+        raw_lb = json.loads(pdb.execute("select data from subjects where id = 'lane-b'").fetchone()[0])
+        raw_lb["paused"] = "paused"
+        pdb.execute("update subjects set data = ? where id = 'lane-b'", (json.dumps(raw_lb),))
+    with tempfile.TemporaryDirectory() as td:
+        _archive_old_package(Path(td))
+        probe = textwrap.dedent(f"""
+            import asyncio, sys
+            sys.path.insert(0, {td!r})
+            from pathlib import Path
+            import cc_unichat
+            assert Path(cc_unichat.__file__).resolve().is_relative_to(Path({td!r}).resolve())
+            from cc_unichat import spend
+            from cc_unichat.daemon import Daemon
+            from cc_unichat.log import Log
+            from cc_unichat.model import Run
 
-                async def main() -> None:
-                    async def stall(*_):
-                        await asyncio.Event().wait()
-                    ro = Log(Path({str(dest)!r}), readonly=True)
-                    st = ro.replay()
-                    assert st.seq == {returned_seq}
-                    assert st["cci:ccu"].cursor == 10
-                    assert sum(r.dollars for r in st.of(Run)) == 210.0
-                    assert spend.ceiling(st, "ask-10", {at + 45!r}) == 420.0
-                    assert spend.ceiling(st, "meta", {at + 45!r}) == 65.0
-                    assert spend.ceiling(st, "2", {at + 45!r}) == 170.0
-                    rw = Log(Path({str(old_copy)!r}))
-                    execs = dict.fromkeys({sorted(log.LEGACY_EXECUTORS)!r}, stall)
-                    dm = Daemon(rw, execs, now=lambda: {at + 60!r})
-                    dm.flush()
-                    assert rw.queued() == []
-                    # seq 10 is already committed -> no replay; seq 11 delivers once.
-                    def mailbox_count(s, lid):
-                        ln = s[lid]
-                        return len(ln.pending) + (len(s[ln.run].inbox) if ln.run else 0)
-                    before_n = mailbox_count(dm.state, "lane-a")
-                    dm.submit("cci.record", "cci:ccu", {{"seq": 10, "to": ["lane-a@ccu"], "text": "old"}})
-                    assert mailbox_count(dm.state, "lane-a") == before_n
-                    dm.submit("cci.record", "cci:ccu", {{"seq": 11, "to": ["lane-a@ccu"], "text": "fresh"}})
-                    assert dm.state["cci:ccu"].cursor == 11 and mailbox_count(dm.state, "lane-a") == before_n + 1
-                    # Prove OLD_RETURN_SHA lacks pause: Lane.paused is stripped and incoming mail wakes lane-b.
-                    ps = Log(Path({str(old_paused)!r}))
-                    pst = ps.replay()
-                    assert not hasattr(pst["lane-b"], "paused")
-                    pdm = Daemon(ps, execs, now=lambda: {at + 60!r})
-                    pdm.submit("cci.record", "cci:ccu", {{"seq": 11, "to": ["lane-b@ccu"], "text": "wake"}})
-                    assert pdm.state["lane-b"].run is not None
-                    for d in (dm, pdm):
-                        if d.timer:
-                            d.timer.cancel()
-                        for t in list(d.running):
-                            t.cancel()
-                    await asyncio.gather(*dm.running, *pdm.running, return_exceptions=True)
+            async def main() -> None:
+                async def stall(*_):
+                    await asyncio.Event().wait()
+                ro = Log(Path({str(dest)!r}), readonly=True)
+                st = ro.replay()
+                assert st.seq == {returned_seq}
+                assert st["cci:ccu"].cursor == 10
+                assert sum(r.dollars for r in st.of(Run)) == 210.0
+                assert spend.ceiling(st, "ask-10", {at + 45!r}) == 420.0
+                assert spend.ceiling(st, "meta", {at + 45!r}) == 65.0
+                assert spend.ceiling(st, "2", {at + 45!r}) == 170.0
+                rw = Log(Path({str(old_copy)!r}))
+                execs = dict.fromkeys({sorted(log.LEGACY_EXECUTORS)!r}, stall)
+                dm = Daemon(rw, execs, now=lambda: {at + 60!r})
+                dm.flush()
+                assert rw.queued() == []
+                # seq 10 is already committed -> no replay; seq 11 delivers once.
+                def mailbox_count(s, lid):
+                    ln = s[lid]
+                    return len(ln.pending) + (len(s[ln.run].inbox) if ln.run else 0)
+                before_n = mailbox_count(dm.state, "lane-a")
+                dm.submit("cci.record", "cci:ccu", {{"seq": 10, "to": ["lane-a@ccu"], "text": "old"}})
+                assert mailbox_count(dm.state, "lane-a") == before_n
+                dm.submit("cci.record", "cci:ccu", {{"seq": 11, "to": ["lane-a@ccu"], "text": "fresh"}})
+                assert dm.state["cci:ccu"].cursor == 11 and mailbox_count(dm.state, "lane-a") == before_n + 1
+                # Prove OLD_RETURN_SHA lacks pause: Lane.paused is stripped and incoming mail wakes lane-b.
+                ps = Log(Path({str(old_paused)!r}))
+                pst = ps.replay()
+                assert not hasattr(pst["lane-b"], "paused")
+                pdm = Daemon(ps, execs, now=lambda: {at + 60!r})
+                pdm.submit("cci.record", "cci:ccu", {{"seq": 11, "to": ["lane-b@ccu"], "text": "wake"}})
+                assert pdm.state["lane-b"].run is not None
+                for d in (dm, pdm):
+                    if d.timer:
+                        d.timer.cancel()
+                    for t in list(d.running):
+                        t.cancel()
+                await asyncio.gather(*dm.running, *pdm.running, return_exceptions=True)
 
-                asyncio.run(main())
-            """)
-            res = subprocess.run([sys.executable, "-c", probe], capture_output=True, text=True)
-            assert res.returncode == 0, res.stderr
+            asyncio.run(main())
+        """)
+        res = subprocess.run(
+            [sys.executable, "-c", probe], capture_output=True, text=True, env=_old_subprocess_env(Path(td))
+        )
+        assert res.returncode == 0, res.stderr
 
 
 def test_carry_back_refuses_locks_incomplete_handoff_durable_queues_and_conflicts_without_mutation(
@@ -3735,3 +3735,508 @@ def test_carry_back_refuses_locks_incomplete_handoff_durable_queues_and_conflict
     )
     assert res_pf["cursor"] == 12 and [(e["seq"], e["drive"]) for e in res_pf["entries"]] == [(11, "ask-1")]
     refuse(p_pfurthest, f"ask-2.*{log.OLD_RETURN_SHA}", handoff=ho_pf)
+
+
+def _archive_old_package(dest_dir: Path) -> None:
+    chk = subprocess.run(
+        ["git", "cat-file", "-e", f"{log.OLD_RETURN_SHA}^{{commit}}"], capture_output=True, text=True
+    )
+    assert chk.returncode == 0, (
+        f"OLD_RETURN_SHA {log.OLD_RETURN_SHA} missing from local git object store; "
+        f"fetch exact commit before running OLD startup proof: {chk.stderr.strip()}"
+    )
+    arc = subprocess.run(["git", "archive", log.OLD_RETURN_SHA, "cc_unichat"], capture_output=True, check=True)
+    subprocess.run(["tar", "-x", "-C", str(dest_dir)], input=arc.stdout, check=True)
+
+
+def _old_subprocess_env(base: Path) -> dict[str, str]:
+    state_root, cfg_root = base / "xdg-state", base / "xdg-cfg"
+    (state_root / "cc-unichat").mkdir(parents=True, exist_ok=True)
+    (cfg_root / "unichat").mkdir(parents=True, exist_ok=True)
+    env = {k: v for k, v in os.environ.items() if k not in ("CCU_URL", "CCU_RUN", "CCU_RUN_FILE", "CCU_DRIVE")}
+    return env | {
+        "XDG_STATE_HOME": str(state_root),
+        "XDG_CONFIG_HOME": str(cfg_root),
+        "CCU_LOG_LOCK": str(state_root / "cc-unichat" / "log.lock"),
+    }
+
+
+async def test_carry_back_quiet_return_old_startup_proof(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from datetime import datetime
+    from zoneinfo import ZoneInfo
+
+    from cc_unichat import changes, judge
+    from cc_unichat.daemon import Drives
+
+    monkeypatch.setitem(changes.REPOS, "org/repo", changes.Repo("org/repo", {}))
+
+    async def stall(*_: Any) -> None:
+        await asyncio.Event().wait()
+
+    execs = dict.fromkeys(log.LEGACY_EXECUTORS, stall)
+
+    async def stop_daemons(*dms: Daemon) -> None:
+        tasks = []
+        for dm in dms:
+            if dm.timer:
+                dm.timer.cancel()
+            for t in list(dm.running):
+                t.cancel()
+                tasks.append(t)
+        if tasks:
+            await asyncio.gather(*tasks, return_exceptions=True)
+
+    la = ZoneInfo("America/Los_Angeles")
+    at = datetime(2026, 12, 28, 18, 0, tzinfo=la).timestamp()
+    startup_at = at + 60.0
+    tdig = judge.TITLE_DIGEST
+    base_cfg = {
+        "ceilings": {"0": 410.0, "1": 290.0, "2": 170.0},
+        "meta": 0.25,
+        "meta_base": 65.0,
+        "zone": "America/Los_Angeles",
+        "drive": 230.0,
+    }
+    lanes = [
+        Lane(id="lane-a", wait=None, channel="Ca", asks=frozenset({"ask-10"}), context="org/docs:context/a"),
+        Lane(id="lane-b", wait=None, channel="Cb", asks=frozenset({"ask-20"})),
+        Lane(id=META, wait=None, channel="Cm", asks=frozenset({"ask-40"})),
+        Lane(id="lane-closed", wait=None, channel="Cx", stopped="done"),
+    ]
+    asks = [
+        Ask(
+            id="ask-10", wait=OWNER, words="quiet drive alpha work", title="Quiet drive alpha",
+            title_digest=tdig, source="Ca/1", lane="lane-a", mail="ccu-ask-10", operator="op",
+        ),
+        Ask(
+            id="ask-20", wait=OWNER, words="quiet drive beta work", title="Quiet drive beta",
+            title_digest=tdig, source="Cb/1", lane="lane-b", mail="ccu-ask-20", operator="op",
+        ),
+        Ask(
+            id="ask-40", wait=OWNER, words="quiet meta drive work", title="Quiet meta drive",
+            title_digest=tdig, source="Cm/1", lane=META,
+        ),
+        Ask(
+            id="ask-90", wait=None, words="archived drive work", title="Archived drive",
+            title_digest=tdig, source="Cx/1", lane="lane-closed",
+        ),
+    ]
+    dec_10 = Decision(
+        id="dec-10",
+        wait=Wait(owner=True, deadline=at + 7200.0),
+        ask="ask-10",
+        lane="lane-a",
+        doc={
+            "title": "Confirm alpha",
+            "blocks": [{"kind": "options", "options": [{"label": "Yes", "quiet": True}]}],
+        },
+    )
+    dec_20 = Decision(
+        id="dec-20",
+        wait=Wait(owner=True, deadline=at + 7200.0),
+        ask="ask-20",
+        lane="lane-b",
+        doc={"title": "Confirm beta", "blocks": [{"kind": "text", "text": "confirm"}]},
+    )
+    tasks = [
+        Task(
+            id="task-10.w", wait=None, ask="ask-10", lane="lane-a",
+            brief="finish alpha work", title="Finish alpha work", title_digest=tdig,
+            needs={"node": "work", "limits": {"workers": 4}, "pool_limit": 4},
+        ),
+        Task(
+            id="task-20.w", wait=OWNER, ask="ask-20", lane="lane-b", after=("dec-20",),
+            brief="hold beta work", title="Hold beta work", title_digest=tdig,
+            needs={"node": "work", "limits": {"workers": 2, "jobs": 3}, "pool_limit": 2},
+        ),
+    ]
+    runs = [
+        Run(id="run-a1", wait=None, role="builder", about="task-10.w", lane="lane-a", dollars=80.0, finished=at),
+        Run(id="run-m1", wait=None, role="builder", about="ask-40", lane=META, dollars=20.0, finished=at),
+        Run(id="run-old", wait=None, role="builder", about="ask-90", lane="lane-closed", dollars=50.0, finished=at),
+    ]
+    change_a = Change(
+        id="org/repo#1", wait=OWNER, ask="ask-10", lane="lane-a", repo="org/repo",
+        number=1, head="abc123", active=at, heard=frozenset({"guid-0"}),
+    )
+    base = State().put(
+        *lanes, *asks, dec_10, dec_20, *tasks, *runs, change_a,
+        Transport(id="transport", wait=None, attempt=2, up=at),
+        Follower(id="cci:ccu", wait=None, attempt=3, up=at, cursor=4),
+        Follower(id="cci:context", wait=None, attempt=2, up=at, cursor=0),
+        Heard(id="heard:fr-legacy", wait=None, kind="owner.said", at=at),
+        Hold(id="hold:box", wait=Wait(deadline=at + 600.0), why="Box start limit"),
+    )
+    legacy = Log(tmp_path / "legacy.db")
+    legacy.persist(State(), base, {"lane-a": ("run-a1", {"lane": "lane-a"})}, full=True)
+    base, _ = legacy.append(base, at, "budget.configured", BUDGET, base_cfg)
+    legacy.db.execute(log.UPSERT_META, ("defects", json.dumps({"minor": 1})))
+
+    store_path = tmp_path / "drives.db"
+    store = log.DriveLog(store_path)
+    log.carry(legacy, store, {"lane-a": "ask-10", "lane-b": "ask-20", META: "ask-40"}, paused={"ask-20"}, at=at)
+    legacy.db.close()
+
+    # Quiet post-transfer changes:
+    # - ask-10 raises per-drive Budget.drive from 230 -> 420, completes run-a2, completes steer & quiet decision answer,
+    #   drains durable webhook delivery, advances cci:ccu to 10.
+    st_a = store.load("ask-10")
+    st_a = st_a.put(
+        replace(st_a[BUDGET], drive=420.0),
+        Run(id="run-a2", wait=None, role="builder", about="task-10.w", lane="lane-a", dollars=35.0, finished=at + 10),
+        Follower(id="cci:ccu-ask-10", wait=None, attempt=1, up=at + 10, cursor=55),
+        replace(st_a["ask-10"], mail_cursor=55),
+    )
+    store.persist("ask-10", store.load("ask-10"), st_a, {})
+    dm_a = Daemon(store.of("ask-10"), execs, now=lambda: at + 20, drive="ask-10")
+    steer_res = dm_a.answer(
+        {"kind": "steer", "subject": "lane-a", "data": {"text": "quiet return check", "request_id": "steer-req-1"}}
+    )
+    assert steer_res["status"] == "queued"
+    steer_run = dm_a.state["lane-a"].run
+    assert steer_run is not None
+    start_oid = next(oid for oid, eff in store.of("ask-10").pending("run.start") if eff.data["run"] == steer_run)
+    dm_a.submit("run.ended", steer_run, {"outcome": "ok", "dollars": 0.0, "result": ""}, done=start_oid)
+    dm_a.submit("decision.answered", "dec-10", {"answer": "Yes", "request_id": "ans-req-1"})
+    store.receive_delivery("org/repo", "guid-1", {"guid": "guid-1", "event": "issue_comment", "numbers": [1], "comment": "ok"})
+    assert store.fan_out_delivery(("ask-10",))
+    dm_a.flush()
+    assert not store.has_deliveries()
+    dm_a.submit("cci.record", "cci:ccu", {"seq": 10})
+    # - ask-20 sets explicit per-ask ceiling 275 (stays paused until handoff built).
+    st_b = store.load("ask-20")
+    store.persist(
+        "ask-20",
+        st_b,
+        st_b.put(replace(st_b[BUDGET], ceilings=dict(st_b[BUDGET].ceilings) | {"ask-20": 275.0})),
+        {},
+    )
+    # - brand-new post-transfer drive lane-new (default drive ceiling 230, concurrency limits={"workers": 3}), settled quiet.
+    drives = Drives(store, execs, now=lambda: at + 30)
+    assert "refused" not in drives.answer({"kind": "lane.configured", "subject": "lane-new", "data": {"channel": "Cn"}})
+    defn = {
+        "deliverable": "Ship quiet new drive",
+        "limits": {"workers": 3},
+        "items": [{"id": "step1", "worker": "builder", "brief": "complete new drive step"}],
+    }
+    started = drives.answer({"kind": "drive.started", "subject": "lane-new", "data": {"drive": defn}})
+    assert started.get("drive") == "lane-new"
+    new_ask_id = started["ask"]
+    dm_new = drives.daemons["lane-new"]
+    st_new = dm_new.state
+    updates_new: list[Subject] = [
+        replace(st_new["lane-new"], wait=None, run=None),
+        replace(st_new[new_ask_id], title="Quiet new drive", title_digest=tdig, mail_cursor=88),
+        Follower(id="cci:ccu", wait=None, attempt=1, up=at + 35, cursor=7),
+        Follower(id=f"cci:ccu-{new_ask_id}", wait=None, attempt=1, up=at + 35, cursor=88),
+    ]
+    for t in st_new.of(Task):
+        updates_new.append(replace(t, wait=None, title="Complete new drive step", title_digest=tdig))
+    for r in st_new.of(Run):
+        updates_new.append(replace(r, wait=None, held=None, outcome="ok", dollars=25.0, finished=at + 35, result=""))
+    st_new = st_new.put(*updates_new)
+    store.persist("lane-new", dm_new.state, st_new, {})
+    store.db.execute("delete from outbox where drive = ?", ("lane-new",))
+    # - lane-meta reaches cursor=10.
+    st_m = store.load("ask-40")
+    st_m, _ = store.append("ask-40", st_m, at + 40, "cci.record", "cci:ccu", {"seq": 10})
+    await stop_daemons(dm_a, *drives.daemons.values())
+    # Drop any residual listener/title outbox rows from quiet setup so return is strictly quiet.
+    store.db.execute("delete from outbox where kind not in ('subscribe', 'cci.follow')")
+    store.db.execute("pragma wal_checkpoint(truncate)")
+
+    ccu_records = [
+        {"drive": "ccu", "seq": 7, "id": "rec-7", "lane": "operator", "kind": "note", "to": ["lane-b@ccu"], "text": "beta"},
+        {"drive": "ccu", "seq": 9, "id": "rec-9", "lane": "operator", "kind": "note", "to": ["lane-new@ccu"], "text": "new"},
+        {"drive": "ccu", "seq": 10, "id": "rec-10", "lane": "operator", "kind": "note", "to": [], "text": "sync"},
+    ]
+    handoff_path = tmp_path / "quiet-handoff.json"
+    log.build_cci_handoff(store_path, ccu_records, handoff_path)
+    store.resume("ask-20")
+    store.db.close()
+
+    dest, lock = tmp_path / "quiet-returned.db", tmp_path / "log.lock"
+    returned_seq = log.carry_back(store_path, dest, lock_path=lock, handoff=handoff_path, cci_records=ccu_records)
+
+    # Confirm quiet return precondition before OLD startup: empty inbox, only clean return:* listeners in outbox.
+    with closing((ro := Log(dest, readonly=True)).db):
+        assert ro.queued() == []
+        assert [(oid, eff.kind) for oid, eff in ro.pending()] == [
+            ("return:transport", "subscribe"),
+            ("return:cci:ccu", "cci.follow"),
+            ("return:cci:context", "cci.follow"),
+        ]
+
+    # Exercise ACTUAL OLD cli.serve() startup (replay_remembering_sent -> started -> budget.configured ->
+    # resume -> transport.start -> cci.start) with ordinary pre-transfer config.toml (no budget workaround)
+    # and inert external effects. Use a short /tmp dir so AF_UNIX ccu.sock stays well under 104 bytes on macOS.
+    with tempfile.TemporaryDirectory(dir="/tmp", prefix="ccu-old-") as td_str:
+        td = Path(td_str)
+        _archive_old_package(td)
+        env = _old_subprocess_env(td)
+        old_home = Path(env["XDG_STATE_HOME"]) / "cc-unichat"
+        shutil.copy2(dest, old_home / "log.db")
+        (old_home / "config.toml").write_text(
+            textwrap.dedent("""\
+                owner = "U1"
+
+                [budget]
+                meta = 0.25
+                meta_base = 65.0
+                zone = "America/Los_Angeles"
+                drive = 230.0
+
+                [budget.ceilings]
+                0 = 410.0
+                1 = 290.0
+                2 = 170.0
+            """)
+        )
+        report_path = td / "report.json"
+        probe = textwrap.dedent(f"""
+            import asyncio, json, os, sys
+            from pathlib import Path
+            sys.path.insert(0, {str(td)!r})
+
+            import cc_unichat
+            assert Path(cc_unichat.__file__).resolve().is_relative_to(Path({str(td)!r}).resolve()), cc_unichat.__file__
+            from cc_unichat import cci, cli, daemon, hosts, intake, reduce, run, spend, web, webhook
+            from cc_unichat.log import Log
+            from cc_unichat.model import Ask, Lane, Run, Task
+            assert cli.HOME == Path(os.environ["XDG_STATE_HOME"]) / "cc-unichat", cli.HOME
+
+            PAID_REPAIRS = frozenset({{"title", "judge", "change.grade", "change.compare", "change.port"}})
+            WORK_EFFECTS = frozenset({{"run.start", "run.follow", "run.check", "run.stop", "run.steer", "host.release", "lane.stop"}})
+            STARTUP_AT = {startup_at!r}
+            RETURNED_SEQ = {returned_seq!r}
+
+            def drive_limits(state):
+                out = {{}}
+                work_drives = sorted(spend.drives(state), key=hosts.seq)
+                for aid in work_drives:
+                    ask = state[aid]
+                    tlim = {{}}
+                    for t in sorted((t for t in state.of(Task) if t.ask == aid and t.needs.get("node") == "work"), key=lambda x: x.id):
+                        if lim := t.needs.get("limits"):
+                            tlim.update(lim)
+                    out[aid] = {{
+                        "lane": ask.lane,
+                        "spend_key": aid,
+                        "spend_ceiling": spend.ceiling(state, aid, STARTUP_AT),
+                        "task_limits": tlim,
+                    }}
+                for a in sorted((a for a in state.of(Ask) if a.lane == hosts.META and a.open), key=lambda x: hosts.seq(x.id)):
+                    out[a.id] = {{
+                        "lane": a.lane,
+                        "spend_key": "meta",
+                        "spend_ceiling": spend.ceiling(state, "meta", STARTUP_AT),
+                        "task_limits": {{}},
+                    }}
+                return out
+
+            async def main() -> None:
+                before_ro = Log(cli.HOME / "log.db", readonly=True)
+                before_state = before_ro.replay()
+                before_ro.db.close()
+                before_limits = drive_limits(before_state)
+
+                spawned = []
+                async def inert_effect(eid, effect, state):
+                    spawned.append((eid, effect.kind, dict(effect.data)))
+                    await asyncio.Event().wait()
+
+                async def inert_connect(*_a, **_kw):
+                    await asyncio.Event().wait()
+
+                async def inert_web_listen(self, **_kw):
+                    return ["http://127.0.0.1:0"]
+
+                class _InertCM:
+                    async def __aenter__(self):
+                        return self
+
+                    async def __aexit__(self, *exc):
+                        return False
+
+                async def inert_webhook_listen(_dm, _sec):
+                    return _InertCM()
+
+                async def inert_install_ui(_dm):
+                    return None
+
+                for k in list(cli.EXECUTORS):
+                    cli.EXECUTORS[k] = inert_effect
+                intake.subscriber = lambda _sub, _owner: inert_effect
+                cci.follower = lambda _dm: inert_effect
+                intake.connect = inert_connect
+                web.Web.listen = inert_web_listen
+                webhook.secret = lambda *_a, **_kw: b"synthetic-token"
+                webhook.listen = inert_webhook_listen
+                cli.install_ui = inert_install_ui
+
+                holder = {{}}
+                orig_daemon = cli.Daemon
+                orig_listen = orig_daemon.listen
+
+                class _ProofServer:
+                    def __init__(self, inner, dm):
+                        self._inner, self._dm = inner, dm
+
+                    async def __aenter__(self):
+                        await self._inner.__aenter__()
+                        return self
+
+                    async def __aexit__(self, *exc):
+                        return await self._inner.__aexit__(*exc)
+
+                    async def serve_forever(self):
+                        # Yield so every resume()-spawned task enters its inert executor stub.
+                        await asyncio.sleep(0)
+                        await asyncio.sleep(0)
+                        dm = self._dm
+                        after_state = dm.state
+                        after_limits = drive_limits(after_state)
+                        new_events = [e.kind for e in dm.log.events() if e.seq > RETURNED_SEQ]
+                        pending = [(oid, eff.kind) for oid, eff in dm.log.pending()]
+                        queued = dm.log.queued()
+                        socket_bound = (cli.HOME / "ccu.sock").exists()
+
+                        # Inspect OLD CLI & daemon.TOOLS dynamically to determine restore support.
+                        cli_cmds = sorted(cli.main.commands)
+                        has_budget_cmd = any(c in ("budget", "limit", "ceiling") for c in cli_cmds) or "budget.configured" in daemon.TOOLS
+                        has_revise_cmd = "revise" in cli.drive_group.commands and "drive.revised" in daemon.TOOLS
+
+                        # Post-startup idempotency: committed cci:ccu seq=10 and heard frame cause zero duplicate work.
+                        def mbox(s, lid):
+                            ln = s[lid]
+                            return len(ln.pending) + (len(s[ln.run].inbox) if ln.run else 0)
+                        mbox_before = mbox(dm.state, "lane-a")
+                        runs_before = len(list(dm.state.of(Run)))
+                        asks_before = len(list(dm.state.of(Ask)))
+                        dm.submit("cci.record", "cci:ccu", {{"seq": 10, "to": ["lane-a@ccu"], "text": "dup"}})
+                        dm.submit("owner.said", "Ca/999", {{"frame": "fr-legacy", "user": "U1", "text": "dup", "channel": "Ca"}})
+                        await asyncio.sleep(0)
+                        dup_after = {{
+                            "mbox_delta": mbox(dm.state, "lane-a") - mbox_before,
+                            "runs_delta": len(list(dm.state.of(Run))) - runs_before,
+                            "asks_delta": len(list(dm.state.of(Ask))) - asks_before,
+                            "cursor": dm.state["cci:ccu"].cursor,
+                        }}
+                        steer_row = dm.log.db.execute("select value from state where key = 'steer:steer-req-1'").fetchone()
+                        heard_rows = dm.log.db.execute("select frame from heard order by frame").fetchall()
+
+                        holder["report"] = {{
+                            "old_file": str(Path(cc_unichat.__file__).resolve()),
+                            "socket_bound": socket_bound,
+                            "before_seq": before_state.seq,
+                            "after_seq": after_state.seq,
+                            "startup_events": new_events,
+                            "spawned": [(eid, kind) for eid, kind, _ in spawned],
+                            "pending": pending,
+                            "queued": queued,
+                            "defects": dict(after_state.defects),
+                            "sent": dict(run.SENT),
+                            "run_count": runs_before,
+                            "total_dollars": sum(r.dollars for r in after_state.of(Run)),
+                            "steer_preserved": steer_row is not None,
+                            "heard_rows": [r[0] for r in heard_rows],
+                            "dup_after": dup_after,
+                            "before_limits": before_limits,
+                            "after_limits": after_limits,
+                            "has_budget_cmd": has_budget_cmd,
+                            "has_revise_cmd": has_revise_cmd,
+                            "cli_cmds": cli_cmds,
+                        }}
+                        if dm.timer:
+                            dm.timer.cancel()
+                        for t in list(dm.running):
+                            t.cancel()
+                        await asyncio.gather(*dm.running, return_exceptions=True)
+
+                class _ProofDaemon(orig_daemon):
+                    def __init__(self, *a, **kw):
+                        kw["now"] = lambda: STARTUP_AT
+                        super().__init__(*a, **kw)
+
+                    async def listen(self, socket_path):
+                        return _ProofServer(await orig_listen(self, socket_path), self)
+
+                cli.Daemon = _ProofDaemon
+                await cli.serve()
+
+                rep = holder["report"]
+                paid = [x for x in rep["spawned"] if x[1] in PAID_REPAIRS]
+                work = [x for x in rep["spawned"] if x[1] in WORK_EFFECTS]
+                print("=== OLD startup proof ({log.OLD_RETURN_SHA}, quiet return) ===")
+                print(f"Startup events appended: {{rep['startup_events']}}")
+                print(f"Spawned inert effects: {{rep['spawned']}}")
+                print(f"Paid repairs emitted: {{paid}}")
+                print(f"Duplicate work emitted: {{work}}")
+                print("Drive saved limits (before -> after OLD startup):")
+                for did in rep["before_limits"]:
+                    b, a = rep["before_limits"][did], rep["after_limits"][did]
+                    sp_ch = b["spend_ceiling"] != a["spend_ceiling"]
+                    tl_ch = b["task_limits"] != a["task_limits"]
+                    sp_tag = "OVERWRITTEN" if sp_ch else "UNCHANGED"
+                    tl_tag = "OVERWRITTEN" if tl_ch else "UNCHANGED"
+                    print(
+                        f"- {{did}} (lane={{b['lane']}}): spend_ceiling=${{b['spend_ceiling']:.2f}} -> ${{a['spend_ceiling']:.2f}} [{{sp_tag}}], "
+                        f"task_limits={{b['task_limits']}} -> {{a['task_limits']}} [{{tl_tag}}]"
+                    )
+                    if sp_ch:
+                        print(
+                            f"  restore ({{did}}): UNSUPPORTED — OLD {log.OLD_RETURN_SHA[:12]} has no ordinary CLI/RPC command "
+                            "to restore per-drive spend ceilings (cli.serve overwrites Budget via budget.configured from config.toml [budget] at startup)"
+                        )
+                    elif tl_ch:
+                        cmd = f"ccu drive revise {{b['lane']}} - <<< '{{json.dumps({{'limits': b['task_limits']}})}}'" if rep["has_revise_cmd"] else "UNSUPPORTED"
+                        print(f"  restore ({{did}}): {{cmd}}")
+                Path({str(report_path)!r}).write_text(json.dumps(rep))
+
+            asyncio.run(main())
+        """)
+        res = subprocess.run([sys.executable, "-c", probe], capture_output=True, text=True, env=env)
+        if res.stdout:
+            print(res.stdout, end="")
+        assert res.returncode == 0, f"OLD startup proof failed:\nSTDOUT:\n{res.stdout}\nSTDERR:\n{res.stderr}"
+        rep = json.loads(report_path.read_text())
+
+    # Assert ACTUAL OLD startup ran cleanly with zero duplicate work and zero paid repairs.
+    assert rep["socket_bound"] is True
+    assert rep["before_seq"] == returned_seq
+    assert rep["startup_events"] == ["daemon.started", "budget.configured", "transport.start", "cci.start"]
+    expected_listeners = [
+        ["return:transport", "subscribe"],
+        ["return:cci:ccu", "cci.follow"],
+        ["return:cci:context", "cci.follow"],
+    ]
+    assert rep["spawned"] == expected_listeners
+    assert rep["pending"] == expected_listeners
+    assert rep["queued"] == []
+    assert rep["defects"] == {"minor": 1}
+    assert rep["sent"] == {"lane-a": ["run-a1", {"lane": "lane-a"}]}
+    assert rep["run_count"] == 6 and rep["total_dollars"] == 210.0
+    assert rep["steer_preserved"] is True
+    assert rep["heard_rows"] == ["github:org/repo:guid-1"]
+    assert rep["dup_after"] == {"mbox_delta": 0, "runs_delta": 0, "asks_delta": 0, "cursor": 10}
+
+    # Assert exact before/after saved limits per drive and unsupported restore detection.
+    assert rep["has_budget_cmd"] is False
+    assert rep["before_limits"]["ask-10"]["spend_ceiling"] == 420.0
+    assert rep["after_limits"]["ask-10"]["spend_ceiling"] == 230.0
+    assert rep["before_limits"]["ask-10"]["task_limits"] == {"workers": 4}
+    assert rep["after_limits"]["ask-10"]["task_limits"] == {"workers": 4}
+    assert rep["before_limits"]["ask-20"]["spend_ceiling"] == 275.0
+    assert rep["after_limits"]["ask-20"]["spend_ceiling"] == 230.0
+    assert rep["before_limits"]["ask-20"]["task_limits"] == {"workers": 2, "jobs": 3}
+    assert rep["after_limits"]["ask-20"]["task_limits"] == {"workers": 2, "jobs": 3}
+    assert rep["before_limits"]["ask-40"]["spend_ceiling"] == 65.0
+    assert rep["after_limits"]["ask-40"]["spend_ceiling"] == 65.0
+    assert rep["before_limits"][new_ask_id]["spend_ceiling"] == 230.0
+    assert rep["after_limits"][new_ask_id]["spend_ceiling"] == 230.0
+    assert rep["before_limits"][new_ask_id]["task_limits"] == {"workers": 3}
+    assert rep["after_limits"][new_ask_id]["task_limits"] == {"workers": 3}
+    assert "restore (ask-10): UNSUPPORTED" in res.stdout
+    assert "restore (ask-20): UNSUPPORTED" in res.stdout
