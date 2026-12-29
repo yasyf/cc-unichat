@@ -4669,7 +4669,7 @@ def _run_diagram_parity_flow(browser, origin: str, store: SyntheticStore, screen
             # 1. Architecture map mounts pinned cc-ui/arch-map with status, badges, groups, and story switching.
             arch_host = page.locator(".pb-arch-map[data-arch-engine='cc-ui']")
             arch_host.wait_for(state="visible", timeout=5000)
-            arch_svg = arch_host.locator(".smap svg")
+            arch_svg = arch_host.locator(".smap svg.smap-svg")
             arch_svg.wait_for(state="visible", timeout=5000)
             arch_text = arch_svg.text_content() or ""
             for expected in ("Edge zone", "Worker host", "Compactor process", "PLANNED", "RETIRED", "Ruled", "? Open: trigger", "Retiring"):
