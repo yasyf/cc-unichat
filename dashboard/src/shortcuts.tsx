@@ -102,7 +102,7 @@ export function KeyboardShortcuts({ board, composer }: { board: UseBoardResult; 
   const targetKey = isApproval
     ? approvalTargetKey(board.approval?.driveId ?? null, board.approval?.data ?? null)
     : decisionTargetKey(board.selectedDriveId, board.activeDecision);
-  const apScope = isApproval ? `${board.route.drive}\0${board.route.lane}\0${board.route.id}` : "";
+  const apScope = board.route.kind === "approval" ? `${board.route.drive}\0${board.route.lane}\0${board.route.id}` : "";
 
   React.useEffect(() => {
     const a = ackRef.current;
