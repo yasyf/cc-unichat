@@ -3299,7 +3299,8 @@ async def test_carry_back_quiet_round_trip_manual_handoff_fence_and_old_reader(
         cur_s = store.load(dr)
         while live_runs := list(cur_s.live(Run)):
             for r in live_runs:
-                cur_s, _ = store.append(dr, cur_s, at + 42, "run.ended", r.id, {"outcome": "stopped", "result": "stopped", "consumed": list(r.inbox)})
+                out_k = "ok" if r.role == "owner" else "stopped"
+                cur_s, _ = store.append(dr, cur_s, at + 42, "run.ended", r.id, {"outcome": out_k, "result": out_k, "consumed": list(r.inbox)})
         for u in list(cur_s.live(Undo)):
             cur_s = cur_s.put(replace(u, wait=None))
         store.persist(dr, store.load(dr), cur_s, {})
