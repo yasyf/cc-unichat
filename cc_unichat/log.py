@@ -141,6 +141,16 @@ MIGRATE: dict[tuple[str, str], Callable[[Any], Any]] = {}
 class StateError(RuntimeError): ...
 
 
+_FIELD_IDX: dict[tuple[str, tuple[str, ...]], tuple[str, str]] = {
+    ("to", ("Post",)): ("subjects_post_to", " and kind = 'Post'"),
+    ("source", ("Ask",)): ("subjects_ask_source", " and kind = 'Ask'"),
+    ("parent", ("Ask",)): ("subjects_ask_parent", " and kind = 'Ask'"),
+    ("run", ("Record", "Change")): ("subjects_produced", " and kind in ('Record', 'Change')"),
+    ("run", ("Change", "Record")): ("subjects_produced", " and kind in ('Record', 'Change')"),
+}
+_ANY_FIELD_IDX = {"about": "subjects_about", "lane": "subjects_lane", "ask": "subjects_ask"}
+
+
 def _ro_uri(path: Path) -> str:
     escaped = os.path.realpath(path).replace("%", "%25").replace("?", "%3F").replace("#", "%23")
     return f"file://{escaped}?mode=ro" if escaped.startswith("/") else f"file:{escaped}?mode=ro"
@@ -411,13 +421,71 @@ class Log:
         vals, rows = list(dict.fromkeys(v for v in values if v)), list[tuple[str, str, str]]()
         if not vals:
             return {}
-        kf = f" and kind in ({','.join('?' * len(kinds_filter))})" if kinds_filter else ""
+        spec = _FIELD_IDX.get((field, tuple(kinds_filter)))
+        idx = spec[0] if spec else _ANY_FIELD_IDX.get(field)
+        kf = spec[1] if spec else (f" and kind in ({','.join('?' * len(kinds_filter))})" if kinds_filter else "")
+        kp = () if spec else tuple(kinds_filter)
         nn = f" and json_extract(data, '$.{field}') is not null" if field != "source" else ""
         for off in range(0, len(vals), 400):
             chunk = vals[off : off + 400]
             q = f"select id, kind, data from subjects where {on}json_valid(data){nn} and json_extract(data, '$.{field}') in ({','.join('?' * len(chunk))}){kf} order by rowid"
-            rows.extend(self.db.execute(q, (*d, *chunk, *kinds_filter)))
+            cur = _indexed(self.db, idx, q, (*d, *chunk, *kp)) if idx else self.db.execute(q, (*d, *chunk, *kp))
+            rows.extend(cur)
         return self.decode_rows(rows)
+
+    def has_open_ask(self) -> bool:
+        on, d = self._on
+        q = f"select 1 from subjects where {on}kind = 'Ask' and json_valid(data) and json_extract(data, '$.wait') is not null and coalesce(json_extract(data, '$.deleted'), 0) = 0 limit 1"
+        return _indexed(self.db, "subjects_open", q, d).fetchone() is not None
+
+    def task_counts(self) -> dict[str, int]:
+        _, d = self._on
+        same, t_on = ("a.drive = t.drive and ", "t.drive = ? and ") if d else ("", "")
+        q = (
+            "select case "
+            "when json_extract(t.data, '$.wait') is not null then 'working' "
+            "when json_extract(t.data, '$.outcome') = 'stopped' then 'stopped' "
+            "when json_extract(t.data, '$.outcome') in ('ok', 'handoff', 'due', 'forwarded', 'answered') then 'done' "
+            f"when coalesce(json_extract(t.data, '$.outcome'), '') != 'held' and exists ("
+            f"select 1 from subjects a where {same}a.id = json_extract(t.data, '$.ask') "
+            "and a.kind = 'Ask' and json_valid(a.data) and json_extract(a.data, '$.wait') is null"
+            ") then 'stopped' else 'failed' end, count(*) "
+            f"from subjects t where {t_on}t.kind = 'Task' and json_valid(t.data) "
+            "and (json_extract(t.data, '$.wait') is not null or coalesce(json_extract(t.data, '$.outcome'), '') != 'due') group by 1"
+        )
+        return {k: int(n) for k, n in self.db.execute(q, d)}
+
+    def spend_finished(self, start: float, end: float) -> tuple[int, float]:
+        on, d = self._on
+        q = (
+            f"select count(*), coalesce(sum(coalesce(json_extract(data, '$.dollars'), 0.0)), 0.0) "
+            f"from subjects where {on}kind = 'Run' and json_valid(data) "
+            "and json_extract(data, '$.finished') is not null "
+            "and json_extract(data, '$.finished') >= ? and json_extract(data, '$.finished') < ? "
+            "and not (json_extract(data, '$.wait') is not null and json_extract(data, '$.held') is null)"
+        )
+        n, usd = _indexed(self.db, "subjects_run_finished", q, (*d, start, end)).fetchone()
+        return int(n), float(usd)
+
+    def progress_tasks(self) -> dict[str, Subject]:
+        on, d = self._on
+        has = f"select 1 from subjects where {on}kind = 'Task' and json_valid(data) and json_extract(data, '$.needs.node') = 'work' limit 1"
+        if _indexed(self.db, "subjects_work", has, d).fetchone() is None:
+            return {}
+        q = f"select id, kind, data from subjects where {on}kind = 'Task' and json_valid(data) and json_extract(data, '$.needs.node') in ('work', 'check', 'review')"
+        return self.decode_rows(self.db.execute(q, d))
+
+    def past_decisions(self, limit: int) -> list[Decision]:
+        on, d = self._on
+        q = (
+            f"select id, kind, data from subjects where {on}kind in ('Decision', 'Raise') and json_valid(data) "
+            "and json_extract(data, '$.wait') is null and json_extract(data, '$.answer') is not null "
+            "order by coalesce(json_extract(data, '$.answered_at'), 0.0) desc, "
+            "coalesce(json_extract(data, '$.answer_seq'), 0) desc, id desc limit ?"
+        )
+        rows = self.db.execute(q, (*d, limit)).fetchall()
+        decoded = self.decode_rows(rows)
+        return [decoded[sid] for sid, _, _ in rows if isinstance(decoded.get(sid), Decision)]
 
     def runs_finished(self, start: float, end: float | None = None) -> dict[str, Subject]:
         on, d = self._on

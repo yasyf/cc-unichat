@@ -560,7 +560,7 @@ def say(sock: Path, sent: Path, ask: str, i: int, *, scope: str | None = None) -
 
 
 def measure(ccu: Path, fix: Path, out: Path) -> None:
-    metrics, errors, starts, procs = {}, {}, [], []
+    metrics, errors, starts, procs, samples = {}, {}, [], [], {}
     with tempfile.TemporaryDirectory(prefix="ccu-perf-") as tmp:
         root = Path(tmp)
         (stubs := root / "stubs").mkdir()
@@ -662,7 +662,7 @@ def measure(ccu: Path, fix: Path, out: Path) -> None:
                 )
 
             reads = [(n, cli, a) for n, a in CLI.items()] + [(n, page, p) for n, p in WEB.items()]
-            samples: dict[str, list[float]] = {n: [] for n, _, _ in reads}
+            samples = {n: [] for n, _, _ in reads}
 
             def sweep() -> None:
                 for name, read, spec in reads:
@@ -700,7 +700,14 @@ def measure(ccu: Path, fix: Path, out: Path) -> None:
                 stop_proc(proc)
     with closing(sqlite3.connect(f"file:{fix}?mode=ro", uri=True)) as db:
         total = db.execute("select max(seq) from events").fetchone()[0]
-    out.write_text(json.dumps({"build": build, "events": total, "metrics": metrics, "errors": errors}, indent=1))
+    raw_samples = {
+        k: {"cold": [round(x, 2) for x in v[:COLD]], "warm": [round(x, 2) for x in v[COLD:]]}
+        for k, v in samples.items()
+        if v
+    }
+    out.write_text(
+        json.dumps({"build": build, "events": total, "metrics": metrics, "samples": raw_samples, "errors": errors}, indent=1)
+    )
 
 
 def compare(base: Mapping[str, Any], cand: Mapping[str, Any]) -> tuple[list[str], list[str]]:

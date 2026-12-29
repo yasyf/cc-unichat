@@ -2133,3 +2133,55 @@ async def test_cold_drives_list_reports_waiting_counts_for_every_drive_row(tmp_p
     finally:
         server.close()
         cleanup_drives(store, drives)
+
+
+def test_scoped_drive_loaders_match_full_state_and_use_field_indexes(tmp_path: Path) -> None:
+    store = DriveLog(tmp_path / "parity.db")
+    try:
+        clock_at = [1_700_000_000.0]
+        drives = Drives(store, {}, now=lambda: clock_at[0])
+        da = drives.open("ask-1")
+        da.submit("owner.said", "C1/1.0", {"text": "Root drive", "channel": "C1"})
+        da.submit("judge.answered", "ask-1", {"question": "route", "lane": "lane-1", "channel": "C1"})
+        da.submit("task", "ask-1", {"brief": "work done", "needs": {"node": "work", "criteria": [{"review": True}]}})
+        t_work = f"task-{da.state.seq}"
+        da.submit("run.ended", f"run-{da.state.seq}", {"outcome": "ok", "dollars": 2.5})
+        da.submit("task", "ask-1", {"brief": "review ok", "needs": {"node": "review", "work": t_work}})
+        da.submit("run.ended", f"run-{da.state.seq}", {"outcome": "ok", "dollars": 1.25})
+        da.submit("task", "ask-1", {"brief": "open task"})
+        da.submit("task", "ask-1", {"brief": "stopped task"})
+        da.submit("task.stopped", f"task-{da.state.seq}", {"why": "stop", "source": "web"})
+        da.submit("decide", "ask-1", {"doc": QUESTION | {"title": "Answered?"}})
+        d_ans = f"dec-{da.state.seq}"
+        da.submit("decision.answered", d_ans, {"answer": "Yes", "source": "web"})
+        da.submit("decide", "ask-1", {"doc": QUESTION | {"title": "Open?"}})
+        d_open = f"dec-{da.state.seq}"
+        da.submit("post.published", f"post-{d_open.removeprefix('dec-')}", {"ref": "https://slack.example/C1/p1"})
+        ro_store = DriveLog(tmp_path / "parity.db", readonly=True)
+        try:
+            sl = ro_store.of("ask-1")
+            full_state = ro_store.load("ask-1")
+            with sl.snapshot() as seq_n:
+                hist = web._load_page(sl, seq_n)
+            assert web._load_drive_summary(sl, "ask-1") == web.drive_summary("ask-1", full_state)
+            assert web._load_drive_detail(sl, "ask-1", clock_at[0]) == web.drive_detail("ask-1", full_state, clock_at[0], hist)
+            traced: list[str] = []
+            ro_store.db.set_trace_callback(traced.append)
+            try:
+                sl.by_field("about", (d_open,), ("Post",))
+                sl.by_field("to", ("https://slack.example/C1/p1",), ("Post",))
+                sl.by_field("source", ("C1/1.0",), ("Ask",))
+            finally:
+                ro_store.db.set_trace_callback(None)
+            plans = " | ".join(
+                r[3]
+                for q in traced
+                if "from subjects" in q
+                for r in ro_store.db.execute(f"explain query plan {q}")
+            )
+            assert "subjects_about" in plans and "subjects_post_to" in plans and "subjects_ask_source" in plans
+        finally:
+            ro_store.db.close()
+        cleanup_drives(store, drives)
+    finally:
+        store.db.close()

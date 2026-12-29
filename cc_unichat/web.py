@@ -193,13 +193,15 @@ def about_title(state: State | None, id: str | None, names: Mapping[str, str]) -
     return None, names.get(lane) if (lane := spend.lane_of(state, id)) else None
 
 
-def moment(event: Event, state: State | None, names: Mapping[str, str]) -> dict[str, Any] | None:
+def moment(
+    event: Event, state: State | None, names: Mapping[str, str], *, by_source: Mapping[str, Ask] | None = None
+) -> dict[str, Any] | None:
     data, subject = event.data, change_id(event.subject)
     ask_id, for_title = about_title(state, subject, names)
     sub = state.subjects.get(subject) if state else None
     match event.kind:
         case "owner.said":
-            found = next((a for a in state.of(Ask) if a.source == event.subject), None) if state else None
+            found = by_source.get(event.subject) if by_source is not None else next((a for a in state.of(Ask) if a.source == event.subject), None) if state else None
             if found is not None and state and (card := pages.answered_card(state, found)) is not None:
                 text = f"{pages.ask_heading(state, found, 72)}: {pages.answer_label(card, found.words)}"
                 said, ask_id, for_title = {"label": "You decided", "text": text}, card.ask, None
@@ -285,15 +287,16 @@ def diff_view(prev: Mapping[str, Any], curr: Mapping[str, Any], view: Mapping[st
     return out
 
 
-def _walk_refs(ro: Log, subs: dict[str, Subject], *, depth: int = 8) -> None:
-    seen = set[str]()
+def _walk_refs(ro: Log, subs: dict[str, Subject], *, depth: int = 8, seen: set[str] | None = None) -> None:
+    seen = set() if seen is None else seen
     for _ in range(depth):
         need: list[str] = []
         for sid, s in list(subs.items()):
             if sid in seen:
                 continue
             seen.add(sid)
-            for attr in ("about", "ask", "parent", "lane", "change", "approval", "bypass", "decision", "source"):
+            attrs = ("about", "ask", "parent", "lane", "change", "approval", "bypass", "decision") + (() if isinstance(s, Ask) else ("source",))
+            for attr in attrs:
                 if isinstance(v := getattr(s, attr, None), str) and v and v not in subs:
                     need.append(v)
             if isinstance(s, Run):
@@ -378,7 +381,9 @@ def _in_drive_asks(state: State, ask_id: str | None) -> bool:
     return False
 
 
-def _drive_core(drive_id: str, state: State, *, inert: bool = False) -> tuple[Any, ...]:
+def _drive_core(
+    drive_id: str, state: State, *, inert: bool = False, root_open: bool | None = None
+) -> tuple[Any, ...]:
     root, posts = _drive_root(state, drive_id), pages.posts_by(state)
     decs = sorted(
         (d for d in state.of(Decision) if d.open and not isinstance(d, Approval | PastQueue) and not pages.rejected(state, d, posts)),
@@ -397,20 +402,20 @@ def _drive_core(drive_id: str, state: State, *, inert: bool = False) -> tuple[An
     open_runs = [r for r in state.live(Run) if r.role != "judge"]
     running, open_tasks, ctrl_ids = [r for r in open_runs if r.held is None], list(state.live(Task)), {c.id for c, _ in apps}
     has_work = bool(open_tasks or open_runs or any(c.id not in ctrl_ids and _in_drive_asks(state, c.ask) for c in state.live(Change)))
-    root_open = bool(root and root.open) or any(a.open for a in state.of(Ask) if not a.deleted)
+    is_root_open = root_open if root_open is not None else bool(root and root.open) or any(a.open for a in state.of(Ask) if not a.deleted)
     paused = any(ln.paused is not None for ln in state.of(Lane))
     if inert:
         st, active = "done", False
     elif paused:
         st, active = "paused", False
     else:
-        st = "waiting on you" if decs or has_ctrl else "done" if not root_open and not has_work else "idle" if not has_work else "held" if open_runs and all(r.held is not None for r in open_runs) else "working"
-        active = bool(decs or has_ctrl or has_work or root_open)
+        st = "waiting on you" if decs or has_ctrl else "done" if not is_root_open and not has_work else "idle" if not has_work else "held" if open_runs and all(r.held is not None for r in open_runs) else "working"
+        active = bool(decs or has_ctrl or has_work or is_root_open)
     return _drive_name(state, drive_id, root), posts, decs, apps, running, open_tasks, st, active
 
 
-def drive_summary(drive_id: str, state: State, *, inert: bool = False) -> dict[str, Any]:
-    name, _, decs, _, running, _, st, active = _drive_core(drive_id, state, inert=inert)
+def drive_summary(drive_id: str, state: State, *, inert: bool = False, root_open: bool | None = None) -> dict[str, Any]:
+    name, _, decs, _, running, _, st, active = _drive_core(drive_id, state, inert=inert, root_open=root_open)
     return {"id": drive_id, "name": name, "state": st, "waiting": len(decs), "running_count": len(running), "active": active}
 
 
@@ -545,11 +550,14 @@ def _decision_detail(drive_id: str, state: State, d: Decision, posts: Mapping[st
     }
 
 
-def _drive_progress(state: State) -> dict[str, int] | None:
-    tasks = [t for t in state.of(Task) if t.needs.get("node") in ("work", "check", "review")]
-    passed = {(t.ask, t.needs.get("work"), t.needs.get("node"), t.needs.get("check_id")) for t in tasks if t.outcome == "ok"}
+_UNSET: Any = object()
+
+
+def _progress_of(tasks: Iterable[Task]) -> dict[str, int] | None:
+    nodes = [t for t in tasks if t.needs.get("node") in ("work", "check", "review")]
+    passed = {(t.ask, t.needs.get("work"), t.needs.get("node"), t.needs.get("check_id")) for t in nodes if t.outcome == "ok"}
     proven = remaining = 0
-    for t in tasks:
+    for t in nodes:
         if t.needs.get("node") != "work" or t.needs.get("dropped"):
             continue
         for c in t.needs.get("criteria") or ():
@@ -559,6 +567,10 @@ def _drive_progress(state: State) -> dict[str, int] | None:
             else:
                 remaining += 1
     return {"proven": proven, "remaining": remaining} if proven or remaining else None
+
+
+def _drive_progress(state: State) -> dict[str, int] | None:
+    return _progress_of(state.of(Task))
 
 
 def _approval_eligible(state: State, ch: Change, app: Approval, *, writable: bool) -> bool:
@@ -576,7 +588,18 @@ def _approval_eligible(state: State, ch: Change, app: Approval, *, writable: boo
     )
 
 
-def drive_detail(drive_id: str, state: State, at: float, hist: Mapping[str, Any], *, inert: bool = False) -> dict[str, Any]:
+def drive_detail(
+    drive_id: str,
+    state: State,
+    at: float,
+    hist: Mapping[str, Any],
+    *,
+    inert: bool = False,
+    counts: Mapping[str, int] | None = None,
+    spent_info: tuple[int, float] | None = None,
+    progress: Any = _UNSET,
+    past_decs: Sequence[Decision] | None = None,
+) -> dict[str, Any]:
     name, posts, decs, apps, running_runs, open_tasks, st, active = _drive_core(drive_id, state, inert=inert)
     held, writable = holders(state), not inert and not any(ln.paused is not None for ln in state.of(Lane))
     decisions = [_decision_detail(drive_id, state, d, posts, held) for d in decs]
@@ -603,19 +626,33 @@ def drive_detail(drive_id: str, state: State, at: float, hist: Mapping[str, Any]
         for r in running_runs
     ]
     work = [{"id": t.id, "title": pages.heading(t.title, t.advances or t.needs.get("item") or t.brief, 120), "status": "working"} for t in open_tasks]
-    counts: dict[str, int] = defaultdict(int)
-    for t in (t for t in state.of(Task) if t.open or t.outcome != "due"):
-        sup = not t.open and t.outcome not in (*pages.OK, "stopped", "held") and isinstance(a := state.subjects.get(t.ask), Ask) and not a.open
-        counts["working" if t.open else "stopped" if sup or t.outcome == "stopped" else "done" if t.outcome in pages.OK else "failed"] += 1
+    if counts is None:
+        task_c: dict[str, int] = defaultdict(int)
+        for t in (t for t in state.of(Task) if t.open or t.outcome != "due"):
+            sup = not t.open and t.outcome not in (*pages.OK, "stopped", "held") and isinstance(a := state.subjects.get(t.ask), Ask) and not a.open
+            task_c["working" if t.open else "stopped" if sup or t.outcome == "stopped" else "done" if t.outcome in pages.OK else "failed"] += 1
+        counts_out = dict(task_c)
+    else:
+        counts_out = dict(counts)
     zone = spend.budget(state).zone
-    today_runs, win = spend.spent(state, at, zone), "today Pacific" if zone == "America/Los_Angeles" else f"today {zone}"
-    past = [
-        {"id": d.id, "title": title(d.doc) or d.title or "", "answer": pages.answer_label(d), "answer_seq": d.answer_seq, "undo_until": undo_until(state, d.id)}
-        for d in sorted(
+    win = "today Pacific" if zone == "America/Los_Angeles" else f"today {zone}"
+    if spent_info is None:
+        today_runs = spend.spent(state, at, zone)
+        spend_out = {"usd": sum(r.dollars for r in today_runs), "window": win} if today_runs else None
+    else:
+        spend_out = {"usd": spent_info[1], "window": win} if spent_info[0] else None
+    past_src = (
+        past_decs
+        if past_decs is not None
+        else sorted(
             (d for d in state.of(Decision) if not d.open and d.answer is not None and not isinstance(d, Approval | PastQueue) and not pages.rejected(state, d, posts)),
             key=lambda d: (d.answered_at or 0.0, d.answer_seq or 0, d.id),
             reverse=True,
         )[:PAGE]
+    )
+    past = [
+        {"id": d.id, "title": title(d.doc) or d.title or "", "answer": pages.answer_label(d), "answer_seq": d.answer_seq, "undo_until": undo_until(state, d.id)}
+        for d in past_src
     ]
     return {
         "id": drive_id,
@@ -629,58 +666,97 @@ def drive_detail(drive_id: str, state: State, at: float, hist: Mapping[str, Any]
         "approvals": approvals,
         "running": running,
         "work": work,
-        "counts": dict(counts),
-        "spend": {"usd": sum(r.dollars for r in today_runs), "window": win} if today_runs else None,
-        "progress": _drive_progress(state),
+        "counts": counts_out,
+        "spend": spend_out,
+        "progress": _drive_progress(state) if progress is _UNSET else progress,
         "past_decisions": past,
         "history": list(hist["history"]),
         "history_more": hist["more"],
     }
 
 
+def _load_drive_root(ro: Log, subs: dict[str, Subject], drive_id: str) -> Ask | None:
+    if drive_id not in subs:
+        subs.update(ro.by_ids((drive_id,)))
+    if isinstance(s := subs.get(drive_id), Ask) and not s.deleted:
+        return s
+    subs.update(ro.by_kind("Ask"))
+    asks = [a for a in subs.values() if isinstance(a, Ask) and not a.deleted]
+    roots = [a for a in asks if a.parent is None]
+    pool = next((p for p in ([a for a in roots if a.mail], [a for a in roots if a.deliverable], roots, asks) if p), ())
+    return min(pool, key=lambda a: (seq(a.id), a.id), default=None)
+
+
+def _load_ask_chains(ro: Log, subs: dict[str, Subject], ask_ids: Iterable[str | None]) -> None:
+    need = [aid for aid in dict.fromkeys(ask_ids) if isinstance(aid, str) and aid and aid not in subs]
+    while need:
+        loaded = ro.by_ids(need)
+        subs.update(loaded)
+        need = [a.parent for a in loaded.values() if isinstance(a, Ask) and a.parent and a.parent not in subs]
+
+
 def _load_drive_summary(ro: Log, drive_id: str, *, inert: bool = False) -> dict[str, Any]:
     with ro.snapshot() as seq_n:
         subs: dict[str, Subject] = {}
-        subs.update(ro.by_kind("Ask", "Lane"))
+        subs.update(ro.by_kind("Lane"))
         subs.update(ro.open_subjects(("Decision", "Approval", "PastQueue", "Run", "Task", "Change")))
-        dec_ids = [s.id for s in subs.values() if isinstance(s, Decision)]
-        if dec_ids:
+        root = _load_drive_root(ro, subs, drive_id)
+        _load_ask_chains(ro, subs, (s.ask for s in subs.values() if isinstance(s, Change)))
+        if dec_ids := [s.id for s in subs.values() if isinstance(s, Decision)]:
             subs.update(ro.by_field("about", dec_ids, ("Post",)))
-            _load_post_replies(ro, subs)
-        root = _drive_root(ro.state(subs, seq_n), drive_id)
         tpages = [p for p in (f"page-{root.id}" if root else "", f"page-{root.lane}" if root and root.lane else "") if p]
         if tpages:
             subs.update(ro.by_ids(tpages))
-        return drive_summary(drive_id, ro.state(subs, seq_n), inert=inert)
+        root_open = bool(root and root.open) or ro.has_open_ask()
+        return drive_summary(drive_id, ro.state(subs, seq_n), inert=inert, root_open=root_open)
 
 
 def _load_drive_detail_at(
     ro: Log, seq_n: int, drive_id: str, at: float, *, inert: bool = False
 ) -> tuple[dict[str, Any], dict[str, Any]]:
     subs: dict[str, Subject] = {}
-    subs.update(ro.by_kind("Ask", "Lane", "Task", "Decision", "Approval", "PastQueue", "Raise", "Change", "Budget"))
+    subs.update(ro.by_kind("Lane", "Budget"))
     plan = subs.get(spend.BUDGET)
     zone = plan.zone if isinstance(plan, spend.Budget) else spend.DEFAULT["zone"]
-    subs.update(ro.open_subjects(("Run", "Undo")))
-    subs.update(ro.runs_finished(spend.bounds(at, zone)[0]))
-    dec_ids = [s.id for s in subs.values() if isinstance(s, Decision)]
-    if dec_ids:
+    subs.update(ro.open_subjects())
+    root = _load_drive_root(ro, subs, drive_id)
+    _load_ask_chains(ro, subs, (s.ask for s in subs.values() if isinstance(s, Change)))
+    if run_abouts := [s.about for s in subs.values() if isinstance(s, Run) and s.about and s.about not in subs]:
+        subs.update(ro.by_ids(run_abouts))
+    open_decs = [s for s in subs.values() if isinstance(s, Decision) and s.open]
+    if dec_ids := [d.id for d in open_decs]:
         subs.update(ro.by_field("about", dec_ids, ("Post",)))
-        _load_post_replies(ro, subs)
-    root = _drive_root(ro.state(subs, seq_n), drive_id)
-    open_decs = [s for s in subs.values() if isinstance(s, Decision) and s.open and not isinstance(s, Approval | PastQueue)]
-    pids = [*(f"page-{d.id}" for d in open_decs), *(p for p in (f"page-{root.id}" if root else "", f"page-{root.lane}" if root and root.lane else "") if p)]
+    open_cards = [d for d in open_decs if not isinstance(d, Approval | PastQueue)]
+    pids = [*(f"page-{d.id}" for d in open_cards), *(p for p in (f"page-{root.id}" if root else "", f"page-{root.lane}" if root and root.lane else "") if p)]
     if pids:
         loaded_p = ro.by_ids(pids)
         subs.update(loaded_p)
-        p_abouts = [x for p in loaded_p.values() if isinstance(p, pages.Page) for x in (p.id, p.about) if x]
-        if p_abouts:
+        if p_abouts := [x for p in loaded_p.values() if isinstance(p, pages.Page) for x in (p.id, p.about) if x]:
             subs.update(ro.by_field("about", p_abouts, ("Post",)))
-            _load_post_replies(ro, subs)
-    ref_payload = [*(d.doc for d in open_decs), *((p.blocks, p.head) for p in subs.values() if isinstance(p, pages.Page))]
+    ref_payload = [*(d.doc for d in open_cards), *((p.blocks, p.head) for p in subs.values() if isinstance(p, pages.Page))]
     _load_ref_pages(ro, subs, ref_payload)
+    start, end = spend.bounds(at, zone)
+    fin_n, fin_usd = ro.spend_finished(start, end)
+    live_runs = [s for s in subs.values() if isinstance(s, Run) and s.open and s.held is None and (s.finished is None or start <= s.finished < end)]
+    spent_info = (fin_n + len(live_runs), fin_usd + sum(r.dollars for r in live_runs))
+    counts = ro.task_counts()
+    progress = _progress_of(t for t in ro.progress_tasks().values() if isinstance(t, Task))
+    past_decs = ro.past_decisions(PAGE)
     hist = _load_page(ro, seq_n)
-    return drive_detail(drive_id, ro.state(subs, seq_n), at, hist, inert=inert), hist
+    return (
+        drive_detail(
+            drive_id,
+            ro.state(subs, seq_n),
+            at,
+            hist,
+            inert=inert,
+            counts=counts,
+            spent_info=spent_info,
+            progress=progress,
+            past_decs=past_decs,
+        ),
+        hist,
+    )
 
 
 def _load_drive_detail(ro: Log, drive_id: str, at: float, *, inert: bool = False) -> dict[str, Any]:
@@ -758,7 +834,8 @@ def _load_page(ro: Log, seq_n: int, after: int = 0, before: int | None = None) -
     subs.update(ro.by_kind("Lane"))
     subs.update(ro.open_subjects(("Ask", "Run")))
     _load_lane_names(ro, subs, (s.id for s in subs.values() if isinstance(s, Lane)))
-    _walk_refs(ro, subs)
+    walked, seen_sources = set[str](), {s.source for s in subs.values() if isinstance(s, Ask)}
+    _walk_refs(ro, subs, seen=walked)
     rows: dict[str | int, dict[str, Any]] = {}
     for _ in range(SCAN):
         if len(rows) >= PAGE or not (chunk := ro.page(MOMENTS, after, cursor, PAGE)):
@@ -767,26 +844,36 @@ def _load_page(ro: Log, seq_n: int, after: int = 0, before: int | None = None) -
         ids, sources, nums = list[str](), list[str](), list[tuple[str, int]]()
         for e in chunk:
             cid = change_id(e.subject)
-            ids.extend((e.subject, cid))
-            if isinstance(r := e.data.get("run"), str):
-                ids.append(r)
             if e.kind == "owner.said":
-                sources.append(e.subject)
-            elif e.kind == "github" and len(ns := e.data.get("numbers") or ()) == 1:
+                if e.subject not in seen_sources:
+                    sources.append(e.subject)
+                    seen_sources.add(e.subject)
+            else:
+                if e.subject not in subs:
+                    ids.append(e.subject)
+                if cid not in subs:
+                    ids.append(cid)
+            if e.kind == "change.reported" and isinstance(r := e.data.get("run"), str) and r not in subs:
+                ids.append(r)
+            if e.kind == "github" and len(ns := e.data.get("numbers") or ()) == 1:
                 nums.append((cid, ns[0]))
             elif e.kind == "change.reported" and PR_ID.fullmatch(cid):
                 repo, _, num = cid.partition("#")
                 nums.append((repo, int(num)))
-        subs.update(ro.by_ids(ids))
+        if ids:
+            subs.update(ro.by_ids(ids))
         if sources:
             subs.update(ro.by_field("source", sources, ("Ask",)))
         if nums:
             subs.update(ro.changes_by_num(nums))
-        _walk_refs(ro, subs)
+        _walk_refs(ro, subs, seen=walked)
         state = ro.state(subs, seq_n)
         names = lane_names(state)
+        by_source: dict[str, Ask] = {}
+        for a in state.of(Ask):
+            by_source.setdefault(a.source, a)
         for e in reversed(chunk):
-            if m := moment(e, state, names):
+            if m := moment(e, state, names, by_source=by_source):
                 rows[m["subject"] if m["kind"] in ("merged", "run.ended") else m["seq"]] = m
         if not full:
             break
