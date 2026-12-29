@@ -11,7 +11,7 @@ import secrets
 import ssl
 import threading
 import zlib
-from collections import Counter, defaultdict
+from collections import defaultdict
 from collections.abc import Coroutine, Iterable, Iterator, Mapping, Sequence
 from contextlib import ExitStack, contextmanager
 from pathlib import Path
@@ -31,8 +31,8 @@ from .log import DriveLog, Log
 from .model import WEB, Ask, Decision, Effect, Event, Lane, Post, Record, Ruling, Run, State, Subject, Task, Wait
 from .picture import LOCAL, MODULES, SITE, TYPES, grammar, response
 from .reduce import (
-    HANDLERS, JUDGE_LEASE, MAIN, RULES, Result, current_task_run, digest, drive_of, lane_of, on, owning, route,
-    stopped_msg, task_stopped, undo_until,
+    HANDLERS, JUDGE_LEASE, MAIN, RULES, Result, current_task_run, decision_options, digest, drive_of, lane_of, on,
+    option_id, owning, route, stopped_msg, task_stopped, undo_until,
 )
 from .run import SECRET, steps, transcript, transcript_source
 from .threads import placed
@@ -200,31 +200,6 @@ def task_row(
         row["brief"] = t.brief
     row |= {"title": pages.heading(t.title, t.brief), "runs": [r.id for r in runs]}
     return row | dict(zip(("status", "reason", "progress", "attempts"), pages.task_info(state, t, runs, prior, at)))
-
-
-def option_id(decision_id: str, option: str | Mapping[str, Any], occurrence: int = 0) -> str:
-    return f"opt-{digest([decision_id, option, occurrence])[:16]}"
-
-
-def decision_options(d: Decision) -> list[dict[str, str]]:
-    seen_ids: set[str] = set()
-    counts, out = Counter[str](), []
-    for b in d.doc.get("blocks", ()):
-        if not isinstance(b, Mapping):
-            continue
-        for o in b.get("options", ()):
-            if not isinstance(o, Mapping) or not isinstance(label := o.get("label"), str):
-                continue
-            raw_id = o.get("id")
-            if isinstance(raw_id, str) and (cid := raw_id.strip()) and cid not in seen_ids:
-                oid = cid
-            else:
-                k = digest(o)
-                oid = option_id(d.id, o, counts[k])
-                counts[k] += 1
-            seen_ids.add(oid)
-            out.append({"id": oid, "label": label})
-    return out
 
 
 def decision_revision(d: Decision) -> str:

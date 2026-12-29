@@ -49,6 +49,7 @@ STEERING: dict[Any, asyncio.Lock] = {}
 PROGRESS: ContextVar[Callable[[str, Mapping[str, Any]], bool] | None] = ContextVar("progress", default=None)
 CURRENT: ContextVar[Callable[[], State] | None] = ContextVar("current", default=None)
 EMIT: ContextVar[Callable[[str, str, Mapping[str, Any]], Any] | None] = ContextVar("emit", default=None)
+ANSWER: ContextVar[Callable[..., dict[str, Any]] | None] = ContextVar("answer", default=None)
 SENT_SCOPE: ContextVar[dict[str, tuple[str, dict[str, Any]]] | None] = ContextVar("sent_scope", default=None)
 LOG_PATH: ContextVar[Path | None] = ContextVar("ccu_log_path", default=None)
 CCU, DROP = "git+https://github.com/yasyf/cc-unichat.git", frozenset("tokens dollars session offset".split())
@@ -1715,7 +1716,7 @@ def exit_code(ev: Mapping[str, Any], saved: int | None = None) -> int | None:
 
 
 async def remote_fifo_write(host: str, fifo: str, data: bytes) -> None:
-    cmd = (*remote("step", "--stdin", host), "--", "timeout", "20", "sh", "-c", 'exec cat > "$1"', "_", fifo)
+    cmd = (*remote("step", "--stdin", host), "--", "timeout", "20", "sh", "-c", '[ -p "$1" ] || exit 69; exec cat > "$1"', "_", fifo)
     await output(*cmd, stdin=data)
 
 
@@ -2294,6 +2295,44 @@ def watched(spool: BinaryIO) -> Iterator[Callable[[], Awaitable[None]]]:
         queue.close()
 
 
+def _told_ui_requests(run_id: str, drive_id: str) -> set[str]:
+    path = LOG_PATH.get() or (HOME / "log.db")
+    if not path.is_file():
+        return set()
+    if drive_id or is_drive_log(path):
+        if not drive_id:
+            return set()
+        with closing((store := DriveLog(path, readonly=True)).db):
+            rows = store.db.execute(
+                "select data from events where drive = ? and subject = ? and kind = 'tell'", (drive_id, run_id)
+            ).fetchall()
+    else:
+        with closing((lg := Log(path, readonly=True)).db):
+            rows = lg.db.execute("select data from events where subject = ? and kind = 'tell'", (run_id,)).fetchall()
+    return {rid for (raw,) in rows if isinstance(rid := parse_json(raw).get("request_id"), str) and rid}
+
+
+def _tell_ui_requests(run: Run, pending: Sequence[Mapping[str, Any]], seen: set[str]) -> None:
+    if not pending or (answer := ANSWER.get()) is None or (get_state := CURRENT.get()) is None:
+        return
+    cur = get_state()
+    if not (isinstance(live := cur.subjects.get(run.id), Run) and live.open and live.role != "owner" and not reduce.task_stopped(cur, live)):
+        return
+    if not (live.lane and live.lane in cur.subjects):
+        return
+    fresh = [ev for ev in pending if isinstance(rid := ev.get("id"), str) and rid not in seen]
+    if not fresh:
+        return
+    seen.update(_told_ui_requests(live.id, hosts.DRIVE.get()))
+    drive_id = reduce.drive_id_of(cur.subjects, live.id, getattr(cur.subjects.get(live.about), "ask", None))
+    for raw_ev in fresh:
+        built = pi.ui_request_tell(raw_ev, drive=drive_id, run=live.id, task=live.about)
+        if built is None or (req_id := built[0]) in seen:
+            continue
+        seen.add(req_id)
+        answer({"kind": "tell", "subject": live.id, "data": built[1]}, local=hosts.local(live))
+
+
 async def appended(
     spool: BinaryIO,
     run: Run,
@@ -2309,17 +2348,20 @@ async def appended(
     emit, reported, since, start = PROGRESS.get(), run.progress, loop.time(), max(offset, start_at)
     pos, held, resident = start_at, b"", is_pi and isinstance(h.get("resident"), str)
     result = at = exited = progress = None
-    settled_sent, consumed, sent_consumed = False, set(), set(run.inbox[: run.read])
+    settled_sent, consumed, sent_consumed, seen_ui = False, set(), set(run.inbox[: run.read]), set[str]()
     if head:
         tr.translate(head)
     spool.seek(start_at)
     while True:
         *lines, held = (held + spool.read()).split(b"\n")
+        pending_ui: list[Mapping[str, Any]] = []
         for line in lines:
             pos += len(line) + 1
             raw_ev = parse_json(line.removesuffix(b"\r"))
             if is_pi:
                 consumed.update(pi.consumed_seqs(raw_ev))
+                if raw_ev.get("type") == "extension_ui_request" and raw_ev.get("method") in pi.UI_DIALOGS:
+                    pending_ui.append(raw_ev)
             event = tr.translate(raw_ev)
             if event.get("type") == "assistant" and event["message"].get("usage"):
                 paid[event["message"].get("id")] = cost(event["message"])
@@ -2337,6 +2379,8 @@ async def appended(
                         break
                 case _ if pos > start:
                     progress = summary(event) or progress
+        if pending_ui and not exited and not result:
+            _tell_ui_requests(run, pending_ui, seen_ui)
         if result and not exited and not settled_sent and is_pi and not resident:
             settled_sent = True
             await host_driver(h, target := stream or Path(spool.name)).settle(target, h)
@@ -2506,6 +2550,103 @@ async def steer_run(id: str, effect: Effect, state: State) -> Outcome | None:
                 rid = f"ccu-s{s}-{uuid.uuid4().hex[:8]}"
                 if not (await pi_rpc(out_file, mode, id=rid, message=payload, pgid=pgid, box=box)).get("success"):
                     break
+    return None
+
+
+def _check_drive(cur: State, drive_id: str, run: Run, target_id: str, fallback: str | None) -> None:
+    if (active := hosts.DRIVE.get()) and drive_id != active:
+        raise Refused(f"{run.id} belongs to drive {active}, not {drive_id}")
+    if not active:
+        dd, rd = reduce.drive_of(cur.subjects, target_id), reduce.drive_of(cur.subjects, run.id)
+        if dd is not None and rd is not None and dd.id != rd.id:
+            raise Refused(f"{run.id} belongs to {rd.id}, not {dd.id}")
+        if (expected := reduce.drive_id_of(cur.subjects, target_id, fallback)) and drive_id != expected:
+            raise Refused(f"{run.id} belongs to {expected}, not {drive_id}")
+
+
+@executor("deliver_answer")
+async def deliver_answer(id: str, effect: Effect, state: State) -> Outcome | None:
+    d = effect.data
+    drive_id, run_id, req_id = (d.get(k) for k in ("drive", "run", "request_id"))
+    dec_id, task_id = d.get("decision"), d.get("task")
+    answer, answer_seq, opt_id = d.get("answer"), d.get("answer_seq"), d.get("option_id")
+    has_dec = isinstance(dec_id, str) and bool(dec_id.strip())
+    has_task = isinstance(task_id, str) and bool(task_id.strip())
+    if not (
+        all(isinstance(v, str) and v.strip() for v in (drive_id, run_id, req_id))
+        and (has_dec ^ has_task)
+        and isinstance(answer, str)
+        and isinstance(answer_seq, int)
+        and not isinstance(answer_seq, bool)
+        and (opt_id is None or (has_dec and isinstance(opt_id, str) and bool(opt_id.strip())))
+    ):
+        raise Refused("invalid deliver_answer payload")
+    assert isinstance(drive_id, str) and isinstance(run_id, str) and isinstance(req_id, str)
+
+    def validate(cur: State) -> tuple[Run, Decision | None]:
+        if not isinstance(run := cur.subjects.get(run_id), Run):
+            raise Refused(f"{run_id} is not a run in this drive")
+        dec: Decision | None = None
+        if has_dec:
+            if not isinstance(dec := cur.subjects.get(dec_id), Decision):
+                raise Refused(f"{dec_id} is not a decision in this drive")
+            if dec.run != run_id or dec.request_id != req_id:
+                raise Refused(f"{dec_id} does not match run {run_id} / request {req_id}")
+            if dec.open or dec.answer != answer or dec.answer_seq != answer_seq:
+                raise Refused(f"{dec_id} answer {answer_seq} is stale")
+            _check_drive(cur, drive_id, run, dec.id, dec.ask)
+        else:
+            if not isinstance(task := cur.subjects.get(task_id), Task) or run.about != task.id:
+                raise Refused(f"{run_id} does not belong to {task_id}")
+            if why := reduce.expected_run_refusal(cur.subjects, task.id, {"expected_run": run_id}):
+                raise Refused(why)
+            _check_drive(cur, drive_id, run, task.id, task.ask)
+        if not run.open or reduce.task_stopped(cur, run) or run.driver != pi.DRIVER or not run.stream:
+            raise Refused(f"{run_id} is no longer an active pi run")
+        sub = cur.subjects.get(run.about)
+        if isinstance(sub, Task) and (not sub.open or reduce.current_task_run(cur.subjects, sub) != run):
+            raise Refused(f"{run_id} is not the current active run for {sub.id}")
+        if isinstance(sub, Lane) and (sub.stopped is not None or sub.run != run.id):
+            raise Refused(f"{run_id} is not the active run for {sub.id}")
+        return run, dec
+
+    cur = get() if (get := CURRENT.get()) is not None else state
+    run, dec = validate(cur)
+    dec_opts = reduce.decision_options(dec) if dec is not None else []
+    opt_idx: int | None = None
+    if opt_id is not None:
+        if (hit := next(((i, o) for i, o in enumerate(dec_opts) if o["id"] == opt_id), None)) is None:
+            raise Refused(f"unknown option_id {opt_id} for {dec_id}")
+        if hit[1]["label"] != answer:
+            raise Refused(f"option_id {opt_id} label {hit[1]['label']!r} does not match answer {answer!r}")
+        opt_idx = hit[0]
+    stream = Path(run.stream)
+    async with STEERING.setdefault(_steer_key(run.id, drive_id), asyncio.Lock()):
+        cur = get() if (get := CURRENT.get()) is not None else state
+        run, dec = validate(cur)
+        head, _, res, exited, _, _, _ = inspect_stream(stream)
+        if res is not None or exited is not None or head.get("driver") != pi.DRIVER or head.get("run") != run.id:
+            raise Refused(f"{run.id} stream is no longer live")
+        if head.get("drive") and head["drive"] != drive_id:
+            raise Refused(f"{run.id} belongs to {head['drive']}, not {drive_id}")
+        if (ui_req := pi.ui_request_in_stream(stream, req_id)) is None:
+            raise Refused(f"{run.id} has no outstanding extension_ui_request {req_id}")
+        resp = pi.ui_response(ui_req, answer, options=dec_opts, option_index=opt_idx)
+        payload = (json.dumps(resp, ensure_ascii=False) + "\n").encode("utf-8")
+        if "step" in head:
+            if not isinstance(fifo := head.get("fifo"), str) or not fifo:
+                raise Refused(f"{run.id} has no live remote FIFO")
+            try:
+                await remote_fifo_write(head["host"], fifo, payload)
+            except (RuntimeError, TimeoutError, OSError) as err:
+                raise Refused(f"{run.id} remote delivery failed: {err}") from err
+        else:
+            _, out_file, pgid = PI_HOST._target(stream, head)
+            pi_pid = head.get("pi_pid") or pi.ccu_pid(out_file)
+            if not await ours(pgid, out_file) or (pi_pid is not None and not pi.alive(pi_pid)):
+                raise Refused(f"{run.id} is no longer running")
+            if not await pi.fifo_write(out_file.with_suffix(".in"), payload):
+                raise Refused(f"{run.id} is no longer accepting RPC input")
     return None
 
 

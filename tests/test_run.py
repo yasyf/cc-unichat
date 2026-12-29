@@ -25,7 +25,7 @@ import pytest
 from cc_unichat import changes, cli, codex, config, context, drive, effects, intake, pages, pi, reduce, run, speak, spend
 from cc_unichat.changes import REPOS, Approval, Change, Repo
 from cc_unichat.daemon import Daemon
-from cc_unichat.effects import EXECUTORS, Outcome
+from cc_unichat.effects import EXECUTORS, Outcome, Refused
 from cc_unichat.hosts import CAPS, META, PROFILES, queued
 from cc_unichat.log import Log
 from cc_unichat.meta import Defect
@@ -9599,3 +9599,141 @@ async def test_remote_pi_wrapper_propagates_crash_ignores_stale_pid_and_cancels_
     finally:
         stranger.terminate()
         stranger.wait()
+
+
+@pytest.mark.usefixtures("quiet_meta")
+async def test_remote_pi_extension_ui_confirm_through_coordinator_response_and_gone_worker_refusal(
+    fakes: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def git(*a: str) -> str:
+        r = subprocess.run(
+            ["git", "-c", "user.name=t", "-c", "user.email=t@t", *a],
+            check=True,
+            capture_output=True,
+            text=True,
+        )
+        return r.stdout.strip()
+
+    origin, clone = tmp_path / "origin.git", tmp_path / "clone"
+    git("init", "--bare", "-b", "main", str(origin))
+    git("clone", str(origin), str(clone))
+    (clone / "a.txt").write_text("v1\n")
+    git("-C", str(clone), "add", "a.txt")
+    git("-C", str(clone), "commit", "-m", "init")
+    git("-C", str(clone), "push", "-u", "origin", "main")
+    git("clone", str(origin), str(fakes / "bx_1" / "box" / "r"))
+    monkeypatch.setitem(REPOS, "o/r", Repo("o/r", {}, clone=clone))
+    monkeypatch.setattr(run, "STEP", 0.02)
+
+    fake_pi = fakes.parent / "bin" / "pi"
+    fake_pi.write_text(
+        f"#!{sys.executable}\n"
+        "import json, os, pathlib, subprocess, sys, threading\n"
+        "lock, ev, got = threading.Lock(), threading.Event(), {}\n"
+        "def emit(obj):\n"
+        "    with lock:\n"
+        "        sys.stdout.write(json.dumps(obj) + '\\n')\n"
+        "        sys.stdout.flush()\n"
+        "def run_turn():\n"
+        "    emit({'type': 'extension_ui_request', 'id': 'rem-st', 'method': 'setStatus', 'statusKey': 'k', 'statusText': 'v'})\n"
+        "    emit({'type': 'extension_ui_request', 'id': 'req-rem-confirm', 'method': 'confirm',\n"
+        "        'title': 'Proceed with deploy?', 'message': 'Roll out to staging.'})\n"
+        "    ev.wait(15.0)\n"
+        "    pathlib.Path('feature.txt').write_text(f\"confirmed={got.get('confirmed')}\\n\")\n"
+        "    g = ['git', '-c', 'user.name=t', '-c', 'user.email=t@t']\n"
+        "    subprocess.run([*g, 'add', 'feature.txt'], check=True)\n"
+        "    subprocess.run([*g, 'commit', '-q', '-m', 'confirmed'], check=True)\n"
+        "    emit({'type': 'message_end', 'message': {'role': 'assistant', 'model': 'gemini-4-neon', 'stopReason': 'stop',\n"
+        "        'content': [{'type': 'text', 'text': f\"CONFIRMED={got.get('confirmed')} id={got.get('id')}\"}],\n"
+        "        'usage': {'input': 10, 'output': 5, 'cacheRead': 0, 'cacheWrite': 0}}})\n"
+        "    emit({'type': 'agent_settled', 'aborted': False})\n"
+        "buf = bytearray()\n"
+        "while chunk := os.read(0, 65536):\n"
+        "    buf.extend(chunk)\n"
+        "    while (nl := buf.find(b'\\n')) != -1:\n"
+        "        raw = bytes(buf[:nl]).removesuffix(b'\\r')\n"
+        "        del buf[: nl + 1]\n"
+        "        if not raw:\n"
+        "            continue\n"
+        "        req = json.loads(raw)\n"
+        "        rid, kind = req.get('id', ''), req.get('type')\n"
+        "        if kind == 'get_state':\n"
+        "            emit({'id': rid, 'type': 'response', 'command': 'get_state', 'success': True,\n"
+        "                'data': {'sessionId': 'sess-remote-ui'}})\n"
+        "        elif kind == 'prompt':\n"
+        "            emit({'id': rid, 'type': 'response', 'command': 'prompt', 'success': True,\n"
+        "                'data': {'disposition': 'started'}})\n"
+        "            threading.Thread(target=run_turn, daemon=True).start()\n"
+        "        elif kind == 'extension_ui_response' and rid == 'req-rem-confirm':\n"
+        "            got.update(req)\n"
+        "            ev.set()\n"
+    )
+    fake_pi.chmod(0o755)
+    wrap_cc_remote(
+        fakes,
+        'if args[:2] == ["pool", "claim"]:\n'
+        '    print(json.dumps({"workspace": "w-1", "machine": "bx_1", "allocation": "warm"}))\n'
+        "    sys.exit(0)\n",
+    )
+
+    server = daemon(run.HOME)
+    try:
+        server.submit("owner.said", "C1/1.0", {"text": "remote confirm", "channel": "C1"})
+        await settle(server)
+        before_owners = {r.id for r in server.state.of(Run) if r.role == "owner"}
+        t1 = f"task-{server.submit('task', 'ask-1', {'brief': 'confirm remotely', 'role': 'implement', 'repo': 'o/r'}).seq}"
+        await until_true(lambda: any(r.stream for r in server.state.live(Run) if r.about == t1))
+        [r1] = [r for r in server.state.live(Run) if r.about == t1]
+        assert r1.stream is not None
+        t1_lane = server.state[t1].lane
+
+        # Remote confirm forwarded via tell to asking lane coordinator (no direct owner card).
+        await until_true(
+            lambda: any(
+                r.role == "owner" and r.lane == t1_lane and r.id not in before_owners and not r.open
+                for r in server.state.of(Run)
+            )
+        )
+        c1 = next(r for r in server.state.of(Run) if r.role == "owner" and r.lane == t1_lane and r.id not in before_owners)
+        assert list(server.state.of(Decision)) == []
+        tells = [e for e in server.log.events() if e.kind == "tell"]
+        assert len(tells) == 1 and tells[0].subject == r1.id and tells[0].data["request_id"] == "req-rem-confirm"
+        assert tells[0].data["drive"] == "ask-1" and tells[0].data["ui_request"]["method"] == "confirm"
+        assert any('"req-rem-confirm"' in p.read_text() and '"tell"' in p.read_text() for p in fakes.glob("stdin.*"))
+
+        # Reject wrong drive and wrong run before responding.
+        assert "refused" in server.answer(
+            {"kind": "task.answered", "subject": t1, "data": {"run": c1.id, "expected_run": r1.id, "drive": "ask-999", "request_id": "req-rem-confirm", "text": "Yes"}}
+        )
+        assert "refused" in server.answer(
+            {"kind": "task.answered", "subject": t1, "data": {"run": c1.id, "expected_run": "run-999", "request_id": "req-rem-confirm", "text": "Yes"}}
+        )
+
+        # Coordinator responds via task.answered -> deliver_answer writes extension_ui_response over remote FIFO.
+        ans = server.answer(
+            {"kind": "task.answered", "subject": t1, "data": {"run": c1.id, "expected_run": r1.id, "drive": "ask-1", "request_id": "req-rem-confirm", "text": "Yes"}}
+        )
+        assert "seq" in ans and server.state[r1.id].inbox == ()
+        await settle(server)
+        done = server.state[r1.id]
+        assert done.outcome == "ok" and "CONFIRMED=True id=req-rem-confirm" in (done.result or "") and done.read == 0
+        assert not any(e.kind == "effect.failed" for e in server.log.events())
+
+        # Gone remote worker refused (never silent success), including vanished FIFO.
+        missing_stream = tmp_path / "gone-rem.jsonl"
+        missing_stream.write_text(
+            json.dumps({"type": "ccu.start", "driver": pi.DRIVER, "host": "bx_1", "step": "ccu-gone", "run": "run-900", "fifo": str(tmp_path / "missing.rpc")})
+            + "\n"
+            + json.dumps({"type": "extension_ui_request", "id": "req-gone", "method": "confirm", "title": "Go?", "message": "x"})
+            + "\n"
+        )
+        gone_task = Task(id="task-900", wait=OWNER, ask="ask-1", lane=server.state[t1].lane, brief="gone", role="implement")
+        gone_run = Run(id="run-900", wait=OWNER, role="implement", about="task-900", lane=server.state[t1].lane, host="bx_1", driver=pi.DRIVER, stream=str(missing_stream))
+        gone_state = server.state.put(gone_task, gone_run)
+        gone_eff = Effect("deliver_answer", {"drive": "ask-1", "run": "run-900", "request_id": "req-gone", "task": "task-900", "answer": "Yes", "answer_seq": 99})
+        with pytest.raises(Refused, match="remote delivery failed"):
+            await run.deliver_answer("d-gone-rem", gone_eff, gone_state)
+    finally:
+        if server.timer:
+            server.timer.cancel()
+        server.log.db.close()

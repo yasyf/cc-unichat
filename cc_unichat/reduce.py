@@ -3,7 +3,7 @@ from __future__ import annotations
 import hashlib
 import json
 import re
-from collections import defaultdict
+from collections import Counter, defaultdict
 from collections.abc import Callable, Collection, Iterable, Mapping
 from dataclasses import asdict, replace
 from typing import Any
@@ -269,6 +269,37 @@ def drive_of(subjects: Mapping[str, Subject], id: str | None) -> Ask | None:
             drives = (a for a in subjects.values() if isinstance(a, Ask) and a.lane == lane and a.mail)
             return max(drives, key=lambda a: (a.open, seq(a.id)), default=None)
     return None
+
+
+def drive_id_of(subjects: Mapping[str, Subject], id: str | None, fallback: str | None = None) -> str:
+    if actual := hosts.DRIVE.get():
+        return actual
+    return drv.id if (drv := drive_of(subjects, id)) is not None else (fallback or "")
+
+
+def option_id(decision_id: str, option: str | Mapping[str, Any], occurrence: int = 0) -> str:
+    return f"opt-{digest([decision_id, option, occurrence])[:16]}"
+
+
+def decision_options(d: Decision) -> list[dict[str, str]]:
+    seen_ids: set[str] = set()
+    counts, out = Counter[str](), []
+    for b in d.doc.get("blocks", ()):
+        if not isinstance(b, Mapping):
+            continue
+        for o in b.get("options", ()):
+            if not isinstance(o, Mapping) or not isinstance(label := o.get("label"), str):
+                continue
+            raw_id = o.get("id")
+            if isinstance(raw_id, str) and (cid := raw_id.strip()) and cid not in seen_ids:
+                oid = cid
+            else:
+                k = digest(o)
+                oid = option_id(d.id, o, counts[k])
+                counts[k] += 1
+            seen_ids.add(oid)
+            out.append({"id": oid, "label": label})
+    return out
 
 
 def drive_named(subjects: Mapping[str, Subject], ref: str) -> Ask | None:
@@ -1315,7 +1346,7 @@ def decided(state: State, event: Event) -> Result:
         if same_drv:
             opt = event.data.get("option_id")
             effects.append(Effect("deliver_answer", {
-                "drive": actual or (drv.id if drv else decision.ask), "run": decision.run, "request_id": decision.request_id,
+                "drive": drive_id_of(state.subjects, decision.id, decision.ask), "run": decision.run, "request_id": decision.request_id,
                 "decision": decision.id, "answer": answer, "answer_seq": seq,
                 **({"option_id": opt} if isinstance(opt, str) and opt else {}),
             }))
@@ -1548,6 +1579,20 @@ def answer_rule(subjects: Mapping[str, Subject], subject: str, data: Mapping[str
         return why
     if not (isinstance(t := subjects.get(subject), Task) and t.open):
         return f"{subject} is not an open task"
+    if "request_id" in data:
+        if not (isinstance(req := data.get("request_id"), str) and req.strip()):
+            return "request_id must be a non-empty string"
+        if not (isinstance(data.get("expected_run"), str) and data["expected_run"].strip()):
+            return "expected_run is required when answering a request_id"
+        if not isinstance(data.get("text"), str):
+            return "text must be a string"
+        if (cur := current_task_run(subjects, t)) is None or not pi_steerable(cur):
+            return f"{subject} has no live pi run for request_id {req}"
+        if (dr := data.get("drive")) is not None and (
+            not isinstance(dr, str) or dr != drive_id_of(subjects, cur.id, t.ask)
+        ):
+            return f"{cur.id} does not belong to drive {dr!r}"
+        return None
     if data.get("expected_run") is not None:
         ok = (cur := current_task_run(subjects, t)) is not None and reads_mail(cur, t)
     else:
@@ -1564,6 +1609,18 @@ RULES["task.answered"] = answer_rule
 @on("task.answered")
 def answer_task(state: State, event: Event) -> Result:
     task = state[event.subject]
+    if req_id := event.data.get("request_id"):
+        cur = current_task_run(state.subjects, task)
+        if cur is None or cur.id != event.data.get("expected_run") or not pi_steerable(cur):
+            return state, []
+        drive_id = drive_id_of(state.subjects, cur.id, task.ask)
+        if (dr := event.data.get("drive")) and dr != drive_id:
+            return state, []
+        payload = {
+            "drive": drive_id, "run": cur.id, "request_id": req_id,
+            "task": task.id, "answer": event.data["text"], "answer_seq": event.seq,
+        }
+        return state, [Effect("deliver_answer", payload)]
     if (expected := event.data.get("expected_run")) is not None:
         if (cur := current_task_run(state.subjects, task)) is None or cur.id != expected or not reads_mail(cur, task):
             return state, []
@@ -1594,6 +1651,11 @@ def tell(state: State, event: Event) -> Result:
     if event.data.get("operator") or "to" in event.data:
         to = {"to": event.data["to"]} if "to" in event.data else {}
         return state, [mail(drive, event.subject, lane.id, event.data["text"], **to)]
+    if event.data.get("request_id"):
+        run = state[event.subject]
+        about = state.subjects.get(run.about)
+        ask = getattr(about, "ask", None) or (about.id if isinstance(about, Ask) else None)
+        return settle(deliver(state, lane.id, event, ask, wake=True, live=True), lane.id, event)
     return deliver(state, lane.id, event, wake=False, live=True), []
 
 
@@ -1609,6 +1671,18 @@ def tell_refusal(subjects: Mapping[str, Subject], subject: str, data: Mapping[st
         return f"{to} reaches the owner, who hears a lane only through ccu say, decide and page"
     if (data.get("operator") or to is not None) and drive_of(subjects, subject) is None:
         return f"--operator and --to mail from a drive's own namespace, and {subject} works in no drive"
+    if "request_id" in data:
+        if not (isinstance(req := data.get("request_id"), str) and req.strip()):
+            return "request_id must be a non-empty string"
+        if not run.open or run.role == "owner" or run.lane not in subjects:
+            return f"{subject} cannot forward a dialog to its lane coordinator"
+        if data.get("operator") or to is not None:
+            return "raw dialogs must go to the asking lane coordinator first"
+        fallback = getattr(subjects.get(run.about), "ask", None)
+        if (dr := data.get("drive")) is not None and (
+            not isinstance(dr, str) or dr != drive_id_of(subjects, run.id, fallback)
+        ):
+            return f"{subject} does not belong to drive {dr!r}"
     return None
 
 

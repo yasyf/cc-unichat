@@ -21,6 +21,9 @@ from . import effects
 from .hosts import PROFILES, parse_json, price
 
 DRIVER, PRICES = "pi", PROFILES["prices"]
+UI_DIALOGS = frozenset(("select", "confirm", "input", "editor"))
+CONFIRM_YES = frozenset(("yes", "y", "true", "confirm", "confirmed", "ok", "allow", "approve"))
+CANCEL_ANS = frozenset(("cancel", "cancelled", "canceled"))
 TOOLS = {"read": "Read", "edit": "Edit", "write": "Write", "bash": "Bash", "grep": "Grep", "find": "Glob", "ls": "LS"}
 QUIET = frozenset(
     "agent_start agent_end turn_start turn_end message_start message_update "
@@ -342,6 +345,63 @@ def acked_seqs(stream: Path) -> set[int]:
         for e in span_lines(stream)[1][1:]
         if e.get("type") == "response" and e.get("success") and (m := STEER_ID.match(str(e.get("id") or "")))
     }
+
+
+def ui_request_tell(event: Mapping[str, Any], *, drive: str, run: str, task: str) -> tuple[str, dict[str, Any]] | None:
+    if event.get("type") != "extension_ui_request" or (method := event.get("method")) not in UI_DIALOGS:
+        return None
+    if not (isinstance(req_id := event.get("id"), str) and req_id.strip()):
+        return None
+    parts = [f"[pi ui {method}] drive={drive} run={run} task={task} request_id={req_id}"]
+    if title := str(event.get("title") or "").strip():
+        parts.append(title)
+    if method == "select" and isinstance(opts := event.get("options"), list):
+        parts.append(f"options={json.dumps([str(o) for o in opts], ensure_ascii=False)}")
+    elif detail := str(event.get("message" if method == "confirm" else "placeholder" if method == "input" else "prefill") or "").strip():
+        parts.append(detail)
+    data = {"run": run, "drive": drive, "task": task, "request_id": req_id, "ui_request": dict(event), "text": " | ".join(parts)}
+    return req_id, data
+
+
+def ui_request_in_stream(stream: Path, request_id: str) -> dict[str, Any] | None:
+    return next(
+        (
+            e
+            for e in span_lines(stream)[1][1:]
+            if e.get("type") == "extension_ui_request" and e.get("id") == request_id and e.get("method") in UI_DIALOGS
+        ),
+        None,
+    )
+
+
+def ui_response(
+    request: Mapping[str, Any],
+    answer: str,
+    *,
+    options: Sequence[Mapping[str, Any]] = (),
+    option_index: int | None = None,
+) -> dict[str, Any]:
+    base, method, cf = {"type": "extension_ui_response", "id": request["id"]}, request["method"], answer.strip().casefold()
+    if method == "confirm":
+        if cf in CANCEL_ANS:
+            return base | {"cancelled": True}
+        return base | {"confirmed": (option_index == 0) if option_index in (0, 1) else (cf in CONFIRM_YES)}
+    if method == "select":
+        raw_opts = [str(o) for o in opts] if isinstance(opts := request.get("options"), list) else []
+        idx = option_index
+        if idx is None and answer not in raw_opts and options:
+            labels = [o.get("label") for o in options]
+            idx = labels.index(answer) if answer in labels else None
+        if idx is not None:
+            if 0 <= idx < len(raw_opts):
+                return base | {"value": raw_opts[idx]}
+            if len(raw_opts) == 1 and idx == 1:
+                return base | {"cancelled": True}
+        if answer in raw_opts:
+            return base | {"value": answer}
+        if cf in CANCEL_ANS and not any(o.strip().casefold() == "cancel" for o in raw_opts):
+            return base | {"cancelled": True}
+    return base | {"value": answer}
 
 
 def ccu_pid(out_file: Path) -> int | None:

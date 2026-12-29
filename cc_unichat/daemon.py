@@ -603,7 +603,9 @@ class Daemon:
             return
         pairs: list[tuple[Any, Any]] = [(hosts.DRIVE, self.drive), (runner.LOG_PATH, self.log.path)]
         if effect.kind == "run.follow":
-            pairs.append((runner.PROGRESS, self.progress))
+            pairs.extend([(runner.PROGRESS, self.progress), (runner.CURRENT, lambda: self.state), (runner.ANSWER, self.answer)])
+        if effect.kind == "deliver_answer":
+            pairs.append((runner.CURRENT, lambda: self.state))
         if effect.kind == "run.start":
             pairs.extend([(runner.CURRENT, lambda: self.state), (runner.EMIT, self.submit)])
             if self.sent is not None:
@@ -954,17 +956,22 @@ class Daemon:
             if (found := reduce.named(self.state, subject)) is None:
                 return {"refused": NAMELESS.format(subject)}
             subject = found
-        if isinstance(ev_data := prepare(self.state, ev_kind, subject, data, local=local), str):
-            return {"refused": ev_data}
-        trial = Event(self.state.seq + 1, self.now(), ev_kind, subject, json.loads(json.dumps(ev_data)))
-        try:  # a call its handler cannot apply is refused to the caller, not logged and lost as a defect
-            reduce.applied(self.state, trial)
-        except Exception as error:  # still tallied, so a handler bug earns its fix
-            detail = f"{type(error).__name__}: {error}"
-            if not check:
-                refused = {"signature": f"{kind}:{type(error).__name__}", "kind": kind, "data": data, "error": detail}
-                self.submit("tool.refused", subject, refused)
-            return {"refused": f"{ev_kind} {subject} cannot be applied: {detail}"}
+        drive_tok = hosts.DRIVE.set(self.drive) if self.drive else None
+        try:
+            if isinstance(ev_data := prepare(self.state, ev_kind, subject, data, local=local), str):
+                return {"refused": ev_data}
+            trial = Event(self.state.seq + 1, self.now(), ev_kind, subject, json.loads(json.dumps(ev_data)))
+            try:  # a call its handler cannot apply is refused to the caller, not logged and lost as a defect
+                reduce.applied(self.state, trial)
+            except Exception as error:  # still tallied, so a handler bug earns its fix
+                detail = f"{type(error).__name__}: {error}"
+                if not check:
+                    refused = {"signature": f"{kind}:{type(error).__name__}", "kind": kind, "data": data, "error": detail}
+                    self.submit("tool.refused", subject, refused)
+                return {"refused": f"{ev_kind} {subject} cannot be applied: {detail}"}
+        finally:
+            if drive_tok is not None:
+                hosts.DRIVE.reset(drive_tok)
         if check:
             return drive.check_summary(self.state, ev_data["plan"])
         state = self.append(kind, subject, ev_data, None, None)
