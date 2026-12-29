@@ -36,6 +36,7 @@ import os
 import random
 import re
 import shutil
+import signal
 import socket
 import sqlite3
 import statistics
@@ -44,13 +45,16 @@ import sys
 import tempfile
 import threading
 import time
+import zlib
 from collections import Counter
-from collections.abc import Callable, Iterator, Mapping
+from collections.abc import Callable, Iterator, Mapping, Sequence
+from contextlib import closing, suppress
 from pathlib import Path
 from typing import Any
 
 EVENTS_1X, DRIVES_1X, STEP, UNDO, CURATE, HORIZON, BYTES_PER_EVENT = 820_000, 24, 0.5, 600.0, 1800.0, 1300, 400
 PORT, ABSENT, COLD, WARM, MISS_MS = 41330, "perf-absent-text", 3, 5, 100.0
+START_TIMEOUT, STOP_TIMEOUT, KILL_TIMEOUT = 120.0, 10.0, 5.0
 VOCAB = "the queue claim host retry page card drive build merge test review store read write slot lane".split()
 CLI = {
     "cli --help": ["--help"],
@@ -76,8 +80,40 @@ STUB_SLACK = """#!/bin/bash
 printf '%s %s\\n' "$EPOCHREALTIME" "$(printf '%s' "$*" | grep -o 'perf-send-[0-9]*' | head -1)" >> "$PERF_SENT"
 echo '{"permalink": "https://slack.example/archives/C0/p1000000", "blocks": [], "channel": "C0"}'
 """
-STUBS = ("claude", "codex", "pi", "gh", "bun", "tailscale", "cc-remote", "cursor-agent", "tmux", "cci")
+STUB_CCI = (
+    "#!/bin/bash\n"
+    'if [ "$1" = "post" ]; then\n'
+    '  [ -n "${DELIVERY_RECEIVER_LOG:-}" ] && printf \'%s cci %s\\n\' "$EPOCHREALTIME" "$*" >> "$DELIVERY_RECEIVER_LOG"\n'
+    "  exit 0\n"
+    "fi\n"
+    "exit 1\n"
+)
+STUBS = ("claude", "codex", "pi", "gh", "bun", "tailscale", "cc-remote", "cursor-agent", "tmux")
 CONFIG = 'owner = "U0OWNER"\n[budget]\nceilings = {"0" = 0, "1" = 0, "2" = 0}\ndrive = 0\n'
+CARRY_SCRIPT = (
+    "import json, sys\n"
+    "from pathlib import Path\n"
+    "from cc_unichat import log\n"
+    "if not (hasattr(log, 'carry') and hasattr(log, 'DriveLog')):\n"
+    "    raise SystemExit(3)\n"
+    "import cc_unichat.cli\n"
+    "from cc_unichat import model\n"
+    "src, dst = Path(sys.argv[1]), Path(sys.argv[2])\n"
+    "legacy, store = log.Log(src), log.DriveLog(dst)\n"
+    "try:\n"
+    "    state = log.read_state(legacy)\n"
+    "    by_lane = {}\n"
+    "    for a in state.of(model.Ask):\n"
+    "        if a.lane:\n"
+    "            by_lane.setdefault(a.lane, []).append(a)\n"
+    "    lanes = {ln: min(asks, key=lambda a: (not a.open, a.id)).id for ln, asks in sorted(by_lane.items())}\n"
+    "    log.carry(legacy, store, lanes)\n"
+    "    store.db.execute('pragma wal_checkpoint(truncate)')\n"
+    "finally:\n"
+    "    legacy.db.close()\n"
+    "    store.db.close()\n"
+    "print(json.dumps(lanes))\n"
+)
 
 Row = tuple[float, str, str, str, int]
 
@@ -167,54 +203,285 @@ def fold(scale: float, end: float, shard: int, shards: int) -> tuple[dict[str, A
     return kept | dict(state.subjects), dict(state.defects)
 
 
-def fixture(path: Path, scale: float) -> None:
+def isolated() -> bool:
+    return [name for _, name in socket.if_nameindex()] == ["lo"]
+
+
+def ensure_isolated(argv: Sequence[str], *, env_key: str = "PERF_EVAL_NETNS") -> None:
+    if isolated():
+        return
+    if os.environ.get(env_key):
+        sys.exit(f"{env_key}: failed to enter isolated loopback network namespace")
+    up = f'PATH=/usr/sbin:/sbin:$PATH ip link set lo up && {env_key}=1 exec "$@"'
+    drop = (
+        f"PATH=/usr/sbin:/sbin:$PATH ip link set lo up && "
+        f'{env_key}=1 exec setpriv --reuid={os.getuid()} --regid={os.getgid()} --clear-groups "$@"'
+    )
+    for prefix in (["unshare", "-rn", "sh", "-c", up, "_"], ["sudo", "-n", "unshare", "-n", "sh", "-c", drop, "_"]):
+        if shutil.which(prefix[0]) and subprocess.run([*prefix, "true"], capture_output=True).returncode == 0:
+            os.execvp(prefix[0], [*prefix, sys.executable, *argv])
+    sys.exit("perf-eval: cannot enter isolated loopback namespace via unshare -rn or sudo -n unshare -n")
+
+
+def ccu_python(ccu: Path) -> Path:
+    if (py := ccu.with_name("python")).exists():
+        return py
+    with suppress(OSError):
+        line = ccu.read_bytes().splitlines()[0].decode(errors="ignore")
+        if line.startswith("#!") and (parts := line[2:].strip().split()):
+            return Path(parts[0]) if Path(parts[0]).name != "env" else Path(shutil.which(parts[1]) or sys.executable)
+    return Path(sys.executable)
+
+
+def is_drive_db(path: Path) -> bool:
+    with closing(sqlite3.connect(f"file:{path}?mode=ro", uri=True)) as db:
+        return any(r[1] == "drive" for r in db.execute("pragma table_info(events)"))
+
+
+def read_lanes(path: Path) -> dict[str, str]:
+    with closing(sqlite3.connect(f"file:{path}?mode=ro", uri=True)) as db:
+        rows = db.execute(
+            "select drive, id from subjects where kind = 'Lane' "
+            "and drive not in (select drive from state where key = 'inert') order by id"
+        ).fetchall()
+    return {lid: dr for dr, lid in rows}
+
+
+def needs_index(path: Path) -> bool:
+    with closing(sqlite3.connect(f"file:{path}?mode=ro", uri=True)) as db:
+        if db.execute("select 1 from sqlite_master where type = 'table' and name = 'state'").fetchone() is None:
+            return False
+        return db.execute("select 1 from state where key = 'search.below' limit 1").fetchone() is not None
+
+
+def prepare_db(ccu: Path, fix: Path, db_path: Path, root: Path, env: Mapping[str, str]) -> dict[str, str] | None:
+    if is_drive_db(fix):
+        shutil.copy(fix, db_path)
+        return read_lanes(db_path)
+    legacy_path = root / "legacy.db"
+    shutil.copy(fix, legacy_path)
+    res = subprocess.run(
+        [ccu_python(ccu), "-P", "-c", CARRY_SCRIPT, str(legacy_path), str(db_path)],
+        cwd=root, env=env, capture_output=True, text=True, timeout=300,
+    )
+    if res.returncode == 3:
+        legacy_path.replace(db_path)
+        return None
+    for ext in ("", "-wal", "-shm"):
+        (root / f"legacy.db{ext}").unlink(missing_ok=True)
+    if res.returncode != 0:
+        raise RuntimeError(f"carry exited {res.returncode}: {(res.stderr or res.stdout).strip()[-400:]}")
+    return dict(json.loads(res.stdout.strip().splitlines()[-1]))
+
+
+def listening(port: int) -> bool:
+    suffix = f":{port:04X}"
+    return any(
+        len(c) >= 4 and c[1].endswith(suffix) and c[3] == "0A"
+        for c in (line.split() for line in Path("/proc/net/tcp").read_text().splitlines()[1:])
+    )
+
+
+def stop_proc(proc: subprocess.Popen[bytes]) -> None:
+    if proc.poll() is not None:
+        return
+    with suppress(ProcessLookupError, OSError):
+        os.killpg(proc.pid, signal.SIGTERM)
+    try:
+        proc.wait(timeout=STOP_TIMEOUT)
+    except subprocess.TimeoutExpired:
+        with suppress(ProcessLookupError, OSError):
+            os.killpg(proc.pid, signal.SIGKILL)
+        proc.wait(timeout=KILL_TIMEOUT)
+
+
+def fixture(path: Path, scale: float, *, legacy: bool = False) -> None:
     from types import MappingProxyType
 
-    from cc_unichat.log import Log
+    from cc_unichat import log as log_mod
     from cc_unichat.model import State
 
     if (need := BYTES_PER_EVENT * EVENTS_1X * scale * 2) > (free := shutil.disk_usage(path.parent).free):
         print(f"{scale:g}x not measured: its log and a copy need ~{need / 1e9:.0f} GB, {free / 1e9:.0f} GB free")
         sys.exit(3)
-    end, shards, log = time.time(), os.cpu_count() or 1, Log(path)
+    end, shards = time.time(), os.cpu_count() or 1
     with multiprocessing.Pool(shards) as pool:
         parts = pool.starmap(fold, [(scale, end, k, shards) for k in range(shards)])
     rows = ((seq, *row[:4]) for seq, row in enumerate(events(scale, end=end), 1))
     subjects = dict(sorted(((k, v) for got, _ in parts for k, v in got.items()), key=lambda kv: born(kv[0])))
     defects = sum((Counter(got) for _, got in parts), Counter())
-    log.db.execute("begin immediate")
-    with log.db:
-        log.db.executemany("insert into events values(?,?,?,?,?)", rows)
-        saved = State(MappingProxyType(subjects), int(EVENTS_1X * scale), MappingProxyType(dict(defects)))
-        log.persist(State(), saved, {}, full=True)
-    log.db.execute("pragma wal_checkpoint(truncate)")
-    log.db.close()
+    scoped = not legacy and hasattr(log_mod, "DriveLog") and hasattr(log_mod, "carry")
+    legacy_path = path.parent / f".{path.name}.legacy.{os.getpid()}.db" if scoped else path
+    try:
+        log = log_mod.Log(legacy_path)
+        try:
+            log.db.execute("begin immediate")
+            with log.db:
+                log.db.executemany("insert into events values(?,?,?,?,?)", rows)
+                saved = State(MappingProxyType(subjects), int(EVENTS_1X * scale), MappingProxyType(dict(defects)))
+                log.persist(State(), saved, {}, full=True)
+            log.db.execute("pragma wal_checkpoint(truncate)")
+            if scoped:
+                import cc_unichat.cli  # noqa: F401
+                from cc_unichat import model
+
+                state = log_mod.read_state(log)
+                by_lane: dict[str, list[Any]] = {}
+                for ask in state.of(model.Ask):
+                    if ask.lane:
+                        by_lane.setdefault(ask.lane, []).append(ask)
+                lanes = {ln: min(asks, key=lambda a: (not a.open, a.id)).id for ln, asks in sorted(by_lane.items())}
+                for ext in ("", "-wal", "-shm"):
+                    Path(f"{path}{ext}").unlink(missing_ok=True)
+                store = log_mod.DriveLog(path)
+                try:
+                    log_mod.carry(log, store, lanes)
+                    store.fill()
+                    store.db.execute("pragma wal_checkpoint(truncate)")
+                finally:
+                    store.db.close()
+        finally:
+            log.db.close()
+    finally:
+        if scoped:
+            for ext in ("", "-wal", "-shm"):
+                Path(f"{legacy_path}{ext}").unlink(missing_ok=True)
 
 
-def call(sock: Path, kind: str, subject: str, **data: Any) -> dict[str, Any] | None:
+def call(sock: Path, kind: str, subject: str, *, scope: str | None = None, **data: Any) -> dict[str, Any] | None:
     try:
         with socket.socket(socket.AF_UNIX) as client:
             client.connect(str(sock))
-            client.sendall(json.dumps({"kind": kind, "subject": subject, "data": data}).encode() + b"\n")
+            req: dict[str, Any] = {"kind": kind, "subject": subject, "data": data}
+            if scope is not None:
+                req["drive"] = scope
+            client.sendall(json.dumps(req).encode() + b"\n")
             return json.loads(client.makefile().readline() or "null")
-    except OSError:
+    except (OSError, json.JSONDecodeError):
         return None
 
 
-def timed(fn: Callable[[], Any]) -> float:
+def timed_checked(call_fn: Callable[[], Any], check_fn: Callable[[Any], None]) -> float:
     t = time.perf_counter()
-    fn()
-    return (time.perf_counter() - t) * 1000
+    got = call_fn()
+    ms = (time.perf_counter() - t) * 1000
+    check_fn(got)
+    return ms
 
 
-def web(method: str, path: str, *, body: str | None = None, token: str = "") -> tuple[int, bytes]:
+def web(method: str, path: str, *, body: str | None = None, token: str = "") -> tuple[int, bytes, str]:
     conn = http.client.HTTPConnection("127.0.0.1", PORT, timeout=120)
-    posted = {"Origin": f"http://127.0.0.1:{PORT}", "Content-Type": "application/json"} if body else {}
-    conn.request(method, path, body, {"X-Ccu-Token": token} | posted)
-    r = conn.getresponse()
-    got = r.read1(1) if path.startswith("/stream") else r.read()
-    conn.close()
-    return r.status, got
+    try:
+        posted = {"Origin": f"http://127.0.0.1:{PORT}", "Content-Type": "application/json"} if body else {}
+        conn.request(method, path, body, {"X-Ccu-Token": token} | posted)
+        r = conn.getresponse()
+        ctype = r.getheader("Content-Type") or ""
+        enc = (r.getheader("Content-Encoding") or "").lower()
+        if path.startswith("/stream") and r.status == 200:
+            dec = zlib.decompressobj(wbits=31) if enc == "gzip" else None
+            buf = b""
+            while b"\n\n" not in buf:
+                chunk = r.read1(65536)
+                if not chunk:
+                    break
+                buf += dec.decompress(chunk) if dec else chunk
+            got = buf
+        else:
+            raw = r.read()
+            got = zlib.decompress(raw, wbits=31) if enc == "gzip" and raw else raw
+        return r.status, got, ctype
+    finally:
+        conn.close()
+
+
+def check_cli(name: str, res: subprocess.CompletedProcess[bytes], ids: Mapping[str, str]) -> None:
+    if res.returncode:
+        raise RuntimeError(res.stderr.decode(errors="replace").strip()[-200:] or f"exit {res.returncode}")
+    out = res.stdout.decode(errors="replace").strip()
+    if name == "cli --help":
+        if "Usage:" not in out:
+            raise RuntimeError(f"unexpected help output: {out[:120]!r}")
+        return
+    if name == "cli search miss":
+        if out:
+            raise RuntimeError(f"expected empty search miss, got: {out[:120]!r}")
+        return
+    if not out:
+        raise RuntimeError("empty stdout")
+    if name == "cli spend":
+        if not out.startswith("Spend "):
+            raise RuntimeError(f"unexpected spend output: {out[:120]!r}")
+        return
+    if name == "cli show summary":
+        if "Waiting on you" not in out:
+            raise RuntimeError(f"unexpected summary output: {out[:120]!r}")
+        return
+    if name in ("cli log ask", "cli search hit"):
+        rows = [json.loads(line) for line in out.splitlines()]
+        if not rows or any(not isinstance(ev, dict) or "seq" not in ev for ev in rows):
+            raise RuntimeError(f"invalid log output: {out[:120]!r}")
+        if name == "cli log ask" and not all(ev.get("subject") == ids["ask"] for ev in rows):
+            raise RuntimeError(f"unexpected log subjects: {[ev.get('subject') for ev in rows[:3]]!r}")
+        if name == "cli search hit" and not any("eyes" in json.dumps(ev) for ev in rows):
+            raise RuntimeError(f"search hit missing needle: {out[:120]!r}")
+        return
+    got = json.loads(out)
+    if not isinstance(got, dict) or "refused" in got or "failed" in got:
+        raise RuntimeError(f"error payload: {out[:120]!r}")
+    if name == "cli show unknown":
+        if got.get("unknown") != "ask-0":
+            raise RuntimeError(f"expected unknown ask-0, got: {out[:120]!r}")
+    elif name == "cli show ask":
+        if got.get("id") != ids["ask"]:
+            raise RuntimeError(f"expected ask {ids['ask']}, got: {out[:120]!r}")
+    elif name == "cli show drive list":
+        if not got or ids["ask"] not in got:
+            raise RuntimeError(f"drive list missing {ids['ask']}: {out[:120]!r}")
+
+
+def check_web(name: str, res: tuple[int, bytes, str], ids: Mapping[str, str]) -> None:
+    code, body, ctype = res
+    want = 404 if "unknown" in name else 200
+    if code != want:
+        raise RuntimeError(f"HTTP {code} (expected {want}): {body[:120].decode(errors='replace')}")
+    if not body:
+        raise RuntimeError("empty response body")
+    if name == "web index":
+        if b'name="ccu-token"' not in body:
+            raise RuntimeError("index missing ccu-token")
+        return
+    if name == "web stream drive":
+        if not ctype.lower().startswith("text/event-stream"):
+            raise RuntimeError(f"unexpected stream content-type: {ctype!r}")
+        lines = [ln[6:] for ln in body.decode(errors="replace").splitlines() if ln.startswith("data: ")]
+        if not lines:
+            raise RuntimeError("stream missing data frame")
+        got = json.loads(lines[0])
+        if not isinstance(got, dict) or "error" in got:
+            raise RuntimeError(f"stream error payload: {lines[0][:120]!r}")
+        view = got.get("view")
+        if not isinstance(view, dict) or view.get("id") != ids["drive"] or not got.get("history"):
+            raise RuntimeError(f"invalid stream view for {ids['drive']}: {lines[0][:120]!r}")
+        return
+    got = json.loads(body)
+    if not isinstance(got, dict):
+        raise RuntimeError(f"non-object JSON: {body[:120].decode(errors='replace')}")
+    if "unknown" in name:
+        if not got.get("error"):
+            raise RuntimeError(f"expected error body on 404, got: {got!r}")
+        return
+    if "error" in got:
+        raise RuntimeError(f"error payload: {got['error']!r}")
+    if name == "web drives":
+        drives = got.get("drives")
+        if not isinstance(drives, list) or not any(isinstance(d, dict) and d.get("id") == ids["drive"] for d in drives):
+            raise RuntimeError(f"drives response missing {ids['drive']}")
+    elif name == "web drive":
+        if got.get("id") != ids["drive"] or not got.get("decisions"):
+            raise RuntimeError(f"invalid drive detail for {ids['drive']}")
+    elif name == "web history drive":
+        if not isinstance(got.get("history"), list) or not got["history"]:
+            raise RuntimeError(f"empty history for {ids['drive']}")
 
 
 def memory(pid: int, field: str) -> float:
@@ -231,18 +498,28 @@ def settle(pid: int) -> None:
         quiet, last = quiet + 1 if (now := ticks()) == last else 0, now
 
 
-def during_search(sock: Path, ask: str) -> dict[str, float]:
+def during_search(sock: Path, ask: str, *, scope: str | None = None) -> dict[str, float]:
     done, lat, took, shown = threading.Event(), [], [], []
 
     def search() -> None:
-        took.append(call(sock, "log", "", text=ABSENT, limit=5))
+        took.append(call(sock, "log", "", scope=scope, text=ABSENT, limit=5))
         done.set()
 
     (thread := threading.Thread(target=search)).start()
-    while not done.is_set():
-        lat.append(timed(lambda: shown.append(call(sock, "show", ask))))
-    if thread.join() or "events" not in (took[0] or {}) or any(r is None or "refused" in r for r in shown):
-        raise RuntimeError(f"search: {took[0]}; reads beside it: {shown[-1:]}")
+    while not done.is_set() or not lat:
+        t = time.perf_counter()
+        got = call(sock, "show", ask, scope=scope)
+        ms = (time.perf_counter() - t) * 1000
+        shown.append(got)
+        if not isinstance(got, dict) or "refused" in got or "failed" in got or got.get("id") != ask:
+            done.set()
+            break
+        lat.append(ms)
+    thread.join()
+    if not isinstance(took[0], dict) or "refused" in took[0] or took[0].get("events") != []:
+        raise RuntimeError(f"search: {took[0]}")
+    if not shown or any(not isinstance(r, dict) or "refused" in r or "failed" in r or r.get("id") != ask for r in shown):
+        raise RuntimeError(f"reads beside search: {shown[-1:]}")
     return {"read during search max ms": max(lat)}
 
 
@@ -254,17 +531,25 @@ def says(took: list[tuple[float, float]]) -> dict[str, float]:
     return {"say saved ms": statistics.median(t[0] for t in took), "say sent ms": statistics.median(t[1] for t in took)}
 
 
-def answer(drive: str, dec: Mapping[str, Any], token: str, i: int) -> None:
+def answer(drive: str, dec: Mapping[str, Any], token: str, i: int) -> float:
     opt = next(o["id"] for o in dec["options"] if o["label"] == "Yes")
     payload = {"drive": drive, "id": dec["id"], "option_id": opt, "revision": dec["revision"], "request_id": f"perf-{i}"}
-    if (code := web("POST", "/api/answers", body=json.dumps(payload), token=token)[0]) != 200:
-        raise RuntimeError(f"answer {dec['id']}: HTTP {code}")
+
+    def check(res: tuple[int, bytes, str]) -> None:
+        code, body, _ = res
+        if code != 200:
+            raise RuntimeError(f"answer {dec['id']}: HTTP {code}: {body[:120].decode(errors='replace')}")
+        got = json.loads(body)
+        if not (isinstance(got, dict) and got.get("saved") is True and got.get("option_id") == opt and got.get("label") == "Yes" and isinstance(got.get("receipt"), int)):
+            raise RuntimeError(f"answer {dec['id']}: invalid payload {got!r}")
+
+    return timed_checked(lambda: web("POST", "/api/answers", body=json.dumps(payload), token=token), check)
 
 
-def say(sock: Path, sent: Path, ask: str, i: int) -> tuple[float, float]:
+def say(sock: Path, sent: Path, ask: str, i: int, *, scope: str | None = None) -> tuple[float, float]:
     t, mark = time.time(), f"perf-send-{i}"
     doc = {"blocks": [{"kind": "text", "text": f"{mark} is synthetic"}]}
-    if "seq" not in (r := call(sock, "say", ask, doc=doc) or {}):
+    if not isinstance(r := call(sock, "say", ask, scope=scope, doc=doc), dict) or "seq" not in r or "refused" in r or "failed" in r:
         raise RuntimeError(f"say {ask}: {r}")
     ack, deadline = time.time(), time.time() + 60
     while not (hit := re.search(rf"^(\S+) {mark}$", sent.read_text() if sent.exists() else "", re.M)):
@@ -279,48 +564,102 @@ def measure(ccu: Path, fix: Path, out: Path) -> None:
     with tempfile.TemporaryDirectory(prefix="ccu-perf-") as tmp:
         root = Path(tmp)
         (stubs := root / "stubs").mkdir()
-        for name, body in [("cc-slack", STUB_SLACK), *((n, "#!/bin/sh\nexit 1\n") for n in STUBS)]:
+        stub_specs = [("cc-slack", STUB_SLACK), ("cci", STUB_CCI), *((n, "#!/bin/sh\nexit 1\n") for n in STUBS)]
+        for name, body in stub_specs:
             (stub := stubs / name).write_text(body)
             stub.chmod(0o755)
         (home := root / "state" / "cc-unichat").mkdir(parents=True)
-        shutil.copy(fix, home / "log.db")
+        db_path = home / "log.db"
         (home / "config.toml").write_text(CONFIG)
         sock, sent, closed = home / "ccu.sock", root / "sent", "http://127.0.0.1:9"
         env = {"PATH": f"{stubs}:{ccu.parent}:/usr/bin:/bin", "HOME": str(root), "LANG": "C.UTF-8"}
         env |= {"XDG_STATE_HOME": str(root / "state"), "XDG_CONFIG_HOME": str(root / "config"), "PERF_SENT": str(sent)}
         env |= dict.fromkeys(("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy"), closed)
         build = subprocess.run([ccu, "--version"], env=env, capture_output=True, text=True).stdout.strip()
+        lanes: dict[str, str] | None = None
+        try:
+            lanes = prepare_db(ccu, fix, db_path, root, env)
+        except (RuntimeError, OSError, subprocess.SubprocessError, ValueError) as err:
+            errors["carry"] = str(err)
+
+        if "carry" not in errors and lanes is not None and needs_index(db_path):
+            if subprocess.run([ccu, "index", "--help"], env=env, capture_output=True, timeout=30).returncode == 0:
+                idx = subprocess.run([ccu, "index", str(db_path)], env=env, capture_output=True, text=True, timeout=180)
+                if idx.returncode != 0:
+                    errors["index"] = idx.stderr.strip()[-200:] or f"exit {idx.returncode}"
+
+        lane_names = sorted(
+            lanes or {},
+            key=lambda s: (0, int(s.removeprefix("lane-d"))) if s.removeprefix("lane-d").isdigit() else (1, s),
+        )
+        lane0 = lane_names[0] if lane_names else "lane-d0"
+        lane1 = lane_names[min(1, len(lane_names) - 1)] if lane_names else "lane-d1"
+        lane2 = lane_names[min(2, len(lane_names) - 1)] if lane_names else "lane-d2"
+        drive0, drive1, drive2 = ((lanes[ln] for ln in (lane0, lane1, lane2)) if lanes else (None, None, None))
 
         def start() -> subprocess.Popen[bytes]:
             t = time.perf_counter()
             with (said := root / "daemon.log").open("ab") as into:
-                procs.append(proc := subprocess.Popen([ccu, "daemon"], env=env, stdout=into, stderr=into))
-            while (r := call(sock, "show", "lane-d0", list=True)) is None or "refused" in r:
+                proc = subprocess.Popen([ccu, "daemon"], env=env, stdout=into, stderr=into, start_new_session=True)
+                procs.append(proc)
+            deadline = time.monotonic() + START_TIMEOUT
+            while time.monotonic() < deadline:
                 if proc.poll() is not None:
-                    sys.exit(f"{build}: the daemon exited {proc.returncode} while starting: {said.read_text()[-800:]}")
+                    raise RuntimeError(f"{build}: the daemon exited {proc.returncode} while starting: {said.read_text()[-800:]}")
+                r = call(sock, "show", lane0, scope=drive0, list=True)
+                if isinstance(r, dict) and "refused" not in r and "unknown" not in r and listening(PORT):
+                    if drive0 is None or web("GET", "/api/drives")[0] == 200:
+                        starts.append((time.perf_counter() - t) * 1000)
+                        return proc
                 time.sleep(0.005)
-            starts.append((time.perf_counter() - t) * 1000)
-            return proc
+            stop_proc(proc)
+            raise RuntimeError(f"{build}: daemon did not become ready within {START_TIMEOUT} s")
 
         try:
+            if "carry" in errors:
+                raise RuntimeError(errors["carry"])
+            if "index" in errors:
+                raise RuntimeError(errors["index"])
+            if not lanes or drive0 is None or drive1 is None or drive2 is None:
+                raise RuntimeError("scoped perf benchmark requires a multi-drive DriveLog")
             settle((proc := start()).pid)
-            drives = json.loads(web("GET", "/api/drives")[1])["drives"]
-            drive0, drive1, drive2 = (drives[i]["id"] for i in range(3))
-            detail0 = json.loads(web("GET", f"/api/drives/{drive0}")[1])
-            decs = detail0["decisions"]
-            listed = [call(sock, "show", f"lane-d{n}", list=True, drive=d) or {} for n, d in ((1, drive1), (2, drive2))]
-            asks, mine = ([k for k, v in got.items() if v == "Ask open"] for got in listed)
-            ids = {"lane": "lane-d2", "drive": drive2, "ask": mine[0]}
-            token = re.search(rb'name="ccu-token" content="([^"]+)"', web("GET", "/")[1])[1].decode()
+            code_dr, body_dr, _ = web("GET", "/api/drives")
+            if code_dr != 200:
+                raise RuntimeError(f"/api/drives returned HTTP {code_dr}")
+            listed_drives = {d["id"] for d in json.loads(body_dr).get("drives", []) if isinstance(d, dict) and "id" in d}
+            if not {drive0, drive1, drive2} <= listed_drives:
+                raise RuntimeError(f"/api/drives missing expected drives: {sorted({drive0, drive1, drive2} - listed_drives)}")
+            code_d0, body_d0, _ = web("GET", f"/api/drives/{drive0}")
+            if code_d0 != 200:
+                raise RuntimeError(f"/api/drives/{drive0} returned HTTP {code_d0}")
+            decs = json.loads(body_d0).get("decisions") or []
+            if len(decs) < 3:
+                raise RuntimeError(f"expected >= 3 open decisions in {drive0}, found {len(decs)}")
+            listed = [call(sock, "show", ln, scope=dr, list=True) for ln, dr in ((lane1, drive1), (lane2, drive2))]
+            if any(not isinstance(got, dict) or "refused" in got or "unknown" in got for got in listed):
+                raise RuntimeError(f"failed to list open asks: {listed}")
+            asks, mine = ([k for k, v in got.items() if v == "Ask open"] for got in listed)  # type: ignore[union-attr]
+            if len(asks) < 3 or not mine:
+                raise RuntimeError(f"expected >= 3 asks in {lane1} and >= 1 in {lane2}, got {len(asks)} and {len(mine)}")
+            ids = {"lane": lane2, "drive": drive2, "ask": mine[0]}
+            code_idx, body_idx, _ = web("GET", "/")
+            if code_idx != 200 or not (tok := re.search(rb'name="ccu-token" content="([^"]+)"', body_idx)):
+                raise RuntimeError(f"/ failed to return dashboard token (HTTP {code_idx})")
+            token = tok[1].decode()
 
-            def cli(name: str, argv: list[str]) -> None:
-                r = subprocess.run([ccu, *(a.format(**ids) for a in argv)], env=env | {"CCU_DRIVE": drive2}, capture_output=True)
-                if r.returncode:
-                    raise RuntimeError(r.stderr.decode().strip()[-200:])
+            def cli(name: str, argv: list[str]) -> float:
+                cmd = [ccu, *(a.format(**ids) for a in argv)]
+                return timed_checked(
+                    lambda: subprocess.run(cmd, env=env | {"CCU_DRIVE": drive2}, capture_output=True),
+                    lambda res: check_cli(name, res, ids),
+                )
 
-            def page(name: str, path: str) -> None:
-                if (code := web("GET", path.format(**ids), token=token)[0]) not in (200, 404 * ("unknown" in name)):
-                    raise RuntimeError(f"HTTP {code}")
+            def page(name: str, path: str) -> float:
+                target = path.format(**ids)
+                return timed_checked(
+                    lambda: web("GET", target, token=token),
+                    lambda res: check_web(name, res, ids),
+                )
 
             reads = [(n, cli, a) for n, a in CLI.items()] + [(n, page, p) for n, p in WEB.items()]
             samples: dict[str, list[float]] = {n: [] for n, _, _ in reads}
@@ -328,38 +667,39 @@ def measure(ccu: Path, fix: Path, out: Path) -> None:
             def sweep() -> None:
                 for name, read, spec in reads:
                     try:
-                        samples[name].append(timed(lambda: read(name, spec)))
-                    except (RuntimeError, OSError) as error:
+                        samples[name].append(read(name, spec))
+                    except (RuntimeError, OSError, ValueError) as error:
                         errors[name] = str(error)
 
             for _ in range(COLD - 1):
                 sweep()
-                proc.terminate()
-                proc.wait()
+                stop_proc(proc)
                 settle((proc := start()).pid)
             metrics["startup ms"], metrics["memory idle MB"] = statistics.median(starts), memory(proc.pid, "VmRSS")
             for _ in range(1 + WARM):
                 sweep()
             for name, got in samples.items():
-                if name not in errors:
+                if name not in errors and len(got) == COLD + WARM:
                     metrics[f"{name} cold ms"], metrics[f"{name} warm ms"] = (
                         statistics.median(got[:COLD]), statistics.median(got[COLD:]))
             writes = (
-                ("search", lambda: during_search(sock, ids["ask"])),
-                ("answer", lambda: answers([settle(proc.pid) or timed(lambda: answer(drive0, d, token, i)) for i, d in enumerate(decs[:3])])),
-                ("say", lambda: says([settle(proc.pid) or say(sock, sent, a, i) for i, a in enumerate(asks[:3])])),
+                ("search", lambda: during_search(sock, ids["ask"], scope=drive2)),
+                ("answer", lambda: answers([settle(proc.pid) or answer(drive0, d, token, i) for i, d in enumerate(decs[:3])])),
+                ("say", lambda: says([settle(proc.pid) or say(sock, sent, a, i, scope=drive1) for i, a in enumerate(asks[:3])])),
             )
             for name, write in writes:
                 try:
                     metrics |= write()
-                except (RuntimeError, OSError) as error:
+                except (RuntimeError, OSError, ValueError) as error:
                     errors[name] = str(error)
             metrics["memory peak MB"] = memory(proc.pid, "VmHWM")
+        except (RuntimeError, OSError, ValueError) as error:
+            errors["run"] = str(error)
         finally:
             for proc in procs:
-                proc.terminate()
-                proc.wait()
-    total = sqlite3.connect(fix).execute("select max(seq) from events").fetchone()[0]
+                stop_proc(proc)
+    with closing(sqlite3.connect(f"file:{fix}?mode=ro", uri=True)) as db:
+        total = db.execute("select max(seq) from events").fetchone()[0]
     out.write_text(json.dumps({"build": build, "events": total, "metrics": metrics, "errors": errors}, indent=1))
 
 
@@ -372,6 +712,7 @@ def compare(base: Mapping[str, Any], cand: Mapping[str, Any]) -> tuple[list[str]
         note = [*(["REGRESSED"] if worse else []), *(["over 100 ms"] if now and not mb and now > MISS_MS else [])]
         shown = "    failed" if now is None else f"{now:10.1f} {(now - was) / max(was, 0.1):+7.0%}"
         rows.append(f"{name:34} {was:10.1f} {shown}  {' '.join(note)}".rstrip())
+    regressed += [f"error:{n}" for n in cand.get("errors", {}) if n not in base.get("errors", {})]
     builds = {"base": base, "candidate": cand}
     failed = [f"{n:34} {who} failed: {why}" for who, got in builds.items() for n, why in got["errors"].items()]
     return rows + failed, regressed
@@ -383,6 +724,7 @@ def main() -> None:
     made = sub.add_parser("fixture")
     made.add_argument("out", type=Path)
     made.add_argument("--scale", type=float, default=1.0)
+    made.add_argument("--legacy", action="store_true")
     measured = sub.add_parser("measure")
     for arg in ("ccu", "fixture", "out"):
         measured.add_argument(arg, type=Path)
@@ -392,8 +734,9 @@ def main() -> None:
     a = parser.parse_args()
     match a.command:
         case "fixture":
-            fixture(a.out, a.scale)
+            fixture(a.out, a.scale, legacy=a.legacy)
         case "measure":
+            ensure_isolated(sys.argv)
             measure(a.ccu.absolute(), a.fixture, a.out)
         case "compare":
             base, cand = (json.loads(p.read_text()) for p in (a.base, a.candidate))

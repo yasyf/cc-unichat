@@ -76,7 +76,7 @@ STUB_SLACK = (
     'printf \'%s cc-slack %s\\n\' "$EPOCHREALTIME" "$*" >> "$DELIVERY_RECEIVER_LOG"\n'
     'echo \'{"permalink": "https://slack.example/archives/C0/p1000000", "blocks": [], "channel": "C0"}\'\n'
 )
-INERT_STUBS = ("claude", "codex", "pi", "bun", "tailscale", "cc-remote", "cursor-agent", "tmux", "cci")
+INERT_STUBS = ("claude", "codex", "pi", "bun", "tailscale", "cc-remote", "cursor-agent", "tmux")
 
 
 def load_perf() -> ModuleType:
@@ -109,7 +109,7 @@ def ensure_isolated(argv: Sequence[str]) -> None:
 
 def fixture(path: Path, scale: float) -> None:
     perf_py = Path(__file__).with_name("perf.py")
-    rc = subprocess.run([sys.executable, str(perf_py), "fixture", str(path), "--scale", str(scale)]).returncode
+    rc = subprocess.run([sys.executable, str(perf_py), "fixture", str(path), "--scale", str(scale), "--legacy"]).returncode
     if rc != 0:
         sys.exit(rc)
     from cc_unichat.log import Log
@@ -157,12 +157,17 @@ def signed_frame(key: bytes, guid: str, check: str, pad: str) -> bytes:
     return head + body
 
 
-def call_sock(sock: Path, kind: str, subject: str, *, timeout: float = 30.0, **data: Any) -> dict[str, Any] | None:
+def call_sock(
+    sock: Path, kind: str, subject: str, *, scope: str | None = None, timeout: float = 30.0, **data: Any
+) -> dict[str, Any] | None:
     try:
         with socket.socket(socket.AF_UNIX) as client:
             client.settimeout(timeout)
             client.connect(str(sock))
-            client.sendall(json.dumps({"kind": kind, "subject": subject, "data": data}).encode() + b"\n")
+            req: dict[str, Any] = {"kind": kind, "subject": subject, "data": data}
+            if scope is not None:
+                req["drive"] = scope
+            client.sendall(json.dumps(req).encode() + b"\n")
             return json.loads(client.makefile().readline() or "null")
     except (OSError, json.JSONDecodeError):
         return None
@@ -214,12 +219,18 @@ def stop_proc(proc: subprocess.Popen[bytes]) -> None:
         proc.wait(timeout=KILL_TIMEOUT)
 
 
+def _pending_deliveries(db: sqlite3.Connection) -> int:
+    if db.execute("select 1 from sqlite_master where type = 'table' and name = 'deliveries'").fetchone() is None:
+        return 0
+    return int(db.execute("select count(*) from deliveries").fetchone()[0])
+
+
 def drain(db_path: Path, proc: subprocess.Popen[bytes], timeout: float = DRAIN_TIMEOUT) -> None:
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline and proc.poll() is None:
         try:
             with closing(sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)) as db:
-                inbox_n = db.execute("select count(*) from inbox").fetchone()[0]
+                inbox_n = db.execute("select count(*) from inbox").fetchone()[0] + _pending_deliveries(db)
                 outbox_n = db.execute(
                     "select count(*) from outbox where kind in ('change.grade', 'change.read')"
                 ).fetchone()[0]
@@ -302,8 +313,8 @@ async def run_paced(
 
 
 class SearchWorker:
-    def __init__(self, sock: Path, absent: str) -> None:
-        self.sock, self.absent = sock, absent
+    def __init__(self, sock: Path, absent: str, drive: str = DRIVE, *, scope: str | None = None) -> None:
+        self.sock, self.absent, self.drive, self.scope = sock, absent, drive, scope
         self.stop_ev, self.pause_ev, self.idle_ev = threading.Event(), threading.Event(), threading.Event()
         self.pause_ev.set()
         self.idle_ev.set()
@@ -334,7 +345,9 @@ class SearchWorker:
                 continue
             self.idle_ev.clear()
             t0 = time.perf_counter()
-            res = call_sock(self.sock, "log", "", text=self.absent, drive=DRIVE, limit=5, timeout=30.0)
+            res = call_sock(
+                self.sock, "log", "", scope=self.scope, text=self.absent, drive=self.drive, limit=5, timeout=30.0
+            )
             ms = (time.perf_counter() - t0) * 1000
             self.idle_ev.set()
             if self.stop_ev.is_set() or self.pause_ev.is_set():
@@ -356,7 +369,7 @@ def audit_db(db_path: Path, seq0: int, expected_guids: set[str]) -> dict[str, fl
         graded = db.execute(
             "select count(*) from events where seq > ? and kind = 'change.graded'", (seq0,)
         ).fetchone()[0]
-        pending_in = db.execute("select count(*) from inbox").fetchone()[0]
+        pending_in = db.execute("select count(*) from inbox").fetchone()[0] + _pending_deliveries(db)
         pending_out = db.execute(
             "select count(*) from outbox where kind in ('change.grade', 'change.read')"
         ).fetchone()[0]
@@ -387,12 +400,15 @@ def measure(
     with tempfile.TemporaryDirectory(prefix="ccu-delivery-eval-") as tmp:
         root = Path(tmp)
         (stubs := root / "stubs").mkdir()
-        stubs_spec = [("gh", STUB_GH), ("cc-slack", STUB_SLACK), *((n, "#!/bin/sh\nexit 1\n") for n in INERT_STUBS)]
+        stubs_spec = [
+            ("gh", STUB_GH), ("cc-slack", STUB_SLACK), ("cci", perf.STUB_CCI),
+            *((n, "#!/bin/sh\nexit 1\n") for n in INERT_STUBS),
+        ]
         for name, body in stubs_spec:
             (stub := stubs / name).write_text(body)
             stub.chmod(0o755)
         (home := root / "state" / "cc-unichat").mkdir(parents=True)
-        shutil.copy(fix, db_path := home / "log.db")
+        db_path = home / "log.db"
         (home / "config.toml").write_text(perf.CONFIG)
         with os.fdopen(os.open(home / "webhook-secret", os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "wb") as fp:
             fp.write(SYNTH_SECRET)
@@ -405,8 +421,16 @@ def measure(
         }
         env |= dict.fromkeys(("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy"), closed)
         build = subprocess.run([ccu, "--version"], env=env, capture_output=True, text=True, timeout=30).stdout.strip()
+        scoped_drive: str | None = None
+        try:
+            lanes = perf.prepare_db(ccu, fix, db_path, root, env)
+            scoped_drive = None if lanes is None else lanes[DRIVE]
+        except (RuntimeError, OSError, subprocess.SubprocessError, ValueError, KeyError) as err:
+            errors["carry"] = str(err)
 
-        if subprocess.run([ccu, "index", "--help"], env=env, capture_output=True, timeout=30).returncode == 0:
+        if "carry" not in errors and subprocess.run(
+            [ccu, "index", "--help"], env=env, capture_output=True, timeout=30
+        ).returncode == 0:
             idx = subprocess.run([ccu, "index", str(db_path)], env=env, capture_output=True, text=True, timeout=180)
             if idx.returncode != 0:
                 errors["index"] = idx.stderr.strip()[-200:]
@@ -420,7 +444,7 @@ def measure(
             while time.monotonic() < deadline:
                 if proc.poll() is not None:
                     raise RuntimeError(f"daemon exited {proc.returncode}: {said.read_text()[-400:]}")
-                res = call_sock(sock, "show", DRIVE, timeout=5.0, list=True)
+                res = call_sock(sock, "show", DRIVE, scope=scoped_drive, timeout=5.0, list=True)
                 if isinstance(res, dict) and "refused" not in res and listening(WEBHOOK_PORT):
                     return proc, (time.perf_counter() - t0) * 1000
                 time.sleep(0.01)
@@ -436,12 +460,14 @@ def measure(
         restart_frame, sustained_frames = mk("restart", 1), mk("sustained", int(SUSTAINED_HZ * sustained_seconds))
 
         try:
+            if "carry" in errors:
+                raise RuntimeError(errors["carry"])
             proc1, _ = start_daemon()
             drain(db_path, proc1, timeout=SETTLE_TIMEOUT)
             with closing(sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)) as db:
                 seq0 = db.execute("select max(seq) from events").fetchone()[0] or 0
 
-            search = SearchWorker(sock, perf.ABSENT)
+            search = SearchWorker(sock, perf.ABSENT, scoped_drive or DRIVE, scope=scoped_drive)
             search.start()
             search.resume()
             burst = asyncio.run(run_paced(burst_frames, rate_hz=BURST_HZ))

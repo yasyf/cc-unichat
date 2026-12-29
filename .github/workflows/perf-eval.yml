@@ -1,0 +1,114 @@
+name: perf-eval
+
+on:
+  push:
+    paths:
+      - evals/perf.py
+      - .github/workflows/perf-eval.yml
+  workflow_dispatch:
+    inputs:
+      scales:
+        description: "Scales to time, space-separated; 1 is 820,000 events over 24 drives"
+        default: "0.15"
+
+concurrency:
+  group: perf-eval-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  smoke:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v8.2.0
+        with:
+          python-version: "3.14"
+
+      - name: Install candidate in isolated venv
+        run: |
+          uv venv "$RUNNER_TEMP/candidate-env"
+          uv pip install --python "$RUNNER_TEMP/candidate-env/bin/python" .
+
+      - name: Verify scoped perf fixture, daemon startup, responses and timings
+        env:
+          SCALES: ${{ inputs.scales || '0.15' }}
+        run: |
+          for scale in $SCALES; do
+            scoped_db="$RUNNER_TEMP/perf-scoped-$scale.db"
+            legacy_db="$RUNNER_TEMP/perf-legacy-$scale.db"
+            scoped_json="$RUNNER_TEMP/perf-scoped-$scale.json"
+            legacy_json="$RUNNER_TEMP/perf-legacy-$scale.json"
+
+            echo "[$(date -u +%T)] scale=$scale: building scoped fixture"
+            "$RUNNER_TEMP/candidate-env/bin/python" evals/perf.py fixture "$scoped_db" --scale "$scale"
+            echo "[$(date -u +%T)] scale=$scale: measuring scoped fixture"
+            python3 evals/perf.py measure "$RUNNER_TEMP/candidate-env/bin/ccu" "$scoped_db" "$scoped_json"
+
+            echo "[$(date -u +%T)] scale=$scale: building legacy fixture"
+            "$RUNNER_TEMP/candidate-env/bin/python" evals/perf.py fixture "$legacy_db" --scale "$scale" --legacy
+            echo "[$(date -u +%T)] scale=$scale: measuring legacy fixture via carry"
+            python3 evals/perf.py measure "$RUNNER_TEMP/candidate-env/bin/ccu" "$legacy_db" "$legacy_json"
+
+            python3 - "$scale" "$scoped_db" "$legacy_db" "$scoped_json" "$legacy_json" <<'PY'
+          import importlib.util, json, sqlite3, sys
+          from pathlib import Path
+
+          scale, scoped_db, legacy_db, scoped_p, legacy_p = sys.argv[1:6]
+          spec = importlib.util.spec_from_file_location("perf_eval", Path("evals/perf.py"))
+          assert spec and spec.loader
+          perf = importlib.util.module_from_spec(spec)
+          spec.loader.exec_module(perf)
+
+          assert perf.is_drive_db(Path(scoped_db)), "scoped fixture is not a DriveLog"
+          assert not perf.needs_index(Path(scoped_db)), "scoped fixture left unindexed search.below"
+          assert not perf.is_drive_db(Path(legacy_db)), "legacy fixture unexpectedly has drive column"
+          lanes = perf.read_lanes(Path(scoped_db))
+          assert len(lanes) >= 3, f"expected >= 3 drives in scoped fixture, got {len(lanes)}"
+
+          expected = {
+              "startup ms", "memory idle MB", "memory peak MB",
+              "read during search max ms", "answer saved cold ms", "answer saved warm ms",
+              "say saved ms", "say sent ms",
+              *(f"{n} {t} ms" for n in (*perf.CLI, *perf.WEB) for t in ("cold", "warm")),
+          }
+
+          def report(label: str, data: dict) -> list[str]:
+              errs = data.get("errors") or {}
+              metrics = data.get("metrics") or {}
+              missing = sorted(expected - set(metrics))
+              cold = {k: v for k, v in metrics.items() if k.endswith("cold ms")}
+              warm = {k: v for k, v in metrics.items() if k.endswith("warm ms")}
+              writes = {k: v for k, v in metrics.items() if k in ("read during search max ms", "answer saved cold ms", "answer saved warm ms", "say saved ms", "say sent ms")}
+              lines = [f"=== {label} (scale={scale}, events={data.get('events')}, drives={len(lanes)}, build={data.get('build')}) ==="]
+              for k in sorted(metrics):
+                  lines.append(f"  {k:34} {metrics[k]:10.1f}")
+              if cold:
+                  mk = max(cold, key=cold.__getitem__)
+                  lines.append(f"  MAX cold ms:   {cold[mk]:8.1f} ({mk})")
+              if warm:
+                  mk = max(warm, key=warm.__getitem__)
+                  lines.append(f"  MAX warm ms:   {warm[mk]:8.1f} ({mk})")
+              if writes:
+                  mk = max(writes, key=writes.__getitem__)
+                  lines.append(f"  MAX write ms:  {writes[mk]:8.1f} ({mk})")
+              lines.append(f"  errors: {errs or 'none'}")
+              if missing:
+                  lines.append(f"  missing: {missing}")
+              return lines
+
+          scoped = json.loads(Path(scoped_p).read_text())
+          legacy = json.loads(Path(legacy_p).read_text())
+          out = [*report("scoped-fixture", scoped), "", *report("legacy-carried", legacy)]
+          print("\n".join(out))
+          for label, data in (("scoped-fixture", scoped), ("legacy-carried", legacy)):
+              assert data.get("events", 0) > 0, f"{label}: non-positive event count"
+              assert not data.get("errors"), f"{label}: errors={data['errors']}"
+              missing = sorted(expected - set(data.get("metrics", {})))
+              assert not missing, f"{label}: missing metrics {missing}"
+          PY
+            python3 evals/perf.py compare "$scoped_json" "$legacy_json"
+            rm -f "$scoped_db" "$legacy_db"
+          done
