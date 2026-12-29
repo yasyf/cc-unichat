@@ -357,10 +357,15 @@ def ui_request_tell(event: Mapping[str, Any], *, drive: str, run: str, task: str
         parts.append(title)
     if method == "select" and isinstance(opts := event.get("options"), list):
         parts.append(f"options={json.dumps([str(o) for o in opts], ensure_ascii=False)}")
-    elif detail := str(event.get("message" if method == "confirm" else "placeholder" if method == "input" else "prefill") or "").strip():
+    elif detail := str(
+        event.get("message" if method == "confirm" else "placeholder" if method == "input" else "prefill") or ""
+    ).strip():
         parts.append(detail)
-    data = {"run": run, "drive": drive, "task": task, "request_id": req_id, "ui_request": dict(event), "text": " | ".join(parts)}
-    return req_id, data
+    ans = "<yes|no|cancel>" if method == "confirm" else "<option|cancel>" if method == "select" else "<text>"
+    q = shlex.quote
+    parts.append(f"reply: ccu reply {q(task)} {ans} --expected-run {q(run)} --request-id {q(req_id)}")
+    data = {"run": run, "drive": drive, "task": task, "request_id": req_id, "ui_request": dict(event)}
+    return req_id, data | {"text": " | ".join(parts)}
 
 
 def ui_request_in_stream(stream: Path, request_id: str) -> dict[str, Any] | None:
@@ -374,29 +379,13 @@ def ui_request_in_stream(stream: Path, request_id: str) -> dict[str, Any] | None
     )
 
 
-def ui_response(
-    request: Mapping[str, Any],
-    answer: str,
-    *,
-    options: Sequence[Mapping[str, Any]] = (),
-    option_index: int | None = None,
-) -> dict[str, Any]:
-    base, method, cf = {"type": "extension_ui_response", "id": request["id"]}, request["method"], answer.strip().casefold()
+def ui_response(request: Mapping[str, Any], answer: str) -> dict[str, Any]:
+    base = {"type": "extension_ui_response", "id": request["id"]}
+    method, cf = request["method"], answer.strip().casefold()
     if method == "confirm":
-        if cf in CANCEL_ANS:
-            return base | {"cancelled": True}
-        return base | {"confirmed": (option_index == 0) if option_index in (0, 1) else (cf in CONFIRM_YES)}
+        return base | ({"cancelled": True} if cf in CANCEL_ANS else {"confirmed": cf in CONFIRM_YES})
     if method == "select":
         raw_opts = [str(o) for o in opts] if isinstance(opts := request.get("options"), list) else []
-        idx = option_index
-        if idx is None and answer not in raw_opts and options:
-            labels = [o.get("label") for o in options]
-            idx = labels.index(answer) if answer in labels else None
-        if idx is not None:
-            if 0 <= idx < len(raw_opts):
-                return base | {"value": raw_opts[idx]}
-            if len(raw_opts) == 1 and idx == 1:
-                return base | {"cancelled": True}
         if answer in raw_opts:
             return base | {"value": answer}
         if cf in CANCEL_ANS and not any(o.strip().casefold() == "cancel" for o in raw_opts):

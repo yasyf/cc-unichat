@@ -3,7 +3,7 @@ from __future__ import annotations
 import hashlib
 import json
 import re
-from collections import Counter, defaultdict
+from collections import defaultdict
 from collections.abc import Callable, Collection, Iterable, Mapping
 from dataclasses import asdict, replace
 from typing import Any
@@ -275,31 +275,6 @@ def drive_id_of(subjects: Mapping[str, Subject], id: str | None, fallback: str |
     if actual := hosts.DRIVE.get():
         return actual
     return drv.id if (drv := drive_of(subjects, id)) is not None else (fallback or "")
-
-
-def option_id(decision_id: str, option: str | Mapping[str, Any], occurrence: int = 0) -> str:
-    return f"opt-{digest([decision_id, option, occurrence])[:16]}"
-
-
-def decision_options(d: Decision) -> list[dict[str, str]]:
-    seen_ids: set[str] = set()
-    counts, out = Counter[str](), []
-    for b in d.doc.get("blocks", ()):
-        if not isinstance(b, Mapping):
-            continue
-        for o in b.get("options", ()):
-            if not isinstance(o, Mapping) or not isinstance(label := o.get("label"), str):
-                continue
-            raw_id = o.get("id")
-            if isinstance(raw_id, str) and (cid := raw_id.strip()) and cid not in seen_ids:
-                oid = cid
-            else:
-                k = digest(o)
-                oid = option_id(d.id, o, counts[k])
-                counts[k] += 1
-            seen_ids.add(oid)
-            out.append({"id": oid, "label": label})
-    return out
 
 
 def drive_named(subjects: Mapping[str, Subject], ref: str) -> Ask | None:
@@ -1346,7 +1321,7 @@ def decided(state: State, event: Event) -> Result:
         if same_drv:
             opt = event.data.get("option_id")
             effects.append(Effect("deliver_answer", {
-                "drive": drive_id_of(state.subjects, decision.id, decision.ask), "run": decision.run, "request_id": decision.request_id,
+                "drive": actual or (drv.id if drv else decision.ask), "run": decision.run, "request_id": decision.request_id,
                 "decision": decision.id, "answer": answer, "answer_seq": seq,
                 **({"option_id": opt} if isinstance(opt, str) and opt else {}),
             }))

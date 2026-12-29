@@ -9699,7 +9699,9 @@ async def test_remote_pi_extension_ui_confirm_through_coordinator_response_and_g
         tells = [e for e in server.log.events() if e.kind == "tell"]
         assert len(tells) == 1 and tells[0].subject == r1.id and tells[0].data["request_id"] == "req-rem-confirm"
         assert tells[0].data["drive"] == "ask-1" and tells[0].data["ui_request"]["method"] == "confirm"
-        assert any('"req-rem-confirm"' in p.read_text() and '"tell"' in p.read_text() for p in fakes.glob("stdin.*"))
+        want_cmd = f"ccu reply {t1} <yes|no|cancel> --expected-run {r1.id} --request-id req-rem-confirm"
+        assert want_cmd in tells[0].data["text"]
+        assert any(want_cmd in p.read_text() and '"tell"' in p.read_text() for p in fakes.glob("stdin.*"))
 
         # Reject wrong drive and wrong run before responding.
         assert "refused" in server.answer(

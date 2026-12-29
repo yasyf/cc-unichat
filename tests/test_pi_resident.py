@@ -16,7 +16,7 @@ from typing import Any
 import pytest
 from click.testing import CliRunner
 
-from cc_unichat import changes, cli, config, effects, hosts, pi, reduce, run, spend, web
+from cc_unichat import changes, cli, config, effects, hosts, pi, reduce, run, spend
 from cc_unichat.daemon import Daemon
 from cc_unichat.effects import EXECUTORS, Refused
 from cc_unichat.log import Log
@@ -2541,7 +2541,6 @@ async def test_pi_extension_ui_coordinator_select_roundtrip_and_refusals(
     from cc_unichat.daemon import Drives, PhysicalSlots
     from cc_unichat.log import DriveLog
 
-    assert web.decision_options is reduce.decision_options and web.option_id is reduce.option_id
     home, _, log_file, gate_dir = setup_fake_env(tmp_path, monkeypatch)
     monkeypatch.setitem(hosts.PROFILES["role"], "find", {**hosts.PROFILES["role"]["find"], "model": "pi:neon"})
 
@@ -2593,12 +2592,27 @@ async def test_pi_extension_ui_coordinator_select_roundtrip_and_refusals(
         assert tells[0].data["drive"] == "drive-alpha" and tells[0].data["run"] == w_a.id
         assert tells[0].data["task"] == w_a.about and tells[0].data["request_id"] == "req-local-sel"
         assert tells[0].data["ui_request"]["method"] == "select"
+        want_cmd = f"ccu reply {w_a.about} <option|cancel> --expected-run {w_a.id} --request-id req-local-sel"
+        assert want_cmd in tells[0].data["text"] and 'options=["Canary", "Full"]' in tells[0].data["text"]
         rows_mid = [json.loads(ln) for ln in log_file.read_text().splitlines()]
         assert any(
             r.get("op") == "coord_saw_tell"
             and r.get("run") == c_a1.id
-            and any(e.get("data", {}).get("request_id") == "req-local-sel" for e in r.get("events", ()))
+            and any(
+                e.get("data", {}).get("request_id") == "req-local-sel" and want_cmd in e.get("data", {}).get("text", "")
+                for e in r.get("events", ())
+            )
             for r in rows_mid
+        )
+        quoted = pi.ui_request_tell(
+            {"type": "extension_ui_request", "id": "req 'a;b'", "method": "select", "options": ["A"]},
+            drive="d",
+            run="run 1",
+            task="task 1",
+        )
+        assert quoted is not None and (
+            "ccu reply 'task 1' <option|cancel> --expected-run 'run 1' --request-id 'req '\"'\"'a;b'\"'\"''"
+            in quoted[1]["text"]
         )
 
         # Reject missing expected_run, wrong run, wrong drive, cross-drive, and cross-lane coordinator calls.
@@ -2667,7 +2681,7 @@ async def test_pi_extension_ui_coordinator_select_roundtrip_and_refusals(
                 None,
             )
         )
-        assert "no outstanding extension_ui_request req-missing" in failed.data["error"]
+        assert "no extension_ui_request req-missing in stream" in failed.data["error"]
 
         # Ordinary task.answered without request_id still uses ordinary inbox/steer unchanged.
         ord_ans = drives.answer(

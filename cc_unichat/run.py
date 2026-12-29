@@ -2553,86 +2553,39 @@ async def steer_run(id: str, effect: Effect, state: State) -> Outcome | None:
     return None
 
 
-def _check_drive(cur: State, drive_id: str, run: Run, target_id: str, fallback: str | None) -> None:
-    if (active := hosts.DRIVE.get()) and drive_id != active:
-        raise Refused(f"{run.id} belongs to drive {active}, not {drive_id}")
-    if not active:
-        dd, rd = reduce.drive_of(cur.subjects, target_id), reduce.drive_of(cur.subjects, run.id)
-        if dd is not None and rd is not None and dd.id != rd.id:
-            raise Refused(f"{run.id} belongs to {rd.id}, not {dd.id}")
-        if (expected := reduce.drive_id_of(cur.subjects, target_id, fallback)) and drive_id != expected:
-            raise Refused(f"{run.id} belongs to {expected}, not {drive_id}")
-
-
 @executor("deliver_answer")
 async def deliver_answer(id: str, effect: Effect, state: State) -> Outcome | None:
     d = effect.data
-    drive_id, run_id, req_id = (d.get(k) for k in ("drive", "run", "request_id"))
-    dec_id, task_id = d.get("decision"), d.get("task")
-    answer, answer_seq, opt_id = d.get("answer"), d.get("answer_seq"), d.get("option_id")
-    has_dec = isinstance(dec_id, str) and bool(dec_id.strip())
-    has_task = isinstance(task_id, str) and bool(task_id.strip())
-    if not (
-        all(isinstance(v, str) and v.strip() for v in (drive_id, run_id, req_id))
-        and (has_dec ^ has_task)
-        and isinstance(answer, str)
-        and isinstance(answer_seq, int)
-        and not isinstance(answer_seq, bool)
-        and (opt_id is None or (has_dec and isinstance(opt_id, str) and bool(opt_id.strip())))
-    ):
-        raise Refused("invalid deliver_answer payload")
-    assert isinstance(drive_id, str) and isinstance(run_id, str) and isinstance(req_id, str)
-
-    def validate(cur: State) -> tuple[Run, Decision | None]:
+    drive_id, run_id, req_id, task_id, answer = d["drive"], d["run"], d["request_id"], d.get("task"), d["answer"]
+    if not task_id:
+        raise Refused("deliver_answer requires a task target")
+    async with STEERING.setdefault(_steer_key(run_id, drive_id), asyncio.Lock()):
+        cur = get() if (get := CURRENT.get()) is not None else state
         if not isinstance(run := cur.subjects.get(run_id), Run):
             raise Refused(f"{run_id} is not a run in this drive")
-        dec: Decision | None = None
-        if has_dec:
-            if not isinstance(dec := cur.subjects.get(dec_id), Decision):
-                raise Refused(f"{dec_id} is not a decision in this drive")
-            if dec.run != run_id or dec.request_id != req_id:
-                raise Refused(f"{dec_id} does not match run {run_id} / request {req_id}")
-            if dec.open or dec.answer != answer or dec.answer_seq != answer_seq:
-                raise Refused(f"{dec_id} answer {answer_seq} is stale")
-            _check_drive(cur, drive_id, run, dec.id, dec.ask)
-        else:
-            if not isinstance(task := cur.subjects.get(task_id), Task) or run.about != task.id:
-                raise Refused(f"{run_id} does not belong to {task_id}")
-            if why := reduce.expected_run_refusal(cur.subjects, task.id, {"expected_run": run_id}):
-                raise Refused(why)
-            _check_drive(cur, drive_id, run, task.id, task.ask)
+        if not isinstance(task := cur.subjects.get(task_id), Task) or run.about != task.id:
+            raise Refused(f"{run_id} does not belong to {task_id}")
+        if why := reduce.expected_run_refusal(cur.subjects, task.id, {"expected_run": run_id}):
+            raise Refused(why)
+        if (active := hosts.DRIVE.get()) and drive_id != active:
+            raise Refused(f"{run.id} belongs to drive {active}, not {drive_id}")
+        if not active:
+            dd, rd = reduce.drive_of(cur.subjects, task.id), reduce.drive_of(cur.subjects, run.id)
+            if dd is not None and rd is not None and dd.id != rd.id:
+                raise Refused(f"{run.id} belongs to {rd.id}, not {dd.id}")
+            if (expected := reduce.drive_id_of(cur.subjects, task.id, task.ask)) and drive_id != expected:
+                raise Refused(f"{run.id} belongs to {expected}, not {drive_id}")
         if not run.open or reduce.task_stopped(cur, run) or run.driver != pi.DRIVER or not run.stream:
             raise Refused(f"{run_id} is no longer an active pi run")
-        sub = cur.subjects.get(run.about)
-        if isinstance(sub, Task) and (not sub.open or reduce.current_task_run(cur.subjects, sub) != run):
-            raise Refused(f"{run_id} is not the current active run for {sub.id}")
-        if isinstance(sub, Lane) and (sub.stopped is not None or sub.run != run.id):
-            raise Refused(f"{run_id} is not the active run for {sub.id}")
-        return run, dec
-
-    cur = get() if (get := CURRENT.get()) is not None else state
-    run, dec = validate(cur)
-    dec_opts = reduce.decision_options(dec) if dec is not None else []
-    opt_idx: int | None = None
-    if opt_id is not None:
-        if (hit := next(((i, o) for i, o in enumerate(dec_opts) if o["id"] == opt_id), None)) is None:
-            raise Refused(f"unknown option_id {opt_id} for {dec_id}")
-        if hit[1]["label"] != answer:
-            raise Refused(f"option_id {opt_id} label {hit[1]['label']!r} does not match answer {answer!r}")
-        opt_idx = hit[0]
-    stream = Path(run.stream)
-    async with STEERING.setdefault(_steer_key(run.id, drive_id), asyncio.Lock()):
-        cur = get() if (get := CURRENT.get()) is not None else state
-        run, dec = validate(cur)
+        stream = Path(run.stream)
         head, _, res, exited, _, _, _ = inspect_stream(stream)
         if res is not None or exited is not None or head.get("driver") != pi.DRIVER or head.get("run") != run.id:
             raise Refused(f"{run.id} stream is no longer live")
         if head.get("drive") and head["drive"] != drive_id:
             raise Refused(f"{run.id} belongs to {head['drive']}, not {drive_id}")
         if (ui_req := pi.ui_request_in_stream(stream, req_id)) is None:
-            raise Refused(f"{run.id} has no outstanding extension_ui_request {req_id}")
-        resp = pi.ui_response(ui_req, answer, options=dec_opts, option_index=opt_idx)
-        payload = (json.dumps(resp, ensure_ascii=False) + "\n").encode("utf-8")
+            raise Refused(f"{run.id} has no extension_ui_request {req_id} in stream")
+        payload = (json.dumps(pi.ui_response(ui_req, answer), ensure_ascii=False) + "\n").encode("utf-8")
         if "step" in head:
             if not isinstance(fifo := head.get("fifo"), str) or not fifo:
                 raise Refused(f"{run.id} has no live remote FIFO")
