@@ -41,7 +41,7 @@ body {
 cc-page {
   --cc-bg: var(--background);
   --cc-paper: var(--card);
-  --cc-panel: var(--secondary);
+  --cc-panel: var(--muted);
   --cc-ink: var(--foreground);
   --cc-ink-2: var(--foreground);
   --cc-muted: var(--muted-foreground);
