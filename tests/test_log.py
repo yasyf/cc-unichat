@@ -3333,6 +3333,8 @@ async def test_carry_back_quiet_round_trip_manual_handoff_fence_and_old_reader(
     assert not dest.exists()
 
     # Rerun with verified manual handoff succeeds, writes fresh 0o600 dest, and durably fences source against any writer.
+    expected_sent = store.sent("ask-10") | store.sent("lane-new")
+    assert set(expected_sent) == {"lane-a", "lane-new"}
     returned_seq = log.carry_back(store_path, dest, lock_path=lock, handoff=handoff_path)
     assert dest.is_file() and (dest.stat().st_mode & 0o777) == 0o600
 
@@ -3378,7 +3380,7 @@ async def test_carry_back_quiet_round_trip_manual_handoff_fence_and_old_reader(
         pend = {oid: eff for oid, eff in ro_log.pending()}
         assert set(pend) == {"return:transport", "return:cci:ccu", "return:cci:context"}
         assert ro_log.queued() == []
-        assert ro_log.sent() == {"lane-a": ("run-a1", {"lane": "lane-a"})}
+        assert ro_log.sent() == expected_sent
         assert ro_log.steer_receipt("steer-req-1") == {"seq": steer_seq, "lane": "lane-a", "text": "focus on rollback"}
         assert ro_log.answer_request("ans-req-1")[0] > 0
         assert ro_log.db.execute("select frame from heard").fetchall() == [("github:org/repo:guid-1",)]
