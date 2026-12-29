@@ -73,6 +73,15 @@ export function formatTimestampSec(v: unknown): { label: string; iso: string } |
   };
 }
 
+export function formatStepElapsed(v: unknown, nowSec = Date.now() / 1000): string {
+  if (!isPositiveSec(v)) return "";
+  const minutes = Math.max(0, Math.floor((nowSec - v) / 60));
+  if (minutes < 1) return "just now";
+  if (minutes < 60) return `${minutes}m`;
+  if (minutes < 1440) return `${Math.floor(minutes / 60)}h`;
+  return `${Math.floor(minutes / 1440)}d`;
+}
+
 export function readCcuToken(): string {
   if (typeof window !== "undefined" && window !== window.top) return "";
   const raw = typeof document !== "undefined" ? document.querySelector('meta[name="ccu-token"]')?.getAttribute("content") ?? "" : "";
