@@ -1203,14 +1203,18 @@ class Drives:
             m = ARCHIVE_CH.search(ref) if isinstance(ref, str) else None
             ch = m.group(1) if m else ""
         from .intake import source
+        from .threads import bound
 
-        return [
-            dr
-            for dr, dm in self.daemons.items()
-            if subject in dm.state.subjects
-            or (ch and any(dm.state[lid].channel == ch for lid in dm.state.linked("lane", "")))
-            or (isinstance(subject, str) and source(dm.state, subject) is not None)
-        ]
+        if exact := [dr for dr, dm in self.daemons.items() if subject in dm.state.subjects]:
+            return exact
+        th = data.get("thread") if isinstance(data.get("thread"), str) and data.get("thread") else ""
+        if th and ch and (by_thread := [dr for dr, dm in self.daemons.items() if bound(dm.state, ch, th) is not None]):
+            return by_thread
+        if isinstance(subject, str) and (by_src := [dr for dr, dm in self.daemons.items() if source(dm.state, subject) is not None]):
+            return by_src
+        if ch:
+            return [dr for dr, dm in self.daemons.items() if any(dm.state[lid].channel == ch for lid in dm.state.linked("lane", ""))]
+        return []
 
     def _deliver_unclaimed(self) -> None:
         mailbox = self._fault_mailbox()
@@ -1259,9 +1263,10 @@ class Drives:
             dr = owners[0]
             dm = self.daemons[dr]
             fid = data.get("frame") if isinstance(data.get("frame"), str) else ""
+            if fid and f"heard:{fid}" in dm.state.subjects:
+                return True
             if self.store.paused(dr) or not dm.ready:
-                if not (fid and f"heard:{fid}" in dm.state.subjects):
-                    dm.log.enqueue(kind, subject, data)
+                dm.log.enqueue(kind, subject, data)
                 return True
             dm.submit(kind, subject, data)
             return True
