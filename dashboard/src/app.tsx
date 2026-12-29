@@ -46,7 +46,7 @@ export function DashboardApp() {
   return (
     <>
       <div className="preview-banner border-b border-[var(--warn-border)] bg-[var(--warn-bg)] text-[var(--warn-fg)]" role="region" aria-label="Preview notice">
-        <div className="container preview-banner-inner mx-auto flex min-h-[1.625rem] w-full max-w-[66rem] items-center gap-2 px-2.5 py-0.5 sm:min-h-[1.875rem] sm:px-4 sm:py-1">
+        <div className="container preview-banner-inner mx-auto flex min-h-[1.625rem] w-full max-w-[70rem] items-center gap-2 px-2.5 py-0.5 sm:min-h-[1.875rem] sm:px-4 sm:py-1">
           <svg className="preview-icon size-4 shrink-0" aria-hidden="true" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round">
             <rect x="3.25" y="7.25" width="9.5" height="6.5" rx="1.5" />
             <path d="M5.5 7.25V5.25a2.5 2.5 0 0 1 5 0v2" />
@@ -61,7 +61,7 @@ export function DashboardApp() {
       <KeyboardShortcuts board={board} />
 
       <PageLinkProvider onOpenPage={board.openLinkedPage}>
-      <main id="workspace" className="container workspace mx-auto grid w-full max-w-[66rem] grid-cols-1 items-start gap-2 px-2.5 pt-1.5 pb-5 sm:gap-3.5 sm:px-4 sm:pt-3 sm:pb-8 min-[860px]:grid-cols-[minmax(0,1fr)_19.5rem] min-[860px]:gap-5">
+      <main id="workspace" className="container workspace mx-auto grid w-full max-w-[70rem] grid-cols-1 items-start gap-2 px-2.5 pt-1.5 pb-5 sm:gap-3.5 sm:px-4 sm:pt-3 sm:pb-8 min-[860px]:grid-cols-[minmax(0,1fr)_19.5rem] min-[860px]:gap-5">
         {board.route.kind === "approval" ? (
           <>
             <section id="decision-panel" className="panel decision-panel flex min-w-0 flex-col gap-1.5 sm:gap-2.5" aria-label="Selected decision">
