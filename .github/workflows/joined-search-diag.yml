@@ -12,11 +12,9 @@ concurrency:
 env:
   BASE_FIXTURE_SHA: d22feaba2250ce693d81033ca0d6a63e6210c909
   JOINED_SHA: 0ed4f8d6499cb3ff999e0e399927504d825a6113
-  GCFREEZE_SHA: c656a85ea25a067d214b028502a2e6910ea08a74
-  PREJOIN_SHA: 02126407f888c3c1f431dd05b46d3be53a64d0cd
 
 jobs:
-  compare-three-arms:
+  verify-longer-exposure:
     runs-on: ubuntu-latest
     timeout-minutes: 60
     steps:
@@ -29,24 +27,20 @@ jobs:
         with:
           python-version: "3.14"
 
-      - name: Build isolated venvs for fixture base and all three comparison arms
+      - name: Build isolated venvs for fixture base, joined (0ed4f8d), and candidate (HEAD)
         run: |
           git worktree add --detach "$RUNNER_TEMP/wt-base" "$BASE_FIXTURE_SHA"
           uv venv "$RUNNER_TEMP/env-base"
           uv pip install --python "$RUNNER_TEMP/env-base/bin/python" "$RUNNER_TEMP/wt-base"
-          for spec in \
-            "joined:$JOINED_SHA" \
-            "c656a85e:$GCFREEZE_SHA" \
-            "02126407:$PREJOIN_SHA"; do
-            name="${spec%%:*}" sha="${spec#*:}"
-            git worktree add --detach "$RUNNER_TEMP/wt-$name" "$sha"
-            uv venv "$RUNNER_TEMP/env-$name"
-            uv pip install --python "$RUNNER_TEMP/env-$name/bin/python" "$RUNNER_TEMP/wt-$name"
-          done
+          git worktree add --detach "$RUNNER_TEMP/wt-joined" "$JOINED_SHA"
+          uv venv "$RUNNER_TEMP/env-joined"
+          uv pip install --python "$RUNNER_TEMP/env-joined/bin/python" "$RUNNER_TEMP/wt-joined"
+          uv venv "$RUNNER_TEMP/env-cand"
+          uv pip install --python "$RUNNER_TEMP/env-cand/bin/python" .
 
-      - name: Compare joined (0ed4f8d) vs c656a85e vs 02126407 under identical 820003-event load with GC/IO/lock/startup tracing
+      - name: Verify candidate on unchanged 820003 workload and 3x longer exposure (180s burst) vs joined (0ed4f8d)
         run: |
-          cat > "$RUNNER_TEMP/diag_compare.py" <<'PY'
+          cat > "$RUNNER_TEMP/diag_verify.py" <<'PY'
           from __future__ import annotations
 
           import asyncio
@@ -55,7 +49,6 @@ jobs:
           import os
           import platform
           import re
-          import shutil
           import sqlite3
           import statistics
           import subprocess
@@ -76,7 +69,7 @@ jobs:
           delivery.ensure_isolated(sys.argv)
           perf = delivery.load_perf()
           tmp = Path(sys.argv[1])
-          base_fixture_sha, joined_sha, gcfreeze_sha, prejoin_sha = sys.argv[2:6]
+          base_fixture_sha, joined_sha, cand_sha = sys.argv[2:5]
           fix = tmp / "shared-delivery-1.db"
 
           print(f"Runner: {platform.platform()} python={sys.version.split()[0]} cpus={os.cpu_count()}")
@@ -97,6 +90,7 @@ jobs:
               import gc, json, threading, time
               _gc_path = os.path.join(_diag, "gc.jsonl")
               _ro_path = os.path.join(_diag, "ro.jsonl")
+              _wr_path = os.path.join(_diag, "wr.jsonl")
               _lock = threading.Lock()
               _st = {}
               def _gc_cb(phase, info):
@@ -106,7 +100,7 @@ jobs:
                       _st[gen] = now
                   elif (t0 := _st.pop(gen, None)) is not None:
                       ms = (now - t0) * 1000.0
-                      if ms >= 2.0 or gen >= 2:
+                      if ms >= 2.0 or gen >= 1:
                           rec = {
                               "pid": os.getpid(), "t0": round(t0, 6), "t1": round(now, 6),
                               "ms": round(ms, 2), "gen": gen,
@@ -151,6 +145,35 @@ jobs:
                                   f.write(json.dumps(rec) + "\n")
                   _ro.read_db = _wrapped_db
                   _ro.read_request = _wrapped_req
+              except Exception:
+                  pass
+              try:
+                  import cc_unichat.log as _log
+                  def _wrap_wr(cls, mname):
+                      orig = getattr(cls, mname)
+                      def _fn(self, *a, **kw):
+                          wal = str(self.path) + "-wal"
+                          w0 = os.path.getsize(wal) if os.path.exists(wal) else 0
+                          t0 = time.monotonic()
+                          try:
+                              return orig(self, *a, **kw)
+                          finally:
+                              t1 = time.monotonic()
+                              ms = (t1 - t0) * 1000.0
+                              if ms >= 10.0:
+                                  w1 = os.path.getsize(wal) if os.path.exists(wal) else 0
+                                  rec = {
+                                      "pid": os.getpid(), "op": mname, "t0": round(t0, 6), "t1": round(t1, 6),
+                                      "ms": round(ms, 2), "wal0_kb": round(w0 / 1024, 1), "wal1_kb": round(w1 / 1024, 1),
+                                      "freeze": gc.get_freeze_count(),
+                                  }
+                                  with _lock:
+                                      with open(_wr_path, "a") as f:
+                                          f.write(json.dumps(rec) + "\n")
+                      setattr(cls, mname, _fn)
+                  for _m in ("append", "fan_out_delivery", "receive_delivery", "ack"):
+                      if hasattr(_log.DriveLog, _m):
+                          _wrap_wr(_log.DriveLog, _m)
               except Exception:
                   pass
           """
@@ -238,19 +261,22 @@ jobs:
                           self.errors.append(f"{res!r}"[:120])
                       self.stop_ev.wait(0.05)
 
-          def run_arm(name: str, sha: str, ccu: Path) -> dict[str, Any]:
-              print(f"==================== ARM {name} ({sha[:12]}) ====================")
+          def run_arm(name: str, sha: str, ccu: Path, burst_s: int, sustained_s: int) -> dict[str, Any]:
+              print(f"==================== ARM {name} ({sha[:12]}, burst={burst_s}s, sustained={sustained_s}s) ====================")
               metrics: dict[str, float] = {}
               errors: dict[str, str] = {}
               procs: list[subprocess.Popen[bytes]] = []
               samplers: list[ProcSampler] = []
               search: TracedSearchWorker | None = None
               peak_mb = 0.0
+              rss_start = rss_burst = rss_end = 0.0
               gc_events: list[dict[str, Any]] = []
               ro_events: list[dict[str, Any]] = []
+              wr_events: list[dict[str, Any]] = []
               proc_rows: list[dict[str, Any]] = []
+              recs: list[dict[str, Any]] = []
 
-              with tempfile.TemporaryDirectory(prefix=f"ccu-diag-{name}-") as td:
+              with tempfile.TemporaryDirectory(prefix=f"ccu-v-{name}-") as td:
                   root = Path(td)
                   (stubs := root / "stubs").mkdir()
                   (diag_dir := root / "diag").mkdir()
@@ -293,7 +319,7 @@ jobs:
                       while time.monotonic() < deadline:
                           if proc.poll() is not None:
                               raise RuntimeError(f"daemon exited {proc.returncode}: {said.read_text()[-400:]}")
-                          res = delivery.call_sock(sock, delivery.DRIVE if False else "show", delivery.DRIVE, scope=scoped_drive, timeout=5.0, list=True)
+                          res = delivery.call_sock(sock, "show", delivery.DRIVE, scope=scoped_drive, timeout=5.0, list=True)
                           if isinstance(res, dict) and "refused" not in res and delivery.listening(delivery.WEBHOOK_PORT):
                               smp = ProcSampler(proc.pid, db_path.with_name("log.db-wal"))
                               smp.start()
@@ -309,14 +335,15 @@ jobs:
                           (g := f"synth-{tag}-{i:04d}", delivery.signed_frame(delivery.SYNTH_SECRET, g, f"ci-{tag}-{i:04d}", pad))
                           for i in range(n)
                       ]
-                  burst_frames = mk("burst", int(delivery.BURST_HZ * delivery.BURST_SECONDS))
+                  burst_frames = mk("burst", int(delivery.BURST_HZ * burst_s))
                   pre_frames = mk("pre", delivery.PRE_RESTART)
                   restart_frame = mk("restart", 1)
-                  sustained_frames = mk("sustained", int(delivery.SUSTAINED_HZ * delivery.SUSTAINED_SECONDS))
+                  sustained_frames = mk("sustained", int(delivery.SUSTAINED_HZ * sustained_s))
 
                   try:
                       proc1, start1_ms, smp1 = start_daemon()
                       delivery.drain(db_path, proc1, timeout=delivery.SETTLE_TIMEOUT)
+                      rss_start = delivery.memory(proc1.pid, "VmRSS")
                       with closing(sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)) as db:
                           seq0 = db.execute("select max(seq) from events").fetchone()[0] or 0
 
@@ -326,6 +353,7 @@ jobs:
                       search.resume()
                       burst = asyncio.run(delivery.run_paced(burst_frames, rate_hz=delivery.BURST_HZ))
                       search.pause()
+                      rss_burst = delivery.memory(proc1.pid, "VmRSS")
 
                       pre = asyncio.run(delivery.run_paced(pre_frames, rate_hz=None))
                       peak_mb = max(peak_mb, delivery.memory(proc1.pid, "VmHWM"))
@@ -343,6 +371,7 @@ jobs:
                       search.pause()
 
                       delivery.drain(db_path, proc2, timeout=delivery.DRAIN_TIMEOUT)
+                      rss_end = delivery.memory(proc2.pid, "VmRSS")
                       peak_mb = max(peak_mb, delivery.memory(proc2.pid, "VmHWM"))
                       smp2.stop()
                       delivery.stop_proc(proc2)
@@ -378,10 +407,9 @@ jobs:
                       expected = set(burst.acked_guids + pre.acked_guids + restart_cold.acked_guids + sustained.acked_guids)
                       metrics |= delivery.audit_db(db_path, seq0, expected)
 
-                      if (p := diag_dir / "gc.jsonl").exists():
-                          gc_events = [json.loads(ln) for ln in p.read_text().splitlines() if ln.strip()]
-                      if (p := diag_dir / "ro.jsonl").exists():
-                          ro_events = [json.loads(ln) for ln in p.read_text().splitlines() if ln.strip()]
+                      for fn, dst in (("gc.jsonl", gc_events), ("ro.jsonl", ro_events), ("wr.jsonl", wr_events)):
+                          if (p := diag_dir / fn).exists():
+                              dst.extend(json.loads(ln) for ln in p.read_text().splitlines() if ln.strip())
                       proc_rows = smp1.rows + smp2.rows
                       recs = search.records
                   finally:
@@ -396,75 +424,63 @@ jobs:
               rows, failures = delivery.accept(cand)
               print("\n".join(rows))
               print(f"ACCEPT: {'PASS' if not failures else 'FAIL: ' + '; '.join(failures)}")
+              print(f"  memory MB: start_rss={rss_start:.1f} post_burst_rss={rss_burst:.1f} end_rss={rss_end:.1f} peak_hwm={peak_mb:.1f}")
 
-              # Search distribution by phase
               for ph in ("burst", "sustained"):
                   xs = sorted(r["ms"] for r in recs if r["phase"] == ph)
                   if xs:
                       p95 = xs[int(0.95 * (len(xs) - 1))]
                       p99 = xs[int(0.99 * (len(xs) - 1))]
-                      o20 = sum(1 for x in xs if x > 20)
-                      o50 = sum(1 for x in xs if x > 50)
-                      o100 = sum(1 for x in xs if x > 100)
-                      print(f"  search[{ph:9s}]: n={len(xs):4d} med={statistics.median(xs):5.2f} p95={p95:6.2f} p99={p99:6.2f} max={xs[-1]:7.2f} >20ms={o20} >50ms={o50} >100ms={o100}")
+                      print(f"  search[{ph:9s}]: n={len(xs):4d} med={statistics.median(xs):5.2f} p95={p95:6.2f} p99={p99:6.2f} max={xs[-1]:7.2f} >20ms={sum(x>20 for x in xs)} >50ms={sum(x>50 for x in xs)} >100ms={sum(x>100 for x in xs)}")
 
-              # GC summary
-              gen2 = [g for g in gc_events if g["gen"] >= 2]
-              over20 = [g for g in gc_events if g["ms"] >= 20.0]
-              over100 = [g for g in gc_events if g["ms"] >= 100.0]
-              max_gc = max((g["ms"] for g in gc_events), default=0.0)
-              freezes = sorted({g["freeze"] for g in gc_events})
-              print(f"  gc: logged={len(gc_events)} gen2={len(gen2)} >=20ms={len(over20)} >=100ms={len(over100)} max_ms={max_gc:.2f} freeze_counts={freezes[:5]}")
+              post_gc = [g for g in gc_events if g["freeze"] > 0]
+              unfrozen_gc = [g for g in gc_events if g["freeze"] == 0]
+              print(
+                  f"  gc: total={len(gc_events)} unfrozen(max={max((g['ms'] for g in unfrozen_gc), default=0.0):.2f}ms, >=20ms={sum(g['ms']>=20 for g in unfrozen_gc)}, >=100ms={sum(g['ms']>=100 for g in unfrozen_gc)}) "
+                  f"frozen(n={len(post_gc)}, max={max((g['ms'] for g in post_gc), default=0.0):.2f}ms, >=20ms={sum(g['ms']>=20 for g in post_gc)}, >=100ms={sum(g['ms']>=100 for g in post_gc)})"
+              )
+              print(f"  slow writes (>=10ms): n={len(wr_events)} max={max((w['ms'] for w in wr_events), default=0.0):.2f}ms")
+              for w in sorted(wr_events, key=lambda x: -x["ms"])[:5]:
+                  print(f"    wr {w['op']}: {w['ms']}ms wal {w['wal0_kb']}KB->{w['wal1_kb']}KB frz={w['freeze']}")
 
-              # Correlate top 10 slowest searches with GC, daemon ro.jsonl, and /proc snapshots
-              top_s = sorted(recs, key=lambda r: -r["ms"])[:10]
-              gc_correlated_over50 = 0
-              total_over50 = sum(1 for r in recs if r["ms"] > 50.0)
-              print("  top 10 slowest searches (client vs daemon ro vs overlapping GC vs /proc):")
-              for r in top_s:
+              print("  top 10 slowest searches:")
+              for r in sorted(recs, key=lambda x: -x["ms"])[:10]:
                   t0, t1 = r["t0"], r["t1"]
                   ov_gc = [g for g in gc_events if g["t1"] >= t0 - 0.005 and g["t0"] <= t1 + 0.005]
                   ov_ro = [o for o in ro_events if o["t1"] >= t0 - 0.005 and o["t0"] <= t1 + 0.005]
-                  gc_sum = sum(g["ms"] for g in ov_gc)
-                  if r["ms"] > 50.0 and gc_sum >= 20.0:
-                      gc_correlated_over50 += 1
-                  gc_desc = ",".join(f"gen{g['gen']}:{g['ms']}ms(frz={g['freeze']})" for g in ov_gc) or "none"
+                  ov_wr = [w for w in wr_events if w["t1"] >= t0 - 0.005 and w["t0"] <= t1 + 0.005]
+                  gc_d = ",".join(f"gen{g['gen']}:{g['ms']}ms(frz={g['freeze']})" for g in ov_gc) or "none"
+                  wr_d = ",".join(f"{w['op']}:{w['ms']}ms(wal={w['wal0_kb']}->{w['wal1_kb']}KB)" for w in ov_wr) or "none"
                   if ov_ro:
                       o = max(ov_ro, key=lambda x: x["total_ms"])
-                      disp = round((o["t0"] - t0) * 1000.0, 2)
-                      rep = round((t1 - o["t1"]) * 1000.0, 2)
-                      ro_desc = f"disp={disp}ms conn={o['conn_ms']}ms query={o['query_ms']}ms close={o['close_ms']}ms tot={o['total_ms']}ms rep={rep}ms"
+                      ro_d = f"disp={round((o['t0']-t0)*1000,2)}ms conn={o['conn_ms']}ms query={o['query_ms']}ms close={o['close_ms']}ms rep={round((t1-o['t1'])*1000,2)}ms"
                   else:
-                      ro_desc = "no-ro-match"
-                  # nearest /proc delta
-                  snaps = [i for i, pr in enumerate(proc_rows) if t0 - 0.15 <= pr["t"] <= t1 + 0.15]
-                  if snaps:
-                      i0, i1 = max(0, snaps[0] - 1), snaps[-1]
-                      p0, p1 = proc_rows[i0], proc_rows[i1]
-                      wset = sorted({w for idx in snaps for w in proc_rows[idx]["wchans"].split(",") if w})
-                      proc_desc = f"wal={p1['wal_kb']}KB cpu_u={p1['ut']-p0['ut']} cpu_s={p1['st']-p0['st']} io_r={(p1['r_b']-p0['r_b'])//1024}KB io_w={(p1['w_b']-p0['w_b'])//1024}KB rss={p1['rss_mb']}MB wchan={','.join(wset[:4])}"
-                  else:
-                      proc_desc = "no-proc"
-                  print(f"    [{r['phase']:9s}] client={r['ms']:7.2f}ms | gc=[{gc_desc}] | ro=[{ro_desc}] | {proc_desc}")
-              print(f"  correlation: {gc_correlated_over50}/{total_over50} searches >50ms overlapped GC >=20ms")
+                      ro_d = "no-ro"
+                  print(f"    [{r['phase']:9s}] client={r['ms']:7.2f}ms | gc=[{gc_d}] | wr=[{wr_d}] | ro=[{ro_d}]")
               print()
-              return {"name": name, "sha": sha, "metrics": metrics, "failures": failures, "max_gc": max_gc, "gc_over100": len(over100)}
+              return {
+                  "name": name, "sha": sha, "metrics": metrics, "failures": failures,
+                  "rss": (rss_start, rss_burst, rss_end, peak_mb),
+                  "post_gc_max": max((g["ms"] for g in post_gc), default=0.0),
+                  "all_gc_max": max((g["ms"] for g in gc_events), default=0.0),
+                  "wr_max": max((w["ms"] for w in wr_events), default=0.0),
+              }
 
           arms = [
-              ("joined", joined_sha, tmp / "env-joined/bin/ccu"),
-              ("c656a85e", gcfreeze_sha, tmp / "env-c656a85e/bin/ccu"),
-              ("02126407", prejoin_sha, tmp / "env-02126407/bin/ccu"),
+              ("joined-180s", joined_sha, tmp / "env-joined/bin/ccu", 180, 30),
+              ("cand-60s", cand_sha, tmp / "env-cand/bin/ccu", 60, 30),
+              ("cand-180s", cand_sha, tmp / "env-cand/bin/ccu", 180, 30),
           ]
           summary = [run_arm(*a) for a in arms]
-          print("=== THREE-ARM SIDE-BY-SIDE SUMMARY ===")
-          print(f"{'arm':10s} {'sha':10s} {'burst_max':>10s} {'resp_max':>10s} {'srch_med':>10s} {'srch_max':>10s} {'max_gc':>10s} {'gc>=100':>8s} {'restart':>9s} {'peak_MB':>8s}  status")
+          print("=== VERIFICATION SUMMARY ===")
+          print(f"{'arm':12s} {'burst_max':>9s} {'pre_max':>8s} {'redel_max':>9s} {'sust_max':>9s} {'resp_max':>9s} {'srch_med':>8s} {'srch_max':>9s} {'wr_max':>7s} {'restart':>8s} {'peak_MB':>8s}  status")
           for s in summary:
               m = s["metrics"]
               st = "PASS" if not s["failures"] else "FAIL"
               print(
-                  f"{s['name']:10s} {s['sha'][:10]:10s} {m['burst max ms']:10.1f} {m['response max ms']:10.1f} "
-                  f"{m['search median ms']:10.1f} {m['search max ms']:10.1f} {s['max_gc']:10.1f} {s['gc_over100']:8d} "
-                  f"{m['restart ms']:9.1f} {m['memory peak MB']:8.1f}  {st}"
+                  f"{s['name']:12s} {m['burst max ms']:9.1f} {m['pre-restart max ms']:8.1f} {m['redelivery max ms']:9.1f} "
+                  f"{m['sustained max ms']:9.1f} {m['response max ms']:9.1f} {m['search median ms']:8.1f} {m['search max ms']:9.1f} "
+                  f"{s['wr_max']:7.1f} {m['restart ms']:8.1f} {m['memory peak MB']:8.1f}  {st}"
               )
           PY
-          python3 "$RUNNER_TEMP/diag_compare.py" "$RUNNER_TEMP" "$BASE_FIXTURE_SHA" "$JOINED_SHA" "$GCFREEZE_SHA" "$PREJOIN_SHA"
+          python3 "$RUNNER_TEMP/diag_verify.py" "$RUNNER_TEMP" "$BASE_FIXTURE_SHA" "$JOINED_SHA" "$(git rev-parse HEAD)"
