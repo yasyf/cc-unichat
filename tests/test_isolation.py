@@ -6612,18 +6612,17 @@ async def test_terminal_cli_drive_resolution_steer_reads_writes_collisions_and_s
             assert r_sp_dr.returncode == 0 and "$34.00" in r_sp_dr.stdout
 
             # 2. No subject at all lists drives (show exits 0; log/spend refuse with drives list).
-            for argv in (("show",), ("show", "--all")):
+            r_show0 = await run_sub([*prefix, "show"])
+            assert r_show0.returncode == 0, (label, "show", r_show0.stderr)
+            assert all(x in r_show0.stdout for x in ("drive-a", "lane-a", "drive-b", "lane-b", "archive"))
+            for argv in (("show", "--all"), ("spend",), ("log",)):
                 r_no = await run_sub([*prefix, *argv])
-                assert r_no.returncode == 0, (label, argv, r_no.stderr)
-                assert all(x in r_no.stdout for x in ("drive-a", "lane-a", "drive-b", "lane-b", "archive"))
+                assert r_no.returncode == 0 and r_no.stdout == r_show0.stdout, (label, argv, r_no.stderr, r_no.stdout)
             r_nolist = await run_sub([*prefix, "show", "--list"])
             assert r_nolist.returncode == 0 and {"drive-a", "drive-b", "archive"} <= set(json.loads(r_nolist.stdout))
-            r_nojson = await run_sub([*prefix, "show", "--json"])
-            assert r_nojson.returncode == 0 and {r["drive"] for r in json.loads(r_nojson.stdout)["drives"]} == {"archive", "drive-a", "drive-b"}
-            for argv in (("log",), ("spend",)):
-                r_req = await run_sub([*prefix, *argv])
-                out_req = r_req.stderr + r_req.stdout
-                assert r_req.returncode != 0 and "drive id is required" in out_req and "drive-a" in out_req and "drive-b" in out_req
+            for argv in (("show", "--json"), ("spend", "--json")):
+                r_nojson = await run_sub([*prefix, *argv])
+                assert r_nojson.returncode == 0 and {r["drive"] for r in json.loads(r_nojson.stdout)["drives"]} == {"archive", "drive-a", "drive-b"}
 
             # 3. Collisions refuse with matching drives; unknown never guesses.
             for argv in (("show", "ruling-shared"), ("show", "budget"), ("log", "ruling-shared"), ("spend", "ruling-shared")):
@@ -6637,6 +6636,14 @@ async def test_terminal_cli_drive_resolution_steer_reads_writes_collisions_and_s
         # 4. Explicit drive, scoped worker, closed run, and raw RPC rules preserved.
         r_exp = await run_sub([sys.executable, "-c", thin_guard, "show", "ask-10"], {"CCU_DRIVE": "drive-b"})
         assert r_exp.returncode == 0 and json.loads(r_exp.stdout) == {"unknown": "ask-10"}
+        r_exp_spend = await run_sub([sys.executable, "-c", thin_guard, "spend"], {"CCU_DRIVE": "drive-a"})
+        assert r_exp_spend.returncode == 0 and "Spend " in r_exp_spend.stdout and "Ceilings:" in r_exp_spend.stdout
+        r_exp_log = await run_sub([sys.executable, "-c", thin_guard, "log", "--limit", "2"], {"CCU_DRIVE": "drive-a"})
+        assert r_exp_log.returncode == 0 and r_exp_log.stdout.strip() and "Drives (" not in r_exp_log.stdout
+        r_wk_spend = await run_sub([sys.executable, "-c", thin_guard, "spend"], {"CCU_RUN": "run-10"})
+        assert r_wk_spend.returncode == 0 and "Spend " in r_wk_spend.stdout and "Ceilings:" in r_wk_spend.stdout
+        r_wk_log = await run_sub([sys.executable, "-c", thin_guard, "log", "--limit", "2"], {"CCU_RUN": "run-10"})
+        assert r_wk_log.returncode == 0 and r_wk_log.stdout.strip() and "Drives (" not in r_wk_log.stdout
         r_exp_steer = await run_sub([sys.executable, "-m", "cc_unichat", "steer", "lane-a", "no cross"], {"CCU_DRIVE": "drive-b"})
         assert r_exp_steer.returncode != 0 and "works in no drive" in (r_exp_steer.stderr + r_exp_steer.stdout)
         r_wk_read = await run_sub([sys.executable, "-c", thin_guard, "show", "ask-20"], {"CCU_RUN": "run-10"})

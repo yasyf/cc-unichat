@@ -124,8 +124,8 @@ def terminal_rpc(
             if st == "refused":
                 return None, str(val)
             if st == "list":
-                if kind == "show":
-                    if eff_data.get("list"):
+                if kind in LOCAL_READS:
+                    if kind == "show" and eff_data.get("list"):
                         return {r["drive"]: _drive_label(r) for r in val}, None
                     if eff_data.get("json"):
                         return {"drives": val}, None
@@ -183,9 +183,13 @@ def read(verb: str, subject: str, opts: Mapping[str, Any], send: Any = rpc) -> l
         case "show":
             return [send("show", "", **({"full": True} if opts.get("full") else {}))["text"]]
         case "log":
-            return [json.dumps(ev, default=sorted) for ev in send("log", subject, **LOGGED | opts)["events"]]
+            got = send("log", subject, **LOGGED | opts)
+            return [got["text"]] if "text" in got else [json.dumps(ev, default=sorted) for ev in got["events"]]
         case "spend":
-            return [json.dumps(got, default=sorted) if opts.get("json") else brief(got) for got in [send("spend", subject)]]
+            got = send("spend", subject, **({"json": True} if opts.get("json") else {}))
+            if "text" in got:
+                return [got["text"]]
+            return [json.dumps(got, default=sorted) if opts.get("json") else brief(got)]
         case _:
             who = subject or current_run() or os.environ["CCU_RUN"]
             return [f"{i['kind']}: {i['text']}" for i in send("inbox", who)["items"]]
