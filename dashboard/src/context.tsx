@@ -274,7 +274,7 @@ export function DriveContext({ drive, loading = false, error = null, onAsk, onSt
               <ul className={`running-list ${LIST_CLS} gap-1.5`}>
                 {running.map((item, i) => {
                   const stopTask = canStop && item.runId && stoppable ? nonEmptyText(stoppable[item.runId]) : "";
-                  const stepAge = item.progress && item.stepped !== null ? formatStepElapsed(item.stepped, now) : "";
+                  const stepAge = item.progress ? formatStepElapsed(item.stepped, now) : "";
                   const stepIso = stepAge ? formatTimestampSec(item.stepped)?.iso : undefined;
                   return (
                     <li key={item.id || `${item.title}-${i}`} className={`running-item ${WORKER_ROW_CLS}`} data-run-id={item.id || undefined} data-about={item.about || undefined}>

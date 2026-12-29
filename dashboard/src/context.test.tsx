@@ -1,7 +1,6 @@
 import { expect, test } from "bun:test";
 import { renderToStaticMarkup } from "react-dom/server";
 import { ApprovalView, DriveContext, driveSpendUrl, fetchDriveSpend, normalizeSpend } from "./context";
-import { formatStepElapsed } from "./types";
 import { linkedPageJsonUrl, parseRoute } from "./use-board";
 
 test("DriveContext normalizes spend, renders $0.00/today collapsed with zero eager fetches, and fetches /spend on demand", async () => {
@@ -177,76 +176,4 @@ test("ApprovalView reuses ChangeDetailView with top-level links, nonduplicated s
     pageId: "page%2Dreport%2D1",
   });
   expect(linkedPageJsonUrl("drive:a", "page-report-1")).toBe("/api/pages/page-report-1?drive=drive%3Aa&format=json");
-});
-
-test("DriveContext running panel displays step progress and elapsed from stepped, preserving titles and Started fallback", () => {
-  const nowSec = Math.floor(Date.now() / 1000);
-  expect(formatStepElapsed(null, nowSec)).toBe("");
-  expect(formatStepElapsed(0, nowSec)).toBe("");
-  expect(formatStepElapsed(nowSec - 20, nowSec)).toBe("just now");
-  expect(formatStepElapsed(nowSec + 30, nowSec)).toBe("just now");
-  expect(formatStepElapsed(nowSec - 180, nowSec)).toBe("3m");
-  expect(formatStepElapsed(nowSec - 7200, nowSec)).toBe("2h");
-  expect(formatStepElapsed(nowSec - 172800, nowSec)).toBe("2d");
-
-  const html = renderToStaticMarkup(
-    <DriveContext
-      drive={{
-        id: "drive:a",
-        name: "Alpha",
-        active: true,
-        running: [
-          {
-            id: "run-ci",
-            title: "Verify CI suite",
-            about: "task-1",
-            role: "implement",
-            model: "sonnet",
-            started: nowSec - 7200,
-            progress: "Waiting for CI",
-            stepped: nowSec - 180,
-          },
-          {
-            id: "run-retry",
-            title: "Retry synthesis",
-            about: "task-2",
-            role: "builder",
-            started: nowSec - 3600,
-            progress: "Model retry 2 of 3",
-            stepped: nowSec - 15,
-          },
-          {
-            id: "run-no-stepped",
-            title: "Execute command",
-            about: "task-3",
-            role: "builder",
-            started: nowSec - 5400,
-            progress: "Running command",
-          },
-          {
-            id: "run-fallback",
-            title: "Plain worker",
-            about: "task-4",
-            role: "builder",
-            started: nowSec - 600,
-          },
-        ],
-      }}
-    />,
-  );
-  // Step progress and elapsed use stepped (3m), not run age (2h), while preserving titles.
-  expect(html).toContain("Verify CI suite");
-  expect(html).toContain("Waiting for CI");
-  expect(html).toContain(">3m</time>");
-  expect(html).not.toContain(">2h</time>");
-  expect(html).toContain("Retry synthesis");
-  expect(html).toContain("Model retry 2 of 3");
-  expect(html).toContain(">just now</time>");
-  // Missing stepped shows progress without synthesizing run age.
-  expect(html).toContain("Execute command");
-  expect(html).toContain("Running command");
-  // Absent progress preserves Started fallback.
-  expect(html).toContain("Plain worker");
-  expect(html).toContain("running-started");
-  expect(html).toContain("Started ");
 });

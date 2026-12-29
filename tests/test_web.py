@@ -2839,8 +2839,14 @@ async def test_running_step_progress_and_stepped_projection_redaction_and_same_s
 
         fin_runs = (await raw_get("/api/drives/drive-1/runs"))["runs"]
         fin_row = next(r for r in fin_runs if r["id"] == "run-fin")
-        assert "ghp_1234567890abcdef" not in fin_row["progress"]
-        assert fin_row["progress"] == "Done with …" and fin_row["stepped"] == now_t[0] - 120.0
+        assert "progress" not in fin_row and "stepped" not in fin_row
+
+        from cc_unichat import pi, run as run_mod
+
+        tr = pi.Translator()
+        ci_label = run_mod.summary(tr.translate({"type": "tool_execution_start", "toolName": "bash", "args": {"command": "gh run watch 42"}}))
+        retry_label = run_mod.summary(tr.translate({"type": "auto_retry_start", "attempt": 1, "maxAttempts": 3}))
+        assert ci_label == "Waiting for CI" and retry_label == "Model retry 1 of 3"
 
         pos0 = da.state.seq
         nr, nw, n0 = await open_sse(f"/stream?drive=drive-1&mode=notify&since={pos0}")
@@ -2852,13 +2858,13 @@ async def test_running_step_progress_and_stepped_projection_redaction_and_same_s
         step0 = da.state["run-ci"].stepped
         now_t[0] += 30.0
         da.submit("run.alive", "run-ci", {})
-        da.submit("run.alive", "run-ci", {"progress": "Waiting for CI"})
+        da.submit("run.alive", "run-ci", {"progress": ci_label})
         channel.flush()
         assert da.state["run-ci"].stepped == step0
 
-        # New step updates stepped and emits a single notify SSE + full SSE update (FIFO proves earlier heartbeats stayed silent).
+        # New step produced by #751 Translator -> summary updates stepped and emits a single notify SSE + full SSE update.
         now_t[0] += 30.0
-        da.submit("run.alive", "run-ci", {"progress": "Model retry 1 of 3"})
+        da.submit("run.alive", "run-ci", {"progress": retry_label})
         step_seq = da.state.seq
         assert da.state["run-ci"].stepped == now_t[0]
         assert await asyncio.wait_for(frames(nr), 2.0) == {"seq": step_seq, "changed": True}

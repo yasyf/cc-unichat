@@ -862,10 +862,10 @@ def _run_label(subjects: Mapping[str, Subject], r: Run) -> str:
 
 def _run_step(r: Run) -> dict[str, Any]:
     out: dict[str, Any] = {}
-    if isinstance(r.progress, str) and (p := " ".join(r.progress.split())):
+    if r.progress and (p := " ".join(r.progress.split())):
         out["progress"] = _redact(p)
-    if isinstance(r.stepped, int | float) and not isinstance(r.stepped, bool) and math.isfinite(r.stepped) and r.stepped > 0:
-        out["stepped"] = float(r.stepped)
+    if r.stepped is not None and r.stepped > 0:
+        out["stepped"] = r.stepped
     return out
 
 
@@ -1216,7 +1216,6 @@ def _load_drive_runs(ro: Log, limit: int = RUNS_PAGE, before: tuple[float, str] 
                 "finished": r.finished,
                 "has_steps": bool(r.stream),
             }
-            | _run_step(r)
             for r in page
         ]
         cursor = f"{page[-1].finished!r}:{page[-1].id}" if more and page else None
@@ -1510,7 +1509,7 @@ class Web:
         if event.kind == "run.alive":
             b_run, a_run = before.subjects.get(event.subject), after.subjects.get(event.subject)
             notify_dirty = isinstance(b_run, Run) and isinstance(a_run, Run) and (
-                a_run.read > b_run.read or a_run.progress != b_run.progress or a_run.stepped != b_run.stepped
+                a_run.read > b_run.read or a_run.progress != b_run.progress
             )
         else:
             notify_dirty = event.kind != "reacted"
