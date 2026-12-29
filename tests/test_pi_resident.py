@@ -2353,12 +2353,11 @@ async def test_remote_pi_implement_start_model_overrides_and_drive_propagation(
     assert by_item["i_clear"][by_item["i_clear"].index("--model") + 1] == default_model
 
 
-def test_pi_args_override_isolates_roles_and_omits_no_skills(monkeypatch: pytest.MonkeyPatch) -> None:
-    allow_skills = [a for a in hosts.PROFILES["pi"]["args"] if a != "--no-skills"]
+def test_pi_args_default_omits_no_skills_and_role_override_isolates(monkeypatch: pytest.MonkeyPatch) -> None:
     find_pi = {
         **hosts.PROFILES["role"]["find"],
         "model": "pi:claude-haiku-5-5",
-        "pi_args": allow_skills,
+        "pi_args": ["--no-approve", "--no-skills"],
         "args": ["--skill", "/skills/demo"],
     }
     builder_pi = {**hosts.PROFILES["role"]["builder"], "model": "pi:claude-haiku-5-5"}
@@ -2368,9 +2367,11 @@ def test_pi_args_override_isolates_roles_and_omits_no_skills(monkeypatch: pytest
     for is_local in (True, False):
         over, _ = run.command("find", None, is_local)
         sibling, _ = run.command("builder", None, is_local)
-        assert "--no-skills" not in over and "--no-approve" in over
+        assert "--no-skills" in over and "--no-approve" in over and "--no-themes" not in over
         assert over[-2:] == ["--skill", "/skills/demo"]
-        assert "--no-skills" in sibling
+        assert "--no-skills" not in sibling
+        for flag in ("--no-approve", "--no-context-files", "--no-prompt-templates", "--no-themes", "--exclude-tools"):
+            assert flag in sibling
     assert pi.resolve_args({"pi_args": []}) == ()
 
 
