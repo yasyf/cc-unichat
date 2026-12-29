@@ -8328,12 +8328,12 @@ async def test_failed_resume_leaves_box_stopped_logs_error_and_informs_worker(
 
         story("lane.stopped", "lane-a", why="done")
         story.at = story.state[f"release-{r1}"].wait.deadline
-        [rel_eff] = [e for e in story("deadline.fired", f"release-{r1}") if e.kind == "host.release"]
+        [rel_eff] = [e for e in story("deadline.fired", f"release-{r1}", deadline=story.at) if e.kind == "host.release"]
         assert rel_eff.data == {"release": f"release-{r1}", "stream": str(s1), "suspend_only": True}
         with pytest.raises(RuntimeError, match="suspend failed"):
             await run.release("10.1", rel_eff, story.state)
         story.at = story.state[f"release-{r1}"].wait.deadline
-        [rel_eff2] = [e for e in story("deadline.fired", f"release-{r1}") if e.kind == "host.release"]
+        [rel_eff2] = [e for e in story("deadline.fired", f"release-{r1}", deadline=story.at) if e.kind == "host.release"]
         assert story.state.defects.get("host.unreleased", 0) >= 1 and rel_eff2.data["suspend_only"] is True
 
         monkeypatch.delenv("FAKE_SUSPEND_FAIL")
