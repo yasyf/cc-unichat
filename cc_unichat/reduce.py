@@ -748,6 +748,14 @@ def _reopen_drive(state: State, lane_id: str, *, skip: str = "") -> tuple[State,
     return state.put(reopened), reopened
 
 
+def _early_replies(state: State, root_id: str, project: str | None, priorities: tuple[str, ...]) -> list[Ask]:
+    return [
+        replace(a, about=None, project=project, priorities=priorities)
+        for i in sorted(state.linked("ask_about", root_id), key=seq)
+        if isinstance(a := state.subjects.get(i), Ask) and a.open and a.lane is None
+    ]
+
+
 def route(state: State, event: Event, ask: Ask, lane_id: str) -> Result:
     data = event.data
     up = state[state[ask.parent].lane] if ask.parent and ask.parent in state.subjects else None
@@ -756,7 +764,8 @@ def route(state: State, event: Event, ask: Ask, lane_id: str) -> Result:
     lane = state.subjects.get(lane_id) or Lane(id=lane_id, wait=OWNER, channel=ch, rank=rk, **up_f)
     if data.get("channel") and lane.channel.startswith(WEB):
         lane = replace(lane, channel=data["channel"])
-    ask = replace(ask, project=data.get("project"), priorities=tuple(data.get("priorities", ())))
+    proj, prios = data.get("project"), tuple(data.get("priorities", ()))
+    ask = replace(ask, project=proj, priorities=prios)
     if lane.stopped is not None:
         if owner_ask(state, ask) and ask.source != ask.id:
             target = surviving_fallback(state, lane_id)
@@ -764,24 +773,32 @@ def route(state: State, event: Event, ask: Ask, lane_id: str) -> Result:
             if not scoped or (isinstance(tl := state.subjects.get(target), Lane) and tl.stopped is None and tl.paused is None):
                 note = ask.brief or f"({lane_id} is stopped: {lane.stopped})"
                 return route(state, event, replace(ask, brief=note), target)
-        return state.put(lane, replace(ask, lane=lane_id, front=None, wait=None, stopped=lane.stopped)), []
+        early = _early_replies(state, ask.id, proj, prios)
+        done = [replace(a, lane=lane_id, front=None, wait=None, stopped=lane.stopped) for a in (ask, *early)]
+        return state.put(lane, *done), []
     if lane.paused is None:
         state, _ = _reopen_drive(state, lane_id, skip=ask.id)
+    early = _early_replies(state, ask.id, proj, prios)
+    batch = (ask, *early)
     if lane.run and ask.source != ask.id and ask.source not in state.subjects:
-        live = state[lane.run]
+        live, seqs = state[lane.run], [seq(a.id) for a in batch]
+        inbox = (*live.inbox, *(s for s in seqs if s not in live.inbox))
         if resident_lane(lane, live):
-            s = seq(ask.id)
-            inbox = live.inbox if s in live.inbox else (*live.inbox, s)
-            told = replace(live, inbox=inbox, wakes=live.wakes | {s}, asks=live.asks | {ask.id})
-            steer = Effect("run.steer", {"run": live.id, "lane": lane_id, "seqs": [s], "mode": "steer"})
+            told = replace(live, inbox=inbox, wakes=live.wakes | set(seqs), asks=live.asks | {a.id for a in batch})
+            steer = Effect("run.steer", {"run": live.id, "lane": lane_id, "seqs": seqs, "mode": "steer"})
             effs = [steer] if live.stream else []
-            return state.put(lane, told, replace(ask, lane=lane_id, front=None, wait=until(live.id))), effs
-        run, effect = start(event, "side", ask.id, lane_id, events=[seq(ask.id)], fork=lane.run)
-        told = replace(live, inbox=(*live.inbox, seq(ask.id)))
-        return state.put(lane, run, told, replace(ask, lane=lane_id, front=run.id, wait=until(run.id))), [effect]
-    state = state.put(lane, replace(ask, lane=lane_id, front=None, wait=OWNER))
+            placed = [replace(a, lane=lane_id, front=None, wait=until(live.id)) for a in batch]
+            return state.put(lane, told, *placed), effs
+        extra_asks = {"asks": frozenset(a.id for a in early)} if early else {}
+        run, effect = start(event, "side", ask.id, lane_id, events=seqs, fork=lane.run, **extra_asks)
+        told = replace(live, inbox=inbox)
+        placed = [replace(a, lane=lane_id, front=run.id, wait=until(run.id)) for a in batch]
+        return state.put(lane, run, told, *placed), [effect]
+    state = state.put(lane, *(replace(a, lane=lane_id, front=None, wait=OWNER) for a in batch))
     own = lane.run is not None and data.get("run") == lane.run
-    return settle(deliver(state, lane_id, event, ask.id, wake=not own), lane_id, event)
+    for a in batch:
+        state = deliver(state, lane_id, replace(event, seq=seq(a.id)) if early else event, a.id, wake=not own)
+    return settle(state, lane_id, event)
 
 
 def fence_task(
@@ -1027,12 +1044,22 @@ def ended(state: State, event: Event, run: Run, outcome: str, reason: str | None
     match run.role:
         case "side":
             ask = state[run.about]
+            extras = [a for i in sorted(run.asks, key=seq) if isinstance(a := state.subjects.get(i), Ask) and a.front == run.id]
             if lane_stopped(state, run.lane):
-                return (state.put(replace(ask, front=None)) if ask.front == run.id else state), []
+                clear = [replace(a, front=None) for a in (ask, *extras) if a.front == run.id]
+                return (state.put(*clear) if clear else state), []
             done = {p.id for p in state.live(Post) if p.about == ask.id and p.done}
             if ask.open and not done:
-                return reopen(state, event, ask)
-            state = state.put(replace(ask, front=None, wait=until(*done))) if ask.open else state
+                if not extras:
+                    return reopen(state, event, ask)
+                if lane_inactive(state, run.lane):
+                    return state, []
+                state = state.put(*(replace(a, front=None, wait=OWNER) for a in (ask, *extras)))
+                for a in (ask, *extras):
+                    state = deliver(state, run.lane, replace(event, seq=seq(a.id)), a.id)
+                return settle(state, run.lane, event)
+            updates = [replace(a, front=None, wait=until(*done) if done else OWNER) for a in (ask, *extras) if a.open]
+            state = state.put(*updates) if updates else state
             return deliver(state, run.lane, event, wake=False), []
         case "owner":
             ln = state[run.lane]
