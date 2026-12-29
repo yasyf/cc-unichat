@@ -3423,7 +3423,7 @@ async def test_carry_back_quiet_round_trip_manual_handoff_fence_and_old_reader(
         assert rw_log.queued() == []
         await stop_daemons(dm_back)
 
-    # Execute ACTUAL OLD_RETURN_SHA (b50a26b86420cd9f3a55a9b9c0e576a590d9bda3) reader/daemon:
+    # Execute ACTUAL OLD_RETURN_SHA (cf85f5d6440577e7816742e95c5f0cf4c7142f8f) reader/daemon:
     # zero refold, exact charges/ceilings, no repair recreation, cursor dedup, and pause-guard proof.
     # Fails loudly if exact OLD_RETURN_SHA is missing from the local git object store (even shallow).
     old_copy, old_paused = tmp_path / "old-run.db", tmp_path / "old-paused.db"
@@ -3692,7 +3692,7 @@ def test_carry_back_refuses_nonquiet_blockers_conflicts_handoff_and_fence_failur
     refuse(p_pf, f"ask-2.*{log.OLD_RETURN_SHA}", handoff=ho_pf)
 
 
-EXPECTED_OLD_SHA = "b50a26b86420cd9f3a55a9b9c0e576a590d9bda3"
+EXPECTED_OLD_SHA = "cf85f5d6440577e7816742e95c5f0cf4c7142f8f"
 
 
 def _archive_old_package(dest_dir: Path) -> None:
@@ -3880,7 +3880,7 @@ async def test_carry_back_quiet_return_old_startup_proof(
         assert [(oid, eff.kind) for oid, eff in ro.pending()] == [("return:transport", "subscribe"), ("return:cci:ccu", "cci.follow"), ("return:cci:context", "cci.follow")]
 
     # Exercise real OLD cli.serve() startup (started/budget.configured/resume/transport.start/cci.start)
-    # on b50a26b86420cd9f3a55a9b9c0e576a590d9bda3 with inert effects, no pi-trial or pi packages override,
+    # on cf85f5d6440577e7816742e95c5f0cf4c7142f8f with inert effects, no pi-trial or pi packages override,
     # and no automatic config edits. Short /tmp dir keeps AF_UNIX ccu.sock under macOS's 104-byte limit.
     with tempfile.TemporaryDirectory(dir="/tmp", prefix="ccu-old-") as td_str:
         td = Path(td_str)
@@ -4280,7 +4280,7 @@ async def test_carry_back_liveness_dead_local_passthrough_and_old_startup(
         assert st_d["lane-a"].run == "run-11" and st_d["task-1.loc"].wait == until("run-12")
         assert not any(e.kind == "run.ended" for e in ro.events())
 
-    # Prove ACTUAL OLD b50a26b8 startup + real OLD run.check ends and retries each dead local row ONCE!
+    # Prove ACTUAL OLD cf85f5d6 startup + real OLD run.check ends and retries each dead local row ONCE!
     with tempfile.TemporaryDirectory(dir="/tmp", prefix="ccu-old-dead-") as td_str:
         td = Path(td_str)
         _archive_old_package(td)
