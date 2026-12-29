@@ -44,6 +44,169 @@ jobs:
 
             echo "[$(date -u +%T)] scale=$scale: building scoped fixture"
             "$RUNNER_TEMP/candidate-env/bin/python" evals/perf.py fixture "$scoped_db" --scale "$scale"
+            echo "[$(date -u +%T)] scale=$scale: profiling dashboard read dominant costs"
+            "$RUNNER_TEMP/candidate-env/bin/python" - "$scoped_db" <<'PROF'
+          import json, sqlite3, sys, time, zlib
+          from pathlib import Path
+          from cc_unichat import log, pages, spend, web
+          from cc_unichat.model import Decision
+          from cc_unichat.run import SECRET
+
+          db_path = Path(sys.argv[1])
+          ro_store = log.DriveLog(db_path, readonly=True)
+          drives = ro_store.drives()
+          print(f"drives={drives}")
+          for d in drives:
+              counts = dict(ro_store.db.execute("select kind, count(*) from subjects where drive = ? group by kind", (d,)))
+              evc = ro_store.db.execute("select count(*) from events where drive = ?", (d,)).fetchone()[0]
+              print(f"  {d}: events={evc} subjects={sum(counts.values())} {counts}")
+          d0 = drives[-1]
+          now = time.time()
+
+          def timed(label, fn):
+              t0 = time.perf_counter()
+              r = fn()
+              print(f"  {label:42} {(time.perf_counter()-t0)*1000:8.2f} ms")
+              return r
+
+          # Trace SQL queries and EXPLAIN QUERY PLAN for one summary and one detail
+          def trace_eqp(label, fn):
+              seen = []
+              ro_store.db.set_trace_callback(seen.append)
+              t0 = time.perf_counter()
+              try:
+                  res = fn()
+              finally:
+                  ro_store.db.set_trace_callback(None)
+              print(f"=== {label}: total={(time.perf_counter()-t0)*1000:.2f} ms, sql_count={len(seen)} ===")
+              uniq = []
+              for q in seen:
+                  ql = q.strip().lower()
+                  if ql.startswith(("begin", "rollback", "commit")):
+                      continue
+                  # normalize in (...) list length
+                  norm = q[:160]
+                  if norm not in uniq:
+                      uniq.append(norm)
+                      try:
+                          plan = [r[3] for r in ro_store.db.execute(f"explain query plan {q}")]
+                      except Exception as e:
+                          plan = [f"ERR:{e}"]
+                      print(f"  SQL: {q[:140]}")
+                      for p in plan:
+                          print(f"    EQP: {p}")
+              return res
+
+          trace_eqp("summary cold", lambda: web._load_drive_summary(ro_store.of(d0), d0))
+          trace_eqp("detail cold", lambda: web._load_drive_detail(ro_store.of(d0), d0, now))
+
+          # Breakdown of /api/drives (4 drives warm)
+          print("=== breakdown /api/drives (all drives warm) ===")
+          def prof_summary(did):
+              ro = ro_store.of(did)
+              with ro.snapshot() as seq_n:
+                  t0 = time.perf_counter()
+                  subs = {}
+                  subs.update(ro.by_kind("Ask", "Lane"))
+                  t1 = time.perf_counter()
+                  subs.update(ro.open_subjects(("Decision", "Approval", "PastQueue", "Run", "Task", "Change")))
+                  t2 = time.perf_counter()
+                  dec_ids = [s.id for s in subs.values() if isinstance(s, Decision)]
+                  if dec_ids:
+                      subs.update(ro.by_field("about", dec_ids, ("Post",)))
+                      t3 = time.perf_counter()
+                      web._load_post_replies(ro, subs)
+                  else:
+                      t3 = t2
+                  t4 = time.perf_counter()
+                  st1 = ro.state(subs, seq_n)
+                  root = web._drive_root(st1, did)
+                  t5 = time.perf_counter()
+                  tpages = [p for p in (f"page-{root.id}" if root else "", f"page-{root.lane}" if root and root.lane else "") if p]
+                  if tpages:
+                      subs.update(ro.by_ids(tpages))
+                  t6 = time.perf_counter()
+                  st2 = ro.state(subs, seq_n)
+                  t7 = time.perf_counter()
+                  out = web.drive_summary(did, st2)
+                  t8 = time.perf_counter()
+                  print(
+                      f"  {did}: total={(t8-t0)*1000:.2f}ms | by_kind(Ask,Lane)={(t1-t0)*1000:.2f} open={(t2-t1)*1000:.2f} "
+                      f"dec_posts={(t3-t2)*1000:.2f} post_replies={(t4-t3)*1000:.2f} state1+root={(t5-t4)*1000:.2f} "
+                      f"tpages={(t6-t5)*1000:.2f} state2={(t7-t6)*1000:.2f} drive_summary={(t8-t7)*1000:.2f} (subs={len(subs)})"
+                  )
+                  return out
+          for d in drives:
+              prof_summary(d)
+
+          # Breakdown of /api/drives/{drive} and /stream?drive={drive} warm
+          print(f"=== breakdown /api/drives/{d0} (warm) ===")
+          ro = ro_store.of(d0)
+          with ro.snapshot() as seq_n:
+              t0 = time.perf_counter()
+              subs = {}
+              subs.update(ro.by_kind("Ask", "Lane", "Task", "Decision", "Approval", "PastQueue", "Raise", "Change", "Budget"))
+              t1 = time.perf_counter()
+              plan = subs.get(spend.BUDGET)
+              zone = plan.zone if isinstance(plan, spend.Budget) else spend.DEFAULT["zone"]
+              subs.update(ro.open_subjects(("Run", "Undo")))
+              t2 = time.perf_counter()
+              rf = ro.runs_finished(spend.bounds(now, zone)[0])
+              subs.update(rf)
+              t3 = time.perf_counter()
+              dec_ids = [s.id for s in subs.values() if isinstance(s, Decision)]
+              subs.update(ro.by_field("about", dec_ids, ("Post",)))
+              t4 = time.perf_counter()
+              web._load_post_replies(ro, subs)
+              t5 = time.perf_counter()
+              st1 = ro.state(subs, seq_n)
+              root = web._drive_root(st1, d0)
+              t6 = time.perf_counter()
+              open_decs = [s for s in subs.values() if isinstance(s, Decision) and s.open]
+              pids = [*(f"page-{d.id}" for d in open_decs), *(p for p in (f"page-{root.id}" if root else "", f"page-{root.lane}" if root and root.lane else "") if p)]
+              if pids:
+                  loaded_p = ro.by_ids(pids)
+                  subs.update(loaded_p)
+                  p_abouts = [x for p in loaded_p.values() if isinstance(p, pages.Page) for x in (p.id, p.about) if x]
+                  if p_abouts:
+                      subs.update(ro.by_field("about", p_abouts, ("Post",)))
+                      web._load_post_replies(ro, subs)
+              t7 = time.perf_counter()
+              ref_payload = [*(d.doc for d in open_decs), *((p.blocks, p.head) for p in subs.values() if isinstance(p, pages.Page))]
+              web._load_ref_pages(ro, subs, ref_payload)
+              t8 = time.perf_counter()
+              hist = web._load_page(ro, seq_n)
+              t9 = time.perf_counter()
+              st2 = ro.state(subs, seq_n)
+              t10 = time.perf_counter()
+              detail = web.drive_detail(d0, st2, now, hist)
+              t11 = time.perf_counter()
+              body = SECRET.sub(r"\1…", json.dumps(detail, default=sorted)).encode()
+              t12 = time.perf_counter()
+              fp = web.fingerprints(detail)
+              t13 = time.perf_counter()
+              gz = zlib.compressobj(4, wbits=31)
+              stream_raw = SECRET.sub(r"\1…", json.dumps({"view": detail, **hist}, default=sorted)).encode()
+              _ = gz.compress(stream_raw) + gz.flush(zlib.Z_SYNC_FLUSH)
+              t14 = time.perf_counter()
+              print(f"  by_kind(all 9)        {(t1-t0)*1000:8.2f} ms (n={len(subs)})")
+              print(f"  open(Run,Undo)        {(t2-t1)*1000:8.2f} ms")
+              print(f"  runs_finished         {(t3-t2)*1000:8.2f} ms (n_runs={len(rf)})")
+              print(f"  dec_posts (about)     {(t4-t3)*1000:8.2f} ms (n_decs={len(dec_ids)}, subs={len(subs)})")
+              print(f"  post_replies (to)     {(t5-t4)*1000:8.2f} ms (subs={len(subs)})")
+              print(f"  state1 + root         {(t6-t5)*1000:8.2f} ms")
+              print(f"  pages + page_posts    {(t7-t6)*1000:8.2f} ms")
+              print(f"  ref_pages             {(t8-t7)*1000:8.2f} ms")
+              print(f"  _load_page (history)  {(t9-t8)*1000:8.2f} ms (hist={len(hist['history'])})")
+              print(f"  state2                {(t10-t9)*1000:8.2f} ms (subs={len(subs)})")
+              print(f"  drive_detail          {(t11-t10)*1000:8.2f} ms")
+              print(f"  json+SECRET (detail)  {(t12-t11)*1000:8.2f} ms (bytes={len(body)})")
+              print(f"  fingerprints          {(t13-t12)*1000:8.2f} ms")
+              print(f"  stream json+gzip      {(t14-t13)*1000:8.2f} ms (bytes={len(stream_raw)})")
+              print(f"  TOTAL detail          {(t12-t0)*1000:8.2f} ms")
+              print(f"  TOTAL stream          {(t11-t0 + t14-t12)*1000:8.2f} ms")
+          ro_store.db.close()
+          PROF
             echo "[$(date -u +%T)] scale=$scale: measuring scoped fixture"
             python3 evals/perf.py measure "$RUNNER_TEMP/candidate-env/bin/ccu" "$scoped_db" "$scoped_json"
 
