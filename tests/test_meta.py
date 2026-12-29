@@ -862,12 +862,14 @@ async def test_safe_alerts_refusal_isolation_restart_and_unclaimed_without_retry
         da.submit("tool.refused", "x", {"signature": "tool:SECRET_FAULT_992"})
         db.submit("problem", "problem", {"words": "SECRET_PROB_991", "run": "run-9"})
         st1.save_unclaimed("f-refused", "owner.said", "C99/1.0", {"channel": "C99", "text": "SECRET_UNCLAIMED_993", "error": "SECRET_ERR_994"}, 201.0)
+        all_running = [t for d in dr1.daemons.values() for t in list(d.running)]
+        for t in all_running:
+            t.cancel()
+        await asyncio.gather(*all_running, return_exceptions=True)
         for d in dr1.daemons.values():
-            for t in list(d.running):
-                t.cancel()
-            await asyncio.gather(*list(d.running), return_exceptions=True)
             if d.timer is not None:
                 d.timer.cancel()
+        assert len(st1.pending("drive-a", "operator.tell")) == 2 and len(st1.pending("drive-b", "operator.tell")) == 1
     finally:
         st1.db.close()
 
