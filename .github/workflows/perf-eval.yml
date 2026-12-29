@@ -2,16 +2,23 @@ name: perf-eval
 
 on:
   push:
+    branches-ignore:
+      - daemon-integration
     paths:
-      - cc_unichat/**
       - evals/perf.py
       - .github/workflows/perf-eval.yml
-      - pyproject.toml
-      - uv.lock
+      - .github/workflows/perf-eval-integration.yml
   workflow_dispatch:
     inputs:
       scales:
         description: "Scales to time, space-separated; 1 is 820,000 events over 24 drives"
+        default: "0.15"
+  workflow_call:
+    inputs:
+      scales:
+        description: "Scales to time, space-separated; 1 is 820,000 events over 24 drives"
+        required: false
+        type: string
         default: "0.15"
 
 concurrency:
@@ -132,6 +139,7 @@ jobs:
           exit "$failed"
 
   acceptance:
+    name: perf-acceptance
     needs: smoke
     if: ${{ !cancelled() }}
     runs-on: ubuntu-latest
