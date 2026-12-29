@@ -478,14 +478,31 @@ class Log:
     def past_decisions(self, limit: int) -> list[Decision]:
         on, d = self._on
         q = (
-            f"select id, kind, data from subjects where {on}kind in ('Decision', 'Raise') and json_valid(data) "
+            f"select id, data from subjects where {on}kind in ('Decision', 'Raise') and json_valid(data) "
             "and json_extract(data, '$.wait') is null and json_extract(data, '$.answer') is not null "
             "order by coalesce(json_extract(data, '$.answered_at'), 0.0) desc, "
             "coalesce(json_extract(data, '$.answer_seq'), 0) desc, id desc limit ?"
         )
-        rows = self.db.execute(q, (*d, limit)).fetchall()
-        decoded = self.decode_rows(rows)
-        return [decoded[sid] for sid, _, _ in rows if isinstance(decoded.get(sid), Decision)]
+        out: list[Decision] = []
+        for sid, raw_s in self.db.execute(q, (*d, limit)):
+            raw = json.loads(raw_s)
+            picked = raw.get("picked")
+            out.append(
+                Decision(
+                    id=sid,
+                    wait=None,
+                    title=raw.get("title"),
+                    ask=raw.get("ask", ""),
+                    lane=raw.get("lane", ""),
+                    doc=raw.get("doc") or {},
+                    answer=raw.get("answer"),
+                    answer_seq=raw.get("answer_seq"),
+                    answered_at=raw.get("answered_at"),
+                    picked=tuple(dec(picked)) if picked else (),
+                    run=raw.get("run"),
+                )
+            )
+        return out
 
     def runs_finished(self, start: float, end: float | None = None) -> dict[str, Subject]:
         on, d = self._on

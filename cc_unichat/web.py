@@ -707,6 +707,35 @@ def _load_ask_chains(ro: Log, subs: dict[str, Subject], ask_ids: Iterable[str | 
         need = [a.parent for a in loaded.values() if isinstance(a, Ask) and a.parent and a.parent not in subs]
 
 
+class _LiteState:
+    __slots__ = ("subjects", "seq", "_by_type")
+
+    def __init__(self, subjects: Mapping[str, Subject], seq: int) -> None:
+        self.subjects, self.seq, self._by_type = subjects, seq, {}
+
+    def __getitem__(self, id: str) -> Subject:
+        return self.subjects[id]
+
+    def of[T: Subject](self, cls: type[T]) -> list[T]:
+        if (got := self._by_type.get(cls)) is None:
+            got = self._by_type[cls] = [s for s in self.subjects.values() if isinstance(s, cls)]
+        return got
+
+    def live[T: Subject](self, cls: type[T]) -> list[T]:
+        return [s for s in self.of(cls) if s.open]
+
+    def linked(self, kind: str, key: str) -> set[str]:
+        if kind == "of_ask":
+            return {s.id for s in self.subjects.values() if getattr(s, "ask", None) == key}
+        if kind == "post_ok":
+            return {p.id for p in self.of(Post) if p.about == key and not p.returned}
+        if kind == "post_ret":
+            return {p.id for p in self.of(Post) if p.about == key and p.returned}
+        if kind == "page_about":
+            return {p.id for p in self.of(pages.Page) if p.about == key}
+        return set()
+
+
 def _load_drive_summary(ro: Log, drive_id: str, *, inert: bool = False) -> dict[str, Any]:
     with ro.snapshot() as seq_n:
         subs: dict[str, Subject] = {}
@@ -720,7 +749,7 @@ def _load_drive_summary(ro: Log, drive_id: str, *, inert: bool = False) -> dict[
         if tpages:
             subs.update(ro.by_ids(tpages))
         root_open = bool(root and root.open) or ro.has_open_ask()
-        return drive_summary(drive_id, ro.state(subs, seq_n), inert=inert, root_open=root_open)
+        return drive_summary(drive_id, _LiteState(subs, seq_n), inert=inert, root_open=root_open)  # type: ignore[arg-type]
 
 
 def _load_drive_detail_at(
@@ -758,7 +787,7 @@ def _load_drive_detail_at(
     return (
         drive_detail(
             drive_id,
-            ro.state(subs, seq_n),
+            _LiteState(subs, seq_n),  # type: ignore[arg-type]
             at,
             hist,
             inert=inert,
@@ -840,18 +869,8 @@ def _render_page_html(pg: pages.Page) -> bytes:
     return SECRET.sub(r"\1…", doc).encode("utf-8")
 
 
-def _moments_sql(ro: Log) -> str:
-    on = "s.drive = events.drive and " if ro._on[1] else ""
-    return (
-        f"({MOMENTS}) and not ("
-        f"kind = 'run.ended' and exists ("
-        f"select 1 from subjects s where {on}s.id = events.subject and s.kind = 'Run' "
-        "and json_valid(s.data) and json_extract(s.data, '$.role') = 'owner'))"
-    )
-
-
 def _load_page(ro: Log, seq_n: int, after: int = 0, before: int | None = None) -> dict[str, Any]:
-    cursor, full, where = before or seq_n + 1, False, _moments_sql(ro)
+    cursor, full = before or seq_n + 1, False
     subs: dict[str, Subject] = {}
     subs.update(ro.by_kind("Lane"))
     subs.update(ro.open_subjects(("Ask", "Run")))
@@ -860,7 +879,7 @@ def _load_page(ro: Log, seq_n: int, after: int = 0, before: int | None = None) -
     _walk_refs(ro, subs, seen=walked)
     rows: dict[str | int, dict[str, Any]] = {}
     for _ in range(SCAN):
-        if len(rows) >= PAGE or not (chunk := ro.page(where, after, cursor, PAGE)):
+        if len(rows) >= PAGE or not (chunk := ro.page(MOMENTS, after, cursor, PAGE)):
             break
         cursor, full = chunk[0].seq, len(chunk) == PAGE
         ids, sources, nums = list[str](), list[str](), list[tuple[str, int]]()
@@ -889,20 +908,20 @@ def _load_page(ro: Log, seq_n: int, after: int = 0, before: int | None = None) -
         if nums:
             subs.update(ro.changes_by_num(nums))
         _walk_refs(ro, subs, seen=walked)
-        state = ro.state(subs, seq_n)
-        names = lane_names(state)
+        state = _LiteState(subs, seq_n)
+        names = lane_names(state)  # type: ignore[arg-type]
         by_source: dict[str, Ask] = {}
         for a in state.of(Ask):
             by_source.setdefault(a.source, a)
         for e in reversed(chunk):
-            if m := moment(e, state, names, by_source=by_source):
+            if m := moment(e, state, names, by_source=by_source):  # type: ignore[arg-type]
                 rows[m["subject"] if m["kind"] in ("merged", "run.ended") else m["seq"]] = m
         if not full:
             break
     hist = sorted(rows.values(), key=lambda m: m["seq"])
     extra = len(hist) > PAGE
     hist = hist[-PAGE:]
-    has_older = extra or (full and bool(ro.page(where, after, cursor, 1)))
+    has_older = extra or (full and bool(ro.page(MOMENTS, after, cursor, 1)))
     more = (hist[0]["seq"] if extra else cursor) if has_older else None
     lo, hi = (hist[0]["at"], hist[-1]["at"]) if hist else (None, None)
     span = {"from": lo, "to": hi, "complete": more is None}

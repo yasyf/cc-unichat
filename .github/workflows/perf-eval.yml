@@ -44,56 +44,21 @@ jobs:
 
             echo "[$(date -u +%T)] scale=$scale: building scoped fixture"
             "$RUNNER_TEMP/candidate-env/bin/python" evals/perf.py fixture "$scoped_db" --scale "$scale"
-            echo "[$(date -u +%T)] scale=$scale: profiling dashboard read dominant costs (cold vs warm)"
+            echo "[$(date -u +%T)] scale=$scale: measuring cold-miss breakdown on fresh connection"
             "$RUNNER_TEMP/candidate-env/bin/python" - "$scoped_db" <<'PROF'
-          import json, sqlite3, sys, time, zlib
+          import json, sys, time, zlib
           from pathlib import Path
           from cc_unichat import log, pages, spend, web
           from cc_unichat.changes import Change
-          from cc_unichat.model import Ask, Decision, Lane, Run, Task
-          from cc_unichat.run import SECRET
+          from cc_unichat.model import Decision, Run, Task
 
-          db_path = Path(sys.argv[1])
-          ro_store = log.DriveLog(db_path, readonly=True)
-          drives = ro_store.drives()
-          d0 = drives[-1]
-          now = time.time()
-
-          def trace_eqp(label, fn):
-              seen = []
-              ro_store.db.set_trace_callback(seen.append)
-              t0 = time.perf_counter()
-              try:
-                  res = fn()
-              finally:
-                  ro_store.db.set_trace_callback(None)
-              print(f"=== {label}: total={(time.perf_counter()-t0)*1000:.2f} ms, sql_count={len(seen)} ===")
-              uniq = []
-              for q in seen:
-                  ql = q.strip().lower()
-                  if ql.startswith(("begin", "rollback", "commit")):
-                      continue
-                  norm = q[:150]
-                  if norm not in uniq:
-                      uniq.append(norm)
-                      try:
-                          plan = [r[3] for r in ro_store.db.execute(f"explain query plan {q}")]
-                      except Exception as e:
-                          plan = [f"ERR:{e}"]
-                      print(f"  SQL: {q[:140]}")
-                      for p in plan:
-                          print(f"    EQP: {p}")
-              return res
-
-          s_res = trace_eqp("summary cold", lambda: web._load_drive_summary(ro_store.of(d0), d0))
-          d_res = trace_eqp("detail cold", lambda: web._load_drive_detail(ro_store.of(d0), d0, now))
-          print(
-              f"validated nonempty: summary={s_res} | detail: id={d_res['id']} decs={len(d_res['decisions'])} "
-              f"past={len(d_res['past_decisions'])} hist={len(d_res['history'])} counts={d_res['counts']} spend={d_res['spend']}"
-          )
-
-          # Cold vs Warm breakdown of detail + _load_page on fresh connection vs warm connection
-          def detail_breakdown(label, store):
+          db_path, now = Path(sys.argv[1]), time.time()
+          def breakdown(label, store):
+              drives = store.drives()
+              d0 = drives[-1]
+              ts0 = time.perf_counter()
+              items = [web._load_drive_summary(store.of(d), d) for d in drives]
+              ts1 = time.perf_counter()
               ro = store.of(d0)
               with ro.snapshot() as seq_n:
                   t0 = time.perf_counter()
@@ -101,9 +66,7 @@ jobs:
                   subs.update(ro.by_kind("Lane", "Budget"))
                   plan = subs.get(spend.BUDGET)
                   zone = plan.zone if isinstance(plan, spend.Budget) else spend.DEFAULT["zone"]
-                  t1 = time.perf_counter()
                   subs.update(ro.open_subjects())
-                  t2 = time.perf_counter()
                   root = web._load_drive_root(ro, subs, d0)
                   web._load_ask_chains(ro, subs, (s.ask for s in subs.values() if isinstance(s, Change)))
                   if run_abouts := [s.about for s in subs.values() if isinstance(s, Run) and s.about and s.about not in subs]:
@@ -111,7 +74,6 @@ jobs:
                   open_decs = [s for s in subs.values() if isinstance(s, Decision) and s.open]
                   if dec_ids := [d.id for d in open_decs]:
                       subs.update(ro.by_field("about", dec_ids, ("Post",)))
-                  t3 = time.perf_counter()
                   open_cards = [d for d in open_decs if not isinstance(d, web.Approval | web.PastQueue)]
                   pids = [*(f"page-{d.id}" for d in open_cards), *(p for p in (f"page-{root.id}" if root else "", f"page-{root.lane}" if root and root.lane else "") if p)]
                   if pids:
@@ -119,56 +81,41 @@ jobs:
                       subs.update(loaded_p)
                       if p_abouts := [x for p in loaded_p.values() if isinstance(p, pages.Page) for x in (p.id, p.about) if x]:
                           subs.update(ro.by_field("about", p_abouts, ("Post",)))
-                  ref_payload = [*(d.doc for d in open_cards), *((p.blocks, p.head) for p in subs.values() if isinstance(p, pages.Page))]
-                  web._load_ref_pages(ro, subs, ref_payload)
-                  t4 = time.perf_counter()
+                  web._load_ref_pages(ro, subs, [*(d.doc for d in open_cards), *((p.blocks, p.head) for p in subs.values() if isinstance(p, pages.Page))])
+                  t1 = time.perf_counter()
                   start, end = spend.bounds(now, zone)
                   fin_n, fin_usd = ro.spend_finished(start, end)
                   live_runs = [s for s in subs.values() if isinstance(s, Run) and s.open and s.held is None and (s.finished is None or start <= s.finished < end)]
                   spent_info = (fin_n + len(live_runs), fin_usd + sum(r.dollars for r in live_runs))
-                  t5 = time.perf_counter()
                   counts = ro.task_counts()
-                  t6 = time.perf_counter()
                   progress = web._progress_of(t for t in ro.progress_tasks().values() if isinstance(t, Task))
-                  t7 = time.perf_counter()
+                  t2 = time.perf_counter()
                   past_decs = ro.past_decisions(web.PAGE)
-                  t8 = time.perf_counter()
+                  t3 = time.perf_counter()
                   hist = web._load_page(ro, seq_n)
-                  t9 = time.perf_counter()
-                  st = ro.state(subs, seq_n)
-                  t10 = time.perf_counter()
-                  detail = web.drive_detail(d0, st, now, hist, counts=counts, spent_info=spent_info, progress=progress, past_decs=past_decs)
-                  t11 = time.perf_counter()
+                  t4 = time.perf_counter()
+                  detail = web.drive_detail(d0, web._LiteState(subs, seq_n), now, hist, counts=counts, spent_info=spent_info, progress=progress, past_decs=past_decs)
+                  t5 = time.perf_counter()
                   body = web._redact(json.dumps(detail, default=sorted)).encode()
-                  t12 = time.perf_counter()
+                  t6 = time.perf_counter()
                   _ = web.fingerprints(detail)
                   gz = zlib.compressobj(1, wbits=31)
                   stream_raw = web._redact(json.dumps({"view": detail, **hist}, default=sorted)).encode()
                   _ = gz.compress(stream_raw) + gz.flush(zlib.Z_SYNC_FLUSH)
-                  t13 = time.perf_counter()
-                  print(
-                      f"=== {label} (subs={len(subs)}, bytes={len(body)}/{len(stream_raw)}) ===\n"
-                      f"  lane+budget={(t1-t0)*1000:.2f} open={(t2-t1)*1000:.2f} root+posts={(t3-t2)*1000:.2f} "
-                      f"pages+refs={(t4-t3)*1000:.2f} spend_sql={(t5-t4)*1000:.2f} counts_sql={(t6-t5)*1000:.2f} "
-                      f"prog_sql={(t7-t6)*1000:.2f} past_sql={(t8-t7)*1000:.2f} load_page={(t9-t8)*1000:.2f} "
-                      f"state={(t10-t9)*1000:.2f} detail={(t11-t10)*1000:.2f} json={(t12-t11)*1000:.2f} "
-                      f"stream_fp+gz={(t13-t12)*1000:.2f} | TOTAL_detail={(t12-t0)*1000:.2f} TOTAL_stream={(t11-t0+t13-t12)*1000:.2f}"
-                  )
+                  t7 = time.perf_counter()
+              print(
+                  f"[{label}] drives({len(items)})={(ts1-ts0)*1000:.2f}ms | detail={(t6-t0)*1000:.2f}ms stream={(t5-t0+t7-t6)*1000:.2f}ms "
+                  f"(open+posts+pages={(t1-t0)*1000:.2f} spend+counts+prog={(t2-t1)*1000:.2f} past={(t3-t2)*1000:.2f} "
+                  f"load_page={(t4-t3)*1000:.2f} proj={(t5-t4)*1000:.2f} json={(t6-t5)*1000:.2f} fp+gz={(t7-t6)*1000:.2f}) "
+                  f"validated: decs={len(detail['decisions'])} past={len(detail['past_decisions'])} hist={len(detail['history'])} bytes={len(body)}/{len(stream_raw)}"
+              )
 
-          ro_cold = log.DriveLog(db_path, readonly=True)
+          ro = log.DriveLog(db_path, readonly=True)
           try:
-              t_s = time.perf_counter()
-              items = [web._load_drive_summary(ro_cold.of(d), d) for d in drives]
-              print(f"=== /api/drives cold (fresh conn, 4 drives) === {(time.perf_counter()-t_s)*1000:.2f} ms -> {[(x['id'], x['waiting']) for x in items]}")
-              detail_breakdown("detail+stream cold (fresh conn)", ro_cold)
+              breakdown("cold-first-open", ro)
+              breakdown("warm-second-open", ro)
           finally:
-              ro_cold.db.close()
-
-          t_sw = time.perf_counter()
-          items = [web._load_drive_summary(ro_store.of(d), d) for d in drives]
-          print(f"=== /api/drives warm (4 drives) === {(time.perf_counter()-t_sw)*1000:.2f} ms")
-          detail_breakdown("detail+stream warm", ro_store)
-          ro_store.db.close()
+              ro.db.close()
           PROF
             echo "[$(date -u +%T)] scale=$scale: measuring scoped fixture"
             python3 evals/perf.py measure "$RUNNER_TEMP/candidate-env/bin/ccu" "$scoped_db" "$scoped_json"
