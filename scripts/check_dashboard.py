@@ -5660,7 +5660,9 @@ class _ScopedLiveHarness:
                 self.store.of("drive-1").persist(da.state, st_next, {})
                 da.state = st_next
             if with_receipts:
+                wall_now = time.time()
                 linked_pg = ccu_pages.Page(id="page-linked", wait=None, about=a1, lane="lane-1", title="Linked brief", at=self.now_t[0], blocks=({"kind": "text", "text": "Same-drive linked brief."},))
+                r_step = Run(id="run-step-ci", wait=Wait(deadline=self.now_t[0] + 600.0), role="implement", about=a1, lane="lane-1", model="sonnet", title="Verify CI pipeline", started=wall_now - 7200.0, progress="Waiting for CI", stepped=wall_now - 180.0)
                 r_d15 = Run(id="run-dec-reconn", wait=Wait(deadline=self.now_t[0] + 600.0), role="find", about=a1, lane="lane-1", inbox=(999,), read=0)
                 r_d16 = Run(id="run-dec-live", wait=Wait(deadline=self.now_t[0] + 600.0), role="find", about=a1, lane="lane-1", inbox=(), read=0)
                 r_a1 = Run(id="run-app-live", wait=Wait(deadline=self.now_t[0] + 600.0), role="find", about=a1, lane="lane-1", inbox=(), read=0)
@@ -5671,7 +5673,7 @@ class _ScopedLiveHarness:
                 ap1 = Approval(id=app1, wait=OWNER, ask=a1, lane="lane-1", change="acme/synth#7", run="run-app-live", doc={"blocks": [{"kind": "options", "options": [{"label": APPROVE}]}]})
                 ch2 = Change(id="acme/synth#8", wait=OWNER, repo="acme/synth", number=8, ask=a1, lane="lane-1", head=h2, active=self.now_t[0], read=h2, title="Verify reconnect approval delivery", body="Verifies SSE reconnect.", base="main", branch="feat/reconn", checks={"ci": "pass"}, files=("src/reconn.py",), verdict="green", approval=app2)
                 ap2 = Approval(id=app2, wait=OWNER, ask=a1, lane="lane-1", change="acme/synth#8", run="run-app-reconn", doc={"blocks": [{"kind": "options", "options": [{"label": APPROVE}]}]})
-                st_r = da.state.put(linked_pg, r_d15, r_d16, r_a1, r_a2, dc_replace(da.state[self.dec_ids[15]], run="run-dec-reconn"), dc_replace(da.state[self.dec_ids[16]], run="run-dec-live"), ch1, ap1, ch2, ap2)
+                st_r = da.state.put(linked_pg, r_step, r_d15, r_d16, r_a1, r_a2, dc_replace(da.state[self.dec_ids[15]], run="run-dec-reconn"), dc_replace(da.state[self.dec_ids[16]], run="run-dec-live"), ch1, ap1, ch2, ap2)
                 self.store.of("drive-1").persist(da.state, st_r, {})
                 da.state = st_r
             db.submit("owner.said", "web/d2", {"text": "Beta drive"})
@@ -5803,6 +5805,25 @@ def _run_scoped_handler_proof(browser, screenshots_dir: Path | None) -> None:
                 assert len(h.stats["detail"]) == 1 and h.stats["history"] == 0 and f"page-{h.dec_ids[15]}" not in h.stats["pages"]
                 rail_txt = page.locator("#rail").inner_text()
                 assert "Run synthetic worker" in rail_txt and "working" in rail_txt and "done" in rail_txt, rail_txt
+
+                # 1b. Running step clock: elapsed from stepped (3m), not run age (2h), preserves Started fallback & titles, same-step silent, step change updates live.
+                ci_row = page.locator(".running-item[data-run-id='run-step-ci']")
+                assert "Verify CI pipeline" in ci_row.locator(".running-title").inner_text()
+                ci_step = ci_row.locator(".running-step")
+                assert "Waiting for CI · 3m" in ci_step.inner_text() and "2h" not in ci_step.inner_text(), ci_step.inner_text()
+                assert ci_row.locator(".running-started").count() == 0
+                plain_row = page.locator(".running-item", has_text="Run synthetic worker")
+                assert plain_row.locator(".running-started").inner_text().startswith("Started ")
+                stepped0 = ci_step.get_attribute("data-stepped")
+                snap("step-clock")
+                h.reset_stats()
+                h.submit_da("run.alive", "run-step-ci", {"progress": "Waiting for CI"})
+                h.channel.flush()
+                assert len(h.stats["detail"]) == 0 and ci_step.get_attribute("data-stepped") == stepped0
+                h.now_t[0] = time.time()
+                h.submit_da("run.alive", "run-step-ci", {"progress": "Model retry 1 of 3"})
+                ci_row.locator(".running-step", has_text="Model retry 1 of 3 · just now").wait_for(state="visible", timeout=10000)
+                snap("step-clock-retry")
 
                 # 2. Deferred decision #15 on demand: glance, summary, first paragraph, controls, links.
                 d15, d16 = h.dec_ids[15], h.dec_ids[16]

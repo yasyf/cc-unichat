@@ -2494,8 +2494,8 @@ async def test_first_open_defer_notify_stream_and_run_alive_delivery_for_decisio
         assert (await raw_get(imm_url))[0] == 404
 
         # 2. Seed asking runs for both a decision and an approval; verify run.alive delivery on notify + full streams.
-        run_dec = Run(id="run-dec-1", wait=Wait(deadline=now_t[0] + 60.0), role="find", about=a1, lane="lane-1", inbox=(999,), read=0)
-        run_app = Run(id="run-app-1", wait=Wait(deadline=now_t[0] + 60.0), role="find", about=a1, lane="lane-1", inbox=(), read=0)
+        run_dec = Run(id="run-dec-1", wait=Wait(deadline=now_t[0] + 60.0), role="find", about=a1, lane="lane-1", inbox=(999,), read=0, progress="thinking", stepped=now_t[0])
+        run_app = Run(id="run-app-1", wait=Wait(deadline=now_t[0] + 60.0), role="find", about=a1, lane="lane-1", inbox=(), read=0, progress="waiting", stepped=now_t[0])
         dec_target = replace(da.state[dec_ids[2]], run="run-dec-1")
         app_id = f"acme/synth#7@{H1[:7]}"
         ch_sub = Change(id="acme/synth#7", wait=OWNER, repo="acme/synth", number=7, ask=a1, lane="lane-1", head=H1, active=now_t[0], read=H1, title="Synthetic PR", verdict="green", approval=app_id)
@@ -2935,3 +2935,135 @@ def test_fast_detail_aggregates_parity_reopen_and_bounded_work(tmp_path: Path) -
         check_parity(old_copy, label="old-store-migrated")
     finally:
         store.db.close()
+
+
+@pytest.mark.anyio
+async def test_running_step_progress_and_stepped_projection_redaction_and_same_step_silence(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    now_t = [1_700_010_000.0]
+    store, drives, da = make_drives(tmp_path, drive="drive-1", now=lambda: now_t[0])
+    da.ready = True
+    da.submit("owner.said", "web/1", {"text": "Alpha drive"})
+    a1 = f"ask-{da.state.seq}"
+    da.submit("judge.answered", a1, {"question": "route", "lane": "lane-1", "channel": None})
+
+    r_ci = Run(
+        id="run-ci",
+        wait=Wait(deadline=now_t[0] + 600.0),
+        role="implement",
+        about=a1,
+        lane="lane-1",
+        title="Verify CI suite",
+        started=now_t[0] - 7200.0,
+        progress="Waiting for CI",
+        stepped=now_t[0] - 180.0,
+    )
+    r_sec = Run(
+        id="run-sec",
+        wait=Wait(deadline=now_t[0] + 600.0),
+        role="builder",
+        about=a1,
+        lane="lane-1",
+        title="Fetch artifact",
+        started=now_t[0] - 600.0,
+        progress="Fetch https://s3.example/x?token=topsecret123\nsecond line",
+        stepped=now_t[0] - 30.0,
+    )
+    r_plain = Run(
+        id="run-plain",
+        wait=Wait(deadline=now_t[0] + 600.0),
+        role="builder",
+        about=a1,
+        lane="lane-1",
+        title="Plain worker",
+        started=now_t[0] - 300.0,
+    )
+    r_fin = Run(
+        id="run-fin",
+        wait=None,
+        role="builder",
+        about=a1,
+        lane="lane-1",
+        title="Finished check",
+        outcome="ok",
+        started=now_t[0] - 900.0,
+        finished=now_t[0] - 60.0,
+        progress="Done with ghp_1234567890abcdef",
+        stepped=now_t[0] - 120.0,
+    )
+    st = da.state.put(r_ci, r_sec, r_plain, r_fin)
+    store.of("drive-1").persist(da.state, st, {})
+    da.state = st
+
+    monkeypatch.setattr(web, "COALESCE", 0.05)
+    channel = web.Web(drives)
+    [origin] = await channel.listen(0)
+    port = int(origin.rstrip("/").rsplit(":", 1)[1])
+
+    async def raw_get(path: str) -> dict[str, Any]:
+        r, w = await asyncio.open_connection("127.0.0.1", port)
+        w.write(f"GET {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\r\n".encode())
+        raw = await r.read()
+        w.close()
+        head, _, body = raw.partition(b"\r\n\r\n")
+        assert head.startswith(b"HTTP/1.1 200 OK"), head
+        return json.loads(body)
+
+    async def open_sse(path: str) -> tuple[asyncio.StreamReader, asyncio.StreamWriter, dict[str, Any]]:
+        r, w = await asyncio.open_connection("127.0.0.1", port)
+        w.write(f"GET {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\r\n".encode())
+        await w.drain()
+        return r, w, await asyncio.wait_for(frames(r), 5.0)
+
+    writers: list[asyncio.StreamWriter] = []
+    try:
+        det = await raw_get("/api/drives/drive-1")
+        by_id = {r["id"]: r for r in det["running"]}
+        assert by_id["run-ci"]["title"] == "Verify CI suite"
+        assert by_id["run-ci"]["progress"] == "Waiting for CI"
+        assert by_id["run-ci"]["stepped"] == now_t[0] - 180.0
+        assert by_id["run-ci"]["started"] == now_t[0] - 7200.0
+        assert "topsecret123" not in by_id["run-sec"]["progress"]
+        assert by_id["run-sec"]["progress"] == "Fetch https://s3.example/x?token=… second line"
+        assert "progress" not in by_id["run-plain"] and "stepped" not in by_id["run-plain"]
+
+        fin_runs = (await raw_get("/api/drives/drive-1/runs"))["runs"]
+        fin_row = next(r for r in fin_runs if r["id"] == "run-fin")
+        assert "progress" not in fin_row and "stepped" not in fin_row
+
+        from cc_unichat import pi, run as run_mod
+
+        tr = pi.Translator()
+        ci_label = run_mod.summary(tr.translate({"type": "tool_execution_start", "toolName": "bash", "args": {"command": "gh run watch 42"}}))
+        retry_label = run_mod.summary(tr.translate({"type": "auto_retry_start", "attempt": 1, "maxAttempts": 3}))
+        assert ci_label == "Waiting for CI" and retry_label == "Model retry 1 of 3"
+
+        pos0 = da.state.seq
+        nr, nw, n0 = await open_sse(f"/stream?drive=drive-1&mode=notify&since={pos0}")
+        fr, fw, _ = await open_sse("/stream?drive=drive-1")
+        writers.extend((nw, fw))
+        assert n0 == {"seq": pos0, "changed": False}
+
+        # Same-step heartbeats (empty or identical progress) MUST NOT reset stepped or wake notify SSE.
+        step0 = da.state["run-ci"].stepped
+        now_t[0] += 30.0
+        da.submit("run.alive", "run-ci", {})
+        da.submit("run.alive", "run-ci", {"progress": ci_label})
+        channel.flush()
+        assert da.state["run-ci"].stepped == step0
+
+        # New step produced by #751 Translator -> summary updates stepped and emits a single notify SSE + full SSE update.
+        now_t[0] += 30.0
+        da.submit("run.alive", "run-ci", {"progress": retry_label})
+        step_seq = da.state.seq
+        assert da.state["run-ci"].stepped == now_t[0]
+        assert await asyncio.wait_for(frames(nr), 2.0) == {"seq": step_seq, "changed": True}
+        f_delta = await asyncio.wait_for(frames(fr), 2.0)
+        assert f_delta["view"]["running"]["run-ci"]["progress"] == "Model retry 1 of 3"
+        assert f_delta["view"]["running"]["run-ci"]["stepped"] == now_t[0]
+    finally:
+        for w in writers:
+            w.close()
+        await channel.close()
+        cleanup_drives(store, drives)

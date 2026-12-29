@@ -870,6 +870,15 @@ def _run_label(subjects: Mapping[str, Subject], r: Run) -> str:
     return next((pages.short(v, 120) for v in (r.title, *tc, pages.role_name(r.role)) if isinstance(v, str) and v.strip()), "A run")
 
 
+def _run_step(r: Run) -> dict[str, Any]:
+    out: dict[str, Any] = {}
+    if r.progress and (p := " ".join(r.progress.split())):
+        out["progress"] = _redact(p)
+    if r.stepped is not None and r.stepped > 0:
+        out["stepped"] = r.stepped
+    return out
+
+
 def _parse_runs_cursor(raw: str) -> tuple[float, str] | None:
     ts_s, sep, rid = raw.partition(":")
     if not sep or not rid or "\x00" in rid:
@@ -1004,7 +1013,15 @@ def drive_detail(
         for c, a in apps
     ]
     running = [
-        {"id": r.id, "title": _run_label(state.subjects, r), "about": r.about, "role": r.role, "model": spend.model_of(r), "started": r.started if isinstance(r.started, int | float) and r.started > 0 else None}
+        {
+            "id": r.id,
+            "title": _run_label(state.subjects, r),
+            "about": r.about,
+            "role": r.role,
+            "model": spend.model_of(r),
+            "started": r.started if isinstance(r.started, int | float) and r.started > 0 else None,
+        }
+        | _run_step(r)
         for r in running_runs
     ]
     running_tasks = {r.about for r in running_runs}
@@ -1533,7 +1550,9 @@ class Web:
         said = [m] if m and not (isinstance(was, Change | Run) and not was.open) else []
         if event.kind == "run.alive":
             b_run, a_run = before.subjects.get(event.subject), after.subjects.get(event.subject)
-            notify_dirty = isinstance(b_run, Run) and isinstance(a_run, Run) and a_run.read > b_run.read
+            notify_dirty = isinstance(b_run, Run) and isinstance(a_run, Run) and (
+                a_run.read > b_run.read or a_run.progress != b_run.progress
+            )
         else:
             notify_dirty = event.kind != "reacted"
         if (loop := self._loop) is not None and loop.is_running():
