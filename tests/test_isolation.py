@@ -4257,10 +4257,13 @@ async def test_scoped_serve_new_drive_configured_limits_budget_shared_slots_and_
         done=next(i for i, e in out if e.kind == "run.start"),
     )
     st, out = legacy.append(st, now_ts - 46, "task", ask_a, {"brief": "alpha paid", "role": "builder", "needs": {"node": "work"}})
-    st, _ = legacy.append(
+    st, out = legacy.append(
         st, now_ts - 45, "run.ended", f"run-{st.seq}", {"outcome": "ok", "dollars": 4.0},
         done=next(i for i, e in out if e.kind == "run.start"),
     )
+    for oid, eff in out:
+        if eff.kind == "run.start":
+            st, _ = legacy.append(st, now_ts - 44, "run.ended", eff.data["run"], {"outcome": "ok"}, done=oid)
     st, _ = legacy.append(st, now_ts - 30, "lane.configured", "lane-p", {"channel": "C3"})
     st, _ = legacy.append(st, now_ts - 29, "lane.asked", "lane-p", {"text": "Carried paused"})
     ask_p = f"ask-{st.seq}"
