@@ -311,6 +311,7 @@ class PhaseResult:
     missing: int
     skipped: int
     errors: list[str]
+    samples: list[tuple[int, float, float]]
 
 
 async def send_one(frame: bytes, timeout: float = REQ_TIMEOUT) -> tuple[float | None, str | None]:
@@ -339,14 +340,16 @@ async def send_one(frame: bytes, timeout: float = REQ_TIMEOUT) -> tuple[float | 
 async def run_paced(
     frames: Sequence[tuple[str, bytes]], *, rate_hz: float | None, max_in_flight: int = MAX_IN_FLIGHT
 ) -> PhaseResult:
-    latencies, acked, errors = [], [], []
+    latencies, acked, errors, samples = [], [], [], []
     cold_ms, missing, skipped = None, 0, 0
+    phase_start = time.perf_counter()
 
     async def fire(idx: int, guid: str, frame: bytes) -> None:
         nonlocal cold_ms, missing
         ms, err = await send_one(frame)
         if err is None and ms is not None:
             latencies.append(ms)
+            samples.append((idx, time.perf_counter() - phase_start, ms))
             acked.append(guid)
             if idx == 0:
                 cold_ms = ms
@@ -369,7 +372,7 @@ async def run_paced(
             in_flight.add(asyncio.create_task(fire(i, guid, frame)))
         if in_flight:
             await asyncio.gather(*in_flight)
-    return PhaseResult(len(frames), latencies, cold_ms, acked, missing, skipped, errors)
+    return PhaseResult(len(frames), latencies, cold_ms, acked, missing, skipped, errors, samples)
 
 
 class SearchWorker:
@@ -379,10 +382,13 @@ class SearchWorker:
         self.pause_ev.set()
         self.idle_ev.set()
         self.latencies: list[float] = []
+        self.samples: list[tuple[int, float, float]] = []
         self.errors: list[str] = []
+        self._start = time.perf_counter()
         self.thread = threading.Thread(target=self._run, daemon=True)
 
     def start(self) -> None:
+        self._start = time.perf_counter()
         self.thread.start()
 
     def resume(self) -> None:
@@ -413,6 +419,7 @@ class SearchWorker:
             if self.stop_ev.is_set() or self.pause_ev.is_set():
                 continue
             if isinstance(res, dict) and "events" in res and "refused" not in res:
+                self.samples.append((len(self.latencies), time.perf_counter() - self._start, ms))
                 self.latencies.append(ms)
             else:
                 self.errors.append(f"{res!r}"[:120])
@@ -447,11 +454,48 @@ def audit_db(db_path: Path, seq0: int, expected_guids: set[str]) -> dict[str, fl
     return {"lost effects": float(lost), "duplicate effects": float(dups), "raw leaked": float(leaked)}
 
 
+def _summarize_samples(samples: Sequence[tuple[int, float, float]]) -> dict[str, Any]:
+    lats = [ms for _, _, ms in samples]
+    under = sum(1 for ms in lats if ms < ACCEPT_MS)
+    ge = sum(1 for ms in lats if ms >= ACCEPT_MS)
+    gt = sum(1 for ms in lats if ms > ACCEPT_MS)
+    misses = [[idx, round(t_s, 3), round(ms, 2)] for idx, t_s, ms in sorted(samples) if ms >= ACCEPT_MS]
+    return {
+        "n": len(lats),
+        "under_100": under,
+        "ge_100": ge,
+        "gt_100": gt,
+        "pct_under_100": round(100.0 * under / len(lats), 3) if lats else 0.0,
+        "median_ms": round(statistics.median(lats), 2) if lats else None,
+        "max_ms": round(max(lats), 2) if lats else None,
+        "misses": misses,
+    }
+
+
+def _format_phase_stats(stats: Mapping[str, Any] | None) -> list[str]:
+    if not isinstance(stats, Mapping) or not stats:
+        return []
+    lines = ["", "phase_stats (index, rel_s, ms for misses >= 100 ms):"]
+    for name, s in stats.items():
+        if not isinstance(s, Mapping):
+            continue
+        med = "n/a" if s.get("median_ms") is None else f"{s['median_ms']:.2f}ms"
+        worst = "n/a" if s.get("max_ms") is None else f"{s['max_ms']:.2f}ms"
+        misses = s.get("misses") or []
+        shown = json.dumps(misses[:50]) + (f" (+{len(misses) - 50} more)" if len(misses) > 50 else "")
+        lines.append(
+            f"  {name:14} n={s.get('n', 0)} <100ms={s.get('under_100', 0)} ({s.get('pct_under_100', 0.0):.3f}%) "
+            f">=100ms={s.get('ge_100', 0)} >100ms={s.get('gt_100', 0)} median={med} worst={worst} misses={shown}"
+        )
+    return lines
+
+
 def measure(
     ccu: Path, fix: Path, out: Path, *, burst_seconds: int = BURST_SECONDS, sustained_seconds: int = SUSTAINED_SECONDS
 ) -> None:
     perf = load_perf()
     metrics: dict[str, float] = {}
+    phase_stats: dict[str, Any] = {}
     errors: dict[str, str] = {}
     procs: list[subprocess.Popen[bytes]] = []
     search: SearchWorker | None = None
@@ -554,6 +598,13 @@ def measure(
                 ("redelivery", redelivery), ("sustained", sustained),
             )
             all_lat = [ms for _, p in phases for ms in p.latencies]
+            all_samples = [
+                (i, t_s, ms) for i, (_, t_s, ms) in enumerate(s for _, p in phases for s in sorted(p.samples))
+            ]
+            for label, phase in phases:
+                phase_stats[label] = _summarize_samples(phase.samples)
+            phase_stats["all-delivery"] = _summarize_samples(all_samples)
+            phase_stats["search"] = _summarize_samples(search.samples)
             for key, val in (
                 ("burst cold ms", burst.cold_ms),
                 ("burst median ms", statistics.median(burst.latencies) if burst.latencies else None),
@@ -602,7 +653,8 @@ def measure(
 
     with closing(sqlite3.connect(f"file:{fix}?mode=ro", uri=True)) as db:
         total = db.execute("select max(seq) from events").fetchone()[0]
-    out.write_text(json.dumps({"build": build, "events": total, "metrics": metrics, "errors": errors}, indent=1))
+    payload = {"build": build, "events": total, "metrics": metrics, "phase_stats": phase_stats, "errors": errors}
+    out.write_text(json.dumps(payload, indent=1))
 
 
 def compare(base: Mapping[str, Any], cand: Mapping[str, Any]) -> tuple[list[str], list[str]]:
@@ -636,7 +688,7 @@ def compare(base: Mapping[str, Any], cand: Mapping[str, Any]) -> tuple[list[str]
     regressed += [f"error:{n}" for n in cand.get("errors", {}) if n not in base.get("errors", {})]
     builds = {"base": base, "candidate": cand}
     failed = [f"{n:28} {who} failed: {why}" for who, got in builds.items() for n, why in got.get("errors", {}).items()]
-    return rows + failed, regressed
+    return rows + failed + _format_phase_stats(cand.get("phase_stats")), regressed
 
 
 def accept(cand: Mapping[str, Any] | None) -> tuple[list[str], list[str]]:
@@ -674,7 +726,7 @@ def accept(cand: Mapping[str, Any] | None) -> tuple[list[str], list[str]]:
     for name, why in (cand.get("errors") or {}).items():
         failures.append(f"error:{name}: {why}")
         rows.append(f"{f'error:{name}':28} {why}")
-    return rows, failures
+    return rows + _format_phase_stats(cand.get("phase_stats")), failures
 
 
 def main() -> None:
