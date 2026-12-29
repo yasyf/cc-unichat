@@ -38,7 +38,7 @@ from .model import (
     ref_targets,
     until,
 )
-from .reduce import CCI_CURSOR, drive_lane, drive_mail, drive_of, named, reduce, sync_lanes
+from .reduce import drive_lane, drive_mail, drive_of, named, reduce, sync_lanes
 
 SCHEMA = """
 pragma journal_mode = wal; pragma synchronous = normal;
@@ -698,10 +698,9 @@ class Log:
         *,
         full: bool = False,
         refresh: Mapping[str, Mapping[str, str]] | None = None,
-        _pre: tuple[list[tuple[Any, ...]], list[tuple[Any, ...]], Sequence[str], list[tuple[Any, ...]]] | None = None,
     ) -> None:
         on, d = self._on
-        upserts, gone, ids, meta_rows = _pre if _pre is not None else self._diff(before, after, sent, full, refresh)
+        upserts, gone, ids, meta_rows = self._diff(before, after, sent, full, refresh)
         if full:
             self.db.execute(f"delete from subjects where {on}1", d)
             self.db.execute(f"delete from state where {on}key like 'sent:%'", d)
@@ -810,9 +809,8 @@ class Log:
         done: str | None = None,
         queued: int | None = None,
         build: Callable[[int], Mapping[str, Any]] | None = None,
-        cci_cursor: tuple[str, int] | None = None,
     ) -> tuple[State, Outbox, list[Event]]:
-        if not rows or (cci_cursor is not None and CCI_CURSOR and CCI_CURSOR[0](state, *cci_cursor) is None):
+        if not rows:
             return state, [], []
         on, d = self._on
         qs, routed = ("?, " if d else ""), ()
@@ -884,10 +882,8 @@ class Log:
         after, box, _ = self._append_rows(state, at, ((kind, subject, data),), done=done, queued=queued, build=build)
         return after, box
 
-    def append_batch(
-        self, state: State, at: float, rows: Sequence[Row], *, cci_cursor: tuple[str, int] | None = None
-    ) -> tuple[State, Outbox, list[Event]]:
-        return self._append_rows(state, at, rows, cci_cursor=cci_cursor)
+    def append_batch(self, state: State, at: float, rows: Sequence[Row]) -> tuple[State, Outbox, list[Event]]:
+        return self._append_rows(state, at, rows)
 
     def pending(self, kind: str = "%") -> Outbox:
         on, d = self._on
@@ -1733,8 +1729,8 @@ def carry(
             cur = s.cursor
             if s.id in by_mail and (a := drive_states[d].subjects.get(by_mail[s.id].id)) is not None:
                 cur = max(cur, a.mail_cursor)
-                if a.mail_cursor < cur or (cur > 0 and not a.mail_anchored):
-                    drive_states[d] = drive_states[d].put(dataclasses.replace(a, mail_cursor=cur, mail_anchored=a.mail_anchored or cur > 0))
+                if a.mail_cursor < cur:
+                    drive_states[d] = drive_states[d].put(dataclasses.replace(a, mail_cursor=cur))
             sub: Subject = (
                 Transport(id=s.id, wait=None, attempt=att, tries=0, up=None)
                 if is_tr

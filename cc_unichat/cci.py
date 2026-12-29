@@ -12,7 +12,6 @@ from .changes import REPOS, named, spawned
 from .daemon import Daemon, Drives
 from .effects import Executor, Outcome, executor
 from .intake import CCU, CONNECT, Follower
-from .log import Log
 from .model import Effect, Lane, State
 from .reduce import HANDLERS
 from .webhook import deliveries
@@ -49,14 +48,6 @@ def github(record: Mapping[str, Any]) -> tuple[str, dict[str, Any]] | None:
     return repo, {"guid": record["id"], "event": EVENTS[record["topic"]], "numbers": numbers, **found}
 
 
-def _record_seq(record: Mapping[str, Any]) -> int | None:
-    if (raw := record.get("seq")) is None:
-        return None
-    if isinstance(raw, bool):
-        raise TypeError("cci record seq must be an int")
-    return int(raw)
-
-
 def _seen(state: State, stream_id: str, seq_n: int) -> bool:
     return isinstance(fl := state.subjects.get(stream_id), Follower) and seq_n <= fl.cursor
 
@@ -73,19 +64,10 @@ def _emit(
         if seq_n is not None and advance_empty:
             daemon.submit("cci.record", stream_id, {"seq": seq_n})
         return
-    if seq_n is None:
-        for kind, sub, data in rows:
-            daemon.submit(kind, sub, data)
-        return
-    k, s, d = rows[-1]
-    tagged = [*rows[:-1], (k, s, dict(d) | {"_cci": [stream_id, seq_n]})]
-    if len(tagged) == 1:
-        daemon.submit(*tagged[0])
-    elif isinstance(getattr(daemon, "log", None), Log):
-        daemon.submit_batch(tagged, cci_cursor=(stream_id, seq_n))
-    else:
-        for row in tagged:
-            daemon.submit(*row)
+    if seq_n is not None:
+        k, s, d = rows[-1]
+        rows = [*rows[:-1], (k, s, dict(d) | {"_cci": [stream_id, seq_n]})]
+    daemon.submit_batch(rows)
 
 
 def take(daemon: Daemon, record: Mapping[str, Any]) -> None:
@@ -95,7 +77,7 @@ def take(daemon: Daemon, record: Mapping[str, Any]) -> None:
         if (to := record.get("to")) is not None and not isinstance(to, list):
             raise TypeError("ccu record to must be a list")
         seq_n = int(raw_seq)
-        if drive == "ccu" and getattr(daemon, "drive", ""):
+        if drive == "ccu" and daemon.drive:
             if _seen(daemon.state, CCU, seq_n):
                 return
             box = f"@{drive}"
@@ -124,22 +106,20 @@ def take(daemon: Daemon, record: Mapping[str, Any]) -> None:
         data = {"text": text, "cci": record["seq"]} | ({"name": name} if name else {})
         daemon.submit("context.put", record.get("lane") or "", data)
     elif record["drive"] == "trunk":
-        seq_n = _record_seq(record)
+        seq_n = int(raw) if (raw := record.get("seq")) is not None else None
         if seq_n is not None and _seen(daemon.state, "cci:trunk", seq_n):
             return
-        if not (prs := (record.get("refs") or {}).get("prs") or ()):
-            return
-        name, _, num = prs[0].partition("#")
+        name, _, num = record["refs"]["prs"][0].partition("#")
         matched = named(daemon.state, name, {"numbers": [int(num)] if num.isdigit() else []})
         rows = [("change.landing", c.id, {"head": c.queued, "error": record["text"]}) for c in matched if c.queued]
         _emit(daemon, "cci:trunk", seq_n, rows, advance_empty=bool(matched))
     elif record.get("drive") == "github" or "topic" in record:
-        seq_n = _record_seq(record)
+        seq_n = int(raw) if (raw := record.get("seq")) is not None else None
         if seq_n is not None and _seen(daemon.state, "cci:github", seq_n):
             return
         if (found := github(record)) is None:
             return
-        rows = deliveries(daemon.state, *found, isolated=bool(getattr(daemon, "drive", "")))
+        rows = deliveries(daemon.state, *found, isolated=bool(daemon.drive))
         _emit(daemon, "cci:github", seq_n, rows)
 
 

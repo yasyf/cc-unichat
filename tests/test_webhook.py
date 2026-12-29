@@ -73,6 +73,11 @@ class Recorder(Daemon):
         self.submitted.append((kind, subject, dict(data)))
         return self.state
 
+    def submit_batch(self, rows: Sequence[tuple[str, str, Mapping[str, Any]]]) -> State:
+        for kind, subject, data in rows:
+            self.submit(kind, subject, data)
+        return self.state
+
     def receive(self, frame: str, rows: Sequence[tuple[str, str, Mapping[str, Any]]]) -> None:
         if rows and frame not in self._heard:
             self._heard.add(frame)

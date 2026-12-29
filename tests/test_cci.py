@@ -747,7 +747,7 @@ async def test_mail_and_provider_streams_share_durable_cursor_across_restarts(
             assert exposed_anchor[0] == (400, True)
             assert ("ccu-ask-old", None) in reqs and ("ccu", "100") in reqs and ("ccu", None) in reqs
             assert d0.daemons["ask-old"].state["cci:ccu-ask-old"].cursor == 400 and d0.daemons["ask-old"].state["ask-old"].mail_cursor == 400
-            assert d0.daemons["ask-old"].state["ask-old"].mail_anchored is True
+            assert d0.daemons["ask-old"].state["ask-old"].mail_anchored is False
             assert d0.daemons["ask-old"].state["cci:github"].cursor == 400 and d0.daemons["ask-old"].state["cci:trunk"].cursor == 400
             assert d0.daemons["ask-old"].state[PR].status == "open" and d0.daemons["ask-old"].state[pr8].queued == H1
             assert d0.daemons["lane-new"].state[ask_new].mail_anchored is True and d0.daemons["lane-new"].state[f"cci:{own_mail}"].anchored is True
@@ -798,6 +798,11 @@ async def test_mail_and_provider_streams_share_durable_cursor_across_restarts(
             assert len(kinds(d1, "ask-old", "github")) == 1
             assert not [e for e in kinds(d1, "ask-old", "cci.record") if e.subject == "cci:github"]
             assert [e.data["seq"] for e in kinds(d1, "ask-old", "cci.record") if e.subject == "cci:trunk"] == [411]
+            # Queue PR at a new head H2 before restart: seq=411 must NOT replay and falsely eject PR@H2 on restart #1.
+            old_dm = d1.daemons["ask-old"]
+            st_q = old_dm.state.put(replace(old_dm.state[PR], queued=H2))
+            s1.of("ask-old").persist(old_dm.state, st_q, {})
+            old_dm.state = st_q
         finally:
             await close_drives(s1, d1)
 
@@ -826,7 +831,7 @@ async def test_mail_and_provider_streams_share_durable_cursor_across_restarts(
             assert texts(d2, "ask-old") == ["old-own-422"]
             assert d2.daemons["ask-old"].state[PR].status == "merged"
             assert len(kinds(d2, "ask-old", "github")) == 2 and len(kinds(d2, "ask-old", "context.merged")) == 1
-            assert len(kinds(d2, "ask-old", "change.landing")) == 1
+            assert [e.subject for e in kinds(d2, "ask-old", "change.landing")] == [pr8]
             assert not [e for e in kinds(d2, "ask-old", "cci.record") if e.subject == "cci:github"]
             assert [e.data["seq"] for e in kinds(d2, "ask-old", "cci.record") if e.subject == "cci:trunk"] == [411]
         finally:
@@ -845,37 +850,9 @@ async def test_mail_and_provider_streams_share_durable_cursor_across_restarts(
             assert {("ccu", "420"), (own_mail, "421"), ("ccu-ask-old", "422"), ("github", "423"), ("trunk", "424")} <= set(reqs)
             assert sorted(texts(d3, "lane-new")) == ["own-op-421", "preconnect-first-401", "shared-after-430", "shared-first-420"]
             assert len(kinds(d3, "ask-old", "github")) == 2 and len(kinds(d3, "ask-old", "context.merged")) == 1
-            assert len(kinds(d3, "ask-old", "change.landing")) == 1
+            assert [e.subject for e in kinds(d3, "ask-old", "change.landing")] == [pr8]
         finally:
             await close_drives(s3, d3)
-
-        # 5. Empty head (X-CCI-Head: 0) vs no position survives cci.lost (up=None) and reconnects with since=0.
-        empty_reqs: list[str] = []
-
-        async def handle_empty(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
-            empty_reqs.append((await reader.readuntil(b"\r\n\r\n")).split(b"\r\n", 1)[0].decode())
-            writer.write(b"HTTP/1.0 200 OK\r\nContent-Type: text/event-stream\r\nX-CCI-Head: 0\r\n\r\n")
-            await writer.drain()
-            writer.close()
-
-        esrv = await asyncio.start_server(handle_empty, "127.0.0.1", 0)
-        try:
-            monkeypatch.setattr(cci, "ADDRESS", ("127.0.0.1", esrv.sockets[0].getsockname()[1]))
-            empty_st = Story()
-            empty_st("cci.start", "cci:ccu")
-            rec_d = Recorder(empty_st.state)
-            await cci.follower(rec_d)("1.0", Effect("cci.follow", {"drive": "ccu", "attempt": 1}), rec_d.state)
-            assert rec_d.submitted == [("cci.up", "cci:ccu", {"attempt": 1, "cursor": 0})]
-            empty_st("cci.up", "cci:ccu", attempt=1, cursor=0)
-            empty_st("cci.lost", "cci:ccu", attempt=1, error="eof")
-            assert empty_st.state["cci:ccu"].up is None and empty_st.state["cci:ccu"].anchored is True
-            rec_d2 = Recorder(empty_st.state)
-            await cci.follower(rec_d2)("2.0", Effect("cci.follow", {"drive": "ccu", "attempt": 2}), rec_d2.state)
-            assert empty_reqs == ["GET /v1/stream?drive=ccu HTTP/1.0", "GET /v1/stream?drive=ccu&since=0 HTTP/1.0"]
-            assert rec_d2.submitted == [("cci.up", "cci:ccu", {"attempt": 2})]
-        finally:
-            esrv.close()
-            await esrv.wait_closed()
     finally:
         stop_srv.set()
         for ev in list(waiters):

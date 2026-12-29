@@ -554,11 +554,11 @@ class Daemon:
                 hosts.SLOT_COUNTS.reset(slot_tok)
         return self._finish_append(before, was_paused, at, outbox, evs) if evs else self.state
 
-    def submit_batch(self, rows: Sequence[Row], *, cci_cursor: tuple[str, int] | None = None) -> State:
+    def submit_batch(self, rows: Sequence[Row]) -> State:
         if not self.ready:
             raise RuntimeError(STARTING)
         self.drain()
-        return self._commit(lambda before, at: self.log.append_batch(before, at, rows, cci_cursor=cci_cursor))
+        return self._commit(lambda before, at: self.log.append_batch(before, at, rows))
 
     def append(
         self,

@@ -250,8 +250,8 @@ def moved(state: State, event: Event) -> Result:
             drive = active_drives(state).get(event.subject)
             pos = max(was.cursor, drive.mail_cursor if drive is not None else 0, cur)
             extra |= {"cursor": pos, "anchored": True}
-            if drive is not None and (drive.mail_cursor < pos or not drive.mail_anchored):
-                puts.append(replace(drive, mail_cursor=pos, mail_anchored=True))
+            if drive is not None and drive.mail_cursor < pos:
+                puts.append(replace(drive, mail_cursor=pos))
         return state.put(replace(was, wait=None, up=event.at, **extra), *puts), []
     tries = 0 if was.up is not None and event.at - was.up >= HEALTHY else was.tries
     wait = Wait(deadline=event.at + min(60.0, 2.0 ** min(tries, 6)))
@@ -292,13 +292,9 @@ def reading(before: State, after: State, event: Event, effects: list[Effect]) ->
         if not (a := after[i]).open
     }
     for sid in stale:
-        if isinstance(fl := after.subjects.get(sid), Follower) and (
-            (a := by_mail[sid]).mail_cursor < fl.cursor or ((fl.anchored or fl.cursor > 0) and not a.mail_anchored)
-        ):
+        if isinstance(fl := after.subjects.get(sid), Follower) and (a := by_mail[sid]).mail_cursor < fl.cursor:
             cur = saves.get(a.id, a)
-            saves[a.id] = replace(
-                cur, mail_cursor=max(cur.mail_cursor, fl.cursor), mail_anchored=cur.mail_anchored or fl.anchored or fl.cursor > 0
-            )
+            saves[a.id] = replace(cur, mail_cursor=max(cur.mail_cursor, fl.cursor))
     after = after.put(*saves.values()) if saves else after
     after = after.drop(*stale) if stale else after
     if not up:
@@ -347,7 +343,7 @@ def cci_record(state: State, event: Event) -> Result:
         if rec_seq <= max(fl.cursor if isinstance(fl, Follower) else 0, drive.mail_cursor):
             return state, []
         stream = replace(fl, cursor=rec_seq, anchored=True) if isinstance(fl, Follower) else Follower(id=event.subject, wait=None, cursor=rec_seq, anchored=True)
-        state = state.put(stream, replace(drive, mail_cursor=rec_seq, mail_anchored=True))
+        state = state.put(stream, replace(drive, mail_cursor=rec_seq))
     for target in targets:
         if target == drive.lane:
             state, more = settle(deliver(state, drive.lane, event, live=True), drive.lane, event)

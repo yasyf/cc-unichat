@@ -61,10 +61,10 @@ def reduce(state: State, event: Event) -> Result:
         for restore in BEFORE:
             current = restore(current, event, id)
     try:
-        if (cci_pos := _cci_pos(event.data)) is not None and CCI_CURSOR and CCI_CURSOR[0](current, *cci_pos) is None:
+        if (cci_pos := _cci_pos(event.data)) is not None and CCI_CURSOR[0](current, *cci_pos) is None:
             return replace(state, seq=event.seq), []
         new, effects = applied(current, event)
-        if cci_pos is not None and CCI_CURSOR and (moved := CCI_CURSOR[0](new, *cci_pos)) is not None:
+        if cci_pos is not None and (moved := CCI_CURSOR[0](new, *cci_pos)) is not None:
             new = moved
         lid = lane_of(new, event.subject) or lane_of(new, event.data.get("run") or "")
         if (line := event.data.get("ledger")) and isinstance(lane := new.subjects.get(lid or ""), Lane):
