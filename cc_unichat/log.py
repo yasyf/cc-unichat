@@ -38,7 +38,7 @@ from .model import (
     ref_targets,
     until,
 )
-from .reduce import drive_lane, drive_mail, drive_of, named, reduce, sync_lanes
+from .reduce import CCI_CURSOR, drive_lane, drive_mail, drive_of, named, reduce, sync_lanes
 
 SCHEMA = """
 pragma journal_mode = wal; pragma synchronous = normal;
@@ -859,6 +859,50 @@ class Log:
         self.routed = routed
         return after, box
 
+    def append_batch(
+        self, state: State, at: float, rows: Sequence[Row], *, cci_cursor: tuple[str, int] | None = None
+    ) -> tuple[State, Outbox, list[Event]]:
+        if not rows or (cci_cursor is not None and CCI_CURSOR and CCI_CURSOR[0](state, *cci_cursor) is None):
+            return state, [], []
+        on, d = self._on
+        qs, routed = ("?, " if d else ""), ()
+        self.routed = ()
+        tok = meta.DRIVE.set(d[0] if d else "")
+        mb = self.store.fault_mailbox if isinstance(self, DriveSlice) else None
+        mb_tok = meta.MAILBOX.set(mb) if mb is not None else None
+        cur, box, sent_map, evs = state, list[tuple[str, Effect]](), dict[str, tuple[str, dict[str, Any]]](), list[Event]()
+        try:
+            self.db.execute("begin immediate")
+            with self.db:
+                for kind, subject, data in rows:
+                    seq = self.next_seq(cur.seq)
+                    encoded = json.dumps(data)
+                    ev = Event(seq, at, kind, subject, json.loads(encoded))
+                    cur, effects = reduce(cur, ev)
+                    evs.append(ev)
+                    step_box = [(f"{seq}.{index}", effect) for index, effect in enumerate(effects)]
+                    box.extend(step_box)
+                    if began := owned(cur, effects):
+                        sent_map.update(projected(began))
+                    idx_drive = f"\x1f{d[0]}\x1f" if d else scope(cur, subject, data)
+                    self.db.execute(f"insert into events values(?,{qs}?,?,?,?)", (seq, *d, at, kind, subject, encoded))
+                    if idx_drive:
+                        self.db.execute(INDEX, (seq, idx_drive, encoded))
+                    if step_box:
+                        self.db.executemany(
+                            f"insert into outbox values({qs}?,?,?)",
+                            [(*d, i, e.kind, json.dumps(e.data)) for i, e in step_box],
+                        )
+                self.persist(state, cur, sent_map)
+                if d:
+                    routed = self._route_refs(d[0], cur.seq, state, cur)
+        finally:
+            if mb_tok is not None:
+                meta.MAILBOX.reset(mb_tok)
+            meta.DRIVE.reset(tok)
+        self.routed = routed
+        return cur, box, evs
+
     def pending(self, kind: str = "%") -> Outbox:
         on, d = self._on
         rows = self.db.execute(f"select id, kind, data from outbox where {on}kind like ? order by rowid", (*d, kind))
@@ -897,6 +941,15 @@ class DriveSlice(Log):
         if self.store.paused(self.drive) and kind != "drive.resumed":
             raise StateError(f"drive {self.drive} is paused")
         return super().append(state, at, kind, subject, data, done, queued, build=build)
+
+    def append_batch(
+        self, state: State, at: float, rows: Sequence[Row], *, cci_cursor: tuple[str, int] | None = None
+    ) -> tuple[State, Outbox, list[Event]]:
+        if self.store.inert(self.drive):
+            raise StateError(f"drive {self.drive} is inert")
+        if self.store.paused(self.drive):
+            raise StateError(f"drive {self.drive} is paused")
+        return super().append_batch(state, at, rows, cci_cursor=cci_cursor)
 
     def enqueue(self, kind: str, subject: str, data: Mapping[str, Any]) -> None:
         if self.store.inert(self.drive):

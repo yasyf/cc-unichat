@@ -10,7 +10,7 @@ from typing import Any
 
 from .effects import HOME, Executor, Outcome
 from .model import OWNER, Ask, Effect, Event, Lane, State, Subject, Task, Wait
-from .reduce import AFTER, WAKE, Result, deliver, on, permalink, schedule, settle
+from .reduce import AFTER, CCI_CURSOR, WAKE, Result, deliver, on, permalink, schedule, settle
 
 UNWIRE = re.compile(r"(?:_[0-9a-f]{2})+")
 SOCKET = HOME.parent / "cc-slack/transport.sock"
@@ -210,14 +210,23 @@ def connecting(state: State, event: Event, stream: Follower) -> Result:
 WAKE[Follower] = connecting
 
 
+def advance_follower(state: State, sid: str, seq: int) -> State | None:
+    fl = state.subjects.get(sid)
+    stream = fl if isinstance(fl, Follower) else Follower(id=sid, wait=None)
+    return None if seq <= stream.cursor else state.put(replace(stream, cursor=seq, anchored=True))
+
+
+CCI_CURSOR.append(advance_follower)
+
+
 @on("cci.start")
 @on("transport.start")
 def start(state: State, event: Event) -> Result:
     id, cls = (TRANSPORT, Transport) if event.kind == "transport.start" else (event.subject, Follower)
     if id in state.subjects:
         return state, []
-    active = active_drives(state) if event.kind == "cci.start" else {}
-    extra = {"cursor": active[id].mail_cursor, "anchored": True} if id in active else {}
+    cur = active_drives(state)[id].mail_cursor if event.kind == "cci.start" and id in active_drives(state) else 0
+    extra = {"cursor": cur, "anchored": True} if cur else {}
     return connecting(state, event, cls(id=id, wait=None, **extra))
 
 
@@ -231,9 +240,14 @@ def moved(state: State, event: Event) -> Result:
     transport = isinstance(was, Transport)
     if event.kind.endswith(".up"):
         extra: dict[str, Any] = {"error": None, "lost": None} if transport else {}
+        puts: list[Subject] = []
         if not transport and isinstance(cur := event.data.get("cursor"), int) and not isinstance(cur, bool) and cur >= 0:
-            extra |= {"cursor": max(was.cursor, cur), "anchored": True}
-        return state.put(replace(was, wait=None, up=event.at, **extra)), []
+            drive = active_drives(state).get(event.subject)
+            pos = max(was.cursor, drive.mail_cursor if drive is not None else 0, cur)
+            extra |= {"cursor": pos, "anchored": True}
+            if drive is not None and drive.mail_cursor < pos:
+                puts.append(replace(drive, mail_cursor=pos))
+        return state.put(replace(was, wait=None, up=event.at, **extra), *puts), []
     tries = 0 if was.up is not None and event.at - was.up >= HEALTHY else was.tries
     wait = Wait(deadline=event.at + min(60.0, 2.0 ** min(tries, 6)))
     fields = {"error": event.data["error"], "lost": event.at if was.lost is None else was.lost} if transport else {}
@@ -286,7 +300,7 @@ def reading(before: State, after: State, event: Event, effects: list[Effect]) ->
         return after, effects
     for stream in missing:
         cur = active[stream].mail_cursor if stream in active else 0
-        after, more = connecting(after, event, Follower(id=stream, wait=None, cursor=cur, anchored=stream in active))
+        after, more = connecting(after, event, Follower(id=stream, wait=None, cursor=cur, anchored=cur > 0))
         effects = [*effects, *more]
     return after, [*effects, Effect("cci.reads", {"lanes": now})]
 
@@ -309,22 +323,23 @@ def cci_record(state: State, event: Event) -> Result:
     fl, effects = state.subjects.get(event.subject), list[Effect]()
     if event.subject == CCU:
         if rec_seq is not None:
-            stream = fl if isinstance(fl, Follower) else Follower(id=CCU, wait=None)
-            if rec_seq <= stream.cursor:
+            if (nxt := advance_follower(state, CCU, rec_seq)) is None:
                 return state, []
-            state = state.put(replace(stream, cursor=rec_seq, anchored=True))
+            state = nxt
         for target in targets:
             if isinstance(ln := state.subjects.get(target), Lane) and ln.stopped is None and ln.paused is None:
                 state, more = settle(deliver(state, target, event, live=True), target, event)
                 effects += more
         return state, effects
     if (drive := active_drives(state).get(event.subject)) is None:
+        if not event.subject.startswith("cci:ccu-") and rec_seq is not None and (nxt := advance_follower(state, event.subject, rec_seq)) is not None:
+            return nxt, []
         return state, []
     if rec_seq is not None:
         if rec_seq <= max(fl.cursor if isinstance(fl, Follower) else 0, drive.mail_cursor):
             return state, []
-        stream = replace(fl, cursor=rec_seq, anchored=True) if isinstance(fl, Follower) else Follower(id=event.subject, wait=None, anchored=True)
-        state = state.put(replace(stream, cursor=rec_seq, anchored=True), replace(drive, mail_cursor=rec_seq))
+        stream = replace(fl, cursor=rec_seq, anchored=True) if isinstance(fl, Follower) else Follower(id=event.subject, wait=None, cursor=rec_seq, anchored=True)
+        state = state.put(stream, replace(drive, mail_cursor=rec_seq))
     for target in targets:
         if target == drive.lane:
             state, more = settle(deliver(state, drive.lane, event, live=True), drive.lane, event)

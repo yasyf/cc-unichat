@@ -3688,8 +3688,8 @@ async def test_carry_transfers_committed_listener_checkpoints_and_single_transpo
             # Unclaimed frame saved durably with sent=0 and zero broadcast.
             assert st1.db.execute("select frame, sent from unclaimed").fetchall() == [("f-unclaimed", 0)]
             assert fault_tells == []
-            # Verify restored cci since= cursors: ask-10 used since=5/since=3/since=10; new ask-30 anchored at since=0 on ccu-ask-30.
-            assert ("ccu-ask-10", "5") in cci_reqs and ("context", "3") in cci_reqs and ("ccu-ask-30", "0") in cci_reqs
+            # Verify restored cci since= cursors: ask-10 used since=5/since=3/since=10; new ask-30 started without since= on ccu-ask-30.
+            assert ("ccu-ask-10", "5") in cci_reqs and ("context", "3") in cci_reqs and ("ccu-ask-30", None) in cci_reqs
             assert not any(d == "ccu-ask-20" for d, _ in cci_reqs)
         finally:
             await close_drives(dr1, st1)

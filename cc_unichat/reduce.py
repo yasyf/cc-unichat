@@ -28,6 +28,14 @@ BEFORE: list[Callable[[State, Event, str], State]] = []
 AFTER: list[Callable[[State, State, Event, list[Effect]], Result]] = []
 WAKE: dict[type, Callable[[State, Event, Any], Result]] = {}
 RULES: dict[str, Callable[[model.Subjects, str, Mapping[str, Any]], str | None]] = {}
+CCI_CURSOR: list[Callable[[State, str, int], State | None]] = []
+
+
+def _cci_pos(data: Mapping[str, Any]) -> tuple[str, int] | None:
+    pos = data.get("_cci")
+    if isinstance(pos, list | tuple) and len(pos) == 2 and isinstance(pos[0], str) and type(pos[1]) is int and pos[1] >= 0:
+        return pos[0], pos[1]
+    return None
 
 
 def on(kind: str) -> Callable[[Callable[[State, Event], Result]], Callable[[State, Event], Result]]:
@@ -53,7 +61,11 @@ def reduce(state: State, event: Event) -> Result:
         for restore in BEFORE:
             current = restore(current, event, id)
     try:
+        if (cci_pos := _cci_pos(event.data)) is not None and CCI_CURSOR and CCI_CURSOR[0](current, *cci_pos) is None:
+            return replace(state, seq=event.seq), []
         new, effects = applied(current, event)
+        if cci_pos is not None and CCI_CURSOR and (moved := CCI_CURSOR[0](new, *cci_pos)) is not None:
+            new = moved
         lid = lane_of(new, event.subject) or lane_of(new, event.data.get("run") or "")
         if (line := event.data.get("ledger")) and isinstance(lane := new.subjects.get(lid or ""), Lane):
             new = new.put(replace(lane, ledger=(*lane.ledger, line)))
