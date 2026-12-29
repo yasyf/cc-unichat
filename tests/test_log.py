@@ -139,7 +139,7 @@ def test_writer_lock_across_processes_and_release_on_stop() -> None:
         launcher.write_text(
             textwrap.dedent(
                 """
-                import asyncio, contextlib, sys
+                import asyncio, contextlib, sys, time
                 from pathlib import Path
                 from cc_unichat import cli, log, web
 
@@ -198,7 +198,7 @@ def test_writer_lock_across_processes_and_release_on_stop() -> None:
                             store = log.DriveLog(copy_path)
                             try:
                                 state = store.load("ask-1")
-                                store.append("ask-1", state, 9.0, "owner.said", "C1/rebuilt", {"text": "rebuilt", "channel": "C1"})
+                                store.append("ask-1", state, time.time(), "owner.said", "C1/rebuilt", {"text": "rebuilt", "channel": "C1"})
                                 store.db.execute("delete from outbox where kind not in ('subscribe', 'cci.follow', 'hear', 'cci.reads')")
                                 print("READY", flush=True)
                                 sys.stdin.readline()
