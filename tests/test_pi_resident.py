@@ -2851,7 +2851,7 @@ async def test_joined_browser_answer_arrival_decision_and_approval(
             assert browser_res["option_id"] == opaque_id and browser_res["receipt"] == ans_seq
             assert picked_data["waiting_after"] == "0 waiting" and picked_data["state_after"] != "waiting on you"
         else:
-            assert echo["head"] == head_sha and echo["answer"] == "Approve" and browser_res["head"] == head_sha
+            assert echo["head"] == head_sha and echo["answer"] == changes.APPROVE and browser_res["head"] == head_sha
             assert external_writes == ["enqueue"] or external_writes == []  # inert adapter only, zero live writes
         proof = {
             "kind": kind,
