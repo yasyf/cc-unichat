@@ -22,7 +22,7 @@ from cc_unichat.effects import Outcome
 from cc_unichat.hosts import META
 from cc_unichat.log import DriveLog
 from cc_unichat.meta import Defect
-from cc_unichat.model import OWNER, Ask, Decision, Effect, Event, Lane, Post, Run, State, Subject, Task, Wait, until
+from cc_unichat.model import OWNER, Ask, Decision, Effect, Event, Hold, Lane, Post, Run, State, Subject, Task, Wait, until
 from cc_unichat.reduce import MAIN, PUBLISH_TRIES
 from cc_unichat.spend import BUDGET, Raise
 from tests.test_changes import APPROVAL, H1, H2, PR, READ, built
@@ -3013,7 +3013,8 @@ def test_bounded_spend_aggregates_web_cli_precision_windows_batch_upgrade_transf
             Run(id="run-d2-own", wait=None, role="owner", about="lane-1", lane="lane-1", asks=frozenset({drive}), outcome="ok", dollars=0.000123, model="gpt-6.3-astra", host="local", started=d2_dst - 30, finished=d2_dst + 30),
             Run(id="run-d2-jdg", wait=None, role="judge", about=drive, lane=None, outcome="ok", dollars=0.07, model="sonnet", started=d2_dst + 60, finished=d2_dst + 65),
             Run(id="run-d2-open", wait=Wait(deadline=d2_dst + 600), role="builder", about="task-w", lane="lane-1", dollars=0.15, model="opus", started=d2_dst + 120),
-            Run(id="run-held", wait=until("hold-box"), role="builder", about="task-w", lane="lane-1", dollars=9.99, held={"run": "run-held"}),
+            Run(id="run-held", wait=until("hold-box"), role="builder", about="task-w", lane="lane-1", dollars=9.99, held={"run": "run-held", "role": "builder", "about": "task-w"}),
+            Hold(id="hold-box", wait=Wait(deadline=d3 + 3600), why="quota"),
             Raise(id="dec-r1", wait=None, ask=drive, lane="lane-1", key=drive, day="2026-03-08", amount=50.0, label="Raise $50 today", doc={"title": "R"}, answer="Raise $50 today"),
         )
         st0 = replace(st0, seq=10)
