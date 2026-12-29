@@ -6479,7 +6479,7 @@ async def test_early_thread_replies_before_judge_placement_survive_delay_restart
             Ask(id=dr, wait=OWNER, words=words, source=dr, lane=ln),
         )
         st0.persist(dr, State(), s, {}, full=True)
-    st0.pause("ask-30", True)
+    st0.pause("ask-30")
     st0.db.close()
 
     root_ts = "1700000000.000100"

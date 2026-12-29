@@ -73,10 +73,13 @@ def said(state: State, event: Event) -> Result:
 @on("judge:route")
 def routed(state: State, event: Event) -> Result:
     ask = state[event.subject]
-    if ask.about and ask.open and ask.lane is None and isinstance(card := state.subjects.get(ask.about), Decision):
-        if event.data.get("answers") and card.open:
-            return answer(state, event, ask, card, ask.words)
-        return route(state, placed(event, state.subjects.get(card.ask)), ask, card.lane)
+    if ask.about and ask.open and ask.lane is None:
+        if isinstance(card := state.subjects.get(ask.about), Decision):
+            if event.data.get("answers") and card.open:
+                return answer(state, event, ask, card, ask.words)
+            return route(state, placed(event, state.subjects.get(card.ask)), ask, card.lane)
+        if isinstance(state.subjects.get(ask.about), Ask):
+            return state, []
     channel = event.data.get("channel")
     opened = [
         Lane(id=id, wait=OWNER, channel=channel or dashboard(id), rank=rank)
