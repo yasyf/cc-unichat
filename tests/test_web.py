@@ -2479,8 +2479,8 @@ async def test_first_open_defer_notify_stream_and_run_alive_delivery_for_decisio
         assert (await raw_get(imm_url))[0] == 404
 
         # 2. Seed asking runs for both a decision and an approval; verify run.alive delivery on notify + full streams.
-        run_dec = Run(id="run-dec-1", wait=Wait(deadline=now_t[0] + 60.0), role="find", about=a1, lane="lane-1", inbox=(999,), read=0)
-        run_app = Run(id="run-app-1", wait=Wait(deadline=now_t[0] + 60.0), role="find", about=a1, lane="lane-1", inbox=(), read=0)
+        run_dec = Run(id="run-dec-1", wait=Wait(deadline=now_t[0] + 60.0), role="find", about=a1, lane="lane-1", inbox=(999,), read=0, progress="thinking", stepped=now_t[0])
+        run_app = Run(id="run-app-1", wait=Wait(deadline=now_t[0] + 60.0), role="find", about=a1, lane="lane-1", inbox=(), read=0, progress="waiting", stepped=now_t[0])
         dec_target = replace(da.state[dec_ids[2]], run="run-dec-1")
         app_id = f"acme/synth#7@{H1[:7]}"
         ch_sub = Change(id="acme/synth#7", wait=OWNER, repo="acme/synth", number=7, ask=a1, lane="lane-1", head=H1, active=now_t[0], read=H1, title="Synthetic PR", verdict="green", approval=app_id)
