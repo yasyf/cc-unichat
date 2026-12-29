@@ -749,7 +749,7 @@ def _render_page_html(pg: pages.Page) -> bytes:
             if isinstance(tx := b.get("text"), str) and tx.strip():
                 parts.append(f"<p>{esc(tx.strip())}</p>")
     doc = f'<!doctype html><html lang="en"><head><meta charset="utf-8"><title>{esc(pg.title or pg.id)}</title></head><body><main>{"".join(parts)}</main></body></html>'
-    return SECRET.sub(r"\1…", doc).encode("utf-8")
+    return doc.encode("utf-8")
 
 
 def _load_page(ro: Log, seq_n: int, after: int = 0, before: int | None = None) -> dict[str, Any]:

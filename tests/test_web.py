@@ -20,7 +20,8 @@ from cc_unichat.daemon import Daemon, Drives
 from cc_unichat.effects import Outcome
 from cc_unichat.hosts import META
 from cc_unichat.log import DriveLog
-from cc_unichat.model import OWNER, Ask, Decision, Effect, Event, Lane, Post, Run, State, Task, Wait, until
+from cc_unichat.meta import Defect
+from cc_unichat.model import OWNER, Ask, Decision, Effect, Event, Lane, Post, Run, State, Subject, Task, Wait, until
 from cc_unichat.reduce import MAIN, PUBLISH_TRIES
 from cc_unichat.spend import BUDGET, Raise
 from tests.test_changes import APPROVAL, H1, H2, PR, READ, built
@@ -181,6 +182,45 @@ def test_an_answered_item_leaves_decisions_and_undo_brings_it_back() -> None:
     story("decision.undone", "dec-9", source="web")
     undone = web.drive_detail("ask-7", story.state, 0.0, {"history": [], "more": None})
     assert "dec-9" in [d["id"] for d in undone["decisions"]]
+
+
+def test_answering_records_answered_at_withdraw_records_closed_at_and_undo_clears_it() -> None:
+    story = board()
+    story.at = 1_700_000_123.0
+    story("decision.answered", "dec-9", answer="Yes", source="web")
+    story.at = 1_700_000_456.0
+    story("decision.answered", APPROVAL, answer="Merge", head=H1, source="web")
+    story.at = 1_700_000_789.0
+    story("say", "ask-10", doc={"blocks": [{"kind": "text", "text": "No longer needed."}]}, withdraws="dec-12")
+
+    assert (story.state["dec-9"].answered_at, story.state["dec-9"].closed_at) == (1_700_000_123.0, None)
+    assert (story.state[APPROVAL].answered_at, story.state[APPROVAL].closed_at) == (1_700_000_456.0, None)
+    assert (story.state["dec-12"].answered_at, story.state["dec-12"].closed_at) == (None, 1_700_000_789.0)
+
+    story("decision.undone", "dec-9", source="web")
+    story("decision.undone", APPROVAL, source="web")
+    assert story.state["dec-9"].answered_at is None
+    assert story.state[APPROVAL].answered_at is None
+    detail = web.drive_detail("ask-1", story.state, story.at, {"history": [], "more": None})
+    assert "dec-9" in [d["id"] for d in detail["decisions"]]
+    assert APPROVAL in [a["approval"] for a in detail["approvals"]]
+
+
+def test_refused_decision_excluded_from_drive_detail_and_waiting_count() -> None:
+    story = Story()
+    story.at = 1_700_000_000.0
+    story("owner.said", "https://acme.slack.com/archives/C1/p1", text="Cut CI cost", channel="C1")
+    story("judge.answered", "ask-1", question="route", lane=MAIN, channel="C1")
+    story("decide", "ask-1", doc=QUESTION)
+    first_dec, first_post = f"dec-{story.state.seq}", f"post-{story.state.seq}"
+    story("effect.failed", "9.0", kind="publish", error="SlackRefused('bad')", refused={"post": first_post})
+    assert story.state[first_dec].open and pages.rejected(story.state, story.state[first_dec])
+    story("decide", "ask-1", doc=QUESTION)
+    second_dec = f"dec-{story.state.seq}"
+
+    detail = web.drive_detail("ask-1", story.state, story.at, {"history": [], "more": None})
+    assert [d["id"] for d in detail["decisions"]] == [second_dec]
+    assert detail["waiting"] == 1 and web.drive_summary("ask-1", story.state)["waiting"] == 1
 
 
 def test_cost_rolls_up_every_runs_dollars() -> None:
@@ -385,6 +425,14 @@ async def test_a_change_pushes_exactly_once_and_an_idle_stream_sends_nothing(
         daemon.submit("reacted", "C1/1.0", {"emoji": "eyes"})
         with pytest.raises(TimeoutError):
             await asyncio.wait_for(frames(reader), 0.3)
+        assert list(channel.drives.values()) == ["drive-a"]
+        writer.close()
+        await writer.wait_closed()
+        for _ in range(50):
+            if not channel.streams:
+                break
+            await asyncio.sleep(0.01)
+        assert not channel.streams and not channel.digests and not channel.drives
     finally:
         writer.close()
         server.close()
@@ -989,6 +1037,163 @@ def test_ask_status_for_decision_child_empty_turn_failed_task_and_unanswered() -
     owner_story("run.ended", owner_story.state[MAIN].run, outcome="ok")
     owner_story("run.ended", owner_story.state[MAIN].run, outcome="ok")
     assert ask_st(owner_story, owner_ask_id) == ("unanswered", None)
+
+
+def test_run_asks_distinguishes_working_and_idle_on_shared_lane() -> None:
+    base = State().put(
+        Lane(id="lane-a", wait=until("run-9"), channel="C1", run="run-9"),
+        Ask(id="ask-1", wait=until("run-9"), words="Idle backlog item", source="ask-1", lane="lane-a"),
+        Ask(id="ask-2", wait=until("run-9"), words="Fix webhook retry", source="web/2", lane="lane-a"),
+    )
+    unassigned = base.put(Run(id="run-9", wait=Wait(deadline=60.0), role="owner", about="lane-a", lane="lane-a", started=5.0))
+    u_sums = pages.ask_summaries(unassigned)
+    assert [(u_sums[aid].status, u_sums[aid].has_work, u_sums[aid].on) for aid in ("ask-1", "ask-2")] == [
+        ("idle", False, ()),
+        ("idle", False, ()),
+    ]
+    assert [(r["id"], r["status"]) for r in run.projection(unassigned, "lane-a")["open"]] == [
+        ("ask-1", "idle"),
+        ("ask-2", "idle"),
+    ]
+
+    assigned = base.put(
+        Run(
+            id="run-9",
+            wait=Wait(deadline=60.0),
+            role="owner",
+            about="lane-a",
+            lane="lane-a",
+            asks=frozenset({"ask-2"}),
+            started=5.0,
+            progress="Inspecting retry logs",
+        )
+    )
+    a_sums = pages.ask_summaries(assigned)
+    assert (a_sums["ask-1"].status, a_sums["ask-1"].has_work, a_sums["ask-1"].on) == ("idle", False, ())
+    assert (a_sums["ask-2"].status, a_sums["ask-2"].has_work, a_sums["ask-2"].on, a_sums["ask-2"].progress) == (
+        "working",
+        True,
+        ("run-9",),
+        "Inspecting retry logs",
+    )
+    assert [(r["id"], r["status"]) for r in run.projection(assigned, "lane-a")["open"]] == [
+        ("ask-1", "idle"),
+        ("ask-2", "working"),
+    ]
+
+
+def test_run_projection_and_drive_detail_scale_linearly(monkeypatch: pytest.MonkeyPatch) -> None:
+    calls = {"waiting": 0, "told": 0, "steps": 0}
+    real_waiting, real_told = reduce.waiting, reduce.told
+    real_get, real_of, real_live, real_linked = State.__getitem__, State.of, State.live, State.linked
+
+    def counted_waiting(state: State, ask: Ask) -> set[str]:
+        calls["waiting"] += 1
+        return real_waiting(state, ask)
+
+    def counted_told(state: State, ask: Ask) -> list[Post]:
+        calls["told"] += 1
+        return real_told(state, ask)
+
+    def counted_get(self: State, key: str) -> Any:
+        calls["steps"] += 1
+        return real_get(self, key)
+
+    def counted_of(self: State, cls: type) -> Any:
+        calls["steps"] += len(self.subjects)
+        return real_of(self, cls)
+
+    def counted_live(self: State, cls: type) -> Any:
+        calls["steps"] += len(self.subjects.active)
+        return real_live(self, cls)
+
+    def counted_linked(self: State, link: str, id: str) -> Any:
+        res = real_linked(self, link, id)
+        calls["steps"] += len(res)
+        return res
+
+    monkeypatch.setattr(reduce, "waiting", counted_waiting)
+    monkeypatch.setattr(reduce, "told", counted_told)
+    monkeypatch.setattr(State, "__getitem__", counted_get)
+    monkeypatch.setattr(State, "of", counted_of)
+    monkeypatch.setattr(State, "live", counted_live)
+    monkeypatch.setattr(State, "linked", counted_linked)
+
+    def measure_many(n: int) -> tuple[int, int, int]:
+        subjects: list[Subject] = [
+            Lane(id=MAIN, wait=OWNER, channel="web/lane-main"),
+            Lane(id=META, wait=OWNER, channel="web/lane-meta"),
+        ]
+        for i in range(1, n + 1):
+            did = f"defect-{i}.0"
+            d_ask, u_ask, h_ask = f"ask-{3 * i - 2}", f"ask-{3 * i - 1}", f"ask-{3 * i}"
+            subjects.extend(
+                (
+                    Defect(id=did, wait=None, signatures=(f"sig.{i}",), tasked=2, ask=d_ask),
+                    Ask(id=d_ask, wait=OWNER, words=f"Fix sig.{i}", source=did, lane=META),
+                    Ask(id=u_ask, wait=OWNER, words=f"Owner question {i}", source=f"web/u{i}", lane=MAIN),
+                    Ask(id=h_ask, wait=OWNER, words=f"Heard question {i}", source=f"web/h{i}", lane=MAIN),
+                    Post(
+                        id=f"post-{i}",
+                        wait=None,
+                        about=h_ask,
+                        channel="web/lane-main",
+                        doc={"blocks": [{"kind": "text", "text": "Noted."}]},
+                        at=1.0,
+                        ref=f"web/p{i}",
+                    ),
+                )
+            )
+        state = State().put(*subjects)
+        calls.update(waiting=0, told=0, steps=0)
+        proj = run.projection(state, META)
+        assert len(proj["open"]) == n and all(r["status"] == "idle" for r in proj["open"])
+        assert calls["waiting"] == 0 and calls["told"] == 0
+        proj_steps = calls["steps"]
+        calls["steps"] = 0
+        web.drive_detail("ask-1", state, 0.0, {"history": [], "more": None})
+        assert calls["waiting"] == 0 and calls["told"] == 0
+        return len(state.subjects), proj_steps, calls["steps"]
+
+    n2, proj_2, det_2 = measure_many(2)
+    n200, proj_200, det_200 = measure_many(200)
+    assert proj_200 / n200 <= proj_2 / n2 + 2
+    assert det_200 / n200 <= det_2 / n2 + 2
+
+    def measure_chain(n: int) -> tuple[int, int, int]:
+        subjects: list[Subject] = [
+            Lane(id="lane-a", wait=OWNER, channel="C1"),
+            Lane(id="lane-b", wait=OWNER, channel="C2"),
+        ]
+        for i in range(1, n + 1):
+            aid = f"ask-{i}"
+            parent = None if i == 1 else f"ask-{i - 1}"
+            source = "web/1" if i == 1 else aid
+            lane = "lane-a" if i == 1 else "lane-b"
+            child = f"ask-{i + 1}" if i < n else "dec-900"
+            wait = until(child, "task-900") if i == n else until(child)
+            subjects.append(Ask(id=aid, wait=wait, words=f"Chain step {i}", source=source, lane=lane, parent=parent))
+        subjects.extend(
+            (
+                Decision(id="dec-900", wait=OWNER, ask=f"ask-{n}", lane="lane-b", doc=QUESTION, title="Roll back?"),
+                Task(id="task-900", wait=until("run-900"), ask=f"ask-{n}", lane="lane-b", role="builder", brief="Run"),
+                Run(id="run-900", wait=Wait(deadline=60.0), role="builder", about="task-900", lane="lane-b", started=10.0),
+            )
+        )
+        state = State().put(*subjects)
+        calls["steps"] = 0
+        proj = run.projection(state, "lane-a")
+        assert [(r["id"], r["status"]) for r in proj["open"]] == [("ask-1", "waiting on you")]
+        proj_steps = calls["steps"]
+        calls["steps"] = 0
+        detail = web.drive_detail("ask-1", state, 0.0, {"history": [], "more": None})
+        assert detail["state"] == "waiting on you" and [d["id"] for d in detail["decisions"]] == ["dec-900"]
+        return n, proj_steps, calls["steps"]
+
+    n3, cproj_3, cdet_3 = measure_chain(3)
+    n200c, cproj_200, cdet_200 = measure_chain(200)
+    assert cproj_200 / n200c <= cproj_3 / n3 + 2
+    assert cdet_200 / n200c <= cdet_3 / n3 + 2
 
 
 @pytest.mark.anyio
@@ -2004,6 +2209,25 @@ async def test_api_steps_and_board_redact_tokens_and_query_secrets(tmp_path: Pat
     finally:
         server.close()
         cleanup_drives(store, drives)
+
+
+def test_render_page_html_redacts_values_once_and_preserves_following_html() -> None:
+    pg = pages.Page(
+        id="page-dec-1",
+        wait=None,
+        about="dec-1",
+        lane=MAIN,
+        title="Signed URLs",
+        head={"summary": "Download https://example.com/item?token=topsecret123"},
+        blocks=(
+            {"kind": "text", "title": "First", "text": "Fetch https://s3.example.com/b/k?a=1&X-Amz-Signature=deadbeef0123456789"},
+            {"kind": "text", "title": "Following section", "text": "Still intact."},
+        ),
+    )
+    rendered = web._render_page_html(pg).decode()
+    assert "topsecret123" not in rendered and "deadbeef0123456789" not in rendered
+    assert "?token=…</p>" in rendered and "&amp;X-Amz-Signature=…</p>" in rendered
+    assert "<h2>Following section</h2><p>Still intact.</p></main></body></html>" in rendered
 
 
 @pytest.mark.anyio

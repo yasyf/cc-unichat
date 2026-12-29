@@ -1404,13 +1404,8 @@ async def test_scoped_dashboard_captures_rich_decision_blocks_and_custom_trial_a
     )
     try:
         for tag, size in (("desk", (1280, 720)), ("mob", (390, 720))):
-            wait_trial = live.SCOPED_READY.replace(
-                "return [...document.querySelectorAll('iframe[data-cc-frame]')].every(",
-                "const frames = [...document.querySelectorAll('iframe[data-cc-frame]')];"
-                "if (!frames.length) return false; return frames.every(",
-            )
             dom, png = await picture.capture(
-                f"{base}#/drives/ask-1", tmp_path / f"scoped-{tag}", size=size, wait=wait_trial, clip=_full_box
+                f"{base}#/drives/ask-1", tmp_path / f"scoped-{tag}", size=size, wait=live.SCOPED_READY, clip=_full_box
             )
             assert png.startswith(b"\x89PNG\r\n\x1a\n")
             m = picture.DRAWN.search(dom)

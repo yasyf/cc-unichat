@@ -884,6 +884,56 @@ def test_page_events_queue_advice_and_never_rewrite() -> None:
     assert Effect("judge", {"question": "advice", "about": "page-lane-a"}) in effects
 
 
+def test_parent_lane_ask_summaries_surface_child_decision_and_pr_controls() -> None:
+    dec_doc = {
+        "title": "Cut over traffic now?",
+        "blocks": [{"kind": "options", "options": [{"label": "Cut over"}, {"label": "Hold"}]}],
+    }
+    state = State().put(
+        Lane(id="lane-a", wait=OWNER, channel="C1"),
+        Lane(id="lane-b", wait=OWNER, channel="C2"),
+        Ask(id="ask-1", wait=until("ask-2"), words="Ship the rollout", source="web/1", lane="lane-a"),
+        Ask(id="ask-2", wait=until("dec-9"), words="Confirm cutover", source="ask-2", lane="lane-b", parent="ask-1"),
+        Decision(id="dec-9", wait=OWNER, ask="ask-2", lane="lane-b", doc=dec_doc, title="Cut over traffic now?"),
+    )
+    sums = pages.ask_summaries(state)
+    assert pages.ask_status(state["ask-1"], sums) == ("waiting on you", None)
+    assert sums["ask-1"].has_work is False
+    assert sums["ask-1"].controls == ("dec-9",)
+
+    pr_state = State().put(
+        Lane(id="lane-a", wait=OWNER, channel="C1"),
+        Lane(id="lane-b", wait=OWNER, channel="C2"),
+        Ask(id="ask-1", wait=until("ask-2"), words="Ship the PR", source="web/1", lane="lane-a"),
+        Ask(id="ask-2", wait=until("chg-9"), words="Open the PR", source="ask-2", lane="lane-b", parent="ask-1"),
+        Change(
+            id="chg-9",
+            wait=until("dec-10"),
+            ask="ask-2",
+            lane="lane-b",
+            repo="o/r",
+            number=9,
+            title="Cut over traffic",
+            head="abc",
+            active=1.0,
+            ready=True,
+            approval="dec-10",
+        ),
+        Approval(
+            id="dec-10",
+            wait=OWNER,
+            ask="ask-2",
+            lane="lane-b",
+            change="chg-9",
+            doc={"blocks": [{"kind": "options", "options": [{"label": "Approve"}, {"label": "Hold"}]}]},
+        ),
+    )
+    pr_sums = pages.ask_summaries(pr_state)
+    assert pages.ask_status(pr_state["ask-1"], pr_sums) == ("waiting on you", None)
+    assert pr_sums["ask-1"].has_work is False
+    assert pr_sums["ask-1"].controls == ("chg-9",)
+
+
 def test_ask_summaries_chain_does_linear_work_and_propagates_child_state() -> None:
     class CountedSubjects(Mapping[str, Subject]):
         def __init__(self, data: Mapping[str, Subject]) -> None:
