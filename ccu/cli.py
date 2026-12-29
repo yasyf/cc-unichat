@@ -983,7 +983,10 @@ def search(query: str, lane_id: str | None, project: str | None) -> None:
 @click.option("--all", "full", is_flag=True, help="List every lane, running, queued and blocked row and open card.")
 def show(subject: str, listed: bool, raw: bool, full: bool) -> None:
     """Waiting work, or one subject as JSON."""
-    echo_read("show", subject, {"list": listed, "json": raw, "full": full})
+    if listed or raw:
+        send("show", subject, list=listed, **({"json": True} if raw else {}))
+    else:
+        echo_read("show", subject, {"full": full})
 
 
 @main.command()

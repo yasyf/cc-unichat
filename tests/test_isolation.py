@@ -6554,7 +6554,9 @@ async def test_terminal_cli_drive_resolution_steer_reads_writes_collisions_and_s
             r_list = await run_sub([*prefix, "show", "lane-a", "--list"])
             assert r_list.returncode == 0 and "ask-10" in json.loads(r_list.stdout) and "ask-20" not in json.loads(r_list.stdout)
             r_drv = await run_sub([*prefix, "show", "drive-a"])
-            assert r_drv.returncode == 0 and "lane-a" in r_drv.stdout and "lane-b" not in r_drv.stdout
+            assert r_drv.returncode == 0 and "1 running" in r_drv.stdout
+            r_drv_all = await run_sub([*prefix, "show", "drive-a", "--all"])
+            assert r_drv_all.returncode == 0 and "lane-a" in r_drv_all.stdout and "lane-b" not in r_drv_all.stdout
             r_log = await run_sub([*prefix, "log", "lane-a"])
             assert r_log.returncode == 0 and "alpha-tok" in r_log.stdout and "beta-tok" not in r_log.stdout
             r_log_dr = await run_sub([*prefix, "log", "--drive", "lane-b", "--text", "beta-tok"])
