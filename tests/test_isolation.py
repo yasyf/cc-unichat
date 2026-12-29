@@ -3891,6 +3891,7 @@ async def test_joined_new_drive_intake_atomic_allocation_and_shared_cci_mailbox(
        pause and restart, and keep paused work completely quiet until drive.resumed."""
     import contextlib
 
+    from cc_unichat import hosts
     from cc_unichat.intake import Follower, Transport
 
     legacy_path, db_path = tmp_path / "legacy.db", tmp_path / "log.db"
