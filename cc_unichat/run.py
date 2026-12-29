@@ -416,6 +416,11 @@ async def pi_secrets(
     return out | (await anthropic_key() if prov == "anthropic" else {})
 
 
+def hook_packs(profile: Mapping[str, Any], *, is_pi: bool) -> str:
+    more = ("ccu@pi" if is_pi else str(PLUGIN),) if profile.get("plugin") else ()
+    return os.pathsep.join((*PROFILES["session"]["pi_packs" if is_pi else "packs"], *more))
+
+
 async def environment(
     run: str,
     role: str,
@@ -428,15 +433,13 @@ async def environment(
     is_pi = pi.is_pi(role, profile, lane_model, task_model=task_model)
     is_codex = not is_pi and codex.is_codex(task_model or profile["model"])
     extra = {"CODEX_HOME": str(codex.prepare_home(HOME / "codex"))} if is_codex else {}
-    plugin = ["ccu@pi" if is_pi else str(PLUGIN)] if profile.get("plugin") else []
-    repos = os.pathsep.join(str(r.clone) for r in REPOS.values() if r.clone)
     hooks = {
         "CCU_RUN": run,
         "HOOKS_CCU": str(Path(sys.executable).with_name("ccu")),
         "HOOKS_CCU_RUN": run,
-        "HOOKS_CCN_REPOS": repos,
+        "HOOKS_CCN_REPOS": os.pathsep.join(str(r.clone) for r in REPOS.values() if r.clone),
         "HOOKS_CCN_LEDGER_NOTE": "off",
-        "CAPT_HOOK_PACKS": os.pathsep.join([*session["pi_packs" if is_pi else "packs"], *plugin]),
+        "CAPT_HOOK_PACKS": hook_packs(profile, is_pi=is_pi),
     }
     allow = set(re.findall(r"\$\{([A-Za-z_]\w*)(?::?-[^}]*)?\}", json.dumps(profile.get("mcp", {}))))
     if is_pi:
@@ -1007,7 +1010,7 @@ async def pi_rpc(
         step = min(step * 1.5, 0.05)
     if not out_file.is_file():
         return fail(pi.err_tail(out_file, f"{command} failed"))
-    with out_file.open("rb") as spool, (nullcontext(wake) if wake else watched(spool)) as wait:
+    with out_file.open("rb") as spool, nullcontext(wake) if wake else watched(spool) as wait:
         spool.seek(pos)
         held = b""
         while True:
@@ -1324,10 +1327,9 @@ async def start(id: str, effect: Effect, state: State) -> Outcome:
                         )
                         prep_cmd = (*remote("step", "--stdin", head["host"]), "--", "python3", "-c", pi.REMOTE_PREP)
                         got = json.loads(await output(*prep_cmd, stdin=json.dumps(payload)))
-                        pi_env, ef = PROFILES["pi"].get("env", {}), payload["env_file"]
-                        extra |= {"PI_CODING_AGENT_DIR": got["agent_dir"]}
-                        extra["PI_CODING_AGENT_SESSION_DIR"] = got["sess_dir"]
-                        extra["CAPT_HOOK_PACKS"] = os.pathsep.join(PROFILES["session"]["pi_packs"])
+                        pi_env, ef, ad = PROFILES["pi"].get("env", {}), payload["env_file"], got["agent_dir"]
+                        extra |= {"PI_CODING_AGENT_DIR": ad, "PI_CODING_AGENT_SESSION_DIR": got["sess_dir"]}
+                        extra["CAPT_HOOK_PACKS"] = hook_packs(profile, is_pi=True)
                         sdir = Path(got["sess_dir"]).parent / "steps" / head["step"]
                         fifo, w_pid = str(sdir / "rpc"), str(sdir / "pid")
                         argv += ["--append-system-prompt", str(sdir / "sys.md")] if lead else []
@@ -1355,8 +1357,7 @@ async def start(id: str, effect: Effect, state: State) -> Outcome:
                             rpc = partial(pi_rpc, stream, stopped=check_stop, box=(host, fifo), wake=entry.wake)
                             if not (resp := await rpc("get_state", timeout=120.0)).get("success"):
                                 raise RuntimeError(str(resp.get("error") or "remote pi exited before get_state"))
-                            box_step = partial(spawned, *remote("step", host), "--")
-                            await pi.verify_packages(Path(got["agent_dir"]), profile, box_step)
+                            await pi.verify_packages(Path(ad), profile, partial(spawned, *remote("step", host), "--"))
                             if not (resp := await rpc("prompt", message=body.decode(), timeout=30.0)).get("success"):
                                 raise RuntimeError(str(resp.get("error") or "remote pi prompt failed"))
                         except BaseException:

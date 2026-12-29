@@ -2385,12 +2385,18 @@ async def test_default_pi_worker_loads_no_skills_while_explicit_overrides_do(
         (root / name / "SKILL.md").write_text(f"---\nname: {name}\ndescription: {name}\n---\n")
         return root / name
 
+    user_home = tmp_path / "user-home"
+    skill(user_home / ".agents" / "skills", "home-user")
+    monkeypatch.setenv("HOME", str(user_home))
+    work = tmp_path / "work"
+    work.mkdir()
+
     async def loaded(role: str) -> list[str]:
         env = await run.environment(f"run-{role}", role, task_model="pi:neon")
         skill(Path(env["PI_CODING_AGENT_DIR"]) / "skills", f"{role}-user")
         argv, _ = run.command(role, None, True, task_model="pi:neon")
         ask = b'{"id": "c", "type": "get_commands"}\n'
-        out = subprocess.run(argv, input=ask, capture_output=True, cwd=tmp_path, env=env, timeout=60, check=False)
+        out = subprocess.run(argv, input=ask, capture_output=True, cwd=work, env=env, timeout=60, check=False)
         reply = next(ev for ev in pi.iter_ndjson(out.stdout) if ev.get("id") == "c")
         return sorted(c["name"] for c in reply["data"]["commands"] if c["source"] == "skill")
 
@@ -2405,7 +2411,7 @@ async def test_default_pi_worker_loads_no_skills_while_explicit_overrides_do(
     monkeypatch.setitem(hosts.PROFILES["role"], "find", hosts.PROFILES["role"]["find"] | find)
 
     assert await loaded("builder") == []
-    assert await loaded("find") == ["skill:explicit", "skill:find-user", "skill:pkg"]
+    assert await loaded("find") == ["skill:explicit", "skill:find-user", "skill:home-user", "skill:pkg"]
 
 
 @pytest.mark.skipif(
