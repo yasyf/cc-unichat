@@ -36,7 +36,7 @@ from .pages import AskSummary, ask_activity, ask_status, ask_summaries, delivera
 from .speak import ROLES, flat, system, told
 
 WARM, ALIVE, STEP, EXIT, PRICES = 240.0, 30.0, 2.0, '{"type":"ccu.exit","code":', PROFILES["prices"]
-SENT: dict[Any, tuple[str, dict[str, Any]]] = {}
+SENT: dict[str, tuple[str, dict[str, Any]]] = {}
 REFRESHING: dict[Path, asyncio.Lock] = {}
 STEP_TTL, WATCH_LIMIT = "24h", 16 * 1024 * 1024
 JOB_KEYS = ("github", "github_app")
@@ -45,6 +45,7 @@ STEERING: dict[Any, asyncio.Lock] = {}
 PROGRESS: ContextVar[Callable[[str, Mapping[str, Any]], bool] | None] = ContextVar("progress", default=None)
 CURRENT: ContextVar[Callable[[], State] | None] = ContextVar("current", default=None)
 EMIT: ContextVar[Callable[[str, str, Mapping[str, Any]], Any] | None] = ContextVar("emit", default=None)
+SENT_SCOPE: ContextVar[dict[str, tuple[str, dict[str, Any]]] | None] = ContextVar("sent_scope", default=None)
 LOG_PATH: ContextVar[Path | None] = ContextVar("ccu_log_path", default=None)
 CCU, DROP = "git+https://github.com/yasyf/cc-unichat.git", frozenset("tokens dollars session offset".split())
 USAGE = {"input": "input_tokens", "output": "output_tokens", "cache_read": "cache_read_input_tokens"}
@@ -274,9 +275,13 @@ def id_list(value: Any) -> bool:
     return isinstance(value, list) and all(isinstance(item, Mapping) and "id" in item for item in value)
 
 
+def _sent() -> dict[str, tuple[str, dict[str, Any]]]:
+    return SENT if (scoped := SENT_SCOPE.get()) is None else scoped
+
+
 def replay_remembering_sent(log: Log) -> State:
     state = log.replay()
-    SENT.update(log.sent())
+    _sent().update(log.sent())
     return state
 
 
@@ -993,10 +998,6 @@ def guard_stopped(state: State, run: Run) -> None:
         raise RuntimeError(why)
 
 
-def _sent_key(about: str, drive: str = "") -> Any:
-    return (drive, about) if drive else about
-
-
 def _steer_key(run_id: str, drive: str = "") -> Any:
     return (drive, run_id) if drive else run_id
 
@@ -1118,7 +1119,7 @@ async def start_local_pi(
                 live_meta = meta
         sid_hint = head.get("session") or bound.session or (live_meta.get("session") if live_meta else None)
         resume_sid = None if curated_fresh else (str(sid_hint) if sid_hint else None)
-        sent_run, prev = SENT.get(_sent_key(data["about"], drive_id), (None, {}))
+        sent_run, prev = _sent().get(data["about"], (None, {}))
         events_only = last is not None and not curated_fresh and sent_run == last.id and bool(live_meta or resume_sid)
         prior_sent = prev if events_only else None
     else:
@@ -1223,7 +1224,7 @@ async def start_local_pi(
             await cleanup_checkouts(id, gate)
         raise
     if current is not None and role == "owner":
-        SENT[_sent_key(data["about"], drive_id)] = (run_id, current)
+        _sent()[data["about"]] = (run_id, current)
     return started_out(pi_pid, model_id, sid)
 
 
@@ -1269,7 +1270,7 @@ async def start(id: str, effect: Effect, state: State) -> Outcome:
         resume, events_only, sent = prior.session if prior else None, False, None
         drive_id = hosts.DRIVE.get()
         if owner and prior is not None:
-            sent_run, prior_sent = SENT.get(_sent_key(data["about"], drive_id), (None, {}))
+            sent_run, prior_sent = _sent().get(data["about"], (None, {}))
             events_only, sent, resume = (True, prior_sent, resume) if sent_run == prior.id else (False, None, None)
         current, body = await prepare_prompt(
             state, data, bound, events_only=events_only, prior_sent=sent, read_limit=read
@@ -1361,7 +1362,7 @@ async def start(id: str, effect: Effect, state: State) -> Outcome:
                         argv = ["sh", "-c", f'{load}exec "$@"', "_", *argv]
                     guard_stopped(state, cur)
                     if owner and current is not None:
-                        SENT[_sent_key(data["about"], drive_id)] = (data["run"], current)
+                        _sent()[data["about"]] = (data["run"], current)
                     await detach_step(stream, head, [*env, *argv], lead + body)
             pid: int | None = read_pid(gate)
         else:
@@ -1372,7 +1373,7 @@ async def start(id: str, effect: Effect, state: State) -> Outcome:
             if not gate.exists():
                 guard_stopped(state, cur)
                 if owner and current is not None:
-                    SENT[_sent_key(data["about"], drive_id)] = (data["run"], current)
+                    _sent()[data["about"]] = (data["run"], current)
             pid = detach(argv, stream, lead + body, gate, local, trees, rec)
     except Exception as error:
         ws = {r.workspace for r in state.of(Run) if r.about == data["about"] and r.id != data["run"] and r.workspace}
@@ -1666,10 +1667,13 @@ def write_step(stream: Path, pid: str, offset: int) -> None:
     pi.write_atomic(stream.with_suffix(".step"), json.dumps({"pid": pid, "offset": offset}) + "\n")
 
 
-def exit_code(ev: Mapping[str, Any]) -> int:
-    if isinstance(code := ev.get("exitCode"), int):
+def exit_code(ev: Mapping[str, Any], saved: int | None = None) -> int | None:
+    off = ev.get("offset")
+    if saved is not None and (type(off) is not int or off != saved):
+        return None
+    if type(code := ev.get("exitCode")) is int:
         return code
-    return 128 if ev.get("signal") or ev.get("oomKilled") else 0
+    return 128 if ev.get("signal") or ev.get("oomKilled") else None
 
 
 def append_exit(stream: Path, payload: Mapping[str, Any]) -> None:
@@ -1718,6 +1722,7 @@ class StepWatcher:
         self._reader: asyncio.Task[None] | None = None
         self._argv: tuple[str, ...] | None = None
         self._lock, self._crashes = asyncio.Lock(), 0
+        self._verify: set[tuple[str, str]] = set()
 
     @staticmethod
     def _close_in(proc: asyncio.subprocess.Process) -> None:
@@ -1776,6 +1781,7 @@ class StepWatcher:
 
     def remove(self, machine: str, step: str) -> None:
         self.fresh.discard(key := (machine, step))
+        self._verify.discard(key)
         if (entry := self.entries.pop(key, None)) is not None:
             entry.changed.set()
         proc = self._proc
@@ -1787,35 +1793,70 @@ class StepWatcher:
         if not self.entries:
             self._retire(proc)
 
-    def _handle(self, ev: Mapping[str, Any]) -> None:
+    def _handle(self, ev: Mapping[str, Any]) -> bool:
         kind, machine, step = ev.get("type"), ev.get("machine"), ev.get("step")
         if not (isinstance(machine, str) and isinstance(step, str)):
-            return
+            return True
+        key = (machine, step)
         if kind == "output":
-            if (entry := self.entries.get((machine, step))) is None:
-                return
+            if (entry := self.entries.get(key)) is None:
+                return True
             self._crashes, entry.pid = 0, str(ev.get("pid") or entry.pid)
-            if (ev_off := int(ev["offset"])) > entry.offset:
+            if type(ev_off := ev.get("offset")) is int and ev_off > entry.offset:
                 raw = (ev.get("data") or "").encode("utf-8")
                 if part := raw[max(0, entry.offset - max(0, ev_off - len(raw))) :]:
                     write_private(entry.stream, part, "ab")
                     entry.offset = min(ev_off, entry.offset + len(part))
                     write_step(entry.stream, entry.pid, entry.offset)
                     entry.changed.set()
-            return
-        if kind not in ("exit", "lost", "error") or (entry := self.entries.pop((machine, step), None)) is None:
-            return
+            return True
+        if kind not in ("exit", "lost", "error") or (entry := self.entries.get(key)) is None:
+            return True
+        code = exit_code(ev, entry.offset) if kind == "exit" else None
+        if kind == "exit" and code is None:
+            if type(ev_off := ev.get("offset")) is int and ev_off <= entry.offset:
+                self._verify.add(key)
+            return False
+        self.entries.pop(key, None)
+        self._verify.discard(key)
         self._crashes = 0
         if kind == "exit":
-            entry.pid, entry.offset = str(ev.get("pid") or entry.pid), max(entry.offset, int(ev.get("offset", 0)))
+            entry.pid = str(ev.get("pid") or entry.pid)
             write_step(entry.stream, entry.pid, entry.offset)
-            append_exit(entry.stream, {"type": "ccu.exit", "code": exit_code(ev)})
+            append_exit(entry.stream, {"type": "ccu.exit", "code": code})
         else:
             detail = ev.get("error") or f"step {step} on {machine} lost"
             append_exit(entry.stream, {"type": "ccu.exit", "code": None, "why": f"lost: {detail}"})
         entry.changed.set()
         if not self.entries:
             self._retire(self._proc)
+        return True
+
+    async def _confirm_unknown(self) -> None:
+        for key in list(self._verify):
+            self._verify.discard(key)
+            if (entry := self.entries.get(key)) is None:
+                continue
+            try:
+                st = await step_status(key[0], key[1], entry.pid)
+            except Exception:
+                continue
+            if self.entries.get(key) is not entry:
+                continue
+            state_val, st_off = st.get("state"), st.get("offset")
+            if state_val == "exited" and (type(st_off) is not int or st_off <= entry.offset):
+                self.entries.pop(key, None)
+                self._crashes = 0
+                entry.pid = str(st.get("pid") or entry.pid)
+                write_step(entry.stream, entry.pid, entry.offset)
+                append_exit(entry.stream, {"type": "ccu.exit", "code": exit_code(st)})
+                entry.changed.set()
+            elif state_val == "lost":
+                self.entries.pop(key, None)
+                self._crashes = 0
+                detail = st.get("error") or f"step {key[1]} on {key[0]} lost"
+                append_exit(entry.stream, {"type": "ccu.exit", "code": None, "why": f"lost: {detail}"})
+                entry.changed.set()
 
     @staticmethod
     async def _kill(proc: asyncio.subprocess.Process) -> None:
@@ -1828,8 +1869,8 @@ class StepWatcher:
         assert proc.stdout is not None
         try:
             while self._proc is proc and (raw := await proc.stdout.readline()):
-                if self._proc is proc and (ev := parse_json(raw)):
-                    self._handle(ev)
+                if self._proc is proc and (ev := parse_json(raw)) and not self._handle(ev):
+                    break
         finally:
             if proc.returncode is None:
                 self._close_in(proc)
@@ -1840,6 +1881,8 @@ class StepWatcher:
         if self._proc is not proc:
             return
         self._proc = self._reader = self._argv = None
+        if self._verify:
+            await self._confirm_unknown()
         if not self.entries:
             return
         self._crashes += 1
@@ -1854,7 +1897,7 @@ class StepWatcher:
             entry.changed.set()
         tasks = [t for t in (*self.syncing.values(), self._reader, *self._retired) if t is not None and not t.done()]
         procs = [p for p in (self._proc, *self._retired.values()) if p is not None and p.returncode is None]
-        for store in (self.entries, self.fresh, self.syncing, self._retired):
+        for store in (self.entries, self.fresh, self.syncing, self._retired, self._verify):
             store.clear()
         self._proc, self._reader, self._argv, self._crashes = None, None, None, 0
         for p in procs:
@@ -1959,26 +2002,23 @@ class BoxHost(Host):
             try:
                 st = await step_status(key[0], key[1], step_pid)
             except Exception:
-                if done := ended_from(run, inspect_stream(stream), stream):
-                    WATCHER.remove(*key)
-                    return done
-                existing = WATCHER.entries.get(key)
+                st = None
+            if done := ended_from(run, fresh := inspect_stream(stream), stream):
+                WATCHER.remove(*key)
+                return done
+            saved = max(saved, read_step(stream, fresh[1], fresh[6])[1])
+            existing = WATCHER.entries.get(key)
+            saved = max(saved, existing.offset) if existing else saved
+            if st is None:
                 if existing is None or WATCHER._proc is None or WATCHER._proc.returncode is not None:
-                    await WATCHER.add(*key, step_pid, stream, max(saved, existing.offset) if existing else saved)
+                    await WATCHER.add(*key, step_pid, stream, saved)
                 return "run.alive", run.id, step_meta
-            if existing := WATCHER.entries.get(key):
-                saved = max(saved, existing.offset)
             if (pid := str(st.get("pid") or step_pid)) and pid != step_pid:
                 write_step(stream, pid, saved)
-            state_val, off = st.get("state"), st.get("offset")
-            if state_val == "running" or (state_val == "exited" and isinstance(off, int) and off > saved):
+            if st.get("state") in ("running", "exited"):
                 await WATCHER.add(*key, pid, stream, saved)
                 return "run.alive", run.id, step_meta
-            if state_val == "exited":
-                append_exit(stream, {"type": "ccu.exit", "code": exit_code(st)})
             WATCHER.remove(*key)
-            if done := ended_from(run, fresh := inspect_stream(stream), stream):
-                return done
             err = st.get("error")
             why = f"lost: {err}" if err else f"lost: box {key[0]} ({c_head.get('workspace') or '?'}) is gone"
             return closed(stream, run.id, fresh[2], why=why, paid=fresh[5], head=fresh[0])

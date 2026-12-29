@@ -20,13 +20,14 @@ import pytest
 
 import ccu
 from ccu import ro
-from cc_unichat import cli, config, log, meta, pages, pi, reduce, spend, web
-from cc_unichat.changes import APPROVE, Approval, Change, PastQueue
+from cc_unichat import cci, cli, config, context, intake, log, meta, pages, pi, reduce, spend, web, webhook
+from cc_unichat.changes import APPROVE, REPOS, Approval, Change, PastQueue, Repo
 from cc_unichat.daemon import Daemon, Drives, PhysicalSlots
 from cc_unichat.log import Log, StateError
-from cc_unichat.model import OWNER, Ask, Decision, Effect, Hold, Lane, Run, State, Task, Wait, until
+from cc_unichat.model import OWNER, Ask, Decision, Effect, Hold, Lane, Record, Release, Ruling, Run, State, Task, Wait, until
 from cc_unichat.spend import BUDGET, DEFAULT, Raise, scoped
 from tests.cases import QUESTION, YES_NO
+from tests.test_context import git, init_docs_repo
 from tests.test_reduce import Story
 from tests.test_web import frames
 
@@ -2833,3 +2834,289 @@ async def test_pre_transfer_legacy_worker_calls_without_drive_through_adoption(
         await pi.terminate_residents(home)
         for p in (home / "runs").glob("*.pid"):
             await pi.terminate_group(_run.read_pid(p))
+
+
+@pytest.mark.anyio
+async def test_context_ingestion_scopes_additions_removals_and_wakeups_to_owning_drive(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _, clone = init_docs_repo(tmp_path)
+    for proj, name in (("proj-a", "CH01-a.md"), ("proj-b", "CH01-b.md")):
+        (clone / f"context/{proj}/plans").mkdir(parents=True)
+        body = f"---\nid: CH01\nkind: chunk\nstatus: open\n---\n# {proj}\n"
+        (clone / f"context/{proj}/plans/{name}").write_text(body)
+    git(clone, "add", ".")
+    git(clone, "commit", "-qm", "seed two projects")
+    git(clone, "push", "-qu", "origin", "HEAD")
+    git(clone, "remote", "set-head", "origin", "-a")
+    monkeypatch.setitem(REPOS, "o/docs", Repo("o/docs", {"context": "context"}, clone=clone))
+    monkeypatch.setattr(context, "HOME", tmp_path)
+
+    woke: list[tuple[str, str]] = []
+
+    async def start_run(_id: str, effect: Effect, _state: State) -> tuple[str, str, dict[str, Any]]:
+        woke.append((effect.data.get("lane", ""), effect.data["run"]))
+        return "run.started", effect.data["run"], {"host": "local", "pid": 1}
+
+    async def noop(*_: Any) -> None:
+        return None
+
+    executors = {
+        "context.read": context.read,
+        "run.start": start_run,
+        "run.follow": noop,
+        "channel.create": noop,
+        "publish": noop,
+        "title": noop,
+        "judge": noop,
+        "react": noop,
+    }
+    store = log.DriveLog(tmp_path / "drives.db")
+    drives = Drives(store, executors, now=lambda: 100.0)
+    du, da, db = drives.open("drive-u"), drives.open("drive-a"), drives.open("drive-b")
+
+    async def drain() -> None:
+        while tasks := [t for d in drives.daemons.values() for t in d.running if not t.done()]:
+            await asyncio.gather(*tasks)
+
+    try:
+        du.submit("lane.configured", "lane-u", {"channel": "C0"})
+        da.submit("lane.configured", "lane-a", {"channel": "C1", "context": "o/docs:context/proj-a"})
+        db.submit("lane.configured", "lane-b", {"channel": "C2", "context": "o/docs:context/proj-b"})
+        await drain()
+        assert [r.id for r in da.state.of(Record)] == ["proj-a/CH01"]
+        assert [r.id for r in db.state.of(Record)] == ["proj-b/CH01"]
+        assert list(du.state.of(Record)) == []
+
+        (clone / "context/proj-a/rulings").mkdir(parents=True)
+        (clone / "context/proj-a/lanes/lane-a").mkdir(parents=True)
+        (clone / "context/proj-b/rulings").mkdir(parents=True)
+        (clone / "context/proj-a/rulings/RL001-a.md").write_text(
+            "---\nid: RL001\nkind: ruling\nstatus: ruled\nlane: lane-a\n---\n# Alpha rule\n> Alpha rule only\n"
+        )
+        (clone / "context/proj-a/lanes/lane-a/DV-lane-a-01.md").write_text(
+            "---\nid: DV-lane-a-01\nkind: deviation\nstatus: open\ncites: [CH01:AC1]\nlane: lane-a\n---\n# Alpha dev\n"
+        )
+        (clone / "context/proj-a/plans/CH01-a.md").unlink()
+        (clone / "context/proj-b/rulings/RL001-b.md").write_text(
+            "---\nid: RL001\nkind: ruling\nstatus: ruled\nlane: lane-b\n---\n# Beta rule\n> Beta rule only\n"
+        )
+        git(clone, "add", "-A")
+        git(clone, "commit", "-qm", "mixed commit one")
+        git(clone, "push", "-qu", "origin", "HEAD")
+        sha1 = git(clone, "rev-parse", "HEAD")
+
+        # Unrelated drive first with a single record must not claim it or block the rightful owner.
+        rl_a = {
+            "id": "proj-a/RL001",
+            "project": "proj-a",
+            "kind": "ruling",
+            "path": "context/proj-a/rulings/RL001-a.md",
+            "title": "Alpha rule",
+            "status": "ruled",
+            "words": "Alpha rule only",
+            "lane": "lane-a",
+        }
+        du.submit("context.indexed", "o/docs", {"commit": sha1, "records": [rl_a], "removed": []})
+        assert list(du.state.of(Record)) == [] and list(du.state.of(Ruling)) == [] and woke == []
+
+        # Repo-wide mixed context.indexed delivered to unrelated drive first, then both owners sharing o/docs.
+        mixed = {
+            "commit": sha1,
+            "records": [
+                rl_a,
+                {
+                    "id": "proj-a/DV-lane-a-01",
+                    "project": "proj-a",
+                    "kind": "deviation",
+                    "path": "context/proj-a/lanes/lane-a/DV-lane-a-01.md",
+                    "title": "Alpha dev",
+                    "status": "open",
+                    "cites": ["CH01:AC1"],
+                    "lane": "lane-a",
+                },
+                {
+                    "id": "proj-b/RL001",
+                    "project": "proj-b",
+                    "kind": "ruling",
+                    "path": "context/proj-b/rulings/RL001-b.md",
+                    "title": "Beta rule",
+                    "status": "ruled",
+                    "words": "Beta rule only",
+                    "lane": "lane-b",
+                },
+            ],
+            "removed": ["context/proj-a/plans/CH01-a.md"],
+        }
+        for target in (du, da, db):
+            target.submit("context.indexed", "o/docs", mixed)
+        await drain()
+        assert list(du.state.of(Record)) == [] and list(du.state.of(Ruling)) == []
+        assert {r.id for r in da.state.of(Record)} == {"proj-a/RL001", "proj-a/DV-lane-a-01"}
+        assert {r.id for r in da.state.of(Ruling)} == {"ruling-proj-a/RL001"}
+        assert da.state["proj-a/DV-lane-a-01"].wait == until("lane-a")
+        assert {r.id for r in db.state.of(Record)} == {"proj-b/CH01", "proj-b/RL001"}
+        assert {r.id for r in db.state.of(Ruling)} == {"ruling-proj-b/RL001"}
+        assert [ln for ln, _ in woke] == ["lane-a"]
+        assert store.owner("proj-a/RL001") == "drive-a" and store.owner("proj-b/RL001") == "drive-b"
+
+        # Actual live merge ingestion: webhook.deliver -> context.merged -> context.read -> context.indexed.
+        for d in (da, db):
+            for r in list(d.state.live(Run)):
+                d.submit("run.ended", r.id, {"outcome": "ok"})
+        woke.clear()
+        (clone / "context/proj-a/plans/CH02-a.md").write_text("---\nid: CH02\nkind: chunk\nstatus: open\n---\n# A2\n")
+        (clone / "context/proj-b/plans/CH01-b.md").unlink()
+        (clone / "context/proj-b/lanes/lane-b").mkdir(parents=True)
+        (clone / "context/proj-b/lanes/lane-b/DV-lane-b-01.md").write_text(
+            "---\nid: DV-lane-b-01\nkind: deviation\nstatus: open\ncites: [CH01:AC1]\nlane: lane-b\n---\n# Beta dev\n"
+        )
+        git(clone, "add", "-A")
+        git(clone, "commit", "-qm", "mixed pr for both drives")
+        git(clone, "push", "-qu", "origin", "HEAD")
+        sha2 = git(clone, "rev-parse", "HEAD")
+        merged_hook = {"event": "pull_request", "state": "merged", "head": sha2, "numbers": [11], "base": "main"}
+        for target in (du, da, db):
+            webhook.deliver(target, "o/docs", merged_hook, sha2)
+        await drain()
+        assert list(du.state.of(Record)) == [] and list(du.state.of(Ruling)) == []
+        assert {r.id for r in da.state.of(Record)} == {"proj-a/RL001", "proj-a/DV-lane-a-01", "proj-a/CH02"}
+        assert {r.id for r in db.state.of(Record)} == {"proj-b/RL001", "proj-b/DV-lane-b-01"}
+        assert db.state["proj-b/DV-lane-b-01"].wait == until("lane-b")
+        assert [ln for ln, _ in woke] == ["lane-b"]
+        idx_a = [e for e in store.events("drive-a") if e.kind == "context.indexed"][-1].data
+        idx_b = [e for e in store.events("drive-b") if e.kind == "context.indexed"][-1].data
+        assert [r["id"] for r in idx_a["records"]] == ["proj-a/CH02"] and idx_a["removed"] == []
+        assert [r["id"] for r in idx_b["records"]] == ["proj-b/DV-lane-b-01"]
+        assert idx_b["removed"] == ["context/proj-b/plans/CH01-b.md"]
+
+        # one_drive remains enforced: saving drive-a's Record into drive-b still aborts.
+        store.db.execute("begin immediate")
+        with pytest.raises(sqlite3.IntegrityError, match="another drive"), store.db:
+            store.persist("drive-b", db.state, db.state.put(da.state["proj-a/RL001"]), {})
+    finally:
+        for d in drives.daemons.values():
+            if d.timer is not None:
+                d.timer.cancel()
+            for t in list(d.running):
+                t.cancel()
+        store.db.close()
+
+
+@pytest.mark.anyio
+async def test_scoped_serve_reloads_coordinator_sent_state_per_drive_across_restart(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import contextlib
+    import time as _time
+    from cc_unichat import run as _runner
+
+    now_ts, db_path = _time.time(), tmp_path / "log.db"
+    store = log.DriveLog(db_path)
+    sa, _ = store.append("drive-a", State(), now_ts - 20, "budget.configured", BUDGET, DEFAULT | {"scoped": True})
+    sa, _ = store.append("drive-a", sa, now_ts - 19, "lane.configured", "lane-a", {"channel": "C1"})
+    sb, _ = store.append("drive-b", State(), now_ts - 20, "budget.configured", BUDGET, DEFAULT | {"scoped": True})
+    sb, _ = store.append("drive-b", sb, now_ts - 19, "lane.configured", "lane-b", {"channel": "C2"})
+    store.db.close()
+    (tmp_path / "config.toml").write_text('owner = "U1"\n')
+
+    launches: list[tuple[list[str], dict[str, Any]]] = []
+
+    async def noop(*_: Any) -> None:
+        return None
+
+    monkeypatch.setattr(_runner, "HOME", tmp_path)
+    monkeypatch.setattr(_runner, "SENT", {})
+    monkeypatch.setattr(_runner, "verify_push_guard", lambda *a, **kw: asyncio.sleep(0))
+    monkeypatch.setattr(
+        _runner,
+        "detach",
+        lambda argv, stream, body, *a, **kw: (launches.append((list(argv), json.loads(body))), 7)[1],
+    )
+    monkeypatch.setattr(cli, "HOME", tmp_path)
+    monkeypatch.setattr(cli, "EXECUTORS", dict.fromkeys(cli.EXECUTORS, noop) | {"run.start": _runner.start})
+    monkeypatch.setattr(cli.changes, "REPOS", {})
+    monkeypatch.setattr(cli.cci, "drives", set)
+    monkeypatch.setattr(cli.intake, "subscriber", lambda *_: noop)
+    monkeypatch.setattr(cli.cci, "follower", lambda *_: noop)
+    monkeypatch.setattr(web.Web, "listen", lambda *_, **__: asyncio.sleep(0, result=[]))
+    monkeypatch.setenv("CCU_LOG_LOCK", str(tmp_path / "log.lock"))
+
+    async def start_serve() -> tuple[asyncio.Task[None], Drives]:
+        ready: asyncio.Future[Drives] = asyncio.get_running_loop().create_future()
+
+        async def on_webhook(d: Any, *_: Any) -> contextlib.AbstractAsyncContextManager[None]:
+            ready.set_result(d)
+            return contextlib.nullcontext()
+
+        monkeypatch.setattr(cli.webhook, "listen", on_webhook)
+        task = asyncio.create_task(cli.serve())
+        return task, await asyncio.wait_for(ready, 5.0)
+
+    async def drain(dr: Drives) -> None:
+        while tasks := [t for d in dr.daemons.values() for t in list(d.running)]:
+            await asyncio.gather(*tasks)
+
+    t1, dr1 = await start_serve()
+    try:
+        da1, db1 = dr1.daemons["drive-a"], dr1.daemons["drive-b"]
+        da1.submit("lane.asked", "lane-a", {"text": "Alpha drive"})
+        run_a1 = f"run-{da1.state.seq}"
+        db1.submit("lane.asked", "lane-b", {"text": "Beta drive"})
+        run_b1 = f"run-{db1.state.seq}"
+        await drain(dr1)
+        assert len(launches) == 2 and all("resume" not in argv and "projection" in body for argv, body in launches)
+        da1.submit("run.ended", run_a1, {"outcome": "ok", "session": "sess-a1"})
+        da1.submit("ruling", "lane-a", {"words": "alpha post-restart rule"})
+        rule_a = f"ruling-{da1.state.seq}"
+        db1.submit("run.ended", run_b1, {"outcome": "ok", "session": "sess-b1"})
+        db1.submit("ruling", "lane-b", {"words": "beta post-restart rule"})
+        await drain(dr1)
+        assert _runner.SENT == {}
+    finally:
+        t1.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await t1
+
+    # Colliding foreign sent rows + global SENT poison must not cross drives across restart.
+    raw_store = log.DriveLog(db_path)
+    try:
+        sent_b = raw_store.sent("drive-b")["lane-b"]
+        raw_store.db.execute(
+            "insert or replace into state values (?, ?, ?)",
+            ("drive-b", "sent:lane-a", json.dumps(log.enc(("run-wrong", {"brief": "foreign-b"})))),
+        )
+        raw_store.db.execute("delete from state where drive = ? and key = ?", ("drive-b", "sent:lane-b"))
+        raw_store.db.execute(
+            "insert or replace into state values (?, ?, ?)",
+            ("drive-a", "sent:lane-b", json.dumps(log.enc(sent_b))),
+        )
+    finally:
+        raw_store.db.close()
+    _runner.SENT["lane-a"] = ("run-global-wrong", {})
+    _runner.SENT["lane-b"] = sent_b
+    launches.clear()
+
+    t2, dr2 = await start_serve()
+    try:
+        da2, db2 = dr2.daemons["drive-a"], dr2.daemons["drive-b"]
+        da2.submit("lane.asked", "lane-a", {"text": "Alpha follow-up"})
+        await drain(dr2)
+        assert len(launches) == 1
+        argv_a, body_a = launches[0]
+        assert argv_a[-3:] == ["resume", "sess-a1", "-"]
+        assert "projection" not in body_a and "session" in body_a
+        assert body_a["changed"]["rulings"] == [{"id": rule_a, "words": "alpha post-restart rule"}]
+        assert "brief" not in body_a["changed"] and "beta post-restart rule" not in json.dumps(body_a)
+
+        db2.submit("lane.asked", "lane-b", {"text": "Beta follow-up"})
+        await drain(dr2)
+        assert len(launches) == 2
+        argv_b, body_b = launches[1]
+        assert "resume" not in argv_b and argv_b[-1] == "-"
+        assert body_b["projection"]["subject"]["id"] == "lane-b" and "changed" not in body_b
+        assert _runner.SENT["lane-a"] == ("run-global-wrong", {}) and _runner.SENT["lane-b"] == sent_b
+    finally:
+        t2.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await t2

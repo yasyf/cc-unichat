@@ -322,6 +322,9 @@ class Run(Subject):
                 out.add(("run_ask", aid))
         if self.finished is not None:
             out.add(("run_day", str(int(self.finished // 86400))))
+            kept = self.driver == "pi" and self.outcome in ("ok", "failed") and self.released is not True
+            if kept and self.host and self.workspace and self.session:
+                out.add(("pi_kept", ""))
         if self.session:
             out.add(("run_session", self.session))
         return out

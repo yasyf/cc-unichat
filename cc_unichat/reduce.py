@@ -78,16 +78,28 @@ def release(state: State, event: Event, id: str, stream: str, tries: int = 0, af
     return state.put(held), [Effect("host.release", {"release": held.id, "stream": stream})] if after is None else []
 
 
+def held_workspaces(state: State) -> set[str]:
+    held: set[str] = set()
+    for s in state.active.values():
+        if not s.open:
+            continue
+        if isinstance(s, Run) and s.workspace:
+            held.add(s.workspace)
+        elif isinstance(s, Task) and not lane_stopped(state, s.lane) and (rids := state.linked("run_of", s.id)):
+            runs = [state[rid] for rid in rids]
+            lost = [
+                r for r in runs
+                if r.workspace and r.outcome == "lost" and r.stream and r.released is not True
+                and host(r) == "remote" and not run_fenced(state, r)
+            ]
+            if lost:
+                latest = max((seq(o.id) for o in runs if o.workspace and o.outcome != "lost"), default=-1)
+                held.update(r.workspace for r in lost if r.workspace and seq(r.id) >= latest)
+    return held
+
+
 def workspace_held(state: State, ws: str | None) -> bool:
-    for r in state.of(Run) if ws else ():
-        if r.workspace == ws and r.open:
-            return True
-        if r.workspace == ws and r.outcome == "lost" and r.stream and r.released is not True and host(r) == "remote":
-            if isinstance(t := state.subjects.get(r.about), Task) and t.open and not lane_stopped(state, t.lane):
-                later = (o for o in state.of(Run) if o.about == t.id and o.workspace and o.outcome != "lost")
-                if not run_fenced(state, r) and not any(seq(o.id) > seq(r.id) for o in later):
-                    return True
-    return False
+    return bool(ws) and ws in held_workspaces(state)
 
 
 def keep_box(state: State, r: Subject | None) -> bool:
@@ -103,49 +115,93 @@ def releasing_workspaces(state: State, *, active: bool = False) -> set[str]:
     return {r.workspace for id in live if isinstance(r := state.subjects.get(id), Run) and r.workspace}
 
 
-def prior_pi(state: State, about: str, *, kept_only: bool = True, warm: bool = False) -> Run | None:
-    if not isinstance(task := state.subjects.get(about), Task):
+PiPool = tuple[dict[str, list[Run]], dict[tuple[str, str | None, str], list[Run]], set[str]]
+
+
+def pi_pool(state: State, *, warm: bool = False) -> PiPool:
+    unavail = releasing_workspaces(state, active=warm) | held_workspaces(state)
+    by_about: defaultdict[str, list[Run]] = defaultdict(list)
+    by_ask: defaultdict[tuple[str, str | None, str], list[Run]] = defaultdict(list)
+    for rid in state.linked("pi_kept", ""):
+        if (r := state[rid]).workspace not in unavail:
+            by_about[r.about].append(r)
+            if isinstance(pt := state.subjects.get(r.about), Task) and not pt.needs.get("node"):
+                by_ask[(pt.ask, pt.repo, pt.role)].append(r)
+    return by_about, by_ask, unavail
+
+
+def prior_pi(
+    state: State, about: str, *, kept_only: bool = True, warm: bool = False, _pool: PiPool | None = None
+) -> Run | None:
+    if not isinstance(task := state.subjects.get(about), Task) or (kept_only and not state.linked("pi_kept", "")):
         return None
-    busy = releasing_workspaces(state, active=warm) if kept_only else set()
 
-    def ok(r: Run) -> bool:
-        if r.driver != pi.DRIVER or r.finished is None or r.outcome not in ("ok", "failed"):
-            return False
-        kept = bool(r.host and r.workspace and r.session and r.released is not True) and r.workspace not in busy
-        return kept and not workspace_held(state, r.workspace) if kept_only else bool(r.head)
+    def pick(runs: Iterable[Run]) -> Run | None:
+        return max(runs, key=lambda r: (r.finished or 0.0, seq(r.id), -state.subjects.ordinal(r.id)), default=None)
 
-    def pick(runs: list[Run]) -> Run | None:
-        return max(runs, key=lambda r: (r.finished or 0.0, seq(r.id)), default=None)
+    by_about, by_ask, unavail = (_pool or pi_pool(state, warm=warm)) if kept_only else ({}, {}, set())
 
-    pool = [r for r in state.of(Run) if ok(r)]
-    if same := pick([r for r in pool if r.about == task.id]):
+    def of(tids: Iterable[str]) -> Run | None:
+        if kept_only:
+            return pick(r for tid in tids for r in by_about.get(tid, ()) if r.workspace not in unavail)
+        return pick(
+            r for tid in tids for rid in state.linked("run_of", tid)
+            if (r := state[rid]).driver == pi.DRIVER and r.finished is not None
+            and r.outcome in ("ok", "failed") and r.head
+        )
+
+    if same := of((task.id,)):
         return same
-    if not pool or task.needs.get("node") is not None:
+    if task.needs.get("node") is not None:
         return None
     after = {
         *task.after,
         *(w for d in task.after if isinstance(dt := state.subjects.get(d), Task) and (w := dt.needs.get("work"))),
     }
-    matched = [
-        (r, pt)
-        for r in pool
-        if isinstance(pt := state.subjects.get(r.about), Task) and pt.repo == task.repo and pt.role == task.role
+    dep_tids = [
+        d for d in after
+        if isinstance(pt := state.subjects.get(d), Task)
+        and pt.repo == task.repo and pt.role == task.role and pt.needs.get("node") != "review"
     ]
-    dep = pick([r for r, pt in matched if r.about in after and pt.needs.get("node") != "review"])
-    return dep or pick([r for r, pt in matched if pt.ask == task.ask and not pt.needs.get("node")])
+    if dep := of(dep_tids):
+        return dep
+    if kept_only:
+        return pick(r for r in by_ask.get((task.ask, task.repo, task.role), ()) if r.workspace not in unavail)
+    ask_tids = state.linked("of_ask", task.ask) if task.ask else (t.id for t in state.of(Task) if t.ask == task.ask)
+    return of(
+        tid for tid in ask_tids
+        if isinstance(pt := state.subjects.get(tid), Task)
+        and pt.repo == task.repo and pt.role == task.role and not pt.needs.get("node")
+    )
 
 
 def handoff_box(state: State, effects: list[Effect]) -> State:
-    for eff in (e for e in effects if e.kind == "run.start"):
-        prof = hosts.PROFILES["role"].get(role := eff.data["role"], {})
-        if prof.get("host") != "remote" or (nxt := state[eff.data["run"]]).workspace:
-            continue
-        prior = prior_pi(state, about := eff.data["about"], warm=True)
-        if prior and keep_box(state, prior) and pi.is_pi(role, prof, task_model=state[about].model):
+    starts = [
+        (eff.data["run"], eff.data["about"])
+        for eff in effects
+        if eff.kind == "run.start"
+        and (prof := hosts.PROFILES["role"].get(role := eff.data["role"], {})).get("host") == "remote"
+        and not state[eff.data["run"]].workspace
+        and isinstance(task := state.subjects.get(eff.data["about"]), Task)
+        and pi.is_pi(role, prof, task_model=task.model)
+    ]
+    warm_left = sum(1 for r in state.live(model.Release) if r.release_after is not None) if starts else 0
+    if not warm_left or not state.linked("pi_kept", ""):
+        return state
+    pool = pi_pool(state, warm=True)
+    for rid, about in starts:
+        if not warm_left:
+            break
+        prior = prior_pi(state, about, warm=True, _pool=pool)
+        if prior and prior.workspace and keep_box(state, prior):
             rel = state.subjects.get(f"release-{prior.id}")
             if isinstance(rel, model.Release) and rel.release_after is not None:
-                nxt = replace(nxt, host=prior.host, workspace=prior.workspace, session=prior.session, driver=pi.DRIVER)
+                nxt = replace(
+                    state[rid], host=prior.host, workspace=prior.workspace, session=prior.session, driver=pi.DRIVER
+                )
                 state = state.drop(rel.id).put(nxt)
+                pool[2].add(prior.workspace)
+                warm_left -= 1
     return state
 
 

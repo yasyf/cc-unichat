@@ -255,7 +255,7 @@ async def _serve_drives(db_path: Path) -> None:
     mailbox = _fault_mailbox(raw)
     table = dict(EXECUTORS)
     store = DriveLog(db_path)
-    running = Drives(store, table, fault_mailbox=mailbox)
+    running = Drives(store, table, replay=replay_remembering_sent, fault_mailbox=mailbox)
     dashboard = web.Web(running)
     try:
         table["subscribe"] = intake.subscriber(running.route_event, raw["owner"])
