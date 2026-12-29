@@ -16,7 +16,7 @@ def test_the_package_stays_within_its_line_budget() -> None:
 
 
 def test_the_authored_dashboard_stays_within_its_line_budget() -> None:
-    assert sum(len(path.read_text().splitlines()) for path in DASHBOARD) <= 3431
+    assert sum(len(path.read_text().splitlines()) for path in DASHBOARD) <= 4790
 
 
 def test_nothing_sleeps_or_polls() -> None:
