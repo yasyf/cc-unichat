@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
+import hmac
 import json
 import os
 import signal
@@ -15,7 +17,7 @@ from typing import Any
 import pytest
 from click.testing import CliRunner
 
-from cc_unichat import changes, config, effects, intake, log, picture, reduce, slack, spend, web
+from cc_unichat import changes, config, effects, hosts, intake, log, picture, reduce, slack, spend, web, webhook
 from cc_unichat.daemon import Drives
 from cc_unichat.model import OWNER, Ask, Decision, Effect, Lane, Post, Run, State, Task, Undo, Wait
 from ccu import cli
@@ -52,17 +54,7 @@ async def _stop_drives(dr: Drives, server: asyncio.Server | None = None) -> None
     if server is not None:
         server.close()
         await server.wait_closed()
-    tasks = [t for t in dr.tasks if not t.done()]
-    for dm in dr.daemons.values():
-        if dm.timer is not None:
-            dm.timer.cancel()
-        for t in list(dm.running):
-            t.cancel()
-            tasks.append(t)
-    for t in list(dr.tasks):
-        t.cancel()
-    if tasks:
-        await asyncio.gather(*tasks, return_exceptions=True)
+    await dr.close()
     dr.store.db.close()
 
 
@@ -342,7 +334,7 @@ async def test_slack_reply_once_two_drives_taps_queued_while_down_and_redelivere
 
 @pytest.mark.anyio
 async def test_schedule_missed_overdue_undo_and_publish_lease_fire_once_in_order_on_startup(tmp_path: Path) -> None:
-    """schedule.missed: overdue publish lease & Undo fire once in order without manual drain; late Undo refused."""
+    """schedule.missed: overdue publish lease & Undo fire once in order on ask-1 only; unrelated ask-2 stays intact."""
     db_path, sock = tmp_path / "drives.db", tmp_path / "ccu.sock"
     t0, t_boot = 1_000.0, 1_700.0
     opt_doc = {
@@ -390,9 +382,48 @@ async def test_schedule_missed_overdue_undo_and_publish_lease_fire_once_in_order
         ),
         seq=10,
     )
+    st_other = replace(
+        State().put(
+            Lane(id="lane-b", wait=None, channel="C2", asks=frozenset({"ask-2"})),
+            Ask(id="ask-2", wait=OWNER, words="unrelated drive", source="C2/1", lane="lane-b"),
+            Post(
+                id="post-future-2",
+                wait=Wait(deadline=t_boot + 600.0),
+                about="ask-2",
+                channel="C2",
+                doc=info_doc,
+                at=t0 - 50.0,
+                tries=1,
+                draft=False,
+                ref=None,
+            ),
+            Decision(
+                id="dec-2",
+                wait=None,
+                ask="ask-2",
+                lane="lane-b",
+                doc=opt_doc,
+                answer="Option B",
+                answered_at=t_boot - 10.0,
+                answer_seq=6,
+            ),
+            Undo(id="undo-dec-2", wait=Wait(deadline=t_boot + 600.0), decision="dec-2"),
+            Post(
+                id="post-dec-2",
+                wait=None,
+                about="dec-2",
+                channel="C2",
+                doc=opt_doc,
+                ref="https://slack.example/archives/C2/p6",
+                at=t_boot - 20.0,
+            ),
+        ),
+        seq=10,
+    )
     store0.db.execute("begin immediate")
     with store0.db:
         store0.persist("ask-1", State(), st0, {}, full=True)
+        store0.persist("ask-2", State(), st_other, {}, full=True)
     store0.db.close()
 
     published_posts: list[str] = []
@@ -410,6 +441,7 @@ async def test_schedule_missed_overdue_undo_and_publish_lease_fire_once_in_order
         for dm in dr.daemons.values():
             dm.ready = True
         dr.started()
+        ev2_after_start = len(store1.of("ask-2").events(after=0))
         server = await dr.listen(sock)
         for _ in range(40):
             await asyncio.sleep(0.01)
@@ -451,6 +483,16 @@ async def test_schedule_missed_overdue_undo_and_publish_lease_fire_once_in_order
 
         await asyncio.sleep(0.05)
         assert len([e for e in store1.of("ask-1").events(after=0) if e.kind == "deadline.fired"]) == 2
+
+        # Unrelated drive ask-2: zero cross-drive deadline firings, publishes, or undo/state mutations.
+        ev2 = store1.of("ask-2").events(after=0)
+        assert len(ev2) == ev2_after_start
+        assert not [e for e in ev2 if e.kind in ("deadline.fired", "post.published", "decision.undone")]
+        st2 = dr.daemons["ask-2"].state
+        assert st2["post-future-2"].open is True and st2["post-future-2"].ref is None
+        assert st2["post-future-2"].wait.deadline == t_boot + 600.0
+        assert st2["undo-dec-2"].open is True and st2["undo-dec-2"].wait.deadline == t_boot + 600.0
+        assert st2["dec-2"].answer == "Option B" and st2["dec-2"].open is False
     finally:
         await _stop_drives(dr, server)
 
@@ -459,7 +501,7 @@ async def test_schedule_missed_overdue_undo_and_publish_lease_fire_once_in_order
 async def test_github_context_bad_merged_config_keeps_old_one_operator_mail_across_restart_fixed_restarts_once(
     tmp_path: Path, layers: tuple[Path, Path], monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """github.context: bad merged config keeps old config, sends 1 operator mail across restart, fixed restarts once."""
+    """github.context: signed GitHub intake across 2 drives keeps old config, 1 mail on restart, fixed restarts 1x."""
     clone = published(tmp_path, "app", {"config.toml": '[budget]\nzone = "UTC"\n', "voice/gold.md": "# Old gold\n"})
     layers[0].write_text(f'[repos]\n"acme/app" = "{clone}"\n')
     source = tmp_path / "app-source"
@@ -478,18 +520,22 @@ async def test_github_context_bad_merged_config_keeps_old_one_operator_mail_acro
         "config.fetch": effects.EXECUTORS["config.fetch"],
         "operator.tell": fake_tell,
     }
-    db_path = tmp_path / "drives.db"
+    db_path, key = tmp_path / "drives.db", b"parity-webhook-secret"
     now = 1_700_000_000.0
+    other_doc = {
+        "title": "Unrelated?",
+        "blocks": [{"kind": "options", "options": [{"label": "Keep"}, {"label": "Skip"}]}],
+    }
     store0 = log.DriveLog(db_path)
-    st0 = replace(
+    st_cfg = replace(
         State().put(
-            Lane(id="lane-cfg", wait=None, channel="Ccfg", asks=frozenset({"ask-cfg"})),
+            Lane(id=hosts.META, wait=None, channel="Ccfg", asks=frozenset({"ask-cfg"})),
             Ask(
                 id="ask-cfg",
                 wait=OWNER,
                 words="config drive",
                 source="Ccfg/1",
-                lane="lane-cfg",
+                lane=hosts.META,
                 mail="ccu-ask-cfg",
                 operator="operator",
             ),
@@ -497,8 +543,32 @@ async def test_github_context_bad_merged_config_keeps_old_one_operator_mail_acro
                 id=spend.BUDGET,
                 wait=None,
                 ceilings={"0": 400.0, "1": 200.0, "2": 100.0},
-                meta=0.0,
+                meta=0.25,
                 zone="UTC",
+                scoped=True,
+            ),
+        ),
+        seq=5,
+    )
+    st_other = replace(
+        State().put(
+            Lane(id="lane-other", wait=None, channel="Coth", asks=frozenset({"ask-other"})),
+            Ask(
+                id="ask-other",
+                wait=OWNER,
+                words="unrelated drive",
+                source="Coth/1",
+                lane="lane-other",
+                mail="ccu-ask-other",
+                operator="operator",
+            ),
+            Decision(id="dec-other", wait=OWNER, ask="ask-other", lane="lane-other", doc=other_doc),
+            spend.Budget(
+                id=spend.BUDGET,
+                wait=None,
+                ceilings={"0": 400.0, "1": 200.0, "2": 100.0},
+                meta=0.0,
+                zone="America/New_York",
                 scoped=True,
             ),
         ),
@@ -506,59 +576,141 @@ async def test_github_context_bad_merged_config_keeps_old_one_operator_mail_acro
     )
     store0.db.execute("begin immediate")
     with store0.db:
-        store0.persist("ask-cfg", State(), st0, {}, full=True)
+        store0.persist("ask-cfg", State(), st_cfg, {}, full=True)
+        store0.persist("ask-other", State(), st_other, {}, full=True)
     store0.db.close()
+
+    async def send_merged_pr(port: int, guid: str, number: int, sha: str) -> int:
+        body = json.dumps(
+            {
+                "action": "closed",
+                "pull_request": {
+                    "number": number,
+                    "merged": True,
+                    "state": "closed",
+                    "title": f"config PR #{number}",
+                    "body": "",
+                    "head": {"sha": sha, "ref": f"cfg-{number}"},
+                    "base": {"ref": "main"},
+                    "merge_commit_sha": sha,
+                },
+                "repository": {"full_name": "acme/app"},
+            }
+        ).encode()
+        sig = "sha256=" + hmac.new(key, body, hashlib.sha256).hexdigest()
+        req = (
+            f"POST /webhook HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n"
+            f"X-GitHub-Event: pull_request\r\nX-GitHub-Delivery: {guid}\r\n"
+            f"X-Hub-Signature-256: {sig}\r\nContent-Length: {len(body)}\r\nConnection: close\r\n\r\n"
+        ).encode() + body
+        reader, writer = await asyncio.open_connection("127.0.0.1", port)
+        try:
+            writer.write(req)
+            await writer.drain()
+            head = await reader.readuntil(b"\r\n\r\n")
+            return int(head.split(b" ", 2)[1])
+        finally:
+            writer.close()
+            await writer.wait_closed()
+
+    async def wait_intake(dr: Drives, want_merged: int) -> None:
+        deadline = asyncio.get_running_loop().time() + 15.0
+        while asyncio.get_running_loop().time() < deadline:
+            n_merged = len([e for e in dr.store.of("ask-cfg").events(after=0) if e.kind == "config.merged"])
+            idle = (
+                not dr.store.has_deliveries()
+                and dr.store.db.execute("select 1 from inbox limit 1").fetchone() is None
+                and dr.store.db.execute("select 1 from outbox limit 1").fetchone() is None
+                and not dr.tasks
+                and not any(dm.running for dm in dr.daemons.values())
+            )
+            if n_merged >= want_merged and idle:
+                await asyncio.sleep(0)
+                return
+            await asyncio.sleep(0.02)
+        raise AssertionError(f"timed out waiting for {want_merged} config.merged deliveries to settle")
 
     (source / ".claude/unichat/config.toml").write_text('[budget]\nzone = "Not/A_Real_Zone"\n')
     git(source, "commit", "-qam", "broken config")
+    broken_full = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=source, text=True).strip()
     broken_sha = subprocess.check_output(["git", "log", "-1", "--format=%h"], cwd=source, text=True).strip()
 
     store1 = log.DriveLog(db_path)
     dr1 = Drives(store1, execs, now=lambda: now)
+    srv1 = None
     try:
-        dr1.daemons["ask-cfg"].ready = True
+        for dm in dr1.daemons.values():
+            dm.ready = True
         dr1.started()
         dr1.resume()
-        dr1.daemons["ask-cfg"].submit("config.merged", "acme/app", {"base": "main"})
-        await _settle(dr1)
+        ev_other_1 = len(store1.of("ask-other").events(after=0))
+        srv1 = await webhook.listen(dr1, key, port=0)
+        assert await send_merged_pr(srv1.sockets[0].getsockname()[1], "gh-cfg-bad-1", 101, broken_full) == 200
+        await wait_intake(dr1, 1)
         assert killed == []
         assert dr1.daemons["ask-cfg"].state[spend.BUDGET].zone == "UTC"
-        assert len(tells) == 1 and tells[0]["kind"] == "problem"
+        assert len(tells) == 1 and tells[0]["kind"] == "problem" and tells[0]["drive"] == "ask-cfg"
         probs = [e for e in store1.of("ask-cfg").events(after=0) if e.kind == "problem"]
         assert len(probs) == 1
         want_msg = f"ccu kept the config it loaded: .claude/unichat/config.toml at {broken_sha} fails startup"
         assert want_msg in probs[0].data["words"]
+        # Unrelated drive ask-other untouched by signed GitHub webhook delivery.
+        ev_o1 = store1.of("ask-other").events(after=0)
+        assert len(ev_o1) == ev_other_1
+        assert not [e for e in ev_o1 if e.kind in ("config.merged", "problem", "github")]
+        assert dr1.daemons["ask-other"].state["dec-other"].open is True
+        assert dr1.daemons["ask-other"].state[spend.BUDGET].zone == "America/New_York"
     finally:
+        if srv1 is not None:
+            await srv1.wait_closed()
         await _stop_drives(dr1)
 
     (source / ".claude/unichat/voice/gold.md").write_text("# Updated gold\n")
     git(source, "commit", "-qam", "non-config change")
+    gold_full = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=source, text=True).strip()
 
     store2 = log.DriveLog(db_path)
     dr2 = Drives(store2, execs, now=lambda: now + 30.0)
+    srv2 = None
     try:
-        dr2.daemons["ask-cfg"].ready = True
+        for dm in dr2.daemons.values():
+            dm.ready = True
         dr2.started()
         dr2.resume()
         await _settle(dr2)
-        dr2.daemons["ask-cfg"].submit("config.merged", "acme/app", {"base": "main"})
-        await _settle(dr2)
+        ev_other_2 = len(store2.of("ask-other").events(after=0))
+        srv2 = await webhook.listen(dr2, key, port=0)
+        port2 = srv2.sockets[0].getsockname()[1]
+
+        # Non-config merge across restart: still 1 operator mail total, 0 SIGTERM, ask-other untouched.
+        assert await send_merged_pr(port2, "gh-cfg-gold-2", 102, gold_full) == 200
+        await wait_intake(dr2, 2)
         assert len(tells) == 1
         assert killed == []
         assert dr2.daemons["ask-cfg"].state[spend.BUDGET].zone == "UTC"
 
+        # Fixed config merge through real signed GitHub intake: restarts once (SIGTERM), then no second restart.
         (source / ".claude/unichat/config.toml").write_text('[budget]\nzone = "UTC"\n')
         git(source, "commit", "-qam", "fixed config")
-        dr2.daemons["ask-cfg"].submit("config.merged", "acme/app", {"base": "main"})
-        await _settle(dr2)
-        await asyncio.sleep(0)
+        fixed_full = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=source, text=True).strip()
+        assert await send_merged_pr(port2, "gh-cfg-fix-3", 103, fixed_full) == 200
+        await wait_intake(dr2, 3)
         assert killed == [(os.getpid(), signal.SIGTERM)]
-        dr2.daemons["ask-cfg"].submit("config.merged", "acme/app", {"base": "main"})
-        await _settle(dr2)
-        await asyncio.sleep(0)
+
+        assert await send_merged_pr(port2, "gh-cfg-dup-4", 104, fixed_full) == 200
+        await wait_intake(dr2, 4)
         assert killed == [(os.getpid(), signal.SIGTERM)]
         assert len(tells) == 1
+
+        # Unrelated drive ask-other still completely intact across all 4 signed webhook merges and restart.
+        ev_o2 = store2.of("ask-other").events(after=0)
+        assert len(ev_o2) == ev_other_2
+        assert not [e for e in ev_o2 if e.kind in ("config.merged", "problem", "github")]
+        assert dr2.daemons["ask-other"].state["dec-other"].open is True
+        assert dr2.daemons["ask-other"].state[spend.BUDGET].zone == "America/New_York"
     finally:
+        if srv2 is not None:
+            await srv2.wait_closed()
         await _stop_drives(dr2)
 
 
