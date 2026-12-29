@@ -2701,18 +2701,22 @@ async def test_pi_bash_start_and_auto_retry_progress_without_leaking_sensitive_t
         stepped=100.0,
     )
     state = State().put(
-        Lane(id="lane-a", wait=None),
+        Lane(id="lane-a", wait=None, channel=None),
         Ask(id="ask-1", wait=OWNER, words="ship fix", source="ask-1", lane="lane-a"),
-        Task(id="task-1", wait=Wait(until=("run-1",)), ask="ask-1", lane="lane-a", role="implement", brief="fix"),
+        Task(
+            id="task-1", wait=Wait(until=frozenset({"run-1"})), ask="ask-1", lane="lane-a", role="implement", brief="fix"
+        ),
         r0,
     )
 
     async def poll(off: int, at: float) -> tuple[int, dict[str, Any]]:
         nonlocal state
         with stream.open("rb") as fh:
-            kind, _, data = await asyncio.wait_for(run.appended(fh, state["run-1"], off, wake, head=head), 1.0)
+            out = await asyncio.wait_for(run.appended(fh, state["run-1"], off, wake, head=head), 1.0)
+        assert out is not None
+        kind, _, data = out
         assert kind == "run.alive"
-        state, _ = reduce.apply(state, Event(seq=state.seq + 1, at=at, kind=kind, subject="run-1", data=data))
+        state, _ = step(state, state.seq + 1, kind, "run-1", data, at=at)
         return data["offset"], data
 
     off = stream.stat().st_size
@@ -2733,10 +2737,7 @@ async def test_pi_bash_start_and_auto_retry_progress_without_leaking_sensitive_t
     write({"type": "tool_execution_update", "toolCallId": "c2", "toolName": "bash", "args": {"command": "gh run watch"}})
     off, d2 = await poll(off, 260.0)
     assert "progress" not in d2 and (state["run-1"].progress, state["run-1"].stepped) == ("Waiting for CI", 200.0)
-    probe_ev = Event(
-        seq=state.seq + 1, at=300.0, kind="run.alive", subject="run-1", data={"progress": run.inspect_stream(stream)[4]}
-    )
-    state, _ = reduce.apply(state, probe_ev)
+    state, _ = step(state, state.seq + 1, "run.alive", "run-1", {"progress": run.inspect_stream(stream)[4]}, at=300.0)
     assert (state["run-1"].progress, state["run-1"].stepped) == ("Waiting for CI", 200.0)
 
     write(
