@@ -4225,3 +4225,100 @@ async def test_joined_new_drive_intake_atomic_allocation_and_shared_cci_mailbox(
         await cci_srv.wait_closed()
         await slack_srv.wait_closed()
 
+
+def test_thin_ccu_and_cli_two_drive_reads_stay_scoped_and_enforce_refusals(tmp_path: Path) -> None:
+    """Both thin ccu and cc_unichat CLI read two-drive show/log/spend with no mixed rows and enforce refusals."""
+    state_root = tmp_path / "state"
+    home = state_root / "cc-unichat"
+    home.mkdir(parents=True)
+    db_path = home / "log.db"
+    now_ts = time.time()
+    start, end = spend.bounds(now_ts, "UTC")
+    plan = spend.Budget(id=BUDGET, wait=Wait(deadline=end), ceilings={"0": 5000.0, "1": 3000.0, "2": 3500.0}, meta=0.0, zone="UTC", drive=1000.0, scoped=True)
+    store = log.DriveLog(db_path)
+    try:
+        for dr, lane, ask, task, run_open, run_done, usd, tok in (
+            ("drive-a", "lane-a", "ask-10", "task-10", "run-10", "run-11", 12.0, "alpha-only-tok"),
+            ("drive-b", "lane-b", "ask-20", "task-20", "run-20", "run-21", 34.0, "beta-only-tok"),
+        ):
+            sl = store.of(dr)
+            st = State().put(
+                plan,
+                Lane(id=lane, wait=OWNER, channel=f"C-{dr}"),
+                Ask(id=ask, wait=OWNER, words=f"Drive {dr}", source=ask, lane=lane),
+                Task(id=task, wait=until(run_open), ask=ask, lane=lane, brief=f"Work {dr}", role="operator", needs={"node": "work"}),
+                Run(id=run_open, wait=Wait(deadline=end), role="operator", about=task, lane=lane, started=start + 1.0, dollars=usd),
+                Run(id=run_done, wait=None, role="implement", about=task, lane=lane, started=start + 1.0, finished=start + 2.0, stream=f"/tmp/{run_done}.log", outcome="ok"),
+            )
+            with store.db:
+                sl.persist(State(), st, {}, full=True)
+            sl.append(st, start + 3.0, "ruling", lane, {"words": tok, "source": ask})
+    finally:
+        store.db.close()
+
+    base_env = {k: v for k, v in os.environ.items() if not k.startswith("CCU_")} | {"XDG_STATE_HOME": str(state_root)}
+    thin_guard = "import sys, ccu; ccu.main(); sys.exit(any(m.startswith('cc_unichat') for m in sys.modules))"
+    runners = (("thin", [sys.executable, "-c", thin_guard]), ("cli", [sys.executable, "-m", "cc_unichat"]))
+
+    def run_cli(prefix: list[str], extra_env: dict[str, str], *argv: str) -> subprocess.CompletedProcess[str]:
+        return subprocess.run([*prefix, *argv], env=base_env | extra_env, capture_output=True, text=True, timeout=15.0)
+
+    for label, prefix in runners:
+        for dr, lane, other_lane, ask, other_ask, usd, tok, other_tok in (
+            ("drive-a", "lane-a", "lane-b", "ask-10", "ask-20", 12.0, "alpha-only-tok", "beta-only-tok"),
+            ("drive-b", "lane-b", "lane-a", "ask-20", "ask-10", 34.0, "beta-only-tok", "alpha-only-tok"),
+        ):
+            env = {"CCU_DRIVE": dr}
+            for argv in (("show",), ("show", "--all")):
+                res = run_cli(prefix, env, *argv)
+                assert res.returncode == 0, (label, dr, argv, res.stderr)
+                assert other_lane not in res.stdout and other_ask not in res.stdout
+            listed = run_cli(prefix, env, "show", "--list")
+            assert listed.returncode == 0 and lane in json.loads(listed.stdout) and other_lane not in json.loads(listed.stdout)
+            shown = run_cli(prefix, env, "show", ask)
+            assert shown.returncode == 0 and json.loads(shown.stdout)["id"] == ask
+            foreign = run_cli(prefix, env, "show", other_ask)
+            assert foreign.returncode == 0 and json.loads(foreign.stdout) == {"unknown": other_ask}
+            hosts_j = run_cli(prefix, env, "show", "--json")
+            assert hosts_j.returncode == 0 and json.loads(hosts_j.stdout)["released"] == 1
+            assert all(r["run"].startswith("run-1" if dr == "drive-a" else "run-2") for r in json.loads(hosts_j.stdout)["local"])
+            logged = run_cli(prefix, env, "log")
+            assert logged.returncode == 0 and tok in logged.stdout and other_tok not in logged.stdout
+            found_tok = run_cli(prefix, env, "log", "--text", tok)
+            miss_tok = run_cli(prefix, env, "log", "--text", other_tok)
+            assert found_tok.returncode == 0 and tok in found_tok.stdout and miss_tok.returncode == 0 and miss_tok.stdout.strip() == ""
+            spent_j = run_cli(prefix, env, "spend", "--json")
+            assert spent_j.returncode == 0 and json.loads(spent_j.stdout)["dollars"] == usd
+            spent_txt = run_cli(prefix, env, "spend")
+            assert spent_txt.returncode == 0 and f"${usd:,.2f}" in spent_txt.stdout
+            spent_own = run_cli(prefix, env, "spend", ask)
+            spent_other = run_cli(prefix, env, "spend", other_ask)
+            assert spent_own.returncode == 0 and f"${usd:,.2f}" in spent_own.stdout
+            assert spent_other.returncode == 0 and f"No drive {other_ask}" in spent_other.stdout
+
+        conflict = run_cli(prefix, {"CCU_DRIVE": "drive-a"}, "log", "--drive", "drive-b")
+        assert conflict.returncode != 0 and "conflicting drive" in (conflict.stderr + conflict.stdout)
+        explicit_b = run_cli(prefix, {}, "log", "--drive", "drive-b")
+        assert explicit_b.returncode == 0 and "beta-only-tok" in explicit_b.stdout and "alpha-only-tok" not in explicit_b.stdout
+
+        implicit = run_cli(prefix, {"CCU_RUN": "run-10"}, "show", "ask-10")
+        assert implicit.returncode == 0 and json.loads(implicit.stdout)["id"] == "ask-10"
+        closed = run_cli(prefix, {"CCU_RUN": "run-11"}, "show", "ask-10")
+        assert closed.returncode != 0 and "closed" in (closed.stderr + closed.stdout)
+        missing = run_cli(prefix, {}, "show", "ask-10")
+        assert missing.returncode != 0 and "drive id is required" in (missing.stderr + missing.stdout)
+
+    got_data_only, err = ccu.local_read({"kind": "show", "subject": "ask-10", "data": {"drive": "drive-a"}}, home)
+    assert err is None and got_data_only is not None and got_data_only["id"] == "ask-10"
+    assert "conflicting drive" in (ccu.local_read({"drive": "drive-a", "kind": "show", "subject": "ask-10", "data": {"drive": "drive-b"}}, home)[1] or "")
+    store2 = log.DriveLog(db_path)
+    try:
+        store2.db.execute("drop trigger if exists one_drive")
+        raw_r = store2.db.execute("select data from subjects where drive = 'drive-a' and id = 'run-10'").fetchone()[0]
+        store2.db.execute("insert into subjects values('drive-b', 'run-10', 'Run', ?)", (raw_r,))
+        store2.db.commit()
+    finally:
+        store2.db.close()
+    assert "ambiguous" in (ccu.local_read({"kind": "show", "subject": "ask-10", "data": {"run": "run-10"}}, home)[1] or "")
+
+

@@ -2125,7 +2125,7 @@ class Web:
                             elif body.get("kind") in ("show", "spend", "log"):
                                 data = {**(body.get("data") or {}), "run": auth_run.id}
                                 with self._reader(dr) as ro:
-                                    ans = read_db(ro.db, body["kind"], body.get("subject", ""), data, now=self.daemon.now(), local=False, drive=dr)
+                                    ans = read_db(ro.db, body["kind"], body.get("subject", ""), data, now=self.daemon.now(), local=False, drive=dr, prof=config.settings())
                                 reply = response(403 if "refused" in ans else 200, json.dumps(ans, default=sorted).encode())
                             else:
                                 data = {**(body.get("data") or {}), "run": auth_run.id}
@@ -2150,7 +2150,7 @@ class Web:
                             elif body.get("kind") in ("show", "spend", "log"):
                                 data = {**(body.get("data") or {}), "run": live[0].id}
                                 with self._reader(dr) as ro:
-                                    ans = read_db(ro.db, body["kind"], body.get("subject", ""), data, now=self.daemon.now(), local=False, drive=None)
+                                    ans = read_db(ro.db, body["kind"], body.get("subject", ""), data, now=self.daemon.now(), local=False, drive=None, prof=config.settings())
                                 reply = response(403 if "refused" in ans else 200, json.dumps(ans, default=sorted).encode())
                             else:
                                 data = {**(body.get("data") or {}), "run": live[0].id}
