@@ -4988,8 +4988,14 @@ def test_thin_ccu_and_cli_two_drive_reads_stay_scoped_and_enforce_refusals(tmp_p
         assert implicit.returncode == 0 and json.loads(implicit.stdout)["id"] == "ask-10"
         closed = run_cli(prefix, {"CCU_RUN": "run-11"}, "show", "ask-10")
         assert closed.returncode != 0 and "closed" in (closed.stderr + closed.stdout)
-        missing = run_cli(prefix, {}, "show", "ask-10")
-        assert missing.returncode != 0 and "drive id is required" in (missing.stderr + missing.stdout)
+        resolved = run_cli(prefix, {}, "show", "ask-10")
+        assert resolved.returncode == 0 and json.loads(resolved.stdout)["id"] == "ask-10"
+        no_subj = run_cli(prefix, {}, "show")
+        assert no_subj.returncode == 0 and "drive-a" in no_subj.stdout and "drive-b" in no_subj.stdout
+        unknown = run_cli(prefix, {}, "show", "no-such-id")
+        assert unknown.returncode != 0 and "unknown subject no-such-id" in (unknown.stderr + unknown.stdout)
+
+    assert ccu.local_read({"kind": "show", "subject": "ask-10", "data": {}}, home)[1] == "drive id is required"
 
     got_data_only, err = ccu.local_read({"kind": "show", "subject": "ask-10", "data": {"drive": "drive-a"}}, home)
     assert err is None and got_data_only is not None and got_data_only["id"] == "ask-10"
@@ -6461,3 +6467,205 @@ async def test_linked_page_shell_isolation_closing_tags_redaction_links_and_csp(
                 t.cancel()
         store.db.close()
 
+
+@pytest.mark.anyio
+async def test_terminal_cli_drive_resolution_steer_reads_writes_collisions_and_scripts(tmp_path: Path) -> None:
+    """Parity for command.steer-lane-name and command.no-drive (895118 / 895226):
+    From a terminal or script (no CCU_DRIVE/CCU_RUN/CCU_URL), resolve lane name or any id to its unique stored drive
+    for reads and writes, refuse ambiguity printing matching drives, never guess unknown, list drives with no subject,
+    and preserve explicit drive, scoped worker, shared operator, and raw RPC isolation rules."""
+    import stat
+
+    state_root = tmp_path / "xdg"
+    home = state_root / "cc-unichat"
+    home.mkdir(parents=True)
+    db_path, sock = home / "log.db", home / "ccu.sock"
+    fake_bin, cci_log = tmp_path / "bin", tmp_path / "cci_calls.jsonl"
+    fake_bin.mkdir()
+    fake_cci = fake_bin / "cci"
+    fake_cci.write_text(
+        f"#!{sys.executable}\nimport json, pathlib, sys\n"
+        f"with pathlib.Path({str(cci_log)!r}).open('a') as f:\n"
+        f"    f.write(json.dumps(sys.argv[1:]) + '\\n')\n"
+    )
+    fake_cci.chmod(fake_cci.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
+
+    now = time.time()
+    start, end = spend.bounds(now, "UTC")
+    plan = spend.Budget(
+        id=BUDGET, wait=Wait(deadline=end), ceilings={"0": 5000.0, "1": 3000.0, "2": 3500.0},
+        meta=0.0, zone="UTC", drive=1000.0, scoped=True,
+    )
+    shared_ruling = Ruling(id="ruling-shared", wait=None, scope="ops", words="shared rule", source="ask-10", at=start + 1.0)
+    store = log.DriveLog(db_path)
+    for dr, lane, ask, task, run_open, run_done, mail, op, usd, tok in (
+        ("drive-a", "lane-a", "ask-10", "task-10", "run-10", "run-11", "ccu-ask-10", "op-a", 12.0, "alpha-tok"),
+        ("drive-b", "lane-b", "ask-20", "task-20", "run-20", "run-21", "ccu", "operator", 34.0, "beta-tok"),
+    ):
+        sl = store.of(dr)
+        st = State().put(
+            plan,
+            shared_ruling,
+            Lane(id=lane, wait=OWNER, channel=f"C-{dr}"),
+            Ask(id=ask, wait=OWNER, words=f"Drive {dr}", source=ask, lane=lane, mail=mail, operator=op),
+            Task(id=task, wait=until(run_open), ask=ask, lane=lane, brief=f"Work {dr}", role="builder", needs={"node": "work"}),
+            Run(id=run_open, wait=Wait(deadline=end), role="builder", about=task, lane=lane, started=start + 1.0, dollars=usd),
+            Run(id=run_done, wait=None, role="implement", about=task, lane=lane, started=start + 1.0, finished=start + 2.0, outcome="ok"),
+        )
+        with store.db:
+            sl.persist(State(), st, {}, full=True)
+        sl.append(st, start + 3.0, "ruling", lane, {"words": tok, "source": ask})
+    st_arch = State().put(
+        Lane(id="lane-arch", wait=None, channel="C-arch", stopped="done"),
+        Ask(id="ask-arch", wait=None, words="Archived", source="ask-arch", lane="lane-arch", stopped="done"),
+        Task(id="old-task-9", wait=None, ask="ask-arch", lane="lane-arch", brief="old", outcome="stopped"),
+    )
+    with store.db:
+        store.persist("archive", State(), st_arch, {}, full=True)
+        store.db.execute(log.DRIVE_META, ("archive", "inert", "true"))
+
+    noop = lambda *_a, **_k: asyncio.sleep(0)
+    execs = dict.fromkeys(("run.start", "run.stop", "run.follow", "run.steer", "publish", "title", "judge", "react", "cci.follow", "cci.reads", "subscribe", "operator.tell"), noop)
+    drives = Drives(store, execs)
+    drives.started()
+    sock_srv = await drives.listen(sock)
+
+    base_env = {k: v for k, v in os.environ.items() if not k.startswith("CCU_")} | {
+        "XDG_STATE_HOME": str(state_root),
+        "PATH": f"{fake_bin}:{os.environ.get('PATH', '')}",
+    }
+    thin_guard = "import sys, ccu; ccu.main(); sys.exit(any(m.startswith('cc_unichat') for m in sys.modules))"
+    runners = (("thin", [sys.executable, "-c", thin_guard]), ("cli", [sys.executable, "-m", "cc_unichat"]))
+
+    async def run_sub(cmd: list[str], extra_env: dict[str, str] | None = None) -> subprocess.CompletedProcess[str]:
+        return await asyncio.to_thread(
+            subprocess.run, cmd, env=base_env | (extra_env or {}), capture_output=True, text=True, timeout=15.0
+        )
+
+    def cci_posts() -> list[list[str]]:
+        return [json.loads(line) for line in cci_log.read_text().splitlines() if line] if cci_log.exists() else []
+
+    try:
+        # 1. Reads from terminal without CCU_DRIVE/CCU_RUN (both thin ccu:main and full cli).
+        for label, prefix in runners:
+            for subj, want_id in (("lane-a", "lane-a"), ("ask-10", "ask-10"), ("task-10", "task-10"), ("run-10", "run-10"), ("old-task-9", "old-task-9")):
+                res = await run_sub([*prefix, "show", subj])
+                assert res.returncode == 0 and json.loads(res.stdout)["id"] == want_id, (label, subj, res.stderr)
+            r_list = await run_sub([*prefix, "show", "lane-a", "--list"])
+            assert r_list.returncode == 0 and "ask-10" in json.loads(r_list.stdout) and "ask-20" not in json.loads(r_list.stdout)
+            r_drv = await run_sub([*prefix, "show", "drive-a"])
+            assert r_drv.returncode == 0 and "lane-a" in r_drv.stdout and "lane-b" not in r_drv.stdout
+            r_log = await run_sub([*prefix, "log", "lane-a"])
+            assert r_log.returncode == 0 and "alpha-tok" in r_log.stdout and "beta-tok" not in r_log.stdout
+            r_log_dr = await run_sub([*prefix, "log", "--drive", "lane-b", "--text", "beta-tok"])
+            assert r_log_dr.returncode == 0 and "beta-tok" in r_log_dr.stdout and "alpha-tok" not in r_log_dr.stdout
+            r_sp_ask = await run_sub([*prefix, "spend", "ask-10"])
+            assert r_sp_ask.returncode == 0 and "$12.00" in r_sp_ask.stdout
+            r_sp_ln = await run_sub([*prefix, "spend", "lane-a"])
+            assert r_sp_ln.returncode == 0 and "$12.00" in r_sp_ln.stdout
+            r_sp_dr = await run_sub([*prefix, "spend", "drive-b"])
+            assert r_sp_dr.returncode == 0 and "$34.00" in r_sp_dr.stdout
+
+            # 2. No subject at all lists drives (show exits 0; log/spend refuse with drives list).
+            for argv in (("show",), ("show", "--all")):
+                r_no = await run_sub([*prefix, *argv])
+                assert r_no.returncode == 0, (label, argv, r_no.stderr)
+                assert all(x in r_no.stdout for x in ("drive-a", "lane-a", "drive-b", "lane-b", "archive"))
+            r_nolist = await run_sub([*prefix, "show", "--list"])
+            assert r_nolist.returncode == 0 and {"drive-a", "drive-b", "archive"} <= set(json.loads(r_nolist.stdout))
+            r_nojson = await run_sub([*prefix, "show", "--json"])
+            assert r_nojson.returncode == 0 and {r["drive"] for r in json.loads(r_nojson.stdout)["drives"]} == {"archive", "drive-a", "drive-b"}
+            for argv in (("log",), ("spend",)):
+                r_req = await run_sub([*prefix, *argv])
+                out_req = r_req.stderr + r_req.stdout
+                assert r_req.returncode != 0 and "drive id is required" in out_req and "drive-a" in out_req and "drive-b" in out_req
+
+            # 3. Collisions refuse with matching drives; unknown never guesses.
+            for argv in (("show", "ruling-shared"), ("show", "budget"), ("log", "ruling-shared"), ("spend", "ruling-shared")):
+                r_amb = await run_sub([*prefix, *argv])
+                out_amb = r_amb.stderr + r_amb.stdout
+                assert r_amb.returncode != 0 and "ambiguous" in out_amb and "drive-a" in out_amb and "drive-b" in out_amb
+            for argv in (("show", "ghost-id"), ("log", "ghost-id"), ("spend", "ghost-id")):
+                r_unk = await run_sub([*prefix, *argv])
+                assert r_unk.returncode != 0 and "unknown subject ghost-id" in (r_unk.stderr + r_unk.stdout)
+
+        # 4. Explicit drive, scoped worker, closed run, and raw RPC rules preserved.
+        r_exp = await run_sub([sys.executable, "-c", thin_guard, "show", "ask-10"], {"CCU_DRIVE": "drive-b"})
+        assert r_exp.returncode == 0 and json.loads(r_exp.stdout) == {"unknown": "ask-10"}
+        r_exp_steer = await run_sub([sys.executable, "-m", "cc_unichat", "steer", "lane-a", "no cross"], {"CCU_DRIVE": "drive-b"})
+        assert r_exp_steer.returncode != 0 and "works in no drive" in (r_exp_steer.stderr + r_exp_steer.stdout)
+        r_wk_read = await run_sub([sys.executable, "-c", thin_guard, "show", "ask-20"], {"CCU_RUN": "run-10"})
+        assert r_wk_read.returncode == 0 and json.loads(r_wk_read.stdout) == {"unknown": "ask-20"}
+        r_wk_write = await run_sub([sys.executable, "-m", "cc_unichat", "stop", "task-20", "no"], {"CCU_RUN": "run-10"})
+        assert r_wk_write.returncode != 0
+        r_closed = await run_sub([sys.executable, "-c", thin_guard, "show", "ask-10"], {"CCU_RUN": "run-11"})
+        assert r_closed.returncode != 0 and "closed" in (r_closed.stderr + r_closed.stdout)
+        assert drives.answer({"kind": "show", "subject": "ask-10"}) == {"refused": "drive id is required"}
+        assert ccu.local_read({"kind": "show", "subject": "ask-10", "data": {}}, home)[1] == "drive id is required"
+        assert cci_posts() == []
+
+        # 5. Terminal writes without CCU_DRIVE: steer (private + shared operator), title, pause/resume, operator, stop, fresh lane, inert refusal.
+        r_st_a = await run_sub([sys.executable, "-m", "cc_unichat", "steer", "lane-a", "Check PR #12", "--brief", "v2 brief", "--ledger", "Op note"])
+        assert r_st_a.returncode == 0, r_st_a.stderr + r_st_a.stdout
+        assert drives.daemons["drive-a"].state["lane-a"].brief == "v2 brief"
+        r_st_b = await run_sub([sys.executable, "-m", "cc_unichat", "steer", "lane-b", "Shared op ping"])
+        assert r_st_b.returncode == 0, r_st_b.stderr + r_st_b.stdout
+        assert cci_posts() == [
+            ["post", "--drive", "ccu-ask-10", "--lane", "op-a", "--kind", "note", "--to", "lane-a@ccu-ask-10", "Check PR #12"],
+            ["post", "--drive", "ccu", "--lane", "operator", "--kind", "note", "--to", "lane-b@ccu", "Shared op ping"],
+        ]
+        r_title = await run_sub([sys.executable, "-m", "cc_unichat", "title", "ask-10", "Alpha renamed"])
+        assert r_title.returncode == 0 and drives.daemons["drive-a"].state["ask-10"].title == "Alpha renamed"
+        r_op = await run_sub([sys.executable, "-m", "cc_unichat", "drive", "operator", "lane-a", "--session", "sess-a"])
+        assert r_op.returncode == 0 and drives.daemons["drive-a"].state["ask-10"].operator_session == "sess-a"
+        r_pause = await run_sub([sys.executable, "-m", "cc_unichat", "drive", "pause", "lane-a", "break"])
+        assert r_pause.returncode == 0 and store.paused("drive-a")
+        r_res = await run_sub([sys.executable, "-m", "cc_unichat", "drive", "resume", "ask-10"])
+        assert r_res.returncode == 0 and not store.paused("drive-a")
+        r_stop = await run_sub([sys.executable, "-m", "cc_unichat", "stop", "task-10", "done from terminal"])
+        assert r_stop.returncode == 0 and not drives.daemons["drive-a"].state["task-10"].open
+        r_new = await run_sub([sys.executable, "-m", "cc_unichat", "lane", "lane-fresh", "--brief", "brand new"])
+        assert r_new.returncode == 0 and json.loads(r_new.stdout)["drive"] == "lane-fresh"
+        r_inert = await run_sub([sys.executable, "-m", "cc_unichat", "stop", "old-task-9", "nope"])
+        assert r_inert.returncode != 0 and "inert" in (r_inert.stderr + r_inert.stdout)
+        r_prob = await run_sub([sys.executable, "-m", "cc_unichat", "problem", "missing drive"])
+        out_prob = r_prob.stderr + r_prob.stdout
+        assert r_prob.returncode != 0 and "drive id is required" in out_prob and "drive-a" in out_prob and "drive-b" in out_prob
+        r_unk_w = await run_sub([sys.executable, "-m", "cc_unichat", "steer", "ghost-lane", "nope"])
+        assert r_unk_w.returncode != 0 and "unknown subject ghost-lane" in (r_unk_w.stderr + r_unk_w.stdout)
+
+        # 6. Write/steer collision on duplicate lane name refuses and prints both matching drives (zero side effects).
+        store.db.execute("drop trigger if exists one_drive")
+        raw_ln = store.db.execute("select data from subjects where drive = 'drive-a' and id = 'lane-a'").fetchone()[0]
+        dup_ln = json.dumps(json.loads(raw_ln) | {"id": "lane-dup"})
+        store.db.execute("insert into subjects values('drive-a', 'lane-dup', 'Lane', ?)", (dup_ln,))
+        store.db.execute("insert into subjects values('drive-b', 'lane-dup', 'Lane', ?)", (dup_ln,))
+        store.db.executescript(log.DRIVE_SCHEMA)
+        before_posts = len(cci_posts())
+        for argv in (("steer", "lane-dup", "collide"), ("lane", "lane-dup", "--brief", "no")):
+            r_col = await run_sub([sys.executable, "-m", "cc_unichat", *argv])
+            out_col = r_col.stderr + r_col.stdout
+            assert r_col.returncode != 0 and "ambiguous" in out_col and "drive-a" in out_col and "drive-b" in out_col
+        assert len(cci_posts()) == before_posts
+
+        # 7. Non-interactive shell script (piped, no TTY, no CCU_DRIVE/CCU_RUN) works via ccu:main entry point.
+        script = (
+            f'CCU="{sys.executable} -c \\"import ccu; ccu.main()\\""\n'
+            f'eval "$CCU show" | grep -q "drive-a"\n'
+            f'eval "$CCU show ask-20" | grep -q "ask-20"\n'
+            f'eval "$CCU steer lane-a \\"from script\\""\n'
+            f'eval "$CCU title ask-20 \\"Script title\\""\n'
+        )
+        r_sh = await run_sub(["sh", "-c", script])
+        assert r_sh.returncode == 0, r_sh.stderr + r_sh.stdout
+        assert drives.daemons["drive-b"].state["ask-20"].title == "Script title"
+        assert cci_posts()[-1][-1] == "from script"
+    finally:
+        sock_srv.close()
+        await sock_srv.wait_closed()
+        for d in drives.daemons.values():
+            if d.timer is not None:
+                d.timer.cancel()
+            for t in list(d.running):
+                t.cancel()
+        store.db.close()

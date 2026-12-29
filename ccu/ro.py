@@ -1008,16 +1008,82 @@ def read_db(
         return {"refused": str(error)}
 
 
+def _open_ro(path: Path) -> sqlite3.Connection:
+    escaped = os.path.realpath(path).replace("%", "%25").replace("?", "%3F").replace("#", "%23")
+    uri = f"file://{escaped}?mode=ro" if escaped.startswith("/") else f"file:{escaped}?mode=ro"
+    return sqlite3.connect(uri, uri=True, isolation_level=None, timeout=30.0)
+
+
+def _drive_rows(db: sqlite3.Connection) -> list[dict[str, Any]]:
+    inert = {r[0] for r in db.execute("select drive from state where key = 'inert'")}
+    drives = sorted(r[0] for r in db.execute("select distinct drive from state where key = 'seq'"))
+    lanes: dict[str, list[str]] = {}
+    for dr, sid in db.execute("select drive, id from subjects where kind = 'Lane' order by rowid"):
+        lanes.setdefault(dr, []).append(sid)
+    return [{"drive": dr, "lanes": lanes.get(dr, []), "inert": dr in inert} for dr in drives]
+
+
+def format_drives(rows: list[dict[str, Any]]) -> str:
+    if not rows:
+        return "No stored drives."
+    lines = ["Drives (pass CCU_DRIVE=<drive> or name a lane/subject id):"]
+    for r in rows:
+        ln = f"  lanes={','.join(r['lanes'])}" if r["lanes"] else ""
+        tag = "  [inert]" if r["inert"] else ""
+        lines.append(f"  {r['drive']}{ln}{tag}")
+    return "\n".join(lines)
+
+
+def resolve_terminal_drive(path: Path | str, kind: str, subject: str) -> tuple[str, Any, Any]:
+    if not (db_path := Path(path)).is_file():
+        return "passthrough", None, None
+    try:
+        with closing(_open_ro(db_path)) as db:
+            if not _has_drive(db):
+                return "passthrough", None, None
+            subj = subject.strip() if isinstance(subject, str) else ""
+            if not subj or kind == "problem":
+                return "list", _drive_rows(db), None
+            m_state = {r[0] for r in db.execute("select drive from state where drive = ? and key = 'seq'", (subj,))}
+            m_sub = {r[0] for r in db.execute("select distinct drive from subjects where id = ?", (subj,))}
+            m_mail = {
+                r[0]
+                for r in db.execute(
+                    "select distinct drive from subjects where kind = 'Ask' and json_valid(data) and json_extract(data, '$.mail') = ?",
+                    (subj,),
+                )
+            }
+            matches = sorted(m_state | m_sub | m_mail)
+            if not matches and kind == "log":
+                matches = sorted(r[0] for r in db.execute("select distinct drive from events where subject = ?", (subj,)))
+            if len(matches) > 1:
+                return "refused", f"ambiguous drive for {subj}; matching drives: {', '.join(matches)} (pass CCU_DRIVE=<drive>)", None
+            if not matches:
+                if kind in ("lane.configured", "log.drive"):
+                    return "passthrough", None, None
+                return "refused", f"unknown subject {subj} (not in any stored drive; pass CCU_DRIVE=<drive>)", None
+            dr, eff_subject = matches[0], subject
+            sub_row = db.execute("select kind from subjects where drive = ? and id = ?", (dr, subj)).fetchone()
+            if kind == "spend" and (sub_row is None or sub_row[0] != "Ask"):
+                eff_subject = ""
+            elif kind == "show" and sub_row is None:
+                eff_subject = ""
+            elif kind == "log" and sub_row is None and subj in m_state:
+                if db.execute("select 1 from events where drive = ? and subject = ? limit 1", (dr, subj)).fetchone() is None:
+                    eff_subject = ""
+            return "drive", dr, eff_subject
+    except sqlite3.Error:
+        return "passthrough", None, None
+
+
 def read_request(
     path: Path | str, kind: str, subject: str, data: Mapping[str, Any], *,
     now: float | None = None, local: bool = True, drive: str | None = None, prof: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     if not (db_path := Path(path)).is_file():
         return {"refused": f"no saved log at {db_path}"}
-    escaped = os.path.realpath(db_path).replace("%", "%25").replace("?", "%3F").replace("#", "%23")
-    uri = f"file://{escaped}?mode=ro" if escaped.startswith("/") else f"file:{escaped}?mode=ro"
     try:
-        with closing(sqlite3.connect(uri, uri=True, isolation_level=None, timeout=30.0)) as db:
+        with closing(_open_ro(db_path)) as db:
             return read_db(db, kind, subject, data, now=now, local=local, drive=drive, prof=prof)
     except sqlite3.Error as error:
         return {"refused": f"cannot read {db_path}: {error}"}
