@@ -2278,18 +2278,16 @@ async def stop(id: str, effect: Effect, state: State) -> Outcome:
 
 def _owns_wrapper(shown: str, gate: Path) -> bool:
     exe, sep, rest = shown.strip().partition(" -c ")
-    if not sep or exe not in ("sh", "/bin/sh", "/usr/bin/sh") or not rest.startswith(f"{DETACH_CLAIM}; "):
-        return False
     tail = f"{DETACH_END} {gate}"
     at = rest.find(tail)
-    return at >= 0 and (at + len(tail) == len(rest) or rest[at + len(tail)].isspace())
+    ok_head = bool(sep) and exe in ("sh", "/bin/sh", "/usr/bin/sh") and rest.startswith(f"{DETACH_CLAIM}; ")
+    return ok_head and at >= 0 and (at + len(tail) == len(rest) or rest[at + len(tail)].isspace())
 
 
 async def ours(pid: int | None, stream: Path) -> bool:
     if pid is None or not living(pid):
         return False
-    gates = [g for g in stream.parent.glob(f"{stream.stem}*.pid") if read_pid(g) == pid]
-    gate = stream.with_suffix(".pid")
+    gates, gate = [g for g in stream.parent.glob(f"{stream.stem}*.pid") if read_pid(g) == pid], stream.with_suffix(".pid")
     if not gates:
         if read_pid(gate) is not None:
             return False

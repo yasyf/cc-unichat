@@ -1060,7 +1060,7 @@ async def test_stopping_a_run_before_wrapper_pid_file_exists_kills_owned_wrapper
         for proc in (stranger, decoy):
             proc.terminate()
             proc.wait()
-        os.killpg(other_pid, signal.SIGTERM)
+        os.killpg(other_pid, 15)
         os.waitpid(other_pid, 0)
 
 
