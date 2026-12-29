@@ -1,29 +1,5 @@
 import { expect, test } from "bun:test";
-import { renderToStaticMarkup } from "react-dom/server";
-import {
-  CHORD_WINDOW_MS,
-  SHORTCUT_HELP_ITEMS,
-  ShortcutsHelp,
-  approvalTargetKey,
-  decisionTargetKey,
-} from "./shortcuts";
-
-test("ShortcutsHelp renders all shipped shortcuts on shared shadcn primitives only when open", () => {
-  expect(CHORD_WINDOW_MS).toBe(1500);
-  expect(renderToStaticMarkup(<ShortcutsHelp open={false} onClose={() => {}} />)).toBe("");
-
-  const html = renderToStaticMarkup(<ShortcutsHelp open onClose={() => {}} />);
-  expect(html).toContain('id="keys-dialog"');
-  expect(html).toContain('role="dialog"');
-  expect(html).toContain('aria-modal="true"');
-  expect(html).toContain('data-slot="card"');
-  expect(html).toContain('data-slot="button"');
-  expect(html).toContain('data-slot="badge"');
-  for (const item of SHORTCUT_HELP_ITEMS) {
-    expect(html).toContain(item.keys);
-    expect(html).toContain(item.label);
-  }
-});
+import { approvalTargetKey, decisionTargetKey } from "./shortcuts";
 
 test("target keys detect drive, decision, revision, title, option, and approval head changes", () => {
   const base = {

@@ -3,7 +3,7 @@ import { Badge, Button, Card } from "./ui";
 import { Blocks, normalizeTable, RichText, TableView, type LinkMap, type PageBlock } from "./blocks";
 import { DecisionBlockers, getBlockingCount, type BlockerInput } from "./context";
 import { TrialFrame, type TrialBlock } from "./trial";
-import { formatTimestampSec, isPositiveInt, isPositiveSec, isRecord, nonEmptyText } from "./types";
+import { formatTimestampSec, isPositiveInt, isPositiveSec, isRecord, nonEmptyText, revealElement } from "./types";
 
 export interface DecisionOption { id: string; label: string }
 export interface DecisionTable { columns?: readonly unknown[] | null; rows?: readonly unknown[] | null }
@@ -97,14 +97,6 @@ export const normalizeOptions = (raw: unknown): DecisionOption[] =>
   Array.isArray(raw) ? raw.filter((o): o is DecisionOption => isRecord(o) && typeof o.id === "string" && Boolean(o.id) && typeof o.label === "string" && Boolean(o.label)).map((o) => ({ id: o.id, label: o.label })) : [];
 const blockKey = (b: PageBlock) => JSON.stringify([b.kind, nonEmptyText(b.text), nonEmptyText(b.happened), nonEmptyText(b.matters), b.beats]);
 const sameList = (a: readonly string[], b: readonly string[]) => a.length > 0 && a.length === b.length && a.every((v, i) => v === b[i]);
-
-function revealEl(el: HTMLElement | null, block: ScrollLogicalPosition, focus = false): void {
-  if (!el) return;
-  if (focus) el.focus({ preventScroll: true });
-  const { top, bottom } = el.getBoundingClientRect();
-  const vh = window.innerHeight || document.documentElement.clientHeight || 0;
-  if (vh > 0 && (top < 0 || bottom > vh)) el.scrollIntoView({ block });
-}
 
 function storyTexts(b: PageBlock | null | undefined): string[] {
   if (!b || b.kind !== "story") return [];
@@ -256,7 +248,7 @@ function getOptionNote(decision: DecisionItem, option: DecisionOption, optionsBl
   return map && typeof map === "object" && Object.prototype.hasOwnProperty.call(map, option.label) ? nonEmptyText(map[option.label]) : "";
 }
 
-const renderCustomTrial = (block: PageBlock): React.ReactNode => <TrialFrame block={block as TrialBlock} />;
+export const renderCustomTrial = (block: PageBlock): React.ReactNode => <TrialFrame block={block as TrialBlock} />;
 
 export function DecisionPanel({
   decision, retainedAnswer = null, notice = null, pendingRetry = null, inFlight = null, loading = false,
@@ -281,7 +273,7 @@ export function DecisionPanel({
     if (focusToken <= 0 || focusToken === lastFocusToken.current || !titleRef.current) return;
     lastFocusToken.current = focusToken;
     window.scrollTo(0, 0);
-    revealEl(titleRef.current, "start", true);
+    revealElement(titleRef.current, { block: "start", focus: true });
   }, [focusToken, activeDecision?.id, hasTitle]);
 
   const receiptKey = retainedAnswer ? `${retainedAnswer.id}:${retainedAnswer.answer_seq ?? ""}` : null;
@@ -293,7 +285,7 @@ export function DecisionPanel({
     const keyChanged = receiptKey !== lastReceipt.current.key;
     const tokenBumped = receiptScrollToken > 0 && receiptScrollToken !== lastReceipt.current.token;
     lastReceipt.current = { key: receiptKey, token: receiptScrollToken };
-    if (keyChanged || tokenBumped) revealEl(receiptRef.current, "nearest");
+    if (keyChanged || tokenBumped) revealElement(receiptRef.current, { block: "nearest" });
   }, [receiptKey, receiptScrollToken, hasTitle]);
 
   const view = React.useMemo(() => (activeDecision ? deriveDecisionView(activeDecision) : null), [activeDecision]);

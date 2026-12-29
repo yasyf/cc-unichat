@@ -2,6 +2,7 @@ import * as React from "react";
 import { Badge, Button, Card, CardContent, CardHeader, CardTitle } from "./ui";
 import { canUndoRetained, normalizeOptions, type DecisionItem } from "./decision";
 import type { ApprovalDetail } from "./context";
+import { revealElement } from "./types";
 import type { useBoard } from "./use-board";
 
 type UseBoardResult = ReturnType<typeof useBoard>;
@@ -11,9 +12,9 @@ export interface QuestionComposerHandle {
   close: () => boolean;
 }
 
-export const CHORD_WINDOW_MS = 1500;
+const CHORD_WINDOW_MS = 1500;
 
-export const SHORTCUT_HELP_ITEMS: readonly { keys: string; label: string }[] = [
+const SHORTCUT_HELP_ITEMS: readonly { keys: string; label: string }[] = [
   { keys: "?", label: "Show keyboard shortcuts" },
   { keys: "g q", label: "Jump to waiting decisions" },
   { keys: "g n", label: "Jump to current work" },
@@ -60,14 +61,8 @@ const isOnScreen = (el: HTMLElement): boolean => {
   return r.bottom > 0 && r.right > 0 && r.top < vh && r.left < vw;
 };
 
-const focusElement = (el: HTMLElement | null, scrollTop = false): boolean => {
-  if (!el || !isVisible(el)) return false;
-  if (scrollTop) window.scrollTo(0, 0);
-  if (el.tabIndex < 0 && !el.hasAttribute("tabindex")) el.tabIndex = -1;
-  el.focus({ preventScroll: scrollTop });
-  if (!scrollTop) el.scrollIntoView({ block: "nearest" });
-  return true;
-};
+const focusElement = (el: HTMLElement | null, scrollTop = false): boolean =>
+  isVisible(el) && revealElement(el, { focus: true, scrollTop, block: "nearest" });
 
 const firstVisible = (selectors: readonly string[]): HTMLElement | null => {
   for (const sel of selectors) {
@@ -92,7 +87,7 @@ const SECTION_SELECTORS: Record<"q" | "n" | "a" | "h", readonly string[]> = {
   h: ["#context-card .activity-toggle", "#context-card .past-decisions-group"],
 };
 
-export function ShortcutsHelp({ open, onClose }: { open: boolean; onClose: () => void }) {
+function ShortcutsHelp({ open, onClose }: { open: boolean; onClose: () => void }) {
   const closeRef = React.useRef<HTMLButtonElement>(null);
 
   React.useEffect(() => {
@@ -230,30 +225,12 @@ export function KeyboardShortcuts({ board, composer }: { board: UseBoardResult; 
       const path = typeof ev.composedPath === "function" ? ev.composedPath() : undefined;
       const editable = isEditableElement(ev.target, path);
 
-      if (editable) {
-        if ((ev.metaKey || ev.ctrlKey) && ev.key === "Enter") {
-          const form = editable.closest("form");
-          const submitBtn = form?.querySelector<HTMLButtonElement | HTMLInputElement>('button[type="submit"], input[type="submit"]');
-          if (form && (!submitBtn || (!submitBtn.disabled && isVisible(submitBtn)))) {
-            ev.preventDefault();
-            form.requestSubmit();
-          }
-          return;
-        }
-        if (ev.key === "Escape") {
-          if (editable.closest(".question-form") && composerRef.current.close()) {
-            ev.preventDefault();
-            (editable as HTMLElement).blur();
-            return;
-          }
-          const stopCancel = editable.closest(".stop-confirm-form")?.querySelector<HTMLButtonElement>(".stop-cancel-btn");
-          if (stopCancel && !stopCancel.disabled && isVisible(stopCancel)) {
-            ev.preventDefault();
-            stopCancel.click();
-            return;
-          }
+      if (editable && (ev.metaKey || ev.ctrlKey) && ev.key === "Enter") {
+        const form = editable.closest("form");
+        const submitBtn = form?.querySelector<HTMLButtonElement | HTMLInputElement>('button[type="submit"], input[type="submit"]');
+        if (form && (!submitBtn || (!submitBtn.disabled && isVisible(submitBtn)))) {
           ev.preventDefault();
-          (editable as HTMLElement).blur();
+          form.requestSubmit();
         }
         return;
       }
@@ -261,13 +238,30 @@ export function KeyboardShortcuts({ board, composer }: { board: UseBoardResult; 
       if (ev.key === "Escape") {
         goAtRef.current = 0;
         setRefocusNote(null);
-        if (helpOpenRef.current) { ev.preventDefault(); closeHelp(); return; }
-        if (isSwitcherOpen()) return;
-        if (composerRef.current.close()) { ev.preventDefault(); return; }
-        const stopCancel = firstVisible([".stop-confirm-form .stop-cancel-btn"]) as HTMLButtonElement | null;
-        if (stopCancel && !stopCancel.disabled) { ev.preventDefault(); stopCancel.click(); }
+        if (!editable && helpOpenRef.current) { ev.preventDefault(); closeHelp(); return; }
+        if (!editable && isSwitcherOpen()) return;
+        const inQuestion = !editable || Boolean(editable.closest(".question-form"));
+        if (inQuestion && composerRef.current.close()) {
+          ev.preventDefault();
+          if (editable) (editable as HTMLElement).blur();
+          return;
+        }
+        const stopCancel = editable
+          ? editable.closest(".stop-confirm-form")?.querySelector<HTMLButtonElement>(".stop-cancel-btn") ?? null
+          : (firstVisible([".stop-confirm-form .stop-cancel-btn"]) as HTMLButtonElement | null);
+        if (stopCancel && !stopCancel.disabled && isVisible(stopCancel)) {
+          ev.preventDefault();
+          stopCancel.click();
+          return;
+        }
+        if (editable) {
+          ev.preventDefault();
+          (editable as HTMLElement).blur();
+        }
         return;
       }
+
+      if (editable) return;
 
       if (ev.metaKey || ev.ctrlKey || ev.altKey) return;
       if (helpOpenRef.current || hasOpenForeignDialog() || isSwitcherOpen()) return;
@@ -408,13 +402,15 @@ export function KeyboardShortcuts({ board, composer }: { board: UseBoardResult; 
     <>
       <ShortcutsHelp open={helpOpen} onClose={closeHelp} />
       {refocusNote && (
-        <div
-          id="shortcut-status"
-          role="status"
-          aria-live="polite"
-          className="fixed inset-x-3 bottom-3 z-40 rounded-lg border border-[var(--warn-border)] bg-[var(--warn-bg)] px-3 py-2 text-xs font-medium text-[var(--warn-fg)] shadow-md sm:left-auto sm:right-4 sm:max-w-sm"
-        >
-          {refocusNote}
+        <div className="container mx-auto w-full max-w-[66rem] px-2.5 pt-1.5 sm:px-4 sm:pt-2">
+          <div
+            id="shortcut-status"
+            role="status"
+            aria-live="polite"
+            className="rounded-lg border border-[var(--warn-border)] bg-[var(--warn-bg)] px-3 py-2 text-xs font-medium text-[var(--warn-fg)]"
+          >
+            {refocusNote}
+          </div>
         </div>
       )}
     </>

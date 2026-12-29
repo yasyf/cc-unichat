@@ -117,7 +117,7 @@ function normalizeQueuedStoppable(raw: unknown): { task: string; title: string }
   });
 }
 
-function normalizeRunning(drive: DriveContextData | null | undefined) {
+function normalizeRunning(drive: DriveContextData | null | undefined, queuedIds: ReadonlySet<string>) {
   const rawRun = Array.isArray(drive?.running) ? drive.running.filter(isRecord) : [];
   const rawWork = Array.isArray(drive?.work) ? drive.work.filter(isRecord) : [];
   const workByKey = new Map<string, Rec>(), activeWork: Rec[] = [];
@@ -141,7 +141,7 @@ function normalizeRunning(drive: DriveContextData | null | undefined) {
   }
   for (const w of activeWork) {
     const keys = runKeys(w), title = runTitle(w);
-    if (!matched.has(w) && title && !keys.some((k) => seen.has(k))) push(w, null, keys, title, false);
+    if (!matched.has(w) && title && !keys.some((k) => seen.has(k) || queuedIds.has(k))) push(w, null, keys, title, false);
   }
   return items;
 }
@@ -210,7 +210,9 @@ export function DriveContext({ drive, loading = false, error = null, fetchSpend,
   const stop = useDriveStop(driveId, onStop, onRefreshDrive, drive);
 
   const counts = isRecord(drive?.counts) ? Object.entries(drive.counts).filter(([k, v]) => k.trim().length > 0 && isPositiveInt(v)) : [];
-  const running = normalizeRunning(drive), queued = onStop ? normalizeQueuedStoppable(drive?.queued_stoppable) : [], past = normalizePastDecisions(drive?.past_decisions);
+  const queued = onStop ? normalizeQueuedStoppable(drive?.queued_stoppable) : [];
+  const running = normalizeRunning(drive, new Set(queued.map((q) => q.task)));
+  const past = normalizePastDecisions(drive?.past_decisions);
   const spend = normalizeSpend(drive?.spend), approvals = normalizeApprovals(drive?.approvals), progress = normalizeProgress(drive?.progress);
   const hasFinished = drive?.has_finished_runs === true;
   const activity = hasActivity(drive?.history, drive?.history_more);

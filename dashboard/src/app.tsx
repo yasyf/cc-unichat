@@ -4,14 +4,11 @@ import { createRoot } from "react-dom/client";
 import { ItemQuestionsSection, normalizeQuestions, QuestionsCard, useScopedQuestions } from "./actions";
 import { Blocks, type LinkMap, type PageBlock } from "./blocks";
 import { ApprovalView, DriveContext } from "./context";
-import { DecisionPanel, WaitingList, type InFlightAction as PanelInFlight } from "./decision";
+import { DecisionPanel, renderCustomTrial, WaitingList, type InFlightAction as PanelInFlight } from "./decision";
 import { DriveHeader } from "./drive-header";
 import { KeyboardShortcuts, type QuestionComposerHandle } from "./shortcuts";
-import { TrialFrame, type TrialBlock } from "./trial";
-import { isPositiveInt, nonEmptyText } from "./types";
+import { isDrivePaused, isPositiveInt, nonEmptyText } from "./types";
 import { useBoard, type UseBoardOptions } from "./use-board";
-
-const renderCustomTrial = (block: PageBlock): React.ReactNode => <TrialFrame block={block as TrialBlock} />;
 
 export function renderBlocks(blocks: readonly PageBlock[], opts?: { links?: LinkMap | null }): DocumentFragment {
   const host = document.createElement("div");
@@ -45,8 +42,9 @@ export function DashboardApp(options: UseBoardOptions = {}) {
   const hideWaiting = Boolean(board.drivesError || board.driveError || (!board.drivesLoading && board.drives.length === 0));
   const driveId = board.selectedDriveId ?? "";
   const driveName = nonEmptyText(board.driveData?.name) || nonEmptyText(board.drives.find((d) => d.id === driveId)?.name) || driveId;
+  const drivePaused = isDrivePaused(board.driveData);
   const questions = React.useMemo(() => normalizeQuestions(board.driveData?.questions), [board.driveData?.questions]);
-  const questionsCtrl = useScopedQuestions(driveId, board.askQuestion, board.refreshContext, board.driveData);
+  const questionsCtrl = useScopedQuestions(driveId, board.askQuestion, board.refreshContext, board.driveData, drivePaused);
   const itemTitles = React.useMemo(() => {
     const map = new Map<string, string>();
     const add = (id: unknown, title: unknown) => { const k = nonEmptyText(id), v = nonEmptyText(title); if (k && v && !map.has(k)) map.set(k, v); };
@@ -65,7 +63,7 @@ export function DashboardApp(options: UseBoardOptions = {}) {
 
   const questionComposer: QuestionComposerHandle = {
     open: () => {
-      if (!canAskQuestions) return false;
+      if (!canAskQuestions || drivePaused) return false;
       const ctxEl = document.activeElement instanceof Element
         ? document.activeElement.closest("#context-card [data-pr-id], #context-card [data-decision-id], #context-card [data-task-id], #context-card [data-about]")
         : null;
@@ -97,6 +95,7 @@ export function DashboardApp(options: UseBoardOptions = {}) {
       </div>
 
       <DriveHeader {...board.headerProps} />
+      <KeyboardShortcuts board={board} composer={questionComposer} />
 
       <main id="workspace" className="container workspace mx-auto grid w-full max-w-[66rem] grid-cols-1 items-start gap-2 px-2.5 pt-1.5 pb-5 sm:gap-3.5 sm:px-4 sm:pt-3 sm:pb-8 min-[860px]:grid-cols-[minmax(0,1fr)_19.5rem] min-[860px]:gap-5">
         {board.route.kind === "approval" ? (
@@ -165,7 +164,6 @@ export function DashboardApp(options: UseBoardOptions = {}) {
           </>
         )}
       </main>
-      <KeyboardShortcuts board={board} composer={questionComposer} />
     </>
   );
 }

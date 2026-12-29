@@ -559,6 +559,7 @@ class SyntheticStore:
                         return 409, {"error": f"{task_id} is no longer queued"}
                     self.seq += 1
                     drv["queued_stoppable"] = [q for q in queued if q.get("task") != task_id]
+                    drv["work"] = [w for w in (drv.get("work") or []) if w.get("id") != task_id]
                     drv["position"] = drv.get("position", 0) + 1
                     self._emit_stream_locked(body["drive"], {"queued_stoppable": copy.deepcopy(drv["queued_stoppable"])})
                     return 200, {"seq": self.seq, "request_id": body["request_id"]}
@@ -568,6 +569,7 @@ class SyntheticStore:
                 self.seq += 1
                 drv["stoppable"] = {k: v for k, v in stoppable.items() if k != expected_run}
                 drv["running"] = [r for r in drv.get("running", []) if r.get("id") != expected_run]
+                drv["work"] = [w for w in (drv.get("work") or []) if w.get("id") != task_id]
                 drv["position"] = drv.get("position", 0) + 1
                 self._emit_stream_locked(body["drive"], {"runs": {expected_run: None}})
                 return 200, {"seq": self.seq, "task": task_id, "expected_run": expected_run, "request_id": body["request_id"]}
@@ -3965,12 +3967,21 @@ def _run_scoped_questions_flow(browser, origin: str, store: SyntheticStore, scre
             store.items["orbiter"]["running"] = [
                 {"id": "run-w1", "title": "Build preview assets", "about": "task-w1", "role": "implement", "model": "sonnet"},
             ]
+            # Real 5d82fff6 server detail shape: open queued tasks appear in work as working with no run.
+            store.items["orbiter"]["work"] = [
+                {"id": "task-w1", "title": "Build preview assets", "status": "working"},
+                {"id": "task-q1", "title": "Re-index archive shards", "status": "working"},
+                {"id": "task-q2", "title": "Verify warm cache", "status": "working"},
+            ]
             store.items["orbiter"]["stoppable"] = {"run-w1": "task-w1"}
             store.items["orbiter"]["queued_stoppable"] = [
                 {"task": "task-q1", "title": "Re-index archive shards"},
                 {"task": "task-q2", "title": "Verify warm cache"},
             ]
             store.items["orbiter"]["questions"] = []
+            store.items["harbor"]["state"] = "paused"
+            store.items["harbor"]["active"] = False
+            store.items["harbor"]["coordinator"] = None
             store.items["harbor"]["questions"] = [
                 {"request_id": "q-harbor-1", "text": "Is the nightly backup encrypted?", "reply": "Yes, KMS key rotation is enabled."},
             ]
@@ -3997,6 +4008,13 @@ def _run_scoped_questions_flow(browser, origin: str, store: SyntheticStore, scre
             assert dec_box and q_box
             assert (dec_box["y"] < q_box["y"]) if is_phone else (dec_box["x"] < q_box["x"])
             assert page.locator("#questions-card #ask-form").count() == 0
+            # Real-shape queued tasks appear once (under Queued only, never duplicated under Running now).
+            assert page.locator(".running-group .running-item").count() == 1
+            running_text = page.locator(".running-group").inner_text()
+            assert "Build preview assets" in running_text and "Re-index archive shards" not in running_text and "Verify warm cache" not in running_text
+            assert page.locator(".queued-group .queued-item").count() == 2
+            assert page.locator(".running-group .stop-worker-control[data-task-id='task-w1'][data-run-id='run-w1']").count() == 1
+            assert page.locator(".queued-group .stop-worker-control[data-task-id='task-q1'][data-queued='true']").count() == 1
 
             # 1. General question via Cmd/Ctrl+Enter + live SSE web reply (plain text XSS safe).
             page.locator("#questions-card [data-question-trigger='general']").click()
@@ -4018,10 +4036,14 @@ def _run_scoped_questions_flow(browser, origin: str, store: SyntheticStore, scre
             assert gen_item.locator(".question-reply").inner_text() == "Yes, <b>literal</b> text only."
             assert gen_item.locator("b").count() == 0 and page.locator("script").count() == 1
 
-            # 2. Item-linked question opened via real / shortcut (never #ask-input), Esc preserves draft, 503 retry keeps request_id, SSE reply appears on item.
+            # 2. Item-linked question opened via real / shortcut (never #ask-input), reveals whole form (Send + hint), Esc preserves draft, 503 retry keeps request_id.
             page.keyboard.press("/")
             item_form = page.locator(".decision-questions[data-about='d-oldest'] .question-form[data-about='d-oldest']")
             item_form.wait_for(state="visible", timeout=5000)
+            _assert_in_viewport(page, ".decision-questions[data-about='d-oldest'] .question-form[data-about='d-oldest']")
+            _assert_in_viewport(page, ".decision-questions[data-about='d-oldest'] .question-submit")
+            if screenshots_dir is not None:
+                page.screenshot(path=str(screenshots_dir / f"scoped-questions-slash-form-{label}.png"), full_page=False)
             assert "About: Pick staging region for synthetic rollout" in item_form.locator(".question-target").inner_text()
             assert page.evaluate("() => document.activeElement === document.querySelector(\".decision-questions[data-about='d-oldest'] .question-input\")")
             assert page.evaluate("() => document.activeElement?.id !== 'ask-input'")
@@ -4131,7 +4153,31 @@ def _run_scoped_questions_flow(browser, origin: str, store: SyntheticStore, scre
             if screenshots_dir is not None:
                 page.screenshot(path=str(screenshots_dir / f"scoped-questions-success-{label}.png"), full_page=True)
 
-            # 6. Drive switch isolation: Harbor shows only Harbor's questions and clears Orbiter drafts/refusals/status.
+            # 5b. Paused drive disables question sends while preserving unsent drafts and existing replies.
+            page.locator(".decision-questions[data-about='d-oldest'] [data-question-trigger='d-oldest']").click()
+            paused_form = page.locator(".decision-questions[data-about='d-oldest'] .question-form")
+            paused_form.wait_for(state="visible", timeout=5000)
+            paused_form.locator(".question-input").fill("Keep draft while paused")
+            acts_before_pause = len(store.acts)
+            with store.lock:
+                store.items["orbiter"]["state"] = "paused"
+                store.items["orbiter"]["active"] = False
+                store.items["orbiter"]["coordinator"] = None
+                store.items["orbiter"]["stoppable"] = {}
+                store.items["orbiter"]["queued_stoppable"] = []
+            store.emit_stream("orbiter", {"state": "paused", "active": False})
+            paused_form.locator(".question-submit:disabled").wait_for(state="visible", timeout=5000)
+            assert "Drive paused" in paused_form.inner_text()
+            assert paused_form.locator(".question-input").input_value() == "Keep draft while paused"
+            assert paused_form.locator(".question-input").get_attribute("readonly") is not None
+            assert "Yes, standby compute is in the current budget." in page.locator(".decision-questions[data-about='d-oldest']").inner_text()
+            paused_form.locator(".question-input").press("Control+Enter")
+            page.evaluate("() => new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)))")
+            assert len(store.acts) == acts_before_pause, "Paused drive must not send questions"
+            if screenshots_dir is not None:
+                page.screenshot(path=str(screenshots_dir / f"scoped-questions-paused-{label}.png"), full_page=False)
+
+            # 6. Drive switch isolation: paused Harbor shows only Harbor's replies, keeps sends disabled, clears Orbiter state.
             _switch_drive(page, "harbor")
             page.locator("#drive-name", has_text="Harbor").wait_for(timeout=5000)
             h_item = page.locator("#questions-card .question-item[data-request-id='q-harbor-1']")
@@ -4140,6 +4186,13 @@ def _run_scoped_questions_flow(browser, origin: str, store: SyntheticStore, scre
             assert page.locator("#questions-card .question-preserved-refusal").count() == 0
             assert page.locator("#questions-card .question-item").count() == 1
             assert page.locator(".stop-status").count() == 0
+            page.keyboard.press("/")
+            assert page.locator("#questions-card .question-form").count() == 0
+            page.locator("#questions-card [data-question-trigger='general']").click()
+            h_form = page.locator("#questions-card .question-form[data-target-kind='general']")
+            h_form.wait_for(state="visible", timeout=5000)
+            assert "Drive paused" in h_form.inner_text() and h_form.locator(".question-submit").is_disabled()
+            assert h_form.locator(".question-input").get_attribute("readonly") is not None
             assert not page.evaluate("document.documentElement.scrollWidth > document.documentElement.clientWidth")
             page.evaluate("window.scrollTo(0, 0)")
             _assert_layout_and_banner(page)
@@ -4237,10 +4290,14 @@ def _run_shortcuts_flow(browser, origin: str, store: SyntheticStore, screenshots
             page.evaluate("document.dispatchEvent(new KeyboardEvent('keydown', { key: '1', repeat: true, bubbles: true, cancelable: true }))")
             assert len(store.calls) == 0
 
-            # 3. / opens real item question composer (never #ask-input); editable ignores shortcuts; Esc closes keeping draft; Ctrl+Enter submits real question.
+            # 3. / opens real item question composer (never #ask-input), reveals whole form (Send + hint), Esc preserves draft, Ctrl+Enter submits real question.
             page.keyboard.press("/")
             item_form = page.locator(".decision-questions[data-about='d-oldest'] .question-form[data-about='d-oldest']")
             item_form.wait_for(state="visible", timeout=5000)
+            _assert_in_viewport(page, ".decision-questions[data-about='d-oldest'] .question-form[data-about='d-oldest']")
+            _assert_in_viewport(page, ".decision-questions[data-about='d-oldest'] .question-submit")
+            if screenshots_dir is not None:
+                page.screenshot(path=str(screenshots_dir / f"shortcuts-slash-item-{label}.png"), full_page=False)
             assert page.evaluate("document.activeElement === document.querySelector(\".decision-questions[data-about='d-oldest'] .question-input\")")
             assert page.evaluate("document.activeElement?.id !== 'ask-input'")
             page.keyboard.type("123jko?gu")
@@ -4264,10 +4321,24 @@ def _run_shortcuts_flow(browser, origin: str, store: SyntheticStore, screenshots
             page.keyboard.press("Escape")
             assert page.evaluate("document.activeElement?.id !== 'ask-input'")
 
-            # 4. g then n / a / h / q within 1.5s jump inside selected drive only; stale context focus blocks 1-9 until refocused.
+            # 4. g then n / a / h / q within 1.5s jump inside selected drive only; / from focused #context-card item targets that subject; stale context focus blocks 1-9 until refocused.
             page.keyboard.press("g")
             page.keyboard.press("n")
             assert page.evaluate("Boolean(document.activeElement?.closest('.running-group'))")
+            page.keyboard.press("/")
+            ctx_form = page.locator("#questions-card .question-form[data-about='task-w1']")
+            ctx_form.wait_for(state="visible", timeout=5000)
+            assert "About: Build preview assets" in ctx_form.locator(".question-target").inner_text()
+            assert page.evaluate("document.activeElement === document.querySelector(\"#questions-card .question-form[data-about='task-w1'] .question-input\")")
+            _assert_in_viewport(page, "#questions-card .question-form[data-about='task-w1']")
+            _assert_in_viewport(page, "#questions-card .question-form[data-about='task-w1'] .question-submit")
+            if screenshots_dir is not None:
+                page.screenshot(path=str(screenshots_dir / f"shortcuts-context-slash-{label}.png"), full_page=False)
+            page.keyboard.type("Is build shard warm?")
+            with page.expect_response(lambda r: urlsplit(r.url).path == "/act" and r.status == 200):
+                page.keyboard.press("Control+Enter")
+            assert store.acts[-1]["action"] == "question" and store.acts[-1]["about"] == "task-w1" and store.acts[-1]["value"] == "Is build shard warm?"
+            page.locator("#questions-card .question-item[data-about='task-w1']").wait_for(state="visible", timeout=5000)
             page.keyboard.press("g")
             page.keyboard.press("a")
             assert page.evaluate("Boolean(document.activeElement?.closest('.finished-workers-group'))")
@@ -4316,7 +4387,27 @@ def _run_shortcuts_flow(browser, origin: str, store: SyntheticStore, screenshots
             assert len(store.calls) == 0, "Changed options/revision must require refocus first"
             page.locator("#shortcut-status").wait_for(state="visible", timeout=5000)
             assert page.evaluate("document.activeElement === document.querySelector('#decision-content .decision-title')")
-            page.evaluate("window.scrollTo(0, 0)")
+            _assert_in_viewport(page, "#shortcut-status")
+            status_geom = page.evaluate(
+                """() => {
+                    const s = document.getElementById('shortcut-status');
+                    const sr = s.getBoundingClientRect();
+                    const overlaps = (sel) => {
+                        const el = document.querySelector(sel);
+                        if (!el) return false;
+                        const r = el.getBoundingClientRect();
+                        return r.width > 0 && r.height > 0 && sr.left < r.right && sr.right > r.left && sr.top < r.bottom && sr.bottom > r.top;
+                    };
+                    return {
+                        position: getComputedStyle(s).position,
+                        overlapsAsk: overlaps('#ask-form'),
+                        overlapsDecision: overlaps('#decision-panel'),
+                        overlapsContext: overlaps('#context-card'),
+                    };
+                }"""
+            )
+            assert status_geom["position"] == "static", status_geom
+            assert not (status_geom["overlapsAsk"] or status_geom["overlapsDecision"] or status_geom["overlapsContext"]), status_geom
             _assert_layout_and_banner(page)
             if screenshots_dir is not None:
                 page.screenshot(path=str(screenshots_dir / f"shortcuts-refocus-{label}.png"), full_page=False)
@@ -4371,6 +4462,8 @@ def _run_shortcuts_flow(browser, origin: str, store: SyntheticStore, screenshots
             page.keyboard.press("/")
             gen_form = page.locator("#questions-card .question-form[data-target-kind='general']")
             gen_form.wait_for(state="visible", timeout=5000)
+            _assert_in_viewport(page, "#questions-card .question-form[data-target-kind='general']")
+            _assert_in_viewport(page, "#questions-card .question-form[data-target-kind='general'] .question-submit")
             assert page.evaluate("document.activeElement === document.querySelector(\"#questions-card .question-form[data-target-kind='general'] .question-input\")")
             assert page.evaluate("document.activeElement?.id !== 'ask-input'")
             page.keyboard.type("general drive check")

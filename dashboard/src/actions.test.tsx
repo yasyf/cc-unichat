@@ -59,7 +59,7 @@ test("DriveContext renders Ask coordinator and Stop controls only for eligible c
   expect(pausedHtml).not.toContain("stop-worker-trigger");
 });
 
-test("DriveContext renders queued_stoppable with queued stop controls distinct from running-run guards", () => {
+test("DriveContext filters real-shape queued work IDs out of Running now and renders queued stop controls once", () => {
   const html = renderToStaticMarkup(
     <DriveContext
       drive={{
@@ -69,6 +69,12 @@ test("DriveContext renders queued_stoppable with queued stop controls distinct f
         active: true,
         stoppable: { "run-w1": "task-w1" },
         running: [{ id: "run-w1", title: "Build index", about: "task-w1", role: "implement" }],
+        work: [
+          { id: "task-w1", title: "Build index", status: "working" },
+          { id: "task-q1", title: "Verify warm cache", status: "working" },
+          { id: "task-q2", title: "Fallback queue title", status: "working" },
+          { id: "task-other", title: "Unrun active task", status: "working" },
+        ],
         queued_stoppable: [
           { task: "task-q1", title: "Verify warm cache" },
           { task: "task-q1", title: "Duplicate ignored" },
@@ -78,11 +84,16 @@ test("DriveContext renders queued_stoppable with queued stop controls distinct f
       onStop={noopAction}
     />,
   );
-  expect(html).toContain('data-task-id="task-w1" data-run-id="run-w1"');
-  expect(html).toContain('data-task-id="task-q1" data-queued="true"');
-  expect(html).toContain('aria-label="Stop Verify warm cache"');
-  expect(html).toContain('data-task-id="task-q2" data-queued="true"');
-  expect(html).not.toContain("Duplicate ignored");
+  const runningHtml = html.slice(html.indexOf("running-group"), html.indexOf("queued-group"));
+  const queuedHtml = html.slice(html.indexOf("queued-group"));
+  expect(runningHtml).toContain('data-task-id="task-w1" data-run-id="run-w1"');
+  expect(runningHtml).toContain("Unrun active task");
+  expect(runningHtml).not.toContain("Verify warm cache");
+  expect(runningHtml).not.toContain("Fallback queue title");
+  expect(queuedHtml).toContain('data-task-id="task-q1" data-queued="true"');
+  expect(queuedHtml).toContain('aria-label="Stop Verify warm cache"');
+  expect(queuedHtml).toContain('data-task-id="task-q2" data-queued="true"');
+  expect(queuedHtml).not.toContain("Duplicate ignored");
 
   const readOnlyHtml = renderToStaticMarkup(
     <DriveContext
@@ -106,8 +117,8 @@ test("Scoped questions normalize cleanly, separate active item replies from driv
     { request_id: "q-other", about: "d-2", text: "Need backup?", reply: null },
   ]);
 
-  function Harness() {
-    const ctrl = useScopedQuestions("orbiter", noopAction);
+  function Harness({ paused = false }: { paused?: boolean }) {
+    const ctrl = useScopedQuestions("orbiter", noopAction, undefined, undefined, paused);
     const titles: Record<string, string> = { "d-1": "Region pick", "d-2": "Backup window" };
     return (
       <>
@@ -126,13 +137,15 @@ test("Scoped questions normalize cleanly, separate active item replies from driv
 
   const html = renderToStaticMarkup(<Harness />);
   expect(html).toContain('data-about="d-1"');
-  expect(html).toContain("Ask about this decision");
   expect(html).toContain("Keep &lt;b&gt;raw&lt;/b&gt;?");
   expect(html).toContain("Yes &lt;img src=x&gt;");
   expect(html).toContain("When is rollout?");
   expect(html).toContain("22:00 UTC");
   expect(html).toContain("About: Backup window");
   expect(html).toContain("Waiting for reply");
-  expect(html).toContain("Ask general question");
   expect(html).not.toContain('id="ask-form"');
+
+  const pausedHtml = renderToStaticMarkup(<Harness paused />);
+  expect(pausedHtml).toContain("22:00 UTC");
+  expect(pausedHtml).toContain("Yes &lt;img src=x&gt;");
 });

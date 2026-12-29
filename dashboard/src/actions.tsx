@@ -1,6 +1,6 @@
 import * as React from "react";
 import { Badge, Button, Card, CardContent, CardHeader, CardTitle, ChevronIcon, Collapsible, CollapsibleContent, CollapsibleTrigger, ITEM_CLS, LIST_CLS, ROW_CLS } from "./ui";
-import { createRequestId, isPositiveInt, isRecord, nonEmptyText } from "./types";
+import { createRequestId, isPositiveInt, isRecord, nonEmptyText, revealNextFrame } from "./types";
 
 export interface AskPayload { drive: string; action: "ask"; value: string; request_id: string; lane: string; }
 export interface StopPayload { drive: string; action: `stop:${string}`; value: string; expected_run: string | null; request_id: string; }
@@ -39,16 +39,6 @@ const apiError = (data: Record<string, unknown> | null, fb: string) => nonEmptyT
 const runAct = async <T,>(fn: (payload: T) => Promise<ActionResult>, payload: T): Promise<ActionResult> => {
   try { return await fn(payload); } catch { return { status: 0, ok: false, data: null }; }
 };
-
-function revealInView(el: HTMLElement | null): void {
-  if (!el || !el.isConnected || typeof window === "undefined") return;
-  const r = el.getBoundingClientRect();
-  const vh = window.innerHeight || document.documentElement.clientHeight || 0;
-  if (vh <= 0 || r.height <= 0) return;
-  const pad = 16;
-  if (r.top < pad) window.scrollBy({ top: Math.floor(r.top - pad), behavior: "auto" });
-  else if (r.bottom > vh - pad) window.scrollBy({ top: Math.ceil(r.bottom - (vh - pad)), behavior: "auto" });
-}
 
 function useActionReveal(driveId: string, refreshKey: unknown, onBump: (key: string) => void) {
   const driveRef = React.useRef(driveId), bumpRef = React.useRef(onBump);
@@ -105,13 +95,7 @@ export function ActionStatusLine({
   React.useEffect(() => {
     if (!status || revealToken <= 0 || revealToken === lastRevealRef.current) return;
     lastRevealRef.current = revealToken;
-    const reveal = () => {
-      const el = ref.current;
-      if (el) revealInView((el.closest(".question-preserved-refusal") as HTMLElement | null) ?? el);
-    };
-    reveal();
-    const raf = requestAnimationFrame(reveal);
-    return () => cancelAnimationFrame(raf);
+    return revealNextFrame(() => (ref.current?.closest(".question-preserved-refusal") as HTMLElement | null) ?? ref.current);
   }, [status, revealToken]);
   if (!status) return null;
   return (
@@ -305,11 +289,13 @@ export function useScopedQuestions(
   onQuestion?: (payload: QuestionPayload) => Promise<ActionResult>,
   onRefresh?: RefreshFn,
   refreshKey?: unknown,
+  paused = false,
 ) {
   type State = { driveId: string; slots: Record<string, QuestionSlot>; extraAbout: string | null };
   const blank = (id = driveId): State => ({ driveId: id, slots: {}, extraAbout: null });
   const [st, setSt] = React.useState<State>(() => blank());
-  const reqRef = React.useRef<Record<string, { key: string; id: string }>>({}), stRef = React.useRef(st);
+  const reqRef = React.useRef<Record<string, { key: string; id: string }>>({}), stRef = React.useRef(st), pausedRef = React.useRef(paused);
+  pausedRef.current = paused;
 
   const reveal = useActionReveal(driveId, refreshKey, (k) => {
     setSt((p) => {
@@ -336,9 +322,8 @@ export function useScopedQuestions(
     const found = cur.slots[slotKey(about)];
     return found ? (title && !found.title ? { ...found, title } : found) : blankSlot(about, title);
   };
-  const openComposer = (target?: string | QuestionTarget | null, showInCard = false) => {
-    const about = typeof target === "string" ? nonEmptyText(target) || null : nonEmptyText(target?.about) || null;
-    const title = typeof target === "object" && target ? nonEmptyText(target.title) : "";
+  const openComposer = (target: QuestionTarget | null, showInCard = false) => {
+    const about = nonEmptyText(target?.about) || null, title = nonEmptyText(target?.title);
     updateSlot(about, title, (s) => ({ ...s, title: title || s.title, open: true, focusSeq: s.focusSeq + 1 }), showInCard && about ? about : null);
   };
   const closeOpen = (): boolean => {
@@ -368,7 +353,7 @@ export function useScopedQuestions(
   };
   const submit = async (about: string | null, title: string) => {
     const k = slotKey(about), slot = stRef.current.slots[k] ?? blankSlot(about, title), value = slot.text.trim();
-    if (!onQuestion || !driveId || !value || slot.phase === "busy") return;
+    if (pausedRef.current || !onQuestion || !driveId || !value || slot.phase === "busy") return;
     const reqKey = `${driveId}\0${k}\0${value}`;
     if (reqRef.current[k]?.key !== reqKey || !reqRef.current[k]?.id) reqRef.current[k] = { key: reqKey, id: createRequestId() };
     const reqDrive = driveId, request_id = reqRef.current[k].id, myGen = reveal.begin();
@@ -394,7 +379,7 @@ export function useScopedQuestions(
     });
     if (out.outcome === "ok" || out.outcome === "conflict") reveal.afterRefresh(reqDrive, myGen, k, onRefresh);
   };
-  return { driveId, slots: cur.slots, extraAbout: cur.extraAbout, getSlot, openComposer, closeOpen, setOpen, setText, dismissSlot, submit };
+  return { driveId, paused, slots: cur.slots, extraAbout: cur.extraAbout, getSlot, openComposer, closeOpen, setOpen, setText, dismissSlot, submit };
 }
 
 export type ScopedQuestionsController = ReturnType<typeof useScopedQuestions>;
@@ -433,7 +418,7 @@ function QuestionComposer({
     if (!slot.open || slot.focusSeq <= 0 || slot.focusSeq === lastFocusRef.current || !inputRef.current) return;
     lastFocusRef.current = slot.focusSeq;
     inputRef.current.focus({ preventScroll: true });
-    inputRef.current.scrollIntoView({ block: "nearest" });
+    return revealNextFrame(() => inputRef.current?.closest("form") ?? inputRef.current);
   }, [slot.open, slot.focusSeq]);
   const kind = about ? "item" : "general";
   return (
@@ -448,12 +433,12 @@ function QuestionComposer({
         <form className="question-form flex min-w-0 flex-col gap-1.5" data-drive-id={driveId} data-about={about ?? undefined} data-target-kind={kind} onSubmit={(ev) => { ev.preventDefault(); void controller.submit(about, title); }}>
           <p className="question-target m-0 text-xs font-medium text-muted-foreground [overflow-wrap:anywhere]">{targetLabel}</p>
           <textarea
-            ref={inputRef} rows={2} value={slot.text} disabled={slot.phase === "busy"} className={`question-input min-h-14 resize-y ${FIELD_CLS}`}
+            ref={inputRef} rows={2} value={slot.text} readOnly={controller.paused} disabled={slot.phase === "busy"} className={`question-input min-h-14 resize-y ${FIELD_CLS}`}
             aria-label={targetLabel} placeholder={placeholder} onChange={(ev) => controller.setText(about, title, ev.target.value)}
           />
           <div className="flex flex-wrap items-center justify-between gap-2">
-            <span className="text-[0.6875rem] text-muted-foreground">Cmd/Ctrl+Enter to send</span>
-            <Button type="submit" size="sm" className="question-submit" disabled={slot.phase === "busy" || !slot.text.trim()}>
+            <span className="text-[0.6875rem] text-muted-foreground">{controller.paused ? "Drive paused" : "Cmd/Ctrl+Enter to send"}</span>
+            <Button type="submit" size="sm" className="question-submit" disabled={controller.paused || slot.phase === "busy" || !slot.text.trim()}>
               {slot.phase === "busy" ? "Sending…" : slot.phase === "retry" ? "Retry" : "Send question"}
             </Button>
           </div>
