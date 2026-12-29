@@ -9,9 +9,10 @@ SCOPE (explicitly SQLite-only):
   latency, or process RSS; a PASS proves SQLite-only row/trigger/B-tree constancy, not overall O(1)
   daemon CPU or memory.
 
-Gate rules (1793816 / 894349 / 894733 / 894735):
-  - Equal absolute rows_read, rows_written, btree_reads, trigger_reads, and write breakdown per
+Gate rules (1793816 / 894349 / 894733 / 894735 / 1794086):
+  - Equal absolute rows_read, rows_written, trigger_reads, and write breakdown per
     same event and page (strict ==, never <= and never per-drive normalization).
+    B-tree cursor-movement counts are excluded per 1794086 (vary on single lookups).
   - Two explicit 10x comparisons against 1x:
       1. 1x vs 10x_history (same 24 drives, true 10x representative history: 820k -> 8.2M events
          across Ask/Task/Run/Decision/Post in strictly increasing seq/time order, including 10x
@@ -22,18 +23,18 @@ Gate rules (1793816 / 894349 / 894733 / 894735):
          raw actual drive-growth totals with zero normalization or disguised differences.
   - Fixtures are built via a candidate Python subprocess with top-level importable `perf`
     (compatible with Python 3.14 `forkserver` multiprocessing), drained of overdue deadlines at
-    `now_ts` before measurement, and measured inside a fresh pin-specific scratch directory with
-    the read working copy deleted before writes begin.
+    `now_ts` and aligned to global max(events.seq) before measurement, and measured inside a fresh
+    pin-specific scratch directory with the read working copy deleted before writes begin.
   - No silent skips, no action fallbacks (Hold only), and no implicit DML blind spots:
       * Actual rows written via sqlite3_preupdate_hook (captures regular tables, WITHOUT ROWID
         tables including task_agg/task_ask/task_progress/heard/unclaimed, INSERT OR REPLACE
         implicit delete+insert pairs, ON CONFLICT upserts, and ALL FTS5 shadow tables including
         WITHOUT ROWID search_idx/search_config).
-      * Actual rows read via SQLITE_SCANSTAT_NVISIT (top-level query loops) PLUS verified C-level
-        SQLite B-tree/trigger instrumentation (captures BEFORE/AFTER trigger reads such as
-        one_drive, WITHOUT ROWID seeks, ON CONFLICT probes, and FTS5 shadow-table reads).
+      * Actual rows read via SQLITE_SCANSTAT_NVISIT (top-level query loops) PLUS native SQLite
+        SubProgram ScanStatus addrVisit instrumentation (actual rows visited inside BEFORE/AFTER
+        triggers such as one_drive — never B-tree cursor movements).
       * Fail-closed uncounted guards on BOTH reads (all statements) and writes, plus fail-closed
-        monotonicity, overdue-drain, and 10x-growth-factor guards.
+        monotonicity, start-position alignment, overdue-drain, and 10x-growth-factor guards.
   - SQLite 3.55.0 amalgamation SHA-256 is verified BEFORE compiling in `prepare`; `run` performs
     zero downloads at measurement time and reports candidate runtime SQLite vs instrumented SQLite.
 
@@ -50,6 +51,7 @@ import io
 import json
 import os
 import platform
+import re
 import shutil
 import sqlite3
 import subprocess
@@ -58,6 +60,7 @@ import tempfile
 import time
 import urllib.request
 import zipfile
+from collections import Counter
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import closing, contextmanager
 from dataclasses import dataclass, field, replace
@@ -74,8 +77,8 @@ MIN_FREE_BYTES_10X = int(16.0 * 1e9)  # 10x DB + carry/working copy peak headroo
 MIN_AVAIL_RAM_BYTES_10X = int(6.0 * 1024**3)  # 10x forkserver fold + carry headroom
 MIN_FREE_BYTES_SMOKE = int(1.0 * 1e9)
 MIN_AVAIL_RAM_BYTES_SMOKE = int(1.0 * 1024**3)
-SMOKE_BASE_EVENTS = 4_800
-SMOKE_BASE_DRIVES = 4
+SMOKE_BASE_EVENTS = 20_000
+SMOKE_BASE_DRIVES = 2
 CORE_SUBJECT_KINDS = ("Ask", "Task", "Run", "Decision", "Post")
 
 # SQLite C constants
@@ -144,33 +147,264 @@ EXCLUSIONS: tuple[dict[str, str], ...] = (
 )
 
 C_INSTRUMENTATION_HEADER = """
-static _Thread_local long long ccu_btree_reads = 0;
-static _Thread_local long long ccu_trigger_reads = 0;
-static _Thread_local int ccu_trigger_depth = 0;
-SQLITE_API void ccu_reset_counters(void){
-  ccu_btree_reads = 0;
-  ccu_trigger_reads = 0;
-  ccu_trigger_depth = 0;
+#define CCU_MAX_ROOTS 256
+typedef struct CcuRootStat {
+  unsigned int root;
+  long long reads;
+  long long trig_reads;
+  long long ins;
+  long long upd;
+  long long del;
+} CcuRootStat;
+static _Thread_local CcuRootStat ccu_roots[CCU_MAX_ROOTS];
+static _Thread_local int ccu_n_roots = 0;
+static _Thread_local int ccu_overflow = 0;
+static _Thread_local long long ccu_dml_probes = 0;
+
+SQLITE_API void ccu_reset_stats(void){
+  ccu_n_roots = 0;
+  ccu_overflow = 0;
+  ccu_dml_probes = 0;
 }
-SQLITE_API long long ccu_get_btree_reads(void){ return ccu_btree_reads; }
-SQLITE_API long long ccu_get_trigger_reads(void){ return ccu_trigger_reads; }
-#define CCU_COUNT_BTREE_READ(pCur) do { \\
-  if((pCur) && (pCur)->pBtree && (pCur)->pBtree->db && (pCur)->pBtree == (pCur)->pBtree->db->aDb[0].pBt){ \\
-    ccu_btree_reads++; \\
-    if(ccu_trigger_depth > 0) ccu_trigger_reads++; \\
+SQLITE_API int ccu_get_n_roots(void){ return ccu_n_roots; }
+SQLITE_API int ccu_get_overflow(void){ return ccu_overflow; }
+SQLITE_API long long ccu_get_dml_probes(void){ return ccu_dml_probes; }
+SQLITE_API int ccu_get_root_stat(
+  int i, unsigned int *root, long long *reads, long long *trig_reads,
+  long long *ins, long long *upd, long long *del
+){
+  if( i < 0 || i >= ccu_n_roots ) return 0;
+  *root = ccu_roots[i].root;
+  *reads = ccu_roots[i].reads;
+  *trig_reads = ccu_roots[i].trig_reads;
+  *ins = ccu_roots[i].ins;
+  *upd = ccu_roots[i].upd;
+  *del = ccu_roots[i].del;
+  return 1;
+}
+
+static CcuRootStat *ccu_slot(unsigned int root){
+  int i;
+  for(i = 0; i < ccu_n_roots; i++){
+    if( ccu_roots[i].root == root ) return &ccu_roots[i];
+  }
+  if( ccu_n_roots >= CCU_MAX_ROOTS ){
+    ccu_overflow = 1;
+    return 0;
+  }
+  i = ccu_n_roots++;
+  ccu_roots[i].root = root;
+  ccu_roots[i].reads = 0;
+  ccu_roots[i].trig_reads = 0;
+  ccu_roots[i].ins = 0;
+  ccu_roots[i].upd = 0;
+  ccu_roots[i].del = 0;
+  return &ccu_roots[i];
+}
+
+static void ccu_record_read(unsigned int root, int in_trig){
+  CcuRootStat *s = ccu_slot(root);
+  if( !s ) return;
+  s->reads++;
+  if( in_trig ) s->trig_reads++;
+}
+
+static void ccu_record_write(unsigned int root, int kind){
+  CcuRootStat *s = ccu_slot(root);
+  if( !s ) return;
+  if( kind == 0 ) s->ins++;
+  else if( kind == 1 ) s->del++;
+  else s->upd++;
+}
+
+#define CCU_IS_MAIN(pC) ((pC) && (pC)->eCurType==CURTYPE_BTREE && (pC)->iDb==0 && !(pC)->isEphemeral && (pC)->pgnoRoot>0)
+#define CCU_MOVE_POS(pC) do { if( CCU_IS_MAIN(pC) ) (pC)->ccu_pos_gen++; } while(0)
+#define CCU_LAND_ROW(pC, p) do { \\
+  if( CCU_IS_MAIN(pC) && !(pC)->nullRow && !(pC)->deferredMoveto && (pC)->ccu_pos_gen>0 && (pC)->ccu_counted_gen!=(pC)->ccu_pos_gen ){ \\
+    (pC)->ccu_counted_gen = (pC)->ccu_pos_gen; \\
+    ccu_record_read((unsigned int)(pC)->pgnoRoot, (p)->nFrame>0 ? 1 : 0); \\
   } \\
 } while(0)
 """
 
+C_INSTRUMENTATION_FOOTER = """
+#ifdef SQLITE_ENABLE_STMT_SCANSTATUS
+SQLITE_API int ccu_stmt_trigger_loops(sqlite3_stmt *pStmt){
+  Vdbe *p = (Vdbe*)pStmt;
+  int total = 0;
+  SubProgram *pSub;
+  if( !p ) return 0;
+  for(pSub = p->pProgram; pSub; pSub = pSub->pNext){
+    total += pSub->ccu_nVisit;
+  }
+  return total;
+}
+#else
+SQLITE_API int ccu_stmt_trigger_loops(sqlite3_stmt *pStmt){ (void)pStmt; return 0; }
+#endif
+"""
+
 C_INSTRUMENTATION_ANCHORS: tuple[tuple[str, str], ...] = (
-    ("SQLITE_PRIVATE int sqlite3BtreeNext(BtCursor *pCur, int flags){\n", "  CCU_COUNT_BTREE_READ(pCur);\n"),
-    ("SQLITE_PRIVATE int sqlite3BtreePrevious(BtCursor *pCur, int flags){\n", "  CCU_COUNT_BTREE_READ(pCur);\n"),
-    ("SQLITE_PRIVATE int sqlite3BtreeFirst(BtCursor *pCur, int *pRes){\n", "  CCU_COUNT_BTREE_READ(pCur);\n"),
-    ("SQLITE_PRIVATE int sqlite3BtreeLast(BtCursor *pCur, int *pRes){\n", "  CCU_COUNT_BTREE_READ(pCur);\n"),
-    ("  assert( pCur->eState!=CURSOR_VALID || pCur->curIntKey!=0 );\n", "  CCU_COUNT_BTREE_READ(pCur);\n"),
-    ("  assert( pCur->pKeyInfo!=0 );\n", "  CCU_COUNT_BTREE_READ(pCur);\n"),
-    ("  p->nFrame++;\n", "  ccu_trigger_depth++;\n"),
-    ("  p->nFrame--;\n", "  if( ccu_trigger_depth > 0 ) ccu_trigger_depth--;\n"),
+    # 1. Per-cursor landing generation fields (zero-initialized on cursor alloc).
+    (
+        "  int seekResult;         /* Result of previous sqlite3BtreeMoveto() or 0\n"
+        "                          ** if there have been no prior seeks on the cursor. */\n",
+        "  u64 ccu_pos_gen;\n  u64 ccu_counted_gen;\n",
+    ),
+    # 2. Track trigger ScanStatus loop count for uncounted DML guard.
+    (
+        "  SubProgram *pNext;            /* Next sub-program already visited */\n",
+        "  int ccu_nVisit;\n",
+    ),
+    (
+        "      pProgram->aOp = sqlite3VdbeTakeOpArray(v, &pProgram->nOp, &pTop->nMaxArg);\n",
+        "#ifdef SQLITE_ENABLE_STMT_SCANSTATUS\n"
+        "      if( v->nScan > 0 && v->aScan ){\n"
+        "        int ccu_i, ccu_k = 0;\n"
+        "        for(ccu_i = 0; ccu_i < v->nScan; ccu_i++){\n"
+        "          if( v->aScan[ccu_i].addrVisit > 0 ) ccu_k++;\n"
+        "        }\n"
+        "        pProgram->ccu_nVisit = ccu_k;\n"
+        "      }\n"
+        "#endif\n",
+    ),
+    # 3. Cursor positioning anchors (only on successful position, never EOF/miss).
+    (
+        "  if( rc==SQLITE_OK ){\n    pC->nullRow = 0;\n    p->aCounter[pOp->p5]++;\n",
+        "    CCU_MOVE_POS(pC);\n",
+    ),
+    (
+        "  rc = sqlite3BtreeLast(pCrsr, &res);\n"
+        "  pC->nullRow = (u8)res;\n"
+        "  pC->deferredMoveto = 0;\n"
+        "  pC->cacheStatus = CACHE_STALE;\n"
+        "  if( rc ) goto abort_due_to_error;\n"
+        "  if( pOp->p2>0 ){\n"
+        "    VdbeBranchTaken(res!=0,2);\n"
+        "    if( res ) goto jump_to_p2;\n"
+        "  }\n",
+        "  if( !res && pOp->opcode!=OP_SeekEnd ) CCU_MOVE_POS(pC);\n",
+    ),
+    (
+        "    rc = sqlite3BtreeFirst(pCrsr, &res);\n"
+        "    pC->deferredMoveto = 0;\n"
+        "    pC->cacheStatus = CACHE_STALE;\n"
+        "  }\n"
+        "  if( rc ) goto abort_due_to_error;\n"
+        "  pC->nullRow = (u8)res;\n"
+        "  if( pOp->p2>0 ){\n"
+        "    VdbeBranchTaken(res!=0,2);\n"
+        "    if( res ) goto jump_to_p2;\n"
+        "  }\n",
+        "  if( !res ) CCU_MOVE_POS(pC);\n",
+    ),
+    (
+        "seek_not_found:\n"
+        "  assert( pOp->p2>0 );\n"
+        "  VdbeBranchTaken(res!=0,2);\n"
+        "  if( res ){\n"
+        "    goto jump_to_p2;\n"
+        "  }else if( eqOnly ){\n"
+        "    assert( pOp[1].opcode==OP_IdxLT || pOp[1].opcode==OP_IdxGT );\n"
+        "    pOp++; /* Skip the OP_IdxLt or OP_IdxGT that follows */\n"
+        "  }\n",
+        "  CCU_MOVE_POS(pC);\n  if( eqOnly ) CCU_LAND_ROW(pC, p);\n",
+    ),
+    (
+        "  if( res!=0 ){\n"
+        "    assert( rc==SQLITE_OK );\n"
+        "    if( pOp->p2==0 ){\n"
+        "      rc = SQLITE_CORRUPT_BKPT;\n"
+        "    }else{\n"
+        "      goto jump_to_p2;\n"
+        "    }\n"
+        "  }\n"
+        "  if( rc ) goto abort_due_to_error;\n",
+        "  CCU_MOVE_POS(pC);\n  CCU_LAND_ROW(pC, p);\n",
+    ),
+    (
+        "  alreadyExists = (pC->seekResult==0);\n",
+        "  if( pOp->opcode==OP_NoConflict ) ccu_dml_probes++;\n",
+    ),
+    (
+        "  if( pOp->opcode==OP_Found ){\n"
+        "    VdbeBranchTaken(alreadyExists!=0,2);\n",
+        "    if( alreadyExists ){ CCU_MOVE_POS(pC); CCU_LAND_ROW(pC, p); }\n",
+    ),
+    (
+        "    if( pOp->opcode==OP_NoConflict ){\n"
+        "      /* For the OP_NoConflict opcode, take the jump if any of the\n"
+        "      ** input fields are NULL, since any key with a NULL will not\n"
+        "      ** conflict */\n"
+        "      for(ii=0; ii<r.nField; ii++){\n"
+        "        if( r.aMem[ii].flags & MEM_Null ){\n"
+        "          VdbeBranchTaken(1,2);\n"
+        "          goto jump_to_p2;\n"
+        "        }\n"
+        "      }\n"
+        "    }\n",
+        "    CCU_MOVE_POS(pC);\n    CCU_LAND_ROW(pC, p);\n",
+    ),
+    # 4. Row landing confirmation anchors (counted at most ONCE per cursor position).
+    (
+        "      assert( pC->eCurType==CURTYPE_BTREE );\n"
+        "      assert( pCrsr );\n"
+        "      assert( sqlite3BtreeCursorIsValid(pCrsr) );\n"
+        "      pC->payloadSize = sqlite3BtreePayloadSize(pCrsr);\n",
+        "      CCU_LAND_ROW(pC, p);\n",
+    ),
+    (
+        "  assert( rc==SQLITE_OK );\n"
+        "  if( res>0 ) goto jump_to_p2;\n",
+        "  CCU_LAND_ROW(pC, p);\n",
+    ),
+    (
+        "      pTabCur->nullRow = 0;\n"
+        "      pTabCur->movetoTarget = rowid;\n"
+        "      pTabCur->deferredMoveto = 1;\n"
+        "      pTabCur->cacheStatus = CACHE_STALE;\n",
+        "      CCU_LAND_ROW(pC, p);\n      CCU_MOVE_POS(pTabCur);\n",
+    ),
+    (
+        "      pOut = out2Prerelease(p, pOp);\n"
+        "      pOut->u.i = rowid;\n",
+        "      CCU_LAND_ROW(pC, p);\n",
+    ),
+    (
+        "  rc = sqlite3VdbeMemFromBtreeZeroOffset(pCrsr, n, pOut);\n"
+        "  if( rc ) goto abort_due_to_error;\n",
+        "  CCU_LAND_ROW(pC, p);\n",
+    ),
+    (
+        "    if( pC->nullRow ){\n      pOut->flags = MEM_Null;\n      break;\n    }\n"
+        "    v = sqlite3BtreeIntegerKey(pC->uc.pCursor);\n",
+        "    CCU_LAND_ROW(pC, p);\n",
+    ),
+    # 5. Successful main-db table & index writes by root (incl. WITHOUT ROWID, excl. temp/ephemeral/sorter/ISNOOP).
+    (
+        "  /* Invoke the update-hook if required. */\n"
+        "  if( rc ) goto abort_due_to_error;\n",
+        "  if( CCU_IS_MAIN(pC) ) ccu_record_write((unsigned int)pC->pgnoRoot, (pOp->p5 & OPFLAG_ISUPDATE) ? 2 : 0);\n",
+    ),
+    (
+        "  rc = sqlite3BtreeDelete(pC->uc.pCursor, pOp->p5);\n"
+        "  pC->cacheStatus = CACHE_STALE;\n"
+        "  colCacheCtr++;\n"
+        "  pC->seekResult = 0;\n"
+        "  if( rc ) goto abort_due_to_error;\n",
+        "  if( CCU_IS_MAIN(pC) ) ccu_record_write((unsigned int)pC->pgnoRoot, 1);\n",
+    ),
+    (
+        "  assert( pC->deferredMoveto==0 );\n"
+        "  pC->cacheStatus = CACHE_STALE;\n"
+        "  if( rc) goto abort_due_to_error;\n",
+        "  if( CCU_IS_MAIN(pC) ) ccu_record_write((unsigned int)pC->pgnoRoot, 0);\n",
+    ),
+    (
+        "  rc = sqlite3BtreeDelete(pCrsr, BTREE_AUXDELETE);\n"
+        "  if( rc ) goto abort_due_to_error;\n",
+        "  if( CCU_IS_MAIN(pC) ) ccu_record_write((unsigned int)pC->pgnoRoot, 1);\n",
+    ),
 )
 
 # Standalone top-level module written to the fresh pin-specific scratch dir and executed inside the
@@ -326,28 +560,37 @@ def _emit_segment(
 
 
 def generate_events(mode: str, base_events: int, base_drives: int, end: float) -> Iterator[Row]:
-    """Generate deterministic representative events with strictly increasing (seq, at) order."""
+    """Generate deterministic representative events with strictly increasing (seq, at) order.
+
+    All three modes share the exact same closed hot-drive tail (d=0, seed=1001, leave_open=False)
+    with enough cycles to saturate every bounded page (200 history moments with `more`, 200 past
+    decisions, 50 finished runs with `more`), and `1x` vs `10x_history` share the exact same
+    non-hot tail across drives 1..base_drives-1 so visible working sets match identically.
+    """
     step = perf.STEP
     start_1x = end - base_events * step
+    hot_base = base_events // base_drives
+    other_base = base_events - hot_base
+    hot_tail = hot_base - ROOT_EVENTS_PER_DRIVE
+    other_tail_1x = other_base - ROOT_EVENTS_PER_DRIVE * (base_drives - 1)
+    if hot_tail <= 0 or other_tail_1x <= 0:
+        raise ValueError(f"base_events={base_events} too small for base_drives={base_drives}")
+
     if mode == "1x":
         drives = base_drives
-        root_events = ROOT_EVENTS_PER_DRIVE * drives
-        tail_target = base_events - root_events
         seg_start = start_1x
     elif mode == "10x_history":
         drives = base_drives
-        root_events = ROOT_EVENTS_PER_DRIVE * drives
-        prefix_target = 9 * base_events
-        tail_target = base_events - root_events
-        seg_start = start_1x - (prefix_target + 7200) * step
+        hot_prefix = 9 * hot_base
+        other_prefix = 9 * other_base
+        seg_start = start_1x - (hot_prefix + other_prefix + 7200) * step
     elif mode == "10x_full":
         drives = 10 * base_drives
-        root_events = ROOT_EVENTS_PER_DRIVE * drives
-        hot_prefix = 9 * (base_events // base_drives)
-        other_prefix = 9 * base_events
-        hot_tail = (base_events // base_drives) - ROOT_EVENTS_PER_DRIVE
-        other_tail = base_events - (base_events // base_drives) - ROOT_EVENTS_PER_DRIVE * (drives - 1)
-        seg_start = start_1x - (hot_prefix + other_prefix + root_events + 7200) * step
+        hot_prefix = 9 * hot_base
+        other_total = 10 * other_base - ROOT_EVENTS_PER_DRIVE * (drives - 1)
+        if other_total <= 0:
+            raise ValueError(f"base_events={base_events} too small for 10x_full drives={drives}")
+        seg_start = start_1x - (hot_prefix + other_total + ROOT_EVENTS_PER_DRIVE * drives + 7200) * step
     else:
         raise ValueError(f"unknown fixture mode: {mode}")
 
@@ -388,41 +631,71 @@ def generate_events(mode: str, base_events: int, base_drives: int, end: float) -
     if mode == "1x":
         yield from _emit_segment(
             st=st,
-            drives=drives,
+            drives=1,
             drive_start=0,
-            target_events=tail_target,
+            target_events=hot_tail,
             start_at=st.last_at,
             seed=1001,
-            leave_open=True,
+            leave_open=False,
             cycle_offset=10_000_000,
+        )
+        yield from _emit_segment(
+            st=st,
+            drives=base_drives - 1,
+            drive_start=1,
+            target_events=other_tail_1x,
+            start_at=st.last_at + 1.0,
+            seed=1002,
+            leave_open=False,
+            cycle_offset=12_000_000,
         )
         return
 
     if mode == "10x_history":
         yield from _emit_segment(
             st=st,
-            drives=drives,
+            drives=1,
             drive_start=0,
-            target_events=prefix_target,
+            target_events=hot_prefix,
             start_at=st.last_at,
             seed=2002,
             leave_open=False,
             cycle_offset=1_000,
         )
-        tail_start = max(st.last_at + 1.0, start_1x + root_events * step)
         yield from _emit_segment(
             st=st,
-            drives=drives,
+            drives=base_drives - 1,
+            drive_start=1,
+            target_events=other_prefix,
+            start_at=st.last_at + 1.0,
+            seed=2003,
+            leave_open=False,
+            cycle_offset=2_000_000,
+        )
+        tail_start = max(st.last_at + 1.0, start_1x + ROOT_EVENTS_PER_DRIVE * base_drives * step)
+        yield from _emit_segment(
+            st=st,
+            drives=1,
             drive_start=0,
-            target_events=tail_target,
+            target_events=hot_tail,
             start_at=tail_start,
             seed=1001,
-            leave_open=True,
+            leave_open=False,
             cycle_offset=10_000_000,
+        )
+        yield from _emit_segment(
+            st=st,
+            drives=base_drives - 1,
+            drive_start=1,
+            target_events=other_tail_1x,
+            start_at=st.last_at + 1.0,
+            seed=1002,
+            leave_open=False,
+            cycle_offset=12_000_000,
         )
         return
 
-    # mode == "10x_full"
+    # mode == "10x_full": identical 9x hot prefix + identical common hot tail on d=0, plus 9x extra drives.
     yield from _emit_segment(
         st=st,
         drives=1,
@@ -437,7 +710,7 @@ def generate_events(mode: str, base_events: int, base_drives: int, end: float) -
         st=st,
         drives=drives - 1,
         drive_start=1,
-        target_events=other_prefix,
+        target_events=other_total,
         start_at=st.last_at + 1.0,
         seed=3003,
         leave_open=False,
@@ -450,19 +723,9 @@ def generate_events(mode: str, base_events: int, base_drives: int, end: float) -
         drive_start=0,
         target_events=hot_tail,
         start_at=tail_start,
-        seed=4004,
-        leave_open=True,
+        seed=1001,
+        leave_open=False,
         cycle_offset=10_000_000,
-    )
-    yield from _emit_segment(
-        st=st,
-        drives=drives - 1,
-        drive_start=1,
-        target_events=other_tail,
-        start_at=st.last_at + 1.0,
-        seed=5005,
-        leave_open=True,
-        cycle_offset=12_000_000,
     )
 
 
@@ -570,10 +833,14 @@ if __name__ == "__main__":
 @dataclass
 class OpCounts:
     rows_read: int = 0
-    scanstat_rows_read: int = 0
+    table_reads: int = 0
+    index_reads: int = 0
+    fts_rows_read: int = 0
     trigger_reads: int = 0
-    btree_reads: int = 0
     rows_written: int = 0
+    table_writes: int = 0
+    index_writes: int = 0
+    fts_rows_written: int = 0
     inserts: int = 0
     updates: int = 0
     deletes: int = 0
@@ -587,18 +854,24 @@ class OpCounts:
     pages_miss: int = 0
     result_rows: int = 0
     sql_calls: int = 0
+    reads_by_object: dict[str, int] = field(default_factory=dict)
     writes_by_table: dict[str, dict[str, int]] = field(default_factory=dict)
     scan_loops: list[dict[str, Any]] = field(default_factory=list)
+    stmt_stats: dict[str, dict[str, Any]] = field(default_factory=dict)
     uncounted_reads: list[dict[str, Any]] = field(default_factory=list)
     uncounted_writes: list[dict[str, Any]] = field(default_factory=list)
 
     def to_dict(self) -> dict[str, Any]:
         return {
             "rows_read": self.rows_read,
-            "scanstat_rows_read": self.scanstat_rows_read,
+            "table_reads": self.table_reads,
+            "index_reads": self.index_reads,
+            "fts_rows_read": self.fts_rows_read,
             "trigger_reads": self.trigger_reads,
-            "btree_reads": self.btree_reads,
             "rows_written": self.rows_written,
+            "table_writes": self.table_writes,
+            "index_writes": self.index_writes,
+            "fts_rows_written": self.fts_rows_written,
             "inserts": self.inserts,
             "updates": self.updates,
             "deletes": self.deletes,
@@ -612,11 +885,22 @@ class OpCounts:
             "pages_miss": self.pages_miss,
             "result_rows": self.result_rows,
             "sql_calls": self.sql_calls,
+            "reads_by_object": self.reads_by_object,
             "writes_by_table": self.writes_by_table,
             "uncounted_reads": self.uncounted_reads,
             "uncounted_writes": self.uncounted_writes,
             "top_scans": sorted(self.scan_loops, key=lambda x: -x["nvisit"])[:8],
+            "stmt_stats": self.stmt_stats,
         }
+
+
+_IN_QMARKS_RE = re.compile(r"\(\?(?:,\s*\?){3,}\)")
+
+
+def _compact_sql(sql: str, limit: int = 240) -> str:
+    s = " ".join(sql.split())
+    s = _IN_QMARKS_RE.sub(lambda m: f"(?*{m.group(0).count('?')})", s)
+    return s[:limit]
 
 
 def _sha256_bytes(data: bytes) -> str:
@@ -642,7 +926,7 @@ def _instrument_sqlite_c(c_bytes: bytes) -> str:
     pos = c_text.find(marker)
     if pos < 0:
         raise RuntimeError("failed to locate SQLITE_API version marker in sqlite3.c")
-    return c_text[:pos] + C_INSTRUMENTATION_HEADER + "\n" + c_text[pos:]
+    return c_text[:pos] + C_INSTRUMENTATION_HEADER + "\n" + c_text[pos:] + "\n" + C_INSTRUMENTATION_FOOTER + "\n"
 
 
 def prepare_scanstat_lib(
@@ -758,9 +1042,23 @@ def _open_prepared_lib(work_dir: Path) -> ctypes.CDLL:
         "sqlite3_stmt_scanstatus_v2": ([c_vp, c_i, c_i, c_i, c_vp], c_i),
         "sqlite3_db_status": ([c_vp, c_i, c_pi, c_pi, c_i], c_i),
         "sqlite3_libversion": ([], c_cp),
-        "ccu_reset_counters": ([], None),
-        "ccu_get_btree_reads": ([], ctypes.c_longlong),
-        "ccu_get_trigger_reads": ([], ctypes.c_longlong),
+        "ccu_reset_stats": ([], None),
+        "ccu_get_n_roots": ([], c_i),
+        "ccu_get_overflow": ([], c_i),
+        "ccu_get_dml_probes": ([], ctypes.c_longlong),
+        "ccu_get_root_stat": (
+            [
+                c_i,
+                ctypes.POINTER(ctypes.c_uint),
+                ctypes.POINTER(ctypes.c_longlong),
+                ctypes.POINTER(ctypes.c_longlong),
+                ctypes.POINTER(ctypes.c_longlong),
+                ctypes.POINTER(ctypes.c_longlong),
+                ctypes.POINTER(ctypes.c_longlong),
+            ],
+            c_i,
+        ),
+        "ccu_stmt_trigger_loops": ([c_vp], c_i),
     }
     for name, (argtypes, restype) in sigs.items():
         fn = getattr(lib, name)
@@ -833,6 +1131,7 @@ class _ScanstatConn:
         lib.sqlite3_busy_timeout(self._db, max(0, int(timeout * 1000)))
         self._step_writes: list[tuple[int, str]] = []
         self._prep_reads: set[str] = set()
+        self._roots: dict[int, tuple[str, str, str]] = {1: ("table", "sqlite_master", "sqlite_master")}
         self._pre_cb = PREUPDATE_CB(self._on_preupdate)
         self._auth_cb = AUTH_CB(self._on_auth)
         lib.sqlite3_preupdate_hook.argtypes = [ctypes.c_void_p, PREUPDATE_CB, ctypes.c_void_p]
@@ -841,6 +1140,26 @@ class _ScanstatConn:
         lib.sqlite3_set_authorizer.restype = ctypes.c_int
         lib.sqlite3_preupdate_hook(self._db, self._pre_cb, None)
         lib.sqlite3_set_authorizer(self._db, self._auth_cb, None)
+
+    def _refresh_roots(self) -> None:
+        lib = self._lib
+        stmt, tail = ctypes.c_void_p(), ctypes.c_char_p()
+        q = b"select rootpage, type, name, tbl_name from sqlite_master where rootpage > 0"
+        if lib.sqlite3_prepare_v2(self._db, q, len(q), ctypes.byref(stmt), ctypes.byref(tail)) != SQLITE_OK or not stmt:
+            return
+        try:
+            self._roots = {1: ("table", "sqlite_master", "sqlite_master")}
+            while lib.sqlite3_step(stmt) == SQLITE_ROW:
+                rp, tp, nm, tb = self._read_row(stmt, 4)
+                if isinstance(rp, int) and rp > 0:
+                    self._roots[rp] = (str(tp or "table"), str(nm or f"root:{rp}"), str(tb or f"root:{rp}"))
+        finally:
+            lib.sqlite3_finalize(stmt)
+
+    def _root_info(self, root: int) -> tuple[str, str, str]:
+        if root not in self._roots:
+            self._refresh_roots()
+        return self._roots.get(root, ("table", f"root:{root}", f"root:{root}"))
 
     def _on_preupdate(
         self,
@@ -968,7 +1287,7 @@ class _ScanstatConn:
         miss0 = self._db_status(SQLITE_DBSTATUS_CACHE_MISS) if counts is not None else 0
         chg0 = int(lib.sqlite3_total_changes64(self._db))
         self._step_writes.clear()
-        lib.ccu_reset_counters()
+        lib.ccu_reset_stats()
         try:
             for params in param_sets:
                 if params:
@@ -984,8 +1303,24 @@ class _ScanstatConn:
                     lib.sqlite3_reset(stmt)
                     lib.sqlite3_clear_bindings(stmt)
             if counts is not None:
-                bt_reads = int(lib.ccu_get_btree_reads())
-                tr_reads = int(lib.ccu_get_trigger_reads())
+                n_roots = int(lib.ccu_get_n_roots())
+                overflow = int(lib.ccu_get_overflow())
+                dml_probes = int(lib.ccu_get_dml_probes())
+                tr_loops = int(lib.ccu_stmt_trigger_loops(stmt))
+                root_rows: list[tuple[int, int, int, int, int, int]] = []
+                for ri in range(n_roots):
+                    c_rp = ctypes.c_uint()
+                    c_rd, c_tr, c_in, c_up, c_dl = (ctypes.c_longlong() for _ in range(5))
+                    if lib.ccu_get_root_stat(
+                        ri,
+                        ctypes.byref(c_rp),
+                        ctypes.byref(c_rd),
+                        ctypes.byref(c_tr),
+                        ctypes.byref(c_in),
+                        ctypes.byref(c_up),
+                        ctypes.byref(c_dl),
+                    ):
+                        root_rows.append((c_rp.value, c_rd.value, c_tr.value, c_in.value, c_up.value, c_dl.value))
                 counts.sql_calls += len(param_sets)
                 counts.result_rows += len(rows)
                 counts.pages_hit += self._db_status(SQLITE_DBSTATUS_CACHE_HIT) - hit0
@@ -998,10 +1333,11 @@ class _ScanstatConn:
                 counts.sorts += sorts
                 counts.autoindex_rows += aidx
                 counts.vm_steps += vm
-                counts.btree_reads += bt_reads
-                counts.trigger_reads += tr_reads
-                # Scanstatus loops (actual rows visited in top-level SQLite loops).
-                real_loops, stmt_visits, idx = 0, 0, 0
+
+                # Scanstatus loops kept for EXPLAIN diagnostic context (not as row counts).
+                norm_sql = _compact_sql(sql, 240)
+                stmt_loops: list[tuple[str, int]] = []
+                real_loops, idx = 0, 0
                 while True:
                     nv = ctypes.c_int64()
                     rc_nv = lib.sqlite3_stmt_scanstatus_v2(
@@ -1016,61 +1352,116 @@ class _ScanstatConn:
                     expl = ex.value.decode("utf-8", "replace") if ex.value else ""
                     if nv.value >= 0:
                         real_loops += 1
-                        stmt_visits += nv.value
                         if nv.value > 0:
-                            counts.scan_loops.append(
-                                {"nvisit": nv.value, "explain": expl, "sql": " ".join(sql.split())[:140]}
-                            )
+                            counts.scan_loops.append({"nvisit": nv.value, "explain": expl, "sql": norm_sql[:160]})
+                            stmt_loops.append((expl, nv.value))
                     idx += 1
-                counts.scanstat_rows_read += stmt_visits
-                counts.rows_read += stmt_visits + tr_reads
-                # Preupdate hook writes (regular, WITHOUT ROWID, INSERT OR REPLACE delete+insert, FTS5 shadow tables).
-                hook_writes = list(self._step_writes)
-                for op, tbl in hook_writes:
-                    counts.rows_written += 1
-                    trec = counts.writes_by_table.setdefault(tbl, {"insert": 0, "update": 0, "delete": 0})
-                    if op == SQLITE_INSERT:
-                        counts.inserts += 1
-                        trec["insert"] += 1
-                    elif op == SQLITE_UPDATE:
-                        counts.updates += 1
-                        trec["update"] += 1
-                    elif op == SQLITE_DELETE:
-                        counts.deletes += 1
-                        trec["delete"] += 1
-                    if tbl in EXPLICIT_TABLES:
-                        counts.explicit_writes += 1
-                    else:
-                        counts.implicit_writes += 1
-                if aidx > 0:
-                    counts.implicit_writes += aidx
-                # Fail-closed uncounted guards across BOTH reads (all statements!) and writes.
+
+                # Per-root exact main-DB VDBE row landings & table/index inserts/deletes (no temp/sorter rows).
+                stmt_reads, stmt_trig_reads, stmt_writes = 0, 0, 0
+                stmt_wt: dict[str, dict[str, int]] = {}
+                stmt_rd_obj: dict[str, int] = {}
+                for rp, rd, tr, ins, upd, dl in root_rows:
+                    obj_type, obj_name, tbl_name = self._root_info(rp)
+                    is_idx = obj_type == "index"
+                    is_fts = tbl_name.startswith(("search_", "fts_"))
+                    label = f"{obj_type}:{obj_name}" if is_idx else tbl_name
+                    if rd > 0:
+                        stmt_reads += rd
+                        stmt_trig_reads += tr
+                        counts.rows_read += rd
+                        counts.trigger_reads += tr
+                        if is_idx:
+                            counts.index_reads += rd
+                        else:
+                            counts.table_reads += rd
+                        if is_fts:
+                            counts.fts_rows_read += rd
+                        counts.reads_by_object[label] = counts.reads_by_object.get(label, 0) + rd
+                        stmt_rd_obj[label] = stmt_rd_obj.get(label, 0) + rd
+                    w_tot = ins + upd + dl
+                    if w_tot > 0:
+                        stmt_writes += w_tot
+                        counts.rows_written += w_tot
+                        counts.inserts += ins
+                        counts.updates += upd
+                        counts.deletes += dl
+                        if is_idx:
+                            counts.index_writes += w_tot
+                        else:
+                            counts.table_writes += w_tot
+                        if is_fts:
+                            counts.fts_rows_written += w_tot
+                        if tbl_name in EXPLICIT_TABLES and not is_idx:
+                            counts.explicit_writes += w_tot
+                        else:
+                            counts.implicit_writes += w_tot
+                        trec = counts.writes_by_table.setdefault(label, {"insert": 0, "update": 0, "delete": 0})
+                        strec = stmt_wt.setdefault(label, {"insert": 0, "update": 0, "delete": 0})
+                        trec["insert"] += ins
+                        trec["update"] += upd
+                        trec["delete"] += dl
+                        strec["insert"] += ins
+                        strec["update"] += upd
+                        strec["delete"] += dl
+
+                if stmt_reads or stmt_trig_reads or fscan or stmt_writes:
+                    srec = counts.stmt_stats.setdefault(
+                        norm_sql,
+                        {
+                            "calls": 0,
+                            "nvisit": 0,
+                            "fullscan": 0,
+                            "trigger_reads": 0,
+                            "writes": 0,
+                            "loops": {},
+                            "reads_by_object": {},
+                            "writes_by_table": {},
+                        },
+                    )
+                    srec["calls"] += len(param_sets)
+                    srec["nvisit"] += stmt_reads
+                    srec["fullscan"] += fscan
+                    srec["trigger_reads"] += stmt_trig_reads
+                    srec["writes"] += stmt_writes
+                    for expl, nvis in stmt_loops:
+                        srec["loops"][expl] = srec["loops"].get(expl, 0) + nvis
+                    for obj_lbl, n_rd in stmt_rd_obj.items():
+                        srec["reads_by_object"][obj_lbl] = srec["reads_by_object"].get(obj_lbl, 0) + n_rd
+                    for tbl, dops in stmt_wt.items():
+                        wt = srec["writes_by_table"].setdefault(tbl, {"insert": 0, "update": 0, "delete": 0})
+                        for k_op, val in dops.items():
+                            wt[k_op] += val
+
+                # Fail-closed uncounted & overflow guards across BOTH reads and writes.
                 delta_chg = int(lib.sqlite3_total_changes64(self._db)) - chg0
+                if overflow:
+                    counts.uncounted_reads.append({"sql": norm_sql, "why": "ccu_roots table overflow (>256 roots)"})
                 if read_tables and vm > 0:
-                    if ro and real_loops == 0:
+                    if ro and stmt_reads == 0 and real_loops == 0:
                         counts.uncounted_reads.append(
                             {
-                                "sql": " ".join(sql.split())[:180],
+                                "sql": norm_sql,
                                 "tables": read_tables,
                                 "vm_steps": vm,
                                 "result_rows": len(rows),
-                                "why": "read-only table access without scanstatus loop",
+                                "why": "read-only table access without VDBE row landing or scanstatus loop",
                             }
                         )
-                    elif not ro and real_loops == 0 and tr_reads == 0 and bt_reads == 0:
+                    elif not ro and stmt_reads == 0 and real_loops == 0 and tr_loops == 0 and dml_probes == 0:
                         counts.uncounted_reads.append(
                             {
-                                "sql": " ".join(sql.split())[:180],
+                                "sql": norm_sql,
                                 "tables": read_tables,
                                 "vm_steps": vm,
                                 "result_rows": len(rows),
-                                "why": "DML table read without scanstatus, trigger, or btree read count",
+                                "why": "DML table read without VDBE row landing, trigger, conflict-probe, or scanstatus loop",
                             }
                         )
-                if not ro and delta_chg > 0 and not hook_writes:
-                    counts.uncounted_writes.append({"sql": " ".join(sql.split())[:180], "changes": delta_chg})
+                if not ro and delta_chg > 0 and stmt_writes == 0:
+                    counts.uncounted_writes.append({"sql": norm_sql, "changes": delta_chg})
         finally:
-            lib.ccu_reset_counters()
+            lib.ccu_reset_stats()
             lib.sqlite3_finalize(stmt)
         return _ScanstatCursor(rows, -1 if ro else total_rowcount, desc)
 
@@ -1155,7 +1546,7 @@ class CounterHarness:
 
 
 def verify_counter_self_test(harness: CounterHarness) -> dict[str, Any]:
-    """Verify scanstatus, trigger reads, WITHOUT ROWID + REPLACE writes, FTS5 shadow writes, and uncounted guard."""
+    """Verify exact main-db VDBE row landings, table/index/WITHOUT ROWID/FTS5 writes, no sorter/temp rows, and fail-closed uncounted guard."""
     with harness.patched():
         with closing(sqlite3.connect(":memory:", isolation_level=None)) as db:
             opts = {r[0] for r in db.execute("pragma compile_options")}
@@ -1172,40 +1563,77 @@ def verify_counter_self_test(harness: CounterHarness) -> dict[str, Any]:
                 "begin select raise(abort, 'dup'); end"
             )
             db.execute("create table wr(drive text, k text, v int, primary key(drive, k)) without rowid")
+            db.execute("create table audit(tag text, n int)")
+            db.execute("create index audit_tag on audit(tag)")
+            db.execute("create table log_ev(id text)")
+            db.execute(
+                "create trigger count_audit after insert on log_ev "
+                "when exists (select 1 from audit where tag = new.id and n < 0) "
+                "begin select raise(abort, 'bad'); end"
+            )
+            db.executemany("insert into audit values(?, ?)", [("tag3", 1), ("tag3", 2), ("tag3", 3)])
             db.execute("create virtual table fts using fts5(drive, data, content='', tokenize='trigram')")
-            db.executemany("insert into t values(?,?,?)", [(i, f"k{i % 5}", f"v{i}") for i in range(1, 201)])
+            db.executemany("insert into t values(?,?,?)", [(i, f"k{i % 5}", f"v{i:03d}") for i in range(1, 201)])
             with harness.measure() as m_idx:
                 got = db.execute("select count(*) from t where k = 'k1'").fetchone()[0]
+            with harness.measure() as m_miss:
+                got_miss = db.execute("select count(*) from t where k = 'missing'").fetchone()[0]
+            with harness.measure() as m_sort:
+                got_sort = len(db.execute("select id, v from t where k = 'k1' order by v desc").fetchall())
             with harness.measure() as m_full:
                 got_f = db.execute("select count(*) from t where v like '%9'").fetchone()[0]
             with harness.measure() as m_trig:
                 db.execute("insert into s values('d1', 'a1', '{}')")
             with harness.measure() as m_rep:
-                db.execute("insert or replace into s values('d1', 'a1', '{\"x\":1}')")
+                db.execute("insert into s values('d1', 'a1', '{\"x\":1}') on conflict(drive, id) do update set data=excluded.data")
+            with harness.measure() as m_trig3:
+                db.execute("insert into log_ev values('tag3')")
             with harness.measure() as m_wr_ins:
                 db.execute("insert into wr values('d1', 'k1', 1)")
             with harness.measure() as m_wr_rep:
                 db.execute("insert or replace into wr values('d1', 'k1', 2)")
+            with harness.measure() as m_idx_del:
+                db.execute("delete from t where id = 1")
             with harness.measure() as m_fts:
                 db.execute("insert into fts(rowid, drive, data) values(1, 'd1', 'hello progress world')")
             with harness.measure() as m_unc:
                 _ = db.execute("select count(*) from t").fetchone()[0]
-    assert got == 40 and m_idx.rows_read == 40 and not m_idx.uncounted_reads, m_idx
-    assert got_f == 20 and m_full.rows_read == 200 and m_full.fullscan_steps >= 199, m_full
-    assert m_trig.trigger_reads >= 1 and m_trig.rows_read == m_trig.trigger_reads and m_trig.rows_written == 1, m_trig
-    assert m_rep.trigger_reads >= 1 and m_rep.deletes == 1 and m_rep.inserts == 1 and m_rep.rows_written == 2, m_rep
-    assert m_wr_ins.rows_written == 1 and m_wr_ins.inserts == 1 and m_wr_ins.btree_reads >= 1, m_wr_ins
-    assert m_wr_rep.rows_written == 2 and m_wr_rep.deletes == 1 and m_wr_rep.inserts == 1, m_wr_rep
-    assert m_fts.rows_written >= 6 and "fts_idx" in m_fts.writes_by_table and not m_fts.uncounted_writes, m_fts
+    # Indexed covering hit (40 index rows) & miss (0 rows)
+    assert got == 40 and m_idx.rows_read == 40 and m_idx.index_reads == 40 and m_idx.table_reads == 0 and not m_idx.uncounted_reads, m_idx
+    assert got_miss == 0 and m_miss.rows_read == 0 and not m_miss.uncounted_reads, m_miss
+    # Sorter / ORDER BY must NOT add temporary sorter rows (40 index + 40 table = 80 exact)
+    assert got_sort == 40 and m_sort.rows_read == 80 and m_sort.index_reads == 40 and m_sort.table_reads == 40 and m_sort.sorts == 1, m_sort
+    # Fullscan diagnostic only (200 table rows read, fullscan_steps diagnostic >= 199)
+    assert got_f == 20 and m_full.rows_read == 200 and m_full.table_reads == 200 and m_full.fullscan_steps >= 199, m_full
+    # Trigger miss (0 reads) + main table + 2 indexes inserted = 3 writes
+    assert m_trig.trigger_reads == 0 and m_trig.rows_read == 0 and m_trig.table_writes == 1 and m_trig.index_writes == 2 and m_trig.rows_written == 3, m_trig
+    # ON CONFLICT DO UPDATE: trigger reads 1 index + 1 table (2), conflict reads 1 PK index + 1 table (2) => 4 reads; table delete+insert (or update) counted
+    assert m_rep.trigger_reads == 2 and m_rep.rows_read == 4 and m_rep.rows_written >= 1 and not m_rep.uncounted_reads, m_rep
+    # 3-row trigger scan on audit (3 index + 3 table = 6 exact rows) + 1 table insert
+    assert m_trig3.trigger_reads == 6 and m_trig3.rows_read == 6 and m_trig3.table_writes == 1 and m_trig3.rows_written == 1, m_trig3
+    # WITHOUT ROWID table insert & replace counted as table_writes (root mapped as table)
+    assert m_wr_ins.table_writes == 1 and m_wr_ins.index_writes == 0 and m_wr_ins.rows_written == 1, m_wr_ins
+    assert m_wr_rep.table_writes == 2 and m_wr_rep.deletes == 1 and m_wr_rep.inserts == 1 and m_wr_rep.rows_read == 1, m_wr_rep
+    # Row delete counts BOTH table delete (1) AND secondary index t_k delete (1) = 2 writes
+    assert m_idx_del.table_writes == 1 and m_idx_del.index_writes == 1 and m_idx_del.deletes == 2 and m_idx_del.rows_written == 2, m_idx_del
+    # FTS5 shadow rows visibly separated within totals
+    assert m_fts.fts_rows_written == m_fts.rows_written and m_fts.fts_rows_written == 5 and m_fts.fts_rows_read == m_fts.rows_read and m_fts.fts_rows_read == 5 and not m_fts.uncounted_writes and not m_fts.uncounted_reads, m_fts
+    # Bare count(*) (OP_Count) fails closed as uncounted
     assert len(m_unc.uncounted_reads) == 1, f"expected fail-closed uncounted guard on bare count(*): {m_unc}"
     return {
         "sqlite_version": harness.lib.sqlite3_libversion().decode(),
-        "indexed_count_rows_read": m_idx.rows_read,
+        "indexed_hit_rows": m_idx.rows_read,
+        "indexed_miss_rows": m_miss.rows_read,
+        "sorted_query_rows_no_temp": m_sort.rows_read,
         "fullscan_rows_read": m_full.rows_read,
-        "trigger_insert_reads": m_trig.trigger_reads,
-        "replace_writes": m_rep.rows_written,
+        "trigger_miss_rows": m_trig.trigger_reads,
+        "trigger_conflict_hit_rows": m_rep.trigger_reads,
+        "trigger_3row_scan_rows": m_trig3.trigger_reads,
+        "conflict_update_total_reads": m_rep.rows_read,
         "without_rowid_replace_writes": m_wr_rep.rows_written,
-        "fts_shadow_writes": m_fts.rows_written,
+        "table_plus_index_delete_writes": m_idx_del.rows_written,
+        "fts_shadow_reads": m_fts.fts_rows_read,
+        "fts_shadow_writes": m_fts.fts_rows_written,
         "uncounted_guard_verified": True,
     }
 
@@ -1568,9 +1996,16 @@ def _augment_fixture(
                         d_obj.timer.cancel()
 
         drained_events, remaining_overdue = asyncio.run(_drain_all())
+        # Align EVERY drive's saved seq (and task_agg.seq) to the post-drain global max(events.seq) so
+        # `Log.next_seq()` increments by the exact per-operation event count (+1 / +2 / +0) in all modes.
+        aligned_seq = int(store.db.execute("select coalesce(max(seq), 0) from events").fetchone()[0])
         store.db.execute("begin immediate")
         with store.db:
             store.db.execute("delete from outbox")
+            for d_id in drives:
+                cur_st = store.load(d_id)
+                if cur_st.seq != aligned_seq:
+                    store.persist(d_id, cur_st, replace(cur_st, seq=aligned_seq), {})
         store.db.execute("pragma wal_checkpoint(truncate)")
 
         global_inv_final, drive_inv_final = _count_seq_time_inversions(store.db)
@@ -1591,6 +2026,7 @@ def _augment_fixture(
             ).fetchall()
         )
         final_seq = int(store.db.execute("select coalesce(max(seq), 0) from events").fetchone()[0])
+        hot_saved_seq = store.load(hot_drive).seq
         return {
             "drives": len(drives),
             "total_events": int(store.db.execute("select count(*) from events").fetchone()[0]),
@@ -1619,6 +2055,7 @@ def _augment_fixture(
             "app_id": app_id,
             "head": head1,
             "position": final_seq,
+            "hot_saved_seq": hot_saved_seq,
             "now_ts": now_ts,
         }
     finally:
@@ -1662,6 +2099,7 @@ class _MemWriter:
 
 
 def _norm_detail(payload: Mapping[str, Any]) -> dict[str, Any]:
+    counts = payload.get("counts") or {}
     return {
         "id": payload["id"],
         "decisions": [
@@ -1673,8 +2111,15 @@ def _norm_detail(payload: Mapping[str, Any]) -> dict[str, Any]:
             }
             for d in payload["decisions"]
         ],
+        "decisions_len": len(payload["decisions"]),
         "approvals": [{"approval": a["approval"], "head": a.get("head")} for a in payload["approvals"]],
+        "approvals_len": len(payload["approvals"]),
         "running": [r["id"] for r in payload["running"]],
+        "running_len": len(payload["running"]),
+        "work_len": len(payload.get("work", [])),
+        "past_decisions_len": len(payload.get("past_decisions", [])),
+        "alerts_len": len(payload.get("alerts", [])),
+        "working_count": counts.get("working"),
         "history_len": len(payload["history"]),
         "history_more_present": payload.get("history_more") is not None,
     }
@@ -1806,7 +2251,11 @@ async def _measure_fixture(
             run_read(
                 "page:history",
                 lambda: ch_r.page(drive=hot),
-                lambda r: {"n": len(r["history"]), "has_more": r["more"] is not None},
+                lambda r: {
+                    "n": len(r["history"]),
+                    "has_more": r["more"] is not None,
+                    "kinds": dict(sorted(Counter(x["kind"] for x in r["history"]).items())),
+                },
             )
             run_read(
                 "page:spend",
@@ -1822,6 +2271,8 @@ async def _measure_fixture(
                 lambda: _parse_http_reply(ch_r.drives_api(f"/api/drives/{quote(hot, safe='')}/runs", {})),
                 lambda r: {
                     "code": r[0],
+                    "n": len(json.loads(r[2])["runs"]),
+                    "has_more": json.loads(r[2]).get("next_before") is not None,
                     "ids": [x["id"] for x in json.loads(r[2])["runs"]],
                 },
             )
@@ -1865,7 +2316,11 @@ async def _measure_fixture(
             _unlink_db(read_db)
 
         # --- PART B: ALL 11 PER-EVENT WRITES (EACH ON FRESH COPY, HOLD ONLY, OVERDUE ALREADY DRAINED) ---
-        async def run_write(name: str, fn: Callable[[Any, Any, Any], Any]) -> None:
+        async def run_write(
+            name: str,
+            op_fn: Callable[[Any, Any, Any], Any],
+            sig_fn: Callable[[Any, Any, Any, Any], dict[str, Any]],
+        ) -> None:
             wdb = scratch / f"run-{tag}-{name.replace(':', '_').replace('.', '_')}.db"
             _unlink_db(wdb)
             shutil.copy2(base_db, wdb)
@@ -1879,8 +2334,21 @@ async def _measure_fixture(
                 overdue = [x for x in clock.deadlines(dm.state) if x[0] <= now_ts]
                 if overdue:
                     raise RuntimeError(f"undrained overdue deadlines on {hot} before {name}: {overdue[:5]}")
+                global_max_before = int(st_w.db.execute("select coalesce(max(seq), 0) from events").fetchone()[0])
+                if dm.state.seq != global_max_before:
+                    raise RuntimeError(
+                        f"unaligned start seq before {name} on {hot}: state.seq={dm.state.seq} != max(events.seq)={global_max_before}"
+                    )
+                hot_ev_before = int(st_w.db.execute("select count(*) from events where drive = ?", (hot,)).fetchone()[0])
+                # Measure ONLY the candidate write operation; all post-write verification & signature reads run OUTSIDE measurement.
                 with harness.measure() as m:
-                    sig = await fn(dm, ch_w, st_w)
+                    raw_out = await op_fn(dm, ch_w, st_w)
+                sig = dict(sig_fn(dm, ch_w, st_w, raw_out))
+                hot_ev_after = int(st_w.db.execute("select count(*) from events where drive = ?", (hot,)).fetchone()[0])
+                global_max_after = int(st_w.db.execute("select coalesce(max(seq), 0) from events").fetchone()[0])
+                sig["seq_delta"] = dm.state.seq - global_max_before
+                sig["global_seq_delta"] = global_max_after - global_max_before
+                sig["event_rows_delta"] = hot_ev_after - hot_ev_before
                 record_op(name, "event", m, sig)
             finally:
                 for d in dr_w.daemons.values():
@@ -1892,149 +2360,150 @@ async def _measure_fixture(
                 st_w.db.close()
                 _unlink_db(wdb)
 
-        async def ev_task(dm: Any, _ch: Any, _st: Any) -> dict[str, Any]:
-            before_seq = dm.state.seq
-            st = dm.submit("task", root_ask, {"brief": "synthetic target work", "role": "builder"})
-            return {
-                "seq_delta": st.seq - before_seq,
-                "open_tasks": sum(1 for t in st.of(cc_unichat.model.Task) if t.open),
-            }
+        async def op_task(dm: Any, _ch: Any, _st: Any) -> Any:
+            return dm.submit("task", root_ask, {"brief": "synthetic target work", "role": "builder"})
 
-        async def ev_alive(dm: Any, _ch: Any, _st: Any) -> dict[str, Any]:
-            before_seq = dm.state.seq
-            st = dm.submit("run.alive", "run-target-1", {"progress": "step 1"})
-            return {"seq_delta": st.seq - before_seq, "run_open": st["run-target-1"].open}
+        def sig_task(dm: Any, _ch: Any, st_w: Any, st: Any) -> dict[str, Any]:
+            tid = f"task-{st.seq}"
+            saved_db = st_w.db.execute("select kind from subjects where drive = ? and id = ?", (hot, tid)).fetchone() is not None
+            return {"task_saved": tid in st.subjects and saved_db, "open_tasks": sum(1 for t in st.of(cc_unichat.model.Task) if t.open)}
 
-        async def ev_ended(dm: Any, _ch: Any, _st: Any) -> dict[str, Any]:
-            before_seq = dm.state.seq
-            st = dm.submit("run.ended", "run-target-1", {"outcome": "ok", "dollars": 0.25})
+        async def op_alive(dm: Any, _ch: Any, _st: Any) -> Any:
+            return dm.submit("run.alive", "run-target-1", {"progress": "step 1"})
+
+        def sig_alive(_dm: Any, _ch: Any, st_w: Any, st: Any) -> dict[str, Any]:
+            raw_r = st_w.db.execute("select data from subjects where drive = ? and id = 'run-target-1'", (hot,)).fetchone()
+            return {"run_id": "run-target-1", "run_open": st["run-target-1"].open, "saved_progress": json.loads(raw_r[0]).get("progress") if raw_r else None}
+
+        async def op_ended(dm: Any, _ch: Any, _st: Any) -> Any:
+            return dm.submit("run.ended", "run-target-1", {"outcome": "ok", "dollars": 0.25})
+
+        def sig_ended(_dm: Any, _ch: Any, st_w: Any, st: Any) -> dict[str, Any]:
             r = st["run-target-1"]
-            return {
-                "seq_delta": st.seq - before_seq,
-                "run_open": r.open,
-                "outcome": r.outcome,
-                "dollars": r.dollars,
-            }
+            raw_r = st_w.db.execute("select data from subjects where drive = ? and id = 'run-target-1'", (hot,)).fetchone()
+            return {"run_id": "run-target-1", "run_open": r.open, "outcome": r.outcome, "dollars": r.dollars, "saved_outcome": json.loads(raw_r[0]).get("outcome") if raw_r else None}
 
-        async def ev_answer(dm: Any, ch: Any, _st: Any) -> dict[str, Any]:
-            payload = {
-                "drive": hot,
-                "id": dec1_id,
-                "option_id": opt0_id,
-                "revision": dec1_rev,
-                "request_id": "row-ans-1",
-            }
-            code, raw = await ch.answer_api(json.dumps(payload).encode(), True)
+        async def op_answer(_dm: Any, ch: Any, _st: Any) -> Any:
+            payload = {"drive": hot, "id": dec1_id, "option_id": opt0_id, "revision": dec1_rev, "request_id": "row-ans-1"}
+            return await ch.answer_api(json.dumps(payload).encode(), True)
+
+        def sig_answer(dm: Any, _ch: Any, st_w: Any, res: Any) -> dict[str, Any]:
+            code, raw = res
             p = json.loads(_parse_http_reply(raw)[2])
             dec = dm.state[dec1_id]
+            raw_d = st_w.db.execute("select data from subjects where drive = ? and id = ?", (hot, dec1_id)).fetchone()
+            saved_d = json.loads(raw_d[0]) if raw_d else {}
             return {
                 "code": code,
                 "saved": p.get("saved"),
+                "dec_id": dec1_id,
                 "option_id": p.get("option_id"),
                 "label": p.get("label"),
                 "dec_open": dec.open,
                 "dec_answer": dec.answer,
+                "answer_seq_matches": dec.answer_seq == dm.state.seq and saved_d.get("answer_seq") == dm.state.seq,
             }
 
-        async def ev_approval_hold(dm: Any, ch: Any, _st: Any) -> dict[str, Any]:
-            # Hold ONLY — zero fallback to "approve".
+        async def op_approval_hold(_dm: Any, ch: Any, _st: Any) -> Any:
             body = json.dumps({"action": "hold", "head": head1, "request_id": "row-hold-1"}).encode()
-            code, raw = await ch.approve_api(hot, lane, app_id, body, True)
+            return await ch.approve_api(hot, lane, app_id, body, True)
+
+        def sig_approval_hold(dm: Any, _ch: Any, st_w: Any, res: Any) -> dict[str, Any]:
+            code, raw = res
             p = json.loads(_parse_http_reply(raw)[2])
-            app_obj = dm.state[app_id]
-            pr_obj = dm.state[pr_id]
+            app_obj, pr_obj = dm.state[app_id], dm.state[pr_id]
+            raw_a = st_w.db.execute("select data from subjects where drive = ? and id = ?", (hot, app_id)).fetchone()
+            saved_a = json.loads(raw_a[0]) if raw_a else {}
             return {
                 "code": code,
                 "action": p.get("action"),
                 "held": p.get("held"),
+                "app_id": app_id,
                 "app_answer": app_obj.answer,
                 "app_open": app_obj.open,
+                "answer_seq_matches": app_obj.answer_seq == dm.state.seq and saved_a.get("answer_seq") == dm.state.seq,
                 "pr_status": pr_obj.status,
             }
 
-        async def ev_question(dm: Any, ch: Any, _st: Any) -> dict[str, Any]:
-            before_seq = dm.state.seq
+        async def op_question(dm: Any, ch: Any, _st: Any) -> Any:
             req = {"drive": hot, "action": "question", "value": "Synthetic question", "request_id": "row-q-1"}
-            code, raw = await ch.act(req, True, dm)
+            return await ch.act(req, True, dm)
+
+        def sig_question(dm: Any, _ch: Any, st_w: Any, res: Any) -> dict[str, Any]:
+            code, raw = res
             p = json.loads(_parse_http_reply(raw)[2])
-            return {"code": code, "request_id": p.get("request_id"), "seq_delta": dm.state.seq - before_seq}
+            aid = f"ask-{dm.state.seq}"
+            saved_a = st_w.db.execute("select kind from subjects where drive = ? and id = ?", (hot, aid)).fetchone() is not None
+            return {"code": code, "request_id": p.get("request_id"), "ask_saved": aid in dm.state.subjects and saved_a}
 
-        async def ev_problem(dm: Any, _ch: Any, _st: Any) -> dict[str, Any]:
-            before_seq = dm.state.seq
-            dm.submit("problem", "problem", {"words": "synthetic probe", "run": "run-target-1"})
-            return {"seq_delta": dm.state.seq - before_seq, "pending_tells": len(dm.log.pending("operator.tell"))}
+        async def op_problem(dm: Any, _ch: Any, _st: Any) -> Any:
+            return dm.submit("problem", "problem", {"words": "synthetic probe", "run": "run-target-1"})
 
-        async def ev_cci_mail(dm: Any, _ch: Any, _st: Any) -> dict[str, Any]:
-            before_seq = dm.state.seq
-            rec = {
-                "drive": own_mail,
-                "seq": 101,
-                "kind": "note",
-                "lane": "operator",
-                "text": "synthetic mail",
-                "to": [f"{lane}@{own_mail}"],
-            }
+        def sig_problem(dm: Any, _ch: Any, _st: Any, _res: Any) -> dict[str, Any]:
+            return {"pending_tells": len(dm.log.pending("operator.tell"))}
+
+        async def op_cci_mail(dm: Any, _ch: Any, _st: Any) -> Any:
+            rec = {"drive": own_mail, "seq": 101, "kind": "note", "lane": "operator", "text": "synthetic mail", "to": [f"{lane}@{own_mail}"]}
             cci.take(dm, rec)
-            return {"seq_delta": dm.state.seq - before_seq, "cursor": dm.state[f"cci:{own_mail}"].cursor}
+            return None
 
-        async def ev_mail_batch(dm: Any, _ch: Any, _st: Any) -> dict[str, Any]:
-            before_seq = dm.state.seq
+        def sig_cci_mail(dm: Any, _ch: Any, st_w: Any, _res: Any) -> dict[str, Any]:
+            raw_f = st_w.db.execute("select data from subjects where drive = ? and id = ?", (hot, f"cci:{own_mail}")).fetchone()
+            return {"cursor": dm.state[f"cci:{own_mail}"].cursor, "mail_cursor": dm.state[root_ask].mail_cursor, "saved_cursor": json.loads(raw_f[0]).get("cursor") if raw_f else None}
+
+        async def op_mail_batch(dm: Any, _ch: Any, _st: Any) -> Any:
             rec = {
                 "id": "gh-target-merge",
                 "drive": "github",
                 "seq": 101,
                 "topic": "pull_request",
                 "refs": {"prs": [pr_id]},
-                "fields": {
-                    "outcome": "merged",
-                    "commit": head1,
-                    "attrs": {"base": "main", "branch": "feat/target", "repo": "acme/target"},
-                },
+                "fields": {"outcome": "merged", "commit": head1, "attrs": {"base": "main", "branch": "feat/target", "repo": "acme/target"}},
             }
             cci.take(dm, rec)
-            return {
-                "seq_delta": dm.state.seq - before_seq,
-                "pr_status": dm.state[pr_id].status,
-                "gh_cursor": dm.state["cci:github"].cursor,
-            }
+            return None
 
-        async def ev_gh_unrel(dm: Any, _ch: Any, _st: Any) -> dict[str, Any]:
-            before_seq = dm.state.seq
+        def sig_mail_batch(dm: Any, _ch: Any, st_w: Any, _res: Any) -> dict[str, Any]:
+            raw_c = st_w.db.execute("select data from subjects where drive = ? and id = ?", (hot, pr_id)).fetchone()
+            return {"pr_id": pr_id, "pr_status": dm.state[pr_id].status, "saved_pr_status": json.loads(raw_c[0]).get("status") if raw_c else None, "gh_cursor": dm.state["cci:github"].cursor}
+
+        async def op_gh_unrel(dm: Any, _ch: Any, _st: Any) -> Any:
             rec = {
                 "id": "gh-unrel-999",
                 "drive": "github",
                 "seq": 102,
                 "topic": "pull_request",
                 "refs": {"prs": ["other/repo#999"]},
-                "fields": {
-                    "outcome": "merged",
-                    "commit": "9" * 40,
-                    "attrs": {"base": "main", "branch": "other", "repo": "other/repo"},
-                },
+                "fields": {"outcome": "merged", "commit": "9" * 40, "attrs": {"base": "main", "branch": "other", "repo": "other/repo"}},
             }
             cci.take(dm, rec)
-            return {"seq_delta": dm.state.seq - before_seq}
+            return None
 
-        async def ev_trunk_unrel(dm: Any, _ch: Any, _st: Any) -> dict[str, Any]:
-            before_seq = dm.state.seq
+        def sig_gh_unrel(dm: Any, _ch: Any, _st: Any, _res: Any) -> dict[str, Any]:
+            return {"gh_cursor": dm.state["cci:github"].cursor}
+
+        async def op_trunk_unrel(dm: Any, _ch: Any, _st: Any) -> Any:
             rec = {"drive": "trunk", "seq": 103, "refs": {"prs": ["other/repo#999"]}, "text": "unrelated ejection"}
             cci.take(dm, rec)
-            return {"seq_delta": dm.state.seq - before_seq}
+            return None
 
-        for op_name, fn in (
-            ("event:task", ev_task),
-            ("event:run.alive", ev_alive),
-            ("event:run.ended", ev_ended),
-            ("event:answer.save", ev_answer),
-            ("event:approval.hold", ev_approval_hold),
-            ("event:question.save", ev_question),
-            ("event:problem", ev_problem),
-            ("event:cci.mail", ev_cci_mail),
-            ("event:mail.batch", ev_mail_batch),
-            ("event:github.unrelated", ev_gh_unrel),
-            ("event:trunk.unrelated", ev_trunk_unrel),
+        def sig_trunk_unrel(dm: Any, _ch: Any, _st: Any, _res: Any) -> dict[str, Any]:
+            return {"trunk_cursor": dm.state["cci:trunk"].cursor}
+
+        for op_name, ofn, sfn in (
+            ("event:task", op_task, sig_task),
+            ("event:run.alive", op_alive, sig_alive),
+            ("event:run.ended", op_ended, sig_ended),
+            ("event:answer.save", op_answer, sig_answer),
+            ("event:approval.hold", op_approval_hold, sig_approval_hold),
+            ("event:question.save", op_question, sig_question),
+            ("event:problem", op_problem, sig_problem),
+            ("event:cci.mail", op_cci_mail, sig_cci_mail),
+            ("event:mail.batch", op_mail_batch, sig_mail_batch),
+            ("event:github.unrelated", op_gh_unrel, sig_gh_unrel),
+            ("event:trunk.unrelated", op_trunk_unrel, sig_trunk_unrel),
         ):
-            await run_write(op_name, fn)
+            await run_write(op_name, ofn, sfn)
 
     return results
 
@@ -2042,14 +2511,38 @@ async def _measure_fixture(
 def _check_expected_effect(op: str, sig: Mapping[str, Any]) -> bool:
     if "code" in sig and sig["code"] != 200:
         return False
+    if op == "page:history":
+        return sig.get("n") == 200 and sig.get("has_more") is True
+    if op == "page:runs":
+        ids = sig.get("ids") or []
+        return sig.get("n") == 20 and sig.get("has_more") is True and len(ids) == 20 and all(str(i).startswith("run-today-") for i in ids)
+    if op == "page:drive_detail":
+        d = sig.get("detail") or {}
+        return d.get("history_len") == 200 and d.get("history_more_present") is True and d.get("past_decisions_len") == 200
+    if op == "page:drive_detail_deferred":
+        d = sig.get("detail") or {}
+        return d.get("history_len") == 0 and d.get("history_more_present") is True and d.get("past_decisions_len") == 200
+    if op in ("event:task", "event:run.alive", "event:run.ended", "event:answer.save", "event:approval.hold", "event:question.save", "event:problem", "event:cci.mail"):
+        if sig.get("seq_delta") != 1 or sig.get("global_seq_delta") != 1 or sig.get("event_rows_delta") != 1:
+            return False
+    if op == "event:task":
+        return sig.get("task_saved") is True
+    if op == "event:run.alive":
+        return sig.get("saved_progress") == "step 1" and sig.get("run_open") is True
+    if op == "event:run.ended":
+        return sig.get("run_open") is False and sig.get("saved_outcome") == "ok"
     if op == "event:approval.hold":
-        return sig.get("action") == "hold" and sig.get("held") is True and sig.get("pr_status") == "open"
+        return sig.get("action") == "hold" and sig.get("held") is True and sig.get("pr_status") == "open" and sig.get("answer_seq_matches") is True
     if op == "event:answer.save":
-        return sig.get("saved") is True and sig.get("dec_open") is False
+        return sig.get("saved") is True and sig.get("dec_open") is False and sig.get("answer_seq_matches") is True
+    if op == "event:question.save":
+        return sig.get("ask_saved") is True
+    if op == "event:cci.mail":
+        return sig.get("cursor") == 101 and sig.get("mail_cursor") == 101 and sig.get("saved_cursor") == 101
     if op == "event:mail.batch":
-        return sig.get("pr_status") == "merged" and sig.get("seq_delta", 0) >= 2
+        return sig.get("pr_status") == "merged" and sig.get("saved_pr_status") == "merged" and sig.get("seq_delta") == 2 and sig.get("global_seq_delta") == 2 and sig.get("event_rows_delta") == 2
     if op in ("event:github.unrelated", "event:trunk.unrelated"):
-        return sig.get("seq_delta") == 0
+        return sig.get("seq_delta") == 0 and sig.get("global_seq_delta") == 0 and sig.get("event_rows_delta") == 0
     if op == "page:run_steps":
         return isinstance(sig.get("steps"), list) and len(sig["steps"]) == 3
     return True
@@ -2067,6 +2560,10 @@ def verify_fixture_invariants(
                 failures.append(f"[fixture:{label}] {phase} non-zero: {inv}")
         if fx["remaining_overdue_deadlines"] != 0:
             failures.append(f"[fixture:{label}] remaining_overdue_deadlines={fx['remaining_overdue_deadlines']}")
+        if fx.get("hot_saved_seq") != fx.get("position"):
+            failures.append(
+                f"[fixture:{label}] unaligned start seq: hot_saved_seq={fx.get('hot_saved_seq')} != position={fx.get('position')}"
+            )
 
     if fh["drives"] != f1["drives"]:
         failures.append(f"[fixture:10x_history] drive count changed: {f1['drives']} -> {fh['drives']}")
@@ -2117,6 +2614,61 @@ def verify_fixture_invariants(
     return ratios, failures
 
 
+def _build_mismatch_detail(
+    ca: Mapping[str, Any], cb: Mapping[str, Any], sa: Mapping[str, Any], sb: Mapping[str, Any], flags: Sequence[str]
+) -> dict[str, Any]:
+    """Extract concise per-SQL loop, fullscan, trigger, uncounted, write-table, and output diffs for a failing op."""
+    sta: Mapping[str, Any] = ca.get("stmt_stats") or {}
+    stb: Mapping[str, Any] = cb.get("stmt_stats") or {}
+    all_sqls = sorted(set(sta) | set(stb))
+    loop_diffs: list[dict[str, Any]] = []
+    fullscans: list[dict[str, Any]] = []
+    trig_diffs: list[dict[str, Any]] = []
+    stmt_write_diffs: list[dict[str, Any]] = []
+    for sql in all_sqls:
+        a = sta.get(sql) or {"calls": 0, "nvisit": 0, "fullscan": 0, "trigger_reads": 0, "writes": 0, "loops": {}, "writes_by_table": {}}
+        b = stb.get(sql) or {"calls": 0, "nvisit": 0, "fullscan": 0, "trigger_reads": 0, "writes": 0, "loops": {}, "writes_by_table": {}}
+        if a["fullscan"] or b["fullscan"]:
+            fullscans.append({"sql": sql, "fullscan_1x": a["fullscan"], "fullscan_10x": b["fullscan"], "nvisit_1x": a["nvisit"], "nvisit_10x": b["nvisit"]})
+        la, lb = a.get("loops") or {}, b.get("loops") or {}
+        for expl in sorted(set(la) | set(lb)):
+            va, vb = la.get(expl, 0), lb.get(expl, 0)
+            if va != vb:
+                loop_diffs.append({"sql": sql, "explain": expl, "nvisit_1x": va, "nvisit_10x": vb})
+        if a["trigger_reads"] != b["trigger_reads"]:
+            trig_diffs.append({"sql": sql, "trig_1x": a["trigger_reads"], "trig_10x": b["trigger_reads"]})
+        if a["writes"] != b["writes"] or (a.get("writes_by_table") or {}) != (b.get("writes_by_table") or {}):
+            stmt_write_diffs.append({
+                "sql": sql, "writes_1x": a["writes"], "writes_10x": b["writes"],
+                "tables_1x": a.get("writes_by_table") or {}, "tables_10x": b.get("writes_by_table") or {},
+            })
+    out_diff: dict[str, Any] = {}
+    if "OUTPUT_MISMATCH" in flags or "EFFECT_MISMATCH" in flags:
+        for k in sorted(set(sa) | set(sb)):
+            if sa.get(k) != sb.get(k):
+                out_diff[k] = {"1x": sa.get(k), "10x": sb.get(k)}
+    wta, wtb = ca.get("writes_by_table") or {}, cb.get("writes_by_table") or {}
+    w_breakdown = {
+        "1x": {"i": ca["inserts"], "u": ca["updates"], "d": ca["deletes"], "exp": ca["explicit_writes"], "imp": ca["implicit_writes"], "tables": wta},
+        "10x": {"i": cb["inserts"], "u": cb["updates"], "d": cb["deletes"], "exp": cb["explicit_writes"], "imp": cb["implicit_writes"], "tables": wtb},
+    }
+    uncounted_info = {
+        "reads_1x": ca.get("uncounted_reads") or [],
+        "reads_10x": cb.get("uncounted_reads") or [],
+        "writes_1x": ca.get("uncounted_writes") or [],
+        "writes_10x": cb.get("uncounted_writes") or [],
+    }
+    return {
+        "loop_diffs": sorted(loop_diffs, key=lambda x: -abs(x["nvisit_10x"] - x["nvisit_1x"]))[:10],
+        "fullscans": sorted(fullscans, key=lambda x: -max(x["fullscan_1x"], x["fullscan_10x"]))[:10],
+        "trig_diffs": sorted(trig_diffs, key=lambda x: -abs(x["trig_10x"] - x["trig_1x"]))[:10],
+        "stmt_write_diffs": stmt_write_diffs[:10],
+        "write_breakdown": w_breakdown,
+        "uncounted": uncounted_info if any(uncounted_info.values()) else None,
+        "output_diff": out_diff,
+    }
+
+
 def compare_strict(
     res_a: Mapping[str, Any],
     res_b: Mapping[str, Any],
@@ -2124,7 +2676,7 @@ def compare_strict(
     ops: Sequence[str],
     allow_all_time_spend_diff: bool = True,
 ) -> tuple[list[dict[str, Any]], list[str]]:
-    """Strict absolute equality gate (== on rows_read, rows_written, btree_reads, trigger_reads, breakdown, output)."""
+    """Strict absolute equality gate (== on rows_read, rows_written, trigger_reads, breakdown, output)."""
     rows: list[dict[str, Any]] = []
     failures: list[str] = []
     for op in ops:
@@ -2157,10 +2709,16 @@ def compare_strict(
             flags.append("WRITE_DIFF")
         if cb["trigger_reads"] != ca["trigger_reads"]:
             flags.append("TRIGGER_READ_DIFF")
-        if cb["btree_reads"] != ca["btree_reads"]:
-            flags.append("BTREE_READ_DIFF")
-        bd_a = (ca["inserts"], ca["updates"], ca["deletes"], ca["explicit_writes"], ca["implicit_writes"])
-        bd_b = (cb["inserts"], cb["updates"], cb["deletes"], cb["explicit_writes"], cb["implicit_writes"])
+        if cb["fts_rows_read"] != ca["fts_rows_read"] or cb["fts_rows_written"] != ca["fts_rows_written"]:
+            flags.append("FTS_DIFF")
+        bd_a = (
+            ca["table_writes"], ca["index_writes"], ca["fts_rows_written"],
+            ca["inserts"], ca["updates"], ca["deletes"],
+        )
+        bd_b = (
+            cb["table_writes"], cb["index_writes"], cb["fts_rows_written"],
+            cb["inserts"], cb["updates"], cb["deletes"],
+        )
         if bd_b != bd_a:
             flags.append("WRITE_BREAKDOWN_DIFF")
         if ca["fullscan_steps"] or cb["fullscan_steps"]:
@@ -2173,13 +2731,12 @@ def compare_strict(
                 "category": ra["category"],
                 "read_1x": ca["rows_read"],
                 "read_10x": cb["rows_read"],
+                "read_sub_10x": f"t={cb['table_reads']}/i={cb['index_reads']}/fts={cb['fts_rows_read']}",
                 "trig_1x": ca["trigger_reads"],
                 "trig_10x": cb["trigger_reads"],
-                "btree_1x": ca["btree_reads"],
-                "btree_10x": cb["btree_reads"],
                 "write_1x": ca["rows_written"],
                 "write_10x": cb["rows_written"],
-                "exp_imp_10x": f"{cb['explicit_writes']}/{cb['implicit_writes']}",
+                "write_sub_10x": f"t={cb['table_writes']}/i={cb['index_writes']}/fts={cb['fts_rows_written']}",
                 "fscan_10x": cb["fullscan_steps"],
                 "vm_1x": ca["vm_steps"],
                 "vm_10x": cb["vm_steps"],
@@ -2187,6 +2744,7 @@ def compare_strict(
                 "pages_10x": cb["pages_hit"] + cb["pages_miss"],
                 "flags": flags,
                 "top_scans_10x": cb["top_scans"][:3],
+                "mismatch_detail": _build_mismatch_detail(ca, cb, sa, sb, flags) if flags else None,
             }
         )
     return rows, failures
@@ -2221,8 +2779,6 @@ def summarize_growing_drive_list(
         "drives_10x_full": len(sb["drives"]),
         "rows_read_1x": ca["rows_read"],
         "rows_read_10x_full": cb["rows_read"],
-        "btree_reads_1x": ca["btree_reads"],
-        "btree_reads_10x_full": cb["btree_reads"],
         "rows_written_1x": ca["rows_written"],
         "rows_written_10x_full": cb["rows_written"],
         "fullscan_10x_full": cb["fullscan_steps"],
@@ -2236,19 +2792,19 @@ def summarize_growing_drive_list(
 
 def _format_table(title: str, rows: Sequence[Mapping[str, Any]]) -> list[str]:
     hdr = (
-        "| Operation | Read 1x | Read 10x | Trig 1x->10x | BTree 1x->10x | "
-        "Write 1x | Write 10x (exp/imp) | Fullscan | Pages 1x->10x | Status |"
+        "| Operation | Read 1x | Read 10x (tbl/idx/fts) | Trig 1x->10x | "
+        "Write 1x | Write 10x (tbl/idx/fts) | Fullscan (diag) | Pages 1x->10x | Status |"
     )
     lines = [
         f"## {title}",
         hdr,
-        "|---|---:|---:|---:|---:|---:|---:|---:|---:|---|",
+        "|---|---:|---|---:|---:|---|---:|---:|---|",
     ]
     for r in rows:
         st = "PASS" if not r["flags"] else "FAIL: " + ",".join(r["flags"])
         lines.append(
-            f"| `{r['op']}` | {r['read_1x']} | {r['read_10x']} | {r['trig_1x']}->{r['trig_10x']} | "
-            f"{r['btree_1x']}->{r['btree_10x']} | {r['write_1x']} | {r['write_10x']} ({r['exp_imp_10x']}) | "
+            f"| `{r['op']}` | {r['read_1x']} | {r['read_10x']} ({r['read_sub_10x']}) | {r['trig_1x']}->{r['trig_10x']} | "
+            f"{r['write_1x']} | {r['write_10x']} ({r['write_sub_10x']}) | "
             f"{r['fscan_10x']} | {r['pages_1x']}->{r['pages_10x']} | {st} |"
         )
     lines.append("")
@@ -2268,6 +2824,38 @@ def _format_counts_table(title: str, f1: Mapping[str, Any], fh: Mapping[str, Any
     return lines
 
 
+def _format_mismatches(title: str, rows: Sequence[Mapping[str, Any]]) -> list[str]:
+    bad = [r for r in rows if r["flags"] and r.get("mismatch_detail")]
+    if not bad:
+        return []
+    lines = [f"### {title}"]
+    for r in bad:
+        md = r["mismatch_detail"]
+        lines.append(f"- **`{r['op']}`** (`{', '.join(r['flags'])}`)")
+        for ld in md.get("loop_diffs") or []:
+            lines.append(f"  - loop `{ld['nvisit_1x']}->{ld['nvisit_10x']}` ({ld['explain']}): `{ld['sql']}`")
+        for fs in md.get("fullscans") or []:
+            lines.append(
+                f"  - fullscan `{fs['fullscan_1x']}->{fs['fullscan_10x']}` (nvisit `{fs['nvisit_1x']}->{fs['nvisit_10x']}`): `{fs['sql']}`"
+            )
+        for td in md.get("trig_diffs") or []:
+            lines.append(f"  - trigger rows `{td['trig_1x']}->{td['trig_10x']}`: `{td['sql']}`")
+        if any(f in r["flags"] for f in ("WRITE_DIFF", "WRITE_BREAKDOWN_DIFF")):
+            wb = md["write_breakdown"]
+            lines.append(
+                f"  - writes 1x(i/u/d={wb['1x']['i']}/{wb['1x']['u']}/{wb['1x']['d']}, exp/imp={wb['1x']['exp']}/{wb['1x']['imp']}, tables={wb['1x']['tables']}) "
+                f"-> 10x(i/u/d={wb['10x']['i']}/{wb['10x']['u']}/{wb['10x']['d']}, exp/imp={wb['10x']['exp']}/{wb['10x']['imp']}, tables={wb['10x']['tables']})"
+            )
+            for sw in md.get("stmt_write_diffs") or []:
+                lines.append(f"  - write stmt `{sw['writes_1x']}->{sw['writes_10x']}` ({sw['tables_1x']}->{sw['tables_10x']}): `{sw['sql']}`")
+        if md.get("uncounted"):
+            lines.append(f"  - uncounted: `{json.dumps(md['uncounted'], sort_keys=True)}`")
+        if md.get("output_diff"):
+            lines.append(f"  - output_diff: `{json.dumps(md['output_diff'], sort_keys=True)}`")
+    lines.append("")
+    return lines
+
+
 def format_markdown(report: Mapping[str, Any]) -> str:
     f1, fh, ff = report["fixtures"]["1x"], report["fixtures"]["10x_history"], report["fixtures"]["10x_full"]
     gdl = report["growing_drive_list"]
@@ -2278,12 +2866,13 @@ def format_markdown(report: Mapping[str, Any]) -> str:
     mode_tag = " [SMOKE ONLY — NOT FINAL 1x/10x GATE]" if report["mode"] == "smoke" else ""
     lines = [
         f"# SQLite-Only Row-Count Gate Evidence (`{report['candidate_sha']}`){mode_tag}",
-        "**Scope**: SQLite-only (`rows_read`, `rows_written`, `trigger_reads`, `btree_reads`, `fullscan_steps`, "
-        "`pages_hit`/`pages_miss`). Does **not** measure in-memory Python loops, reducer/JSON CPU, latency, or RSS.",
+        "**Scope**: SQLite-only (`rows_read`, `rows_written`, `trigger_reads`, `fullscan_steps`, "
+        "`pages_hit`/`pages_miss`). Does **not** measure in-memory Python loops, reducer/JSON CPU, latency, or RSS. "
+        "B-tree cursor movements are excluded per 1794086.",
         (
             f"- Instrumented SQLite: `{rt['instrumented_sqlite_version']}` "
             f"(verified `sqlite3.c` SHA-256 `{SQLITE_C_SHA256[:12]}...`; "
-            "`SQLITE_ENABLE_STMT_SCANSTATUS` + `sqlite3_preupdate_hook` + trigger/B-tree counters + authorizer)\n"
+            "main-DB VDBE row-landing & per-root table/index/WITHOUT ROWID/FTS5 counters + `SQLITE_ENABLE_STMT_SCANSTATUS` + authorizer)\n"
             f"- Candidate runtime SQLite: `{rt['runtime_sqlite_version']}` "
             f"(Python `{rt['runtime_python_version']}`, mp default `{rt['mp_start_method']}`, "
             f"builder used `{report['build_info']['1x']['mp_method']}`, "
@@ -2312,11 +2901,12 @@ def format_markdown(report: Mapping[str, Any]) -> str:
             "2. Strict Exact Equality (SQLite-Only): `1x` vs `10x_full` (Per-Drive Ops Under 10x Drives + 10x Hot History)",
             report["comparison_full"],
         ),
+        *_format_mismatches("Mismatch Breakdown: `1x` vs `10x_history`", report["comparison_history"]),
+        *_format_mismatches("Mismatch Breakdown: `1x` vs `10x_full`", report["comparison_full"]),
         "## 3. Growing Drive List & Fixture Spend Totals (Unnormalized Actual Totals)",
         (
             f"- `GET /api/drives`: drives `{gdl['drives_1x']} -> {gdl['drives_10x_full']}`, "
             f"actual `rows_read` `{gdl['rows_read_1x']} -> {gdl['rows_read_10x_full']}`, "
-            f"`btree_reads` `{gdl['btree_reads_1x']} -> {gdl['btree_reads_10x_full']}`, "
             f"`rows_written` `{gdl['rows_written_1x']} -> {gdl['rows_written_10x_full']}`, "
             f"`fullscan` `{gdl['fullscan_10x_full']}`, `hot_drive_summary_equal={gdl['hot_drive_summary_equal']}`, "
             f"status=`{'PASS' if not gdl['flags'] else 'FAIL: ' + ','.join(gdl['flags'])}`"
