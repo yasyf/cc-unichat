@@ -1,5 +1,6 @@
 import * as React from "react";
-import { createRequestId, isPositiveInt, isPositiveSec, isRecord, nonEmptyText, pickDefaultDriveId, type DriveHeaderProps, type DriveSummaryItem } from "./types";
+import { createRequestId, fetchJson, isPositiveInt, isPositiveSec, isRecord, nonEmptyText, pickDefaultDriveId, readCcuToken, type DriveHeaderProps, type DriveSummaryItem } from "./types";
+import type { ActionResult, AskPayload, StopPayload } from "./actions";
 import type { ApprovalDetail, ApproveRequest, ApproveResult, DriveContextData } from "./context";
 import { canUndoRetained, normalizeOptions, type DecisionGlance, type DecisionItem, type DecisionNotice, type DecisionNoticeKind, type DecisionOption } from "./decision";
 import { mergeLinkMaps, type PageBlock } from "./blocks";
@@ -71,6 +72,9 @@ export interface UseBoardResult extends BoardState {
   undoAnswer: () => Promise<void>;
   postApproval: (payload: ApproveRequest) => Promise<ApproveResult>;
   reloadApproval: (notice: string) => Promise<void>;
+  askCoordinator: (payload: AskPayload) => Promise<ActionResult>;
+  stopWorker: (payload: StopPayload) => Promise<ActionResult>;
+  refreshContext: () => void;
 }
 
 interface InternalRefs {
@@ -164,13 +168,13 @@ function stabilizeOrder(decisions: readonly Decision[], prev: readonly string[])
 
 function buildAuthJsonHeaders(explicitToken?: string): Record<string, string> {
   const headers: Record<string, string> = { "Content-Type": "application/json" };
-  const token = explicitToken !== undefined
-    ? explicitToken
-    : typeof document !== "undefined"
-      ? (document.querySelector('meta[name="ccu-token"]')?.getAttribute("content") ?? "").trim()
-      : "";
-  if (token && token !== "{{token}}" && !/[\r\n]/.test(token)) headers["X-CCU-Token"] = token;
+  const token = readCcuToken(explicitToken);
+  if (token) headers["X-CCU-Token"] = token;
   return headers;
+}
+
+export function streamMessageHasUpdate(msg: Record<string, unknown>): boolean {
+  return (isRecord(msg.view) && Object.keys(msg.view).length > 0) || (Array.isArray(msg.moments) && msg.moments.length > 0);
 }
 
 function takeTestApprovalToken(override?: string): string {
@@ -180,19 +184,6 @@ function takeTestApprovalToken(override?: string): string {
   const raw = win.__ccuTestApprovalToken;
   try { delete win.__ccuTestApprovalToken; } catch {}
   return typeof raw === "string" && raw.trim() && !/[\r\n]/.test(raw) ? raw.trim() : "";
-}
-
-async function fetchJson<T = unknown>(
-  url: string,
-  options?: { method?: string; body?: string; signal?: AbortSignal; headers?: Record<string, string> },
-): Promise<{ status: number; ok: boolean; data: T | null }> {
-  const res = await fetch(url, {
-    cache: "no-store", credentials: "same-origin", ...options,
-    headers: { Accept: "application/json", ...(options?.headers ?? {}) },
-  });
-  let data: T | null = null;
-  try { data = (await res.json()) as T; } catch { data = null; }
-  return { status: res.status, ok: res.ok, data };
 }
 
 async function postJson(url: string, body: unknown, explicitToken?: string): Promise<{ status: number; ok: boolean; data: Record<string, unknown> | null } | null> {
@@ -290,7 +281,7 @@ export function useBoard(options: UseBoardOptions = {}): UseBoardResult {
           const wasOpen = rt.streamSawSnapshot;
           rt.streamSawSnapshot = true;
           if (wasOpen && (!prevId || !nextId || nextId !== prevId || (Array.isArray(msg.history) && msg.history.length > 0))) invalidateDrive(driveId);
-        } else if (isRecord(msg.view) && Object.keys(msg.view).length > 0) {
+        } else if (streamMessageHasUpdate(msg)) {
           invalidateDrive(driveId);
         }
       });
@@ -627,10 +618,19 @@ export function useBoard(options: UseBoardOptions = {}): UseBoardResult {
       }
     };
 
+    const postScopedAct = async (payload: AskPayload | StopPayload): Promise<ActionResult> => {
+      if (!s.selectedDriveId || payload.drive !== s.selectedDriveId) return { status: 409, ok: false, data: { error: "Selected drive changed." } };
+      const res = await postJson("/act", payload);
+      return res ?? { status: 0, ok: false, data: null };
+    };
+
     return {
       applyRoute, closeStream, cancelPageFetch,
       actions: {
         selectDrive, undoAnswer, postApproval, reloadApproval,
+        askCoordinator: (payload: AskPayload) => postScopedAct(payload),
+        stopWorker: (payload: StopPayload) => postScopedAct(payload),
+        refreshContext: () => { if (s.selectedDriveId && !s.inFlight) void refreshCurrentDrive(s.selectedDriveId, { preserveNotice: true }); },
         reloadDrives: () => loadDrivesList({ selectIfEmpty: true }),
         refresh: async () => {
           if (s.inFlight) return;

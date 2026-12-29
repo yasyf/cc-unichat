@@ -29,6 +29,14 @@ export interface DriveHeaderProps {
 }
 
 const DATE_FMT = new Intl.DateTimeFormat("en-US", { month: "short", day: "numeric", hour: "numeric", minute: "2-digit" });
+const USD_FMT = new Intl.NumberFormat("en-US", { style: "currency", currency: "USD", minimumFractionDigits: 2, maximumFractionDigits: 2 });
+
+export const formatUsd = (usd: number): string => USD_FMT.format(usd);
+
+export function joinDistinct(values: readonly unknown[]): string {
+  const seen = new Set<string>();
+  return values.map(nonEmptyText).filter((t) => t && !seen.has(t.toLowerCase()) && seen.add(t.toLowerCase())).join(" · ");
+}
 
 export function isRecord(v: unknown): v is Record<string, unknown> {
   return Boolean(v) && typeof v === "object" && !Array.isArray(v);
@@ -50,6 +58,25 @@ export function formatTimestampSec(v: unknown): { label: string; iso: string } |
   if (!isPositiveSec(v)) return null;
   const d = new Date(v * 1000);
   return Number.isNaN(d.getTime()) ? null : { label: DATE_FMT.format(d), iso: d.toISOString() };
+}
+
+export function readCcuToken(explicitToken?: string): string {
+  const raw = explicitToken ?? (typeof document !== "undefined" ? document.querySelector('meta[name="ccu-token"]')?.getAttribute("content") ?? "" : "");
+  const token = raw.trim();
+  return token && token !== "{{token}}" && !/[\r\n]/.test(token) ? token : "";
+}
+
+export async function fetchJson<T = unknown>(
+  url: string,
+  options?: { method?: string; body?: string; signal?: AbortSignal; headers?: Record<string, string> },
+): Promise<{ status: number; ok: boolean; data: T | null }> {
+  const res = await fetch(url, {
+    cache: "no-store", credentials: "same-origin", ...options,
+    headers: { Accept: "application/json", ...(options?.headers ?? {}) },
+  });
+  let data: T | null = null;
+  try { data = (await res.json()) as T; } catch { data = null; }
+  return { status: res.status, ok: res.ok, data };
 }
 
 export function createRequestId(): string {

@@ -25,6 +25,8 @@ ROOT = Path(__file__).resolve().parents[1]
 DASHBOARD_DIR = ROOT / "dashboard"
 ANSWER_KEYS = frozenset(("drive", "id", "option_id", "revision", "request_id"))
 ACT_KEYS = frozenset(("drive", "action", "answer_seq"))
+ASK_KEYS = frozenset(("drive", "action", "value", "request_id", "lane"))
+STOP_KEYS = frozenset(("drive", "action", "value", "expected_run", "request_id"))
 APPROVAL = {
     "drive_id": "ask-1001",
     "lane_id": "widget-lane",
@@ -327,6 +329,11 @@ class SyntheticStore:
             self.stream_history: dict[str, list[dict]] = {}
             self.stream_requests: list[dict] = []
             self.stream_subs = []
+            self.spend_totals: dict[str, dict] = {}
+            self.finished_runs: dict[str, list[dict]] = {}
+            self.run_steps: dict[tuple[str, str], list[dict]] = {}
+            self.history_pages: dict[tuple[str, int], dict] = {}
+            self.scoped_reads: list[str] = []
 
     def subscribe_stream(self, drive_id: str, after: int) -> tuple[dict, bytes] | None:
         with self.lock:
@@ -495,12 +502,30 @@ class SyntheticStore:
         with self.lock:
             self.acts.append(dict(body))
             action = body.get("action", "")
-            if not isinstance(action, str) or not action.startswith("undo:"):
-                return 400, {"error": "invalid_action"}
-            dec_id = action[5:]
             drv = self.items.get(body.get("drive", ""))
             if drv is None:
                 return 404, {"error": "not_found"}
+            if action == "ask":
+                coord = drv.get("coordinator")
+                if not coord or body.get("lane") != coord:
+                    return 409, {"error": "wrong coordinator for selected drive"}
+                self.seq += 1
+                return 200, {"status": "queued", "seq": self.seq, "lane": coord, "request_id": body["request_id"]}
+            if isinstance(action, str) and action.startswith("stop:"):
+                task_id = action[5:]
+                expected_run = body.get("expected_run")
+                stoppable = drv.get("stoppable") or {}
+                if stoppable.get(expected_run) != task_id:
+                    return 409, {"error": f"{task_id} is not on {expected_run}"}
+                self.seq += 1
+                drv["stoppable"] = {k: v for k, v in stoppable.items() if k != expected_run}
+                drv["running"] = [r for r in drv.get("running", []) if r.get("id") != expected_run]
+                drv["position"] = drv.get("position", 0) + 1
+                self._emit_stream_locked(body["drive"], {"runs": {expected_run: None}})
+                return 200, {"seq": self.seq, "task": task_id, "expected_run": expected_run, "request_id": body["request_id"]}
+            if not isinstance(action, str) or not action.startswith("undo:"):
+                return 400, {"error": "invalid_action"}
+            dec_id = action[5:]
             if any(d["id"] == dec_id for d in drv.get("decisions", [])):
                 return 409, {"error": "Already open", "answer": None, "answer_seq": None}
             past = drv.get("past_decisions") or []
@@ -664,6 +689,54 @@ def _make_server(store: SyntheticStore) -> ThreadingHTTPServer:
                 item = store.approval(_approval_key(self.path))
                 self._send_json(200, item) if item else self._send_json(404, {"error": "not_found"})
                 return
+            if path.startswith("/api/drives/") and path.endswith("/spend"):
+                drive_id = unquote(path[12:-6])
+                with store.lock:
+                    store.scoped_reads.append(self.path)
+                    sp = store.spend_totals.get(drive_id)
+                self._send_json(200, copy.deepcopy(sp)) if sp is not None else self._send_json(404, {"error": "not_found"})
+                return
+            if path.startswith("/api/drives/") and path.endswith("/runs"):
+                drive_id = unquote(path[12:-5])
+                qs = parse_qs(urlsplit(self.path).query)
+                before = (qs.get("before") or [None])[0]
+                with store.lock:
+                    store.scoped_reads.append(self.path)
+                    runs = copy.deepcopy(store.finished_runs.get(drive_id))
+                if runs is None:
+                    self._send_json(404, {"error": "not_found"})
+                    return
+                if before:
+                    idx = next((i + 1 for i, r in enumerate(runs) if f"{r['finished']}:{r['id']}" == before), len(runs))
+                    page = runs[idx : idx + 1]
+                    nxt = f"{page[-1]['finished']}:{page[-1]['id']}" if idx + 1 < len(runs) and page else None
+                else:
+                    page = runs[:1]
+                    nxt = f"{page[-1]['finished']}:{page[-1]['id']}" if len(runs) > 1 and page else None
+                self._send_json(200, {"runs": page, "next_before": nxt})
+                return
+            if path.startswith("/api/run/") and path.endswith("/steps"):
+                tokens = self.headers.get_all("X-CCU-Token") or []
+                if len(tokens) != 1 or not store.check_answer_token(tokens[0]):
+                    self._send_json(403, {"error": "forbidden"})
+                    return
+                run_id = unquote(path[9:-6])
+                qs = parse_qs(urlsplit(self.path).query)
+                drive_id = (qs.get("drive") or [""])[0]
+                with store.lock:
+                    store.scoped_reads.append(self.path)
+                    steps_list = copy.deepcopy(store.run_steps.get((drive_id, run_id)))
+                self._send_json(200, {"steps": steps_list, "next": None}) if steps_list is not None else self._send_json(404, {"error": "not_found"})
+                return
+            if path == "/history":
+                qs = parse_qs(urlsplit(self.path).query)
+                drive_id = (qs.get("drive") or [""])[0]
+                before = int((qs.get("before") or ["0"])[0] or "0")
+                with store.lock:
+                    store.scoped_reads.append(self.path)
+                    page = copy.deepcopy(store.history_pages.get((drive_id, before)))
+                self._send_json(200, page) if page is not None else self._send_json(404, {"error": "not_found"})
+                return
             if path.startswith("/api/drives/"):
                 drive_id = unquote(path[12:])
                 item = store.drive(drive_id)
@@ -730,17 +803,31 @@ def _make_server(store: SyntheticStore) -> ThreadingHTTPServer:
                 self._send_json(403, {"error": "forbidden"})
                 return
             if path == "/act":
-                ok = (
+                is_undo = (
                     isinstance(body, dict)
                     and body.keys() == ACT_KEYS
                     and isinstance(body.get("drive"), str)
                     and bool(body["drive"])
                     and isinstance(body.get("action"), str)
-                    and bool(body["action"])
+                    and body["action"].startswith("undo:")
                     and isinstance(body.get("answer_seq"), int)
                     and not isinstance(body.get("answer_seq"), bool)
                 )
-                if not ok:
+                is_ask = (
+                    isinstance(body, dict)
+                    and body.keys() == ASK_KEYS
+                    and body.get("action") == "ask"
+                    and all(isinstance(body.get(k), str) and bool(body[k].strip()) for k in ASK_KEYS)
+                )
+                is_stop = (
+                    isinstance(body, dict)
+                    and body.keys() == STOP_KEYS
+                    and isinstance(body.get("action"), str)
+                    and body["action"].startswith("stop:")
+                    and all(isinstance(body.get(k), str) and bool(body[k].strip()) for k in ("drive", "action", "expected_run", "request_id"))
+                    and isinstance(body.get("value"), str)
+                )
+                if not (is_undo or is_ask or is_stop):
                     self._send_json(400, {"error": "invalid_body"})
                     return
                 self._send_json(*store.act(body))
@@ -3575,6 +3662,134 @@ def _run_timing(browser, origin: str, source: str, *, path: str = "/", milestone
         ctx.close()
 
 
+def _run_scoped_controls_flow(browser, origin: str, store: SyntheticStore, screenshots_dir: Path | None = None) -> None:
+    def seed() -> None:
+        store.reset()
+        with store.lock:
+            store.items["orbiter"]["coordinator"] = "lane-orbiter"
+            store.items["orbiter"]["spend"] = {"usd": 2.75, "window": "today Pacific", "zone": "America/Los_Angeles"}
+            store.items["orbiter"]["running"] = [
+                {"id": "run-coord", "title": "Coordinator turn", "about": "lane-orbiter", "role": "owner", "has_steps": False},
+                {"id": "run-w1", "title": "Build preview assets", "about": "task-w1", "role": "implement", "model": "sonnet"},
+            ]
+            store.items["orbiter"]["stoppable"] = {"run-w1": "task-w1"}
+            store.items["orbiter"]["has_finished_runs"] = True
+            store.items["orbiter"]["history"] = [
+                {"seq": 12, "at": 1700000200, "kind": "merged", "subject": "acme/demo#21", "label": "PR merged", "text": "Merge synthetic index"},
+            ]
+            store.items["orbiter"]["history_more"] = 8
+            store.items["harbor"]["coordinator"] = None
+            store.items["harbor"]["stoppable"] = {}
+            store.items["harbor"]["has_finished_runs"] = False
+            store.items["harbor"]["history"] = []
+            store.items["harbor"]["history_more"] = None
+            store.spend_totals["orbiter"] = {"usd": 2.75, "window": "today Pacific", "zone": "America/Los_Angeles", "all_time_usd": 14.5}
+            store.finished_runs["orbiter"] = [
+                {"id": "run-f2", "title": "Verify shard layout", "about": "task-f2", "role": "review", "model": "sonnet", "outcome": "ok", "finished": 1700001000, "has_steps": True},
+                {"id": "run-f1", "title": "Seed synthetic cache", "about": "task-f1", "role": "builder", "model": "sonnet", "outcome": "ok", "finished": 1700000500, "has_steps": False},
+            ]
+            store.run_steps[("orbiter", "run-w1")] = [
+                {"id": "s-live-1", "tool": "Bash", "title": "Build preview bundle", "ok": True, "output": "live-bundle-ok"},
+            ]
+            store.run_steps[("orbiter", "run-f2")] = [
+                {"id": "s-fin-1", "tool": "Bash", "title": "Run synthetic layout check", "ok": True, "output": "layout-check-ok"},
+            ]
+            store.history_pages[("orbiter", 8)] = {
+                "history": [{"seq": 5, "at": 1700000100, "kind": "run.ended", "subject": "run-f1", "label": "Builder finished", "text": "Seed synthetic cache", "status": "done", "dollars": 0.42}],
+                "more": None,
+            }
+
+    for label, viewport, is_phone in (
+        ("phone", {"width": 390, "height": 844}, True),
+        ("desktop", {"width": 1280, "height": 800}, False),
+    ):
+        seed()
+        ctx_kwargs = {"viewport": viewport}
+        if is_phone:
+            ctx_kwargs.update({"is_mobile": True, "has_touch": True})
+        ctx = browser.new_context(**ctx_kwargs)
+        page = ctx.new_page()
+        bad_requests, page_errors = _attach_guards(page, origin)
+        try:
+            page.goto(f"{origin}/", wait_until="load")
+            page.locator("#ask-form").wait_for(state="visible", timeout=5000)
+            _assert_layout_and_banner(page)
+            # Decisions come first (above rail on phone, left of rail on desktop).
+            dec_box = page.locator("#decision-panel").bounding_box()
+            ask_box = page.locator("#ask-form").bounding_box()
+            assert dec_box and ask_box
+            if is_phone:
+                assert dec_box["y"] < ask_box["y"]
+            else:
+                assert dec_box["x"] < ask_box["x"]
+            # Zero eager fetches for on-demand disclosures on drive open.
+            assert store.scoped_reads == [], store.scoped_reads
+            # 1. Cost disclosure: on-demand /api/drives/orbiter/spend shows all-time cost.
+            with page.expect_response(lambda r: urlsplit(r.url).path == "/api/drives/orbiter/spend" and r.status == 200):
+                page.locator(".context-spend-toggle").click()
+            page.locator(".context-spend-item[data-kind='all-time']").wait_for(state="visible", timeout=5000)
+            assert "$14.50" in page.locator("#context-spend").inner_text()
+            # 2. Live worker steps: token-signed /api/run/run-w1/steps on demand.
+            assert page.locator(".run-steps-trigger").count() == 1
+            with page.expect_response(lambda r: urlsplit(r.url).path == "/api/run/run-w1/steps" and r.status == 200):
+                page.locator(".running-item[data-run-id='run-w1'] .run-steps-trigger").click()
+            page.locator(".running-item[data-run-id='run-w1'] .run-step-title").wait_for(state="visible", timeout=5000)
+            # 3. Finished workers pagination + nested finished worker steps.
+            with page.expect_response(lambda r: urlsplit(r.url).path == "/api/drives/orbiter/runs" and r.status == 200):
+                page.locator(".finished-workers-trigger").click()
+            page.locator(".finished-worker-item[data-run-id='run-f2']").wait_for(state="visible", timeout=5000)
+            with page.expect_response(lambda r: urlsplit(r.url).path == "/api/run/run-f2/steps" and r.status == 200):
+                page.locator(".finished-worker-item[data-run-id='run-f2'] .run-steps-trigger").click()
+            page.locator(".finished-worker-item[data-run-id='run-f2'] .run-step-title").wait_for(state="visible", timeout=5000)
+            with page.expect_response(lambda r: urlsplit(r.url).path == "/api/drives/orbiter/runs" and "before=" in r.url and r.status == 200):
+                page.locator(".finished-workers-more").click()
+            page.locator(".finished-worker-item[data-run-id='run-f1']").wait_for(state="visible", timeout=5000)
+            # 4. Activity disclosure + on-demand /history pagination.
+            page.locator(".activity-toggle").click()
+            page.locator(".activity-item[data-seq='12']").wait_for(state="visible", timeout=5000)
+            with page.expect_response(lambda r: urlsplit(r.url).path == "/history" and r.status == 200):
+                page.locator(".activity-more-btn").click()
+            page.locator(".activity-item[data-seq='5']").wait_for(state="visible", timeout=5000)
+            if screenshots_dir is not None:
+                page.screenshot(path=str(screenshots_dir / f"scoped-board-{label}.png"), full_page=True)
+            _assert_layout_and_banner(page)
+            # 5. Ask coordinator sends coordinator-scoped POST /act and resets input.
+            page.locator("#ask-input").fill("Prioritize staging probe")
+            with page.expect_response(lambda r: urlsplit(r.url).path == "/act" and r.status == 200):
+                page.locator("#ask-submit").click()
+            page.locator(".ask-status[data-kind='ok']").wait_for(state="visible", timeout=5000)
+            assert store.acts[-1]["drive"] == "orbiter" and store.acts[-1]["action"] == "ask"
+            assert store.acts[-1]["lane"] == "lane-orbiter" and store.acts[-1]["value"] == "Prioritize staging probe"
+            # 6. Stop worker: only eligible worker gets Stop; stale expected_run 409 refreshes, valid 200 removes worker.
+            assert page.locator(".stop-worker-trigger").count() == 1
+            assert page.locator(".stop-worker-control[data-task-id='task-w1'][data-run-id='run-w1']").count() == 1
+            with store.lock:
+                store.items["orbiter"]["running"] = [
+                    {"id": "run-coord", "title": "Coordinator turn", "about": "lane-orbiter", "role": "owner", "has_steps": False},
+                    {"id": "run-w2", "title": "Build preview assets", "about": "task-w1", "role": "implement", "model": "sonnet"},
+                ]
+                store.items["orbiter"]["stoppable"] = {"run-w2": "task-w1"}
+            page.locator(".stop-worker-trigger").click()
+            page.locator(".stop-reason-input").fill("stale attempt")
+            with page.expect_response(lambda r: urlsplit(r.url).path == "/act" and r.status == 409):
+                page.locator(".stop-confirm-btn").click()
+            assert store.acts[-1]["action"] == "stop:task-w1" and store.acts[-1]["expected_run"] == "run-w1"
+            page.locator(".stop-worker-control[data-run-id='run-w2']").wait_for(state="visible", timeout=5000)
+            page.locator(".stop-worker-trigger").click()
+            page.locator(".stop-reason-input").fill("no longer needed")
+            with page.expect_response(lambda r: urlsplit(r.url).path == "/act" and r.status == 200):
+                page.locator(".stop-confirm-btn").click()
+            assert store.acts[-1]["drive"] == "orbiter" and store.acts[-1]["action"] == "stop:task-w1"
+            assert store.acts[-1]["expected_run"] == "run-w2" and store.acts[-1]["value"] == "no longer needed"
+            page.locator(".stop-worker-control").wait_for(state="hidden", timeout=5000)
+            # Switching to Harbor (no controls) hides context card cleanly.
+            _switch_drive(page, "harbor")
+            page.locator("#context-card").wait_for(state="hidden", timeout=5000)
+            assert not bad_requests and not page_errors, (bad_requests, page_errors)
+        finally:
+            ctx.close()
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="Verify dashboard/ on phone and desktop viewports.")
     parser.add_argument("--screenshots-dir", type=Path, default=None)
@@ -3626,6 +3841,7 @@ def main() -> int:
                 _run_stream_flow(browser, origin, store)
                 _run_trial_contrast_flow(browser, origin, store)
                 _run_trial_dark_controls_flow(browser, origin, store)
+                _run_scoped_controls_flow(browser, origin, store, args.screenshots_dir)
                 if args.timing:
                     store.reset()
                     with store.lock:

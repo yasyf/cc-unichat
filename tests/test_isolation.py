@@ -1064,6 +1064,8 @@ async def test_tailnet_owner_only_reads_gate_all_board_endpoints_before_routing(
             ("/no-such-file", None),
             ("/api/drives", None),
             ("/api/drives/drive-a", None),
+            ("/api/drives/drive-a/runs", None),
+            ("/api/drives/drive-a/spend", None),
             ("/api/drives/missing", None),
             (page_url, None),
             (f"/api/drives/drive-a/lanes/lane-a/approval?id={quote(app_id, safe='')}", None),
@@ -1107,6 +1109,8 @@ async def test_tailnet_owner_only_reads_gate_all_board_endpoints_before_routing(
         assert (await http_get(tport, "/styles.css"))[0] == 200
         assert (await http_get(tport, "/api/drives"))[0] == 200
         assert (await http_get(tport, "/api/drives/drive-a"))[0] == 200
+        assert (await http_get(tport, "/api/drives/drive-a/runs"))[0] == 200
+        assert (await http_get(tport, "/api/drives/drive-a/spend"))[0] == 200
         c_pg, h_pg, b_pg = await http_get_full(tport, page_url)
         assert c_pg == 200 and h_pg["cache-control"] == "private, max-age=31536000, immutable" and b"secret-applet" in b_pg
         assert (await http_get(tport, f"/api/pages/page-{d1}"))[0] == 200
@@ -2833,3 +2837,394 @@ async def test_pre_transfer_legacy_worker_calls_without_drive_through_adoption(
         await pi.terminate_residents(home)
         for p in (home / "runs").glob("*.pid"):
             await pi.terminate_group(_run.read_pid(p))
+
+
+@pytest.mark.anyio
+async def test_scoped_drive_runs_pagination_and_worker_steps_isolation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    async def noop(*_: Any) -> None:
+        return None
+
+    def make_stream(name: str, lines: tuple[str, ...]) -> Path:
+        p = tmp_path / f"{name}.jsonl"
+        rows = [
+            json.dumps({"type": "assistant", "message": {"role": "assistant", "content": [{"type": "tool_use", "id": f"t-{i}", "name": "Bash", "input": {"command": f"echo {txt}"}}]}})
+            + "\n"
+            + json.dumps({"type": "user", "message": {"role": "user", "content": [{"type": "tool_result", "tool_use_id": f"t-{i}", "content": txt}]}})
+            for i, txt in enumerate(lines, 1)
+        ]
+        p.write_text("\n".join(rows) + "\n")
+        return p
+
+    store = log.DriveLog(tmp_path / "drives.db")
+    drives = Drives(store, dict.fromkeys(("react", "judge", "run.start", "publish", "title"), noop), now=lambda: 1_700_020_000.0, slots=PhysicalSlots())
+    da, db = drives.open("drive:a"), drives.open("drive-b")
+    da.ready = db.ready = True
+    ch = web.Web(drives)
+    try:
+        da.submit("lane.configured", "lane-a", {"channel": "C1"})
+        da.submit("lane.asked", "lane-a", {"text": "Drive A work"})
+        ask_a = f"ask-{da.state.seq}"
+        db.submit("lane.configured", "lane-b", {"channel": "C2"})
+        db.submit("lane.asked", "lane-b", {"text": "Drive B work"})
+        ask_b = f"ask-{db.state.seq}"
+        for dm in (da, db):
+            while dm.running:
+                await asyncio.gather(*list(dm.running), return_exceptions=True)
+
+        s_live = make_stream("live", ("live-step-1", "live-step-2"))
+        s_fin = make_stream("fin", ("fin-step-1",))
+        s_b = make_stream("other", ("other-drive-secret",))
+        t_a = Task(id="task-a", wait=None, ask=ask_a, lane="lane-a", brief="Verify synthetic cache", title="Verify synthetic cache")
+        _persist_subjects(
+            store,
+            "drive:a",
+            t_a,
+            Run(id="run-live", wait=OWNER, role="implement", about="task-a", lane="lane-a", model="sonnet", started=1_700_019_900.0, title="Live worker", stream=str(s_live)),
+            Run(id="run-judge", wait=None, role="judge", about=ask_a, lane="lane-a", outcome="ok", finished=1_700_019_800.0, title="Internal judge"),
+            Run(id="run-f3", wait=None, role="builder", about="task-a", lane="lane-a", model="sonnet", outcome="ok", started=1_700_018_000.0, finished=1_700_019_000.0, title="Newest finished", stream=str(s_fin)),
+            Run(id="run-f2", wait=None, role="review", about="task-a", lane="lane-a", model="sonnet", outcome="failed", started=1_700_017_000.0, finished=1_700_018_000.0, title="Tied finished B"),
+            Run(id="run-f1", wait=None, role="builder", about="task-a", lane="lane-a", model="sonnet", outcome="ok", started=1_700_016_000.0, finished=1_700_018_000.0),
+            Run(id="run-f0", wait=None, role="builder", about="task-a", lane="lane-a", model="sonnet", outcome="ok", started=1_700_000_000.0, finished=1_700_000_500.0, title="Older day run"),
+        )
+        _persist_subjects(
+            store,
+            "drive-b",
+            Run(id="run-b-fin", wait=None, role="builder", about=ask_b, lane="lane-b", outcome="ok", finished=1_700_019_500.0, title="Foreign finished", stream=str(s_b)),
+        )
+        arc_ask = Ask(id="archive-c", wait=None, words="Archived", source="C3/1.0", lane="lane-c", title="Archived drive", title_digest="manual")
+        arc_run = Run(id="run-arc", wait=None, role="builder", about="archive-c", lane="lane-c", outcome="ok", finished=1_699_000_000.0, title="Archived worker", stream=str(s_fin))
+        store.of("archive-c").persist(State(), State({s.id: s for s in (arc_ask, arc_run)}, 5), {})
+        store.db.execute("insert or replace into state values('archive-c', 'inert', '1')")
+
+        [url] = await ch.listen(0)
+        port = int(url.rsplit(":", 1)[1].rstrip("/"))
+        sql_log: list[str] = []
+        opened: list[str] = []
+        assert ch._ro_store is not None and ch._loop is not None
+        orig_of = ch._ro_store.of
+        monkeypatch.setattr(ch._ro_store, "of", lambda did: (opened.append(did), orig_of(did))[1])
+        done = threading.Event()
+        ch._loop.call_soon_threadsafe(lambda: (ch._ro_store.db.set_trace_callback(sql_log.append), done.set()))
+        assert await asyncio.to_thread(done.wait, 5.0)
+
+        det_a = json.loads((await http_get(port, "/api/drives/drive%3Aa"))[1])
+        assert det_a["has_finished_runs"] is True
+        assert all(set(r) == {"id", "title", "about", "role", "model", "started"} for r in det_a["running"])
+        det_arc = json.loads((await http_get(port, "/api/drives/archive-c"))[1])
+        assert det_arc["has_finished_runs"] is True
+
+        sql_log.clear()
+        opened.clear()
+        c1, h1, b1 = await http_get_full(port, "/api/drives/drive%3Aa/runs?limit=2")
+        assert c1 == 200 and h1["cache-control"] == "no-store" and h1["x-content-type-options"] == "nosniff"
+        assert set(opened) == {"drive:a"} and not any("from events" in q.lower() for q in sql_log)
+        p1 = json.loads(b1)
+        assert [r["id"] for r in p1["runs"]] == ["run-f3", "run-f2"]
+        assert p1["runs"][0]["has_steps"] is True and p1["runs"][1]["has_steps"] is False
+        assert p1["next_before"] == "1700018000.0:run-f2"
+
+        _persist_subjects(
+            store,
+            "drive:a",
+            Run(id="run-f4", wait=None, role="builder", about="task-a", lane="lane-a", outcome="ok", finished=1_700_019_950.0, title="Arrived later"),
+        )
+        c2, _, b2 = await http_get_full(port, f"/api/drives/drive%3Aa/runs?limit=2&before={quote(p1['next_before'], safe='')}")
+        assert c2 == 200
+        p2 = json.loads(b2)
+        assert [r["id"] for r in p2["runs"]] == ["run-f1", "run-f0"]
+        assert p2["runs"][0]["title"] == "Verify synthetic cache"
+        assert p2["next_before"] is None
+
+        c_arc, h_arc, b_arc = await http_get_full(port, "/api/drives/archive-c/runs")
+        assert c_arc == 200 and h_arc["cache-control"] == "no-store"
+        assert [r["id"] for r in json.loads(b_arc)["runs"]] == ["run-arc"]
+        for bad in (
+            "/api/drives/drive%3Aa/runs?before=not-a-cursor",
+            "/api/drives/drive%3Aa/runs?before=nan:run-1",
+            "/api/drives/drive%3Aa/runs?limit=0",
+            "/api/drives/drive%3Aa/runs?limit=abc",
+        ):
+            cb, hb, _ = await http_get_full(port, bad)
+            assert cb == 400 and hb["cache-control"] == "no-store", bad
+        assert (await http_get_full(port, "/api/drives/missing/runs"))[0] == 404
+
+        tok = {"X-CCU-Token": ch.token}
+        assert (await http_get(port, "/api/run/run-live/steps?drive=drive%3Aa"))[0] == 403
+        assert (await http_get(port, "/api/run/run-live/steps", tok))[0] == 400
+        assert (await http_get(port, "/api/run/run-live/steps?drive=drive%3Aa&after=bad", tok))[0] == 400
+        assert (await http_get(port, "/api/run/run-b-fin/steps?drive=drive%3Aa", tok))[0] == 404
+
+        c_sl, _, b_sl = await http_get_full(port, "/api/run/run-live/steps?drive=drive%3Aa&after=0", tok)
+        assert c_sl == 200 and [s["output"] for s in json.loads(b_sl)["steps"]] == ["live-step-1", "live-step-2"]
+        c_sf, _, b_sf = await http_get_full(port, "/api/run/run-f3/steps?drive=drive%3Aa&after=0", tok)
+        assert c_sf == 200 and [s["output"] for s in json.loads(b_sf)["steps"]] == ["fin-step-1"]
+        c_sa, _, b_sa = await http_get_full(port, "/api/run/run-arc/steps?drive=archive-c&after=0", tok)
+        assert c_sa == 200 and [s["output"] for s in json.loads(b_sa)["steps"]] == ["fin-step-1"]
+    finally:
+        await ch.close()
+        for d in drives.daemons.values():
+            if d.timer is not None:
+                d.timer.cancel()
+            for t in list(d.running):
+                t.cancel()
+        store.db.close()
+
+
+@pytest.mark.anyio
+async def test_drive_detail_and_on_demand_spend_without_persistence_or_history_scan(
+    tmp_path: Path,
+) -> None:
+    async def noop(*_: Any) -> None:
+        return None
+
+    ny = ZoneInfo("America/New_York")
+    day1_early = datetime(2026, 12, 26, 15, 0, tzinfo=ny).timestamp()
+    day2_late_est = datetime(2026, 12, 27, 21, 0, tzinfo=ny).timestamp()
+    day3_noon = datetime(2026, 12, 28, 12, 0, tzinfo=ny).timestamp()
+    day4_noon = datetime(2026, 12, 29, 12, 0, tzinfo=ny).timestamp()
+    now_box = [day3_noon]
+
+    store = log.DriveLog(tmp_path / "drives.db")
+    drives = Drives(store, dict.fromkeys(("react", "judge", "run.start", "publish", "title"), noop), now=lambda: now_box[0], slots=PhysicalSlots())
+    channel = web.Web(drives)
+    try:
+        da, db = drives.open("drive-a"), drives.open("drive-b")
+        da.submit("budget.configured", BUDGET, DEFAULT | {"zone": "America/New_York", "scoped": True})
+        da.submit("lane.configured", "lane-a", {"channel": "C1"})
+        da.submit("lane.asked", "lane-a", {"text": "Alpha drive"})
+        ask_a = f"ask-{da.state.seq}"
+
+        older_1 = Run(id="run-old-1", wait=None, role="builder", about=ask_a, lane="lane-a", outcome="ok", dollars=4.25, started=day1_early - 60, finished=day1_early)
+        older_2 = Run(id="run-old-2", wait=None, role="builder", about=ask_a, lane="lane-a", outcome="ok", dollars=5.5, started=day2_late_est - 60, finished=day2_late_est)
+        today_done = Run(id="run-tod-1", wait=None, role="builder", about=ask_a, lane="lane-a", outcome="ok", dollars=1.25, started=day3_noon - 120, finished=day3_noon - 30)
+        today_live = Run(id="run-tod-2", wait=Wait(deadline=day3_noon + 600), role="builder", about=ask_a, lane="lane-a", dollars=0.75, started=day3_noon - 10)
+        held_run = Run(id="run-held-1", wait=until("hold-box"), role="builder", about=ask_a, lane="lane-a", dollars=9.99, held={"run": "run-held-1", "role": "builder", "about": ask_a})
+        box_hold = Hold(id="hold-box", wait=Wait(deadline=day4_noon + 3600), why="quota")
+        _persist_subjects(store, "drive-a", older_1, older_2, today_done, today_live, held_run, box_hold)
+        da.state = store.load("drive-a")
+        late_old = Run(id="run-old-late", wait=None, role="builder", about=ask_a, lane="lane-a", outcome="lost", dollars=0.0, started=day1_early - 30, finished=day1_early)
+        _persist_subjects(store, "drive-a", late_old)
+        da.state = store.load("drive-a")
+        da.submit("run.usage", "run-old-late", {"dollars": 0.5, "tokens": {"m/input": 10}, "scoped": True})
+
+        db.submit("budget.configured", BUDGET, DEFAULT | {"zone": "UTC", "scoped": True})
+        db.submit("lane.configured", "lane-b", {"channel": "C2"})
+        db.submit("lane.asked", "lane-b", {"text": "Beta drive"})
+
+        assert store.db.execute("select count(*) from state where key = 'spend_total'").fetchone()[0] == 0
+
+        [url] = await channel.listen(0)
+        port = int(url.rsplit(":", 1)[1].rstrip("/"))
+
+        sql_log: list[str] = []
+        done = threading.Event()
+        assert channel._ro_store is not None and channel._loop is not None
+        channel._loop.call_soon_threadsafe(lambda: (channel._ro_store.db.set_trace_callback(sql_log.append), done.set()))
+        assert await asyncio.to_thread(done.wait, 5.0)
+
+        code_a, _, body_a = await http_get_full(port, "/api/drives/drive-a")
+        assert code_a == 200
+        det_a = json.loads(body_a)
+        assert det_a["spend"] == {"usd": 2.0, "window": "today America/New_York", "zone": "America/New_York"}
+        assert det_a["spend"]["usd"] == spend.summary(da.state, day3_noon)["dollars"]
+        assert not any("$.dollars" in q for q in sql_log), sql_log
+        assert not any("kind in ('run')" in q.lower() or "kind = 'run' order by" in q.lower() for q in sql_log), sql_log
+
+        sql_log.clear()
+        code_sa, _, body_sa = await http_get_full(port, "/api/drives/drive-a/spend")
+        assert code_sa == 200
+        assert json.loads(body_sa) == {
+            "usd": 2.0,
+            "window": "today America/New_York",
+            "zone": "America/New_York",
+            "all_time_usd": 12.25,
+        }
+        assert not any("from events" in q.lower() for q in sql_log), sql_log
+
+        code_b, _, body_b = await http_get_full(port, "/api/drives/drive-b")
+        assert code_b == 200
+        assert json.loads(body_b)["spend"] == {"usd": 0.0, "window": "today UTC", "zone": "UTC"}
+        code_sb, _, body_sb = await http_get_full(port, "/api/drives/drive-b/spend")
+        assert code_sb == 200
+        assert json.loads(body_sb) == {"usd": 0.0, "window": "today UTC", "zone": "UTC", "all_time_usd": 0.0}
+        code_miss, _, _ = await http_get_full(port, "/api/drives/unknown-drive/spend")
+        assert code_miss == 404
+
+        _persist_subjects(store, "drive-a", replace(today_live, wait=None, outcome="ok", finished=day3_noon + 10))
+        da.state = store.load("drive-a")
+        now_box[0] = day4_noon
+        sql_log.clear()
+        code_next, _, body_next = await http_get_full(port, "/api/drives/drive-a")
+        assert code_next == 200
+        assert json.loads(body_next)["spend"] == {"usd": 0.0, "window": "today America/New_York", "zone": "America/New_York"}
+        assert not any("$.dollars" in q for q in sql_log), sql_log
+        code_next_s, _, body_next_s = await http_get_full(port, "/api/drives/drive-a/spend")
+        assert code_next_s == 200
+        assert json.loads(body_next_s) == {
+            "usd": 0.0,
+            "window": "today America/New_York",
+            "zone": "America/New_York",
+            "all_time_usd": 12.25,
+        }
+
+        da.submit("budget.configured", BUDGET, DEFAULT | {"zone": "America/Los_Angeles", "scoped": True})
+        code_la, _, body_la = await http_get_full(port, "/api/drives/drive-a")
+        assert code_la == 200
+        assert json.loads(body_la)["spend"] == {"usd": 0.0, "window": "today Pacific", "zone": "America/Los_Angeles"}
+        code_la_s, _, body_la_s = await http_get_full(port, "/api/drives/drive-a/spend")
+        assert code_la_s == 200
+        assert json.loads(body_la_s) == {
+            "usd": 0.0,
+            "window": "today Pacific",
+            "zone": "America/Los_Angeles",
+            "all_time_usd": 12.25,
+        }
+        assert store.db.execute("select count(*) from state where key = 'spend_total'").fetchone()[0] == 0
+    finally:
+        await channel.close()
+        for d in drives.daemons.values():
+            if d.timer is not None:
+                d.timer.cancel()
+            for t in list(d.running):
+                t.cancel()
+        store.db.close()
+
+
+@pytest.mark.anyio
+async def test_scoped_controls_ask_coordinator_and_stop_worker_delivery_and_refusals(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    stopped, worker_steered = list[str](), list[dict[str, Any]]()
+
+    async def start_run(_id: str, effect: Effect, _state: State) -> tuple[str, str, dict[str, Any]]:
+        rid = effect.data["run"]
+        return "run.started", rid, {"host": "local", "stream": str(tmp_path / f"{rid}.jsonl"), "pid": 1}
+
+    async def stop_run(_id: str, effect: Effect, _state: State) -> None:
+        stopped.append(effect.data["run"])
+
+    async def steer_run(_id: str, effect: Effect, _state: State) -> None:
+        worker_steered.append(dict(effect.data))
+
+    async def noop(_id: str, _effect: Effect, _state: State) -> None:
+        return None
+
+    execs = {
+        "run.start": start_run,
+        "run.stop": stop_run,
+        "run.steer": steer_run,
+        **{k: noop for k in ("run.follow", "judge", "title", "publish", "react", "cci.follow", "cci.reads", "host.release")},
+    }
+    store = log.DriveLog(tmp_path / "scoped-controls.db")
+    drives = Drives(store, execs, now=lambda: 100.0, slots=PhysicalSlots(local=6, jobs=2))
+    channel = web.Web(drives, owner="owner@example.test")
+    whois_login = ["other@example.test"]
+
+    async def fake_whois(*_args: str) -> str:
+        return json.dumps({"UserProfile": {"LoginName": whois_login[0]}})
+
+    monkeypatch.setattr(web, "run", fake_whois)
+    urls = await channel.listen(port=0)
+    port = int(urls[0].rsplit(":", 1)[1].rstrip("/"))
+    tsrv = await asyncio.start_server(lambda r, w: channel.handle(r, w, False), "127.0.0.1", 0)
+    tport = tsrv.sockets[0].getsockname()[1]
+    try:
+        da, db, dp = drives.open("drive-a"), drives.open("drive-b"), drives.open("drive-p")
+        da.submit("lane.configured", "lane-a", {"channel": "C1"})
+        da.submit("drive.started", "lane-a", {"drive": {"deliverable": "Alpha", "items": [{"id": "w1", "worker": "operator", "brief": "alpha work"}]}})
+        db.submit("lane.configured", "lane-b", {"channel": "C2"})
+        db.submit("drive.started", "lane-b", {"drive": {"deliverable": "Beta", "items": [{"id": "w1", "worker": "operator", "brief": "beta work"}]}})
+        dp.submit("lane.configured", "lane-p", {"channel": "C3"})
+        dp.submit("drive.started", "lane-p", {"drive": {"deliverable": "Paused", "items": [{"id": "w1", "worker": "operator", "brief": "paused work"}]}})
+        while da.running or db.running or dp.running:
+            await asyncio.gather(*list(da.running), *list(db.running), *list(dp.running))
+        store.pause("drive-p")
+
+        task_a = next(t.id for t in da.state.live(Task))
+        run_a = next(r.id for r in da.state.live(Run) if r.about == task_a)
+        task_b = next(t.id for t in db.state.live(Task))
+        run_b = next(r.id for r in db.state.live(Run) if r.about == task_b)
+        asks_a = {a.id for a in da.state.of(Ask)}
+
+        det_a = json.loads((await http_get(port, "/api/drives/drive-a"))[1])
+        assert det_a["coordinator"] == "lane-a" and det_a["stoppable"] == {run_a: task_a}
+        det_p = json.loads((await http_get(port, "/api/drives/drive-p"))[1])
+        assert det_p["coordinator"] is None and det_p["stoppable"] == {}
+
+        ask_body = {"drive": "drive-a", "action": "ask", "value": "Check shard plan", "request_id": "ask-1", "lane": "lane-a"}
+        stop_body = {"drive": "drive-a", "action": f"stop:{task_a}", "value": "no longer needed", "expected_run": run_a, "request_id": "stop-1"}
+        for payload in (ask_body, stop_body):
+            assert (await http_post_full(port, "/act", payload, None))[0] == 403
+            assert (await http_post_full(port, "/act", payload, channel.token, origin="http://evil.invalid"))[0] == 403
+            assert (await http_post_full(port, "/act", payload | {"fromCustom": True}, channel.token))[0] == 403
+            assert (await http_post_full(tport, "/act", payload, channel.token))[0] == 403
+
+        seq_a0, seq_b0 = da.state.seq, db.state.seq
+        assert (await http_post_full(port, "/act", {"drive": "drive-a", "action": "ask", "value": "   ", "request_id": "ask-blank"}, channel.token))[0] == 400
+        assert (await http_post_full(port, "/act", {"drive": "drive-a", "action": "ask", "value": "hi"}, channel.token))[0] == 400
+        assert (await http_post_full(port, "/act", {"drive": "drive-a", "action": "ask", "value": "wrong lane", "request_id": "ask-w", "lane": "lane-b"}, channel.token))[0] == 409
+        assert (await http_post_full(port, "/act", {"drive": "drive-p", "action": "ask", "value": "paused", "request_id": "ask-p", "lane": "lane-p"}, channel.token))[0] == 409
+        assert da.state.seq == seq_a0 and db.state.seq == seq_b0
+
+        c_ask, _, b_ask = await http_post_full(port, "/act", ask_body, channel.token)
+        assert c_ask == 200
+        ask_res = json.loads(b_ask)
+        assert ask_res["status"] == "queued" and ask_res["lane"] == "lane-a" and ask_res["request_id"] == "ask-1"
+        while da.running or db.running:
+            await asyncio.gather(*list(da.running), *list(db.running))
+        [ev_ask] = da.log.events([ask_res["seq"]])
+        assert ev_ask.kind == "cci.record" and ev_ask.data["text"] == "Check shard plan" and ev_ask.data["request_id"] == "ask-1"
+        assert da.state["lane-a"].run is not None and db.state["lane-b"].run is None
+        assert {a.id for a in da.state.of(Ask)} == asks_a and worker_steered == []
+        c_dup, _, b_dup = await http_post_full(port, "/act", ask_body, channel.token)
+        assert c_dup == 200 and json.loads(b_dup)["seq"] == ask_res["seq"]
+        assert (await http_post_full(port, "/act", ask_body | {"value": "different"}, channel.token))[0] == 409
+        det_a_coord = json.loads((await http_get(port, "/api/drives/drive-a"))[1])
+        assert det_a_coord["stoppable"] == {run_a: task_a} and da.state["lane-a"].run not in det_a_coord["stoppable"]
+
+        assert (await http_post_full(port, "/act", {"drive": "drive-a", "action": f"stop:{task_a}", "value": "x"}, channel.token))[0] == 400
+        assert (await http_post_full(port, "/act", {"drive": "drive-a", "action": f"stop:{task_a}", "value": "x", "expected_run": "   "}, channel.token))[0] == 400
+        assert (await http_post_full(port, "/act", {"drive": "drive-b", "action": f"stop:{task_a}", "value": "x", "expected_run": run_a, "request_id": "stop-wd"}, channel.token))[0] == 409
+        assert (await http_post_full(port, "/act", {"drive": "drive-a", "action": "stop:lane-a", "value": "x", "expected_run": da.state["lane-a"].run, "request_id": "stop-ln"}, channel.token))[0] == 409
+        assert (await http_post_full(port, "/act", {"drive": "drive-a", "action": f"stop:{task_a}", "value": "x", "expected_run": run_b, "request_id": "stop-rb"}, channel.token))[0] == 409
+
+        da.submit("run.ended", run_a, {"outcome": "lost"})
+        while da.running:
+            await asyncio.gather(*list(da.running))
+        rep_a = next(r.id for r in da.state.live(Run) if r.about == task_a)
+        assert rep_a != run_a
+        seq_before_stale = da.state.seq
+        assert (await http_post_full(port, "/act", stop_body, channel.token))[0] == 409
+        assert da.state.seq == seq_before_stale and da.state[task_a].open and da.state[rep_a].open and stopped == []
+
+        c_st, _, b_st = await http_post_full(
+            port,
+            "/act",
+            {"drive": "drive-a", "action": f"stop:{task_a}", "value": "replaced enough", "expected_run": rep_a, "request_id": "stop-ok"},
+            channel.token,
+        )
+        assert c_st == 200
+        st_res = json.loads(b_st)
+        [ev_stop] = da.log.events([st_res["seq"]])
+        assert (ev_stop.kind, ev_stop.subject, ev_stop.data) == (
+            "task.stopped",
+            task_a,
+            {"why": "replaced enough", "source": "web", "expected_run": rep_a, "request_id": "stop-ok"},
+        )
+        while da.running:
+            await asyncio.gather(*list(da.running))
+        assert not da.state[task_a].open and da.state[task_a].outcome == "stopped" and stopped == [rep_a]
+        assert db.state[task_b].open and db.state[run_b].open
+        assert (await http_post_full(port, "/act", {"drive": "drive-a", "action": f"stop:{task_a}", "value": "again", "expected_run": rep_a, "request_id": "stop-2"}, channel.token))[0] == 409
+    finally:
+        tsrv.close()
+        await tsrv.wait_closed()
+        await channel.close()
+        for d in drives.daemons.values():
+            if d.timer is not None:
+                d.timer.cancel()
+            for t in list(d.running):
+                t.cancel()
+        store.db.close()

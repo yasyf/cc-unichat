@@ -14,8 +14,11 @@ import { TrialFrame, type TrialBlock } from "./trial";
 import { isPositiveInt } from "./types";
 import { useBoard, type UseBoardOptions } from "./use-board";
 
+export { CoordinatorAsk, StopWorkerControl, type ActionResult, type AskPayload, type StopPayload } from "./actions";
+export { Activity, fetchHistoryPage, hasActivity, historyUrl, mergeActivity, nextHistoryCursor, normalizeActivity, type ActivityItem, type ActivityMomentInput, type ActivityProps } from "./activity";
 export { Blocks, RichText, hasLinkMap, mergeLinkMaps, resolveLinkTarget, resolveSafeHref } from "./blocks";
-export { ApprovalView, DecisionBlockers, DriveContext } from "./context";
+export { ApprovalView, DecisionBlockers, DriveContext, driveSpendUrl, fetchDriveSpend, normalizeSpend } from "./context";
+export { FinishedWorkers, RunSteps, buildRunsUrl, buildStepsUrl, fetchFinishedRuns, fetchRunSteps } from "./run-steps";
 export { DecisionPanel, WaitingList } from "./decision";
 export { DriveHeader, DriveSwitcherMenu, type DriveSwitcherMenuProps } from "./drive-header";
 export { CUSTOM_CSP, TrialFrame, trialDocument, type TrialAssets, type TrialBlock, type TrialFrameProps } from "./trial";
@@ -131,7 +134,7 @@ export function DashboardApp(options: UseBoardOptions = {}) {
                 hidden={hideWaiting}
                 onSelect={board.selectDecision}
               />
-              <DriveContext drive={board.driveData} loading={board.driveLoading} error={board.driveError} />
+              <DriveContext drive={board.driveData} loading={board.driveLoading} error={board.driveError} onAsk={board.askCoordinator} onStop={board.stopWorker} onRefreshDrive={board.refreshContext} />
             </aside>
           </>
         )}
