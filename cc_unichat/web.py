@@ -23,7 +23,7 @@ from ccu.ro import read_db
 from . import config, context, effects, hosts, pages, prcard, spend, webhook
 from . import run as runner
 from .changes import APPROVE, PR_ID, Approval, Change, PastQueue, change_id, resolve_change, spawned
-from .daemon import HOLD_WAIT, MAX_HELD_TRANSCRIPTS, STARTING, Daemon, Drives, _first, drive_ask
+from .daemon import STARTING, Daemon, Drives, _first, drive_ask
 from .doc import REF
 from .effects import EXECUTORS, Outcome, Refused, executor
 from .hosts import META, seq
@@ -37,7 +37,7 @@ from .reduce import (
 from .run import SECRET, steps, transcript, transcript_source
 from .threads import placed
 
-PORT, TOKEN, ASSET, PAGE, SCAN = 41330, b"{{token}}", b"{{assets}}", 200, 5
+PORT, TOKEN, ASSET, PAGE, SCAN, HOLD_WAIT, MAX_HELD_TRANSCRIPTS = 41330, b"{{token}}", b"{{assets}}", 200, 5, 30.0, 64
 BOARD = Path(__file__).parent / "dashboard"
 BOARD_ASSETS = {
     "/": ("index.html", "text/html; charset=utf-8"),
@@ -1600,9 +1600,6 @@ class Web:
         if self.streams and self.timer is None:
             self.timer = asyncio.get_running_loop().call_later(COALESCE, self.flush)
 
-    def has_separate_reader(self) -> bool:
-        return self._loop is not None and self._loop.is_running() and self._loop is not asyncio.get_running_loop()
-
     def _wake_tx(self, drive: str) -> None:
         for ev in list(self._tx_waiters.get(drive, ())):
             ev.set()
@@ -1626,7 +1623,7 @@ class Web:
             self._record(told, said, m_drive, drive)
 
     async def _wait_transcript(
-        self, drive: str | None, subject: str, after: int, follow_turn: bool, *, timeout: float = HOLD_WAIT
+        self, drive: str | None, subject: str, after: int, follow_turn: bool
     ) -> dict[str, Any]:
         if self._held_tx >= MAX_HELD_TRANSCRIPTS:
             return {"refused": "too many held transcript followers"}
@@ -1670,7 +1667,7 @@ class Web:
         self._tx_waiters[key].add(moved)
         try:
             pos, loop = after, asyncio.get_running_loop()
-            deadline = loop.time() + min(HOLD_WAIT, max(0.0, timeout))
+            deadline = loop.time() + HOLD_WAIT
             r, out, src = probe(pos)
             if r is None:
                 return out
@@ -1717,16 +1714,17 @@ class Web:
                 self._tx_waiters.pop(key, None)
             self._held_tx -= 1
 
-    async def wait_transcript_from_writer(
+    async def wait_transcript(
         self, drive: str | None, subject: str, after: int, follow_turn: bool
     ) -> dict[str, Any]:
-        assert self._loop is not None
-        fut = asyncio.run_coroutine_threadsafe(self._wait_transcript(drive, subject, after, follow_turn), self._loop)
-        try:
-            return await asyncio.wrap_future(fut)
-        except asyncio.CancelledError:
-            fut.cancel()
-            raise
+        if (loop := self._loop) is not None and loop.is_running() and loop is not asyncio.get_running_loop():
+            fut = asyncio.run_coroutine_threadsafe(self._wait_transcript(drive, subject, after, follow_turn), loop)
+            try:
+                return await asyncio.wrap_future(fut)
+            except asyncio.CancelledError:
+                fut.cancel()
+                raise
+        return await self._wait_transcript(drive, subject, after, follow_turn)
 
     def flush(self) -> None:
         if (loop := self._loop) is not None and loop.is_running() and threading.current_thread() is not self._thread:

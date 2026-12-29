@@ -8,7 +8,7 @@ import re
 import socket
 import time
 from collections.abc import Awaitable, Callable, Collection, Mapping
-from contextlib import ExitStack, closing, nullcontext, suppress
+from contextlib import closing, nullcontext, suppress
 from dataclasses import asdict
 from pathlib import Path
 from typing import Any
@@ -23,7 +23,7 @@ from .log import DriveLog, DriveSlice, Log
 from .model import Ask, Decision, Effect, Event, Hold, Lane, Run, State, Task
 
 Watcher = Callable[[State, State, Event], None]
-SLEPT, PUT_WAIT, START_PREP, COORD_RUNS, HOLD_WAIT, MAX_HELD_TRANSCRIPTS = 60.0, 25.0, 2, 50, 30.0, 64
+SLEPT, PUT_WAIT, START_PREP, COORD_RUNS = 60.0, 25.0, 2, 50
 STARTING = "daemon is starting up; try again shortly"
 DRIVE_OPS = frozenset({"operator.bound", "drive.paused", "drive.resumed"})
 TOOLS = frozenset(
@@ -479,7 +479,6 @@ class Daemon:
         self._coord_runs: dict[str, list[tuple[int, str]]] = {}
         self._coord_ref: Any = None
         self.reader: Any = None
-        self._held_tx = 0
 
     async def replay(self) -> State:
         def fold() -> State:
@@ -533,10 +532,10 @@ class Daemon:
                     elif turns[(i := bisect.bisect_left(turns, item)) : i + 1] != [item]:
                         turns.insert(i, item)
             self._coord_ref = self.state.subjects
-        moved, started = self.state.subjects.get(subject), {e.data.get("about") for _, e in outbox if e.kind == "run.start"}
+        moved = self.state.subjects.get(subject)
         self.awake.set()
         for woke, task in self.followers.items():
-            if subject == task or (isinstance(moved, Run) and moved.about == task) or task in started or before.subjects.get(task) is not self.state.subjects.get(task):
+            if subject == task or (isinstance(moved, Run) and moved.about == task) or before.subjects.get(task) is not self.state.subjects.get(task):
                 woke.set()
         for watch in self.watchers:
             watch(before, self.state, Event(self.state.seq, at, kind, subject, data))
@@ -766,89 +765,6 @@ class Daemon:
             self._coord_runs, self._coord_ref = {ln: sorted(v) for ln, v in by_lane.items()}, self.state.subjects
         return self._coord_runs.get(lane, [])
 
-    def _next_coord_run(self, run: Run) -> tuple[str | None, str | None]:
-        coord_lane = drv.lane if (drv := drive_ask(self.state, self.drive)) else None
-        if not coord_lane or run.role != "owner" or run.about != coord_lane:
-            return None, None
-        turns = self._coord_turns(coord_lane)
-        i = bisect.bisect_right(turns, (hosts.seq(run.id), run.id))
-        return coord_lane, turns[i][1] if i < len(turns) else None
-
-    async def _wait_transcript(self, subject: str, after: int, follow_turn: bool) -> dict[str, Any]:
-        if self._held_tx >= MAX_HELD_TRANSCRIPTS:
-            return {"refused": "too many held transcript followers"}
-        r = self.state.subjects.get(subject) if isinstance(subject, str) else None
-        if not isinstance(r, Run):
-            return {"unknown": subject}
-
-        def probe(pos: int) -> tuple[Run | None, dict[str, Any], Path | None]:
-            cur = self.state.subjects.get(subject)
-            if not isinstance(cur, Run):
-                return None, {"unknown": subject}, None
-            if cur.stream and (p := Path(cur.stream)).is_file():
-                src = runner.transcript_source(p)
-                return cur, runner.transcript(p, pos), src if src.is_file() else None
-            return cur, {"entries": [], "next": pos}, None
-
-        def reply(run: Run, out: dict[str, Any]) -> dict[str, Any]:
-            nxt = self._next_coord_run(run)[1] if not run.open and not out["entries"] and follow_turn else None
-            return out | {"ended": not run.open} | ({"next_run": nxt} if nxt else {})
-
-        self._held_tx += 1
-        try:
-            pos, was_open, loop = after, r.open, asyncio.get_running_loop()
-            deadline = loop.time() + HOLD_WAIT
-            r, out, src = probe(pos)
-            if r is None:
-                return out
-            pos = out["next"]
-            if out["entries"]:
-                return reply(r, out)
-            moved = asyncio.Event()
-            if was_open:
-                self.followers[moved] = subject
-                try:
-                    while True:
-                        with ExitStack() as stack:
-                            wake = stack.enter_context(runner.watched(stack.enter_context(open(src, "rb")))) if src else None
-                            while True:
-                                moved.clear()
-                                r, out, cur_src = probe(pos)
-                                if r is None:
-                                    return out
-                                pos = out["next"]
-                                if out["entries"] or not r.open:
-                                    return reply(r, out)
-                                if cur_src != src:
-                                    src = cur_src
-                                    break
-                                if (rem := deadline - loop.time()) <= 0:
-                                    return {"entries": [], "next": pos, "ended": False}
-                                try:
-                                    await asyncio.wait_for(_first(wake(), moved.wait()) if wake else moved.wait(), rem)
-                                except TimeoutError:
-                                    return {"entries": [], "next": pos, "ended": False}
-                finally:
-                    self.followers.pop(moved, None)
-            if not (coord_lane := self._next_coord_run(r)[0] if follow_turn else None):
-                return {"entries": [], "next": pos, "ended": True}
-            self.followers[moved] = coord_lane
-            try:
-                while True:
-                    moved.clear()
-                    if (nxt := self._next_coord_run(r)[1]) is not None or reduce.stopped_msg(self.state.subjects, coord_lane):
-                        return {"entries": [], "next": pos, "ended": True} | ({"next_run": nxt} if nxt else {})
-                    if (rem := deadline - loop.time()) <= 0:
-                        return {"entries": [], "next": pos, "ended": True}
-                    try:
-                        await asyncio.wait_for(moved.wait(), rem)
-                    except TimeoutError:
-                        return {"entries": [], "next": pos, "ended": True}
-            finally:
-                self.followers.pop(moved, None)
-        finally:
-            self._held_tx -= 1
-
     def answer(self, request: Mapping[str, Any], *, local: bool = True) -> dict[str, Any]:
         if not self.ready:
             return {"refused": STARTING}
@@ -977,13 +893,13 @@ class Daemon:
             return {"seq": state.seq, "unfinished_teardown": drive.unfinished_teardown(state, subject)}
         return {"seq": state.seq} | ({"id": f"ask-{state.seq}"} if kind == "lane.asked" else {})
 
-    async def respond(self, request: Mapping[str, Any], *, local: bool = True) -> dict[str, Any]:
-        if request["kind"] == "transcript" and self.ready and local:
+    async def respond(self, request: Mapping[str, Any], *, local: bool = True, reader: Any = None) -> dict[str, Any]:
+        if request.get("kind") == "transcript" and self.ready and local:
             raw = request.get("data")
             if (raw is None or isinstance(raw, Mapping)) and not isinstance(parsed := _transcript_args(request, raw or {}), str) and parsed[1]:
-                if (rdr := self.reader) is not None and rdr.has_separate_reader():
-                    return await rdr.wait_transcript_from_writer(self.drive or None, request.get("subject", ""), parsed[0], parsed[2])
-                return await self._wait_transcript(request.get("subject", ""), parsed[0], parsed[2])
+                if (rdr := reader or self.reader) is None:
+                    return {"refused": "transcript reader is unavailable"}
+                return await rdr.wait_transcript(self.drive or None, request.get("subject", ""), parsed[0], parsed[2])
         if self.ready and request["kind"] in ("say", "decide"):
             subject, data = request["subject"], request.get("data") or {}
             if (found := reduce.named(self.state, subject)) is None:
@@ -1362,12 +1278,7 @@ class Drives:
             )
         if dr not in self.daemons:
             return {"refused": f"drive {dr} is inert" if self.store.inert(dr) else f"unknown drive {dr}"}
-        dm = self.daemons[dr]
-        if request.get("kind") == "transcript" and dm.ready and local and (rdr := self.reader) is not None and rdr.has_separate_reader():
-            raw = request.get("data")
-            if (raw is None or isinstance(raw, Mapping)) and not isinstance(parsed := _transcript_args(request, raw or {}), str) and parsed[1]:
-                return await rdr.wait_transcript_from_writer(dr, request.get("subject", ""), parsed[0], parsed[2])
-        return await dm.respond(request, local=local)
+        return await self.daemons[dr].respond(request, local=local, reader=self.reader)
 
     def started(self) -> dict[str, State]:
         return {dr: (d.state if self.store.paused(dr) else d.started()) for dr, d in self.daemons.items()}
