@@ -1761,16 +1761,36 @@ def test_remote_prepare_home_writes_box_files_and_secrets_with_private_modes(
         pi.remote_prepare("builder", {}, step="ccu-3-0", secrets={"BAD-KEY": "x"}, env_file=str(env_path))
 
 
-def test_remote_pi_package_defaults_overrides_and_isolation(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_pi_package_role_defaults_overrides_and_isolation(monkeypatch: pytest.MonkeyPatch) -> None:
     roles, pi_cfg = hosts.PROFILES["role"], hosts.PROFILES["pi"]
-    impl = roles["implement"]
-    settings = pi.remote_prepare("implement", impl)["files"]["settings.json"]
-    assert json.loads(settings or "{}")["packages"] == list(pi_cfg["remote_packages"])
-    assert pi.resolve_packages(roles["find"]) == tuple(pi_cfg["local_packages"])
+    impl, res = roles["implement"], roles["research"]
+    local, plugin, web, remote = (
+        tuple(pi_cfg[k]) for k in ("local_packages", "local_plugin_packages", "local_web_packages", "remote_packages")
+    )
+    want = {
+        "owner": (*local, *plugin),
+        "operator": (*local, *plugin),
+        "research": (*local, *plugin, *web),
+        "find": local,
+        "review": local,
+        "side": local,
+        "implement": remote,
+        "builder": remote,
+        "rote": remote,
+    }
+    assert web == ("npm:pi-web-access@0.49.0",)
+    assert {r: pi.resolve_packages(p) for r, p in roles.items()} == want
+    assert not any("pi-subagents" in json.dumps(pkgs) for pkgs in want.values())
+    res_json = pi.home_files(res)["settings.json"]
+    assert isinstance(res_json, str) and json.loads(res_json)["packages"] == list(want["research"])
+    assert json.loads(pi.remote_prepare("implement", impl)["files"]["settings.json"])["packages"] == list(remote)
+    assert pi.resolve_packages({**res, "host": "remote"}) == remote
     assert pi.resolve_packages({**impl, "pi_packages": []}) == ()
+    assert pi.resolve_packages({**res, "pi_packages": []}) == ()
     existing = ["npm:pi-notify@1.5.0"]
     monkeypatch.setitem(hosts.PROFILES, "pi", {**pi_cfg, "packages": existing})
-    assert json.loads(pi.remote_prepare("implement", impl)["files"]["settings.json"] or "{}")["packages"] == existing
+    assert json.loads(pi.remote_prepare("implement", impl)["files"]["settings.json"])["packages"] == existing
+    assert pi.resolve_packages(res) == (*existing, *want["research"])
 
 
 @pytest.mark.anyio
