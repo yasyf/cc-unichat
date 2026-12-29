@@ -1921,8 +1921,10 @@ async def test_local_cli_without_socket_and_dashboard_read_committed_state_while
     async def noop(id: str, effect: Effect, state: State) -> Outcome:
         return None
 
-    daemon = Daemon(Log(home / "log.db"), dict.fromkeys(("run.start", "title", "publish", "judge", "react"), noop))
-    daemon.submit("budget.configured", spend.BUDGET, spend.DEFAULT)
+    store = DriveLog(home / "log.db")
+    drives = Drives(store, dict.fromkeys(("run.start", "title", "publish", "judge", "react"), noop))
+    daemon = drives.open("drive-a")
+    daemon.submit("budget.configured", spend.BUDGET, spend.DEFAULT | {"scoped": True})
     daemon.submit("lane.configured", "lane-a", {"model": "opus"})
     daemon.submit("lane.asked", "lane-a", {"text": "wal reader check"})
     ask_id = next(a.id for a in daemon.state.of(Ask) if a.lane == "lane-a")
@@ -1932,7 +1934,10 @@ async def test_local_cli_without_socket_and_dashboard_read_committed_state_while
         await asyncio.gather(*pending)
 
     assert not (home / "ccu.sock").exists()
-    env = {k: v for k, v in os.environ.items() if not k.startswith("CCU_")} | {"XDG_STATE_HOME": str(tmp_path)}
+    env = {k: v for k, v in os.environ.items() if not k.startswith("CCU_")} | {
+        "XDG_STATE_HOME": str(tmp_path),
+        "CCU_DRIVE": "drive-a",
+    }
 
     def run_cli(*argv: str) -> subprocess.CompletedProcess[str]:
         return subprocess.run(
@@ -1952,16 +1957,16 @@ async def test_local_cli_without_socket_and_dashboard_read_committed_state_while
         ("spend",),
         ("spend", "--json"),
         ("log", "--kind", "ruling"),
-        ("log", "--text", "wal-probe-token", "--drive", "lane-a"),
+        ("log", "--text", "wal-probe-token"),
     ):
         res = await asyncio.to_thread(run_cli, *argv)
         assert res.returncode == 0, (argv, res.stderr)
     assert json.loads((await asyncio.to_thread(run_cli, "show", ask_id)).stdout)["title"] == "Before paused writer"
     assert json.loads((await asyncio.to_thread(run_cli, "show", "--list")).stdout)["lane-a"] == "Lane open"
-    assert "wal-probe-token" in (await asyncio.to_thread(run_cli, "log", "--text", "wal-probe-token", "--drive", "lane-a")).stdout
+    assert "wal-probe-token" in (await asyncio.to_thread(run_cli, "log", "--text", "wal-probe-token")).stdout
 
     # 2. Dashboard worker serves reads while writer event loop is stalled in BEGIN IMMEDIATE.
-    channel = web.Web(daemon)
+    channel = web.Web(drives)
     urls = await channel.listen(port=0)
     base = urls[0].rstrip("/")
 
@@ -1972,7 +1977,7 @@ async def test_local_cli_without_socket_and_dashboard_read_committed_state_while
             return json.loads(resp.read().decode())
 
     def get_stream_snapshot() -> dict[str, Any]:
-        req = urllib.request.Request(f"{base}/stream", headers={"X-CCU-Token": channel.token})
+        req = urllib.request.Request(f"{base}/stream?drive=drive-a", headers={"X-CCU-Token": channel.token})
         with urllib.request.urlopen(req, timeout=10.0) as resp:
             assert resp.status == 200
             gz, buf = zlib.decompressobj(31), bytearray()
@@ -1985,7 +1990,7 @@ async def test_local_cli_without_socket_and_dashboard_read_committed_state_while
             return json.loads(line.removeprefix(b"data: "))
 
     try:
-        assert get_json(f"/api/item/{ask_id}")["title"] == "Before paused writer"
+        assert get_json("/api/drives/drive-a")["name"] == "Before paused writer"
 
         locked_ev, writer_entering, release_ev = threading.Event(), threading.Event(), threading.Event()
         loop_unblocked = threading.Event()
@@ -2013,10 +2018,10 @@ async def test_local_cli_without_socket_and_dashboard_read_committed_state_while
                 cli_res = run_cli("show", ask_id)
                 assert cli_res.returncode == 0, cli_res.stderr
                 probe_info["cli_title"] = json.loads(cli_res.stdout)["title"]
-                probe_info["item_title"] = get_json(f"/api/item/{ask_id}")["title"]
-                probe_info["history_ok"] = isinstance(get_json("/history").get("history"), list)
+                probe_info["drive_name"] = get_json("/api/drives/drive-a")["name"]
+                probe_info["history_ok"] = isinstance(get_json("/history?drive=drive-a").get("history"), list)
                 snap = get_stream_snapshot()
-                probe_info["stream_title"] = snap["view"]["asks"][ask_id]["title"]
+                probe_info["stream_name"] = snap["view"]["name"]
                 probe_info["reads_end"] = time.perf_counter()
                 probe_info["loop_still_blocked"] = not loop_unblocked.is_set()
             except BaseException as exc:
@@ -2039,16 +2044,16 @@ async def test_local_cli_without_socket_and_dashboard_read_committed_state_while
         assert probe_info["loop_still_blocked"] is True
         assert probe_info["reads_end"] < holder_info["released_at"]
         assert probe_info["cli_title"] == "Before paused writer"
-        assert probe_info["item_title"] == "Before paused writer"
+        assert probe_info["drive_name"] == "Before paused writer"
         assert probe_info["history_ok"] is True
-        assert probe_info["stream_title"] == "Before paused writer"
+        assert probe_info["stream_name"] == "Before paused writer"
 
         # Immediately after writer commits and releases, both CLI and dashboard see fresh committed state.
         after_cli = await asyncio.to_thread(run_cli, "show", ask_id)
         assert after_cli.returncode == 0 and json.loads(after_cli.stdout)["title"] == "After paused writer"
-        assert (await asyncio.to_thread(get_json, f"/api/item/{ask_id}"))["title"] == "After paused writer"
+        assert (await asyncio.to_thread(get_json, "/api/drives/drive-a"))["name"] == "After paused writer"
         after_snap = await asyncio.to_thread(get_stream_snapshot)
-        assert after_snap["view"]["asks"][ask_id]["title"] == "After paused writer"
+        assert after_snap["view"]["name"] == "After paused writer"
     finally:
         await channel.close()
         for running_task in (pending := list(daemon.running)):
@@ -2056,7 +2061,7 @@ async def test_local_cli_without_socket_and_dashboard_read_committed_state_while
         await asyncio.gather(*pending, return_exceptions=True)
         if daemon.timer is not None:
             daemon.timer.cancel()
-        daemon.log.db.close()
+        store.db.close()
 
 
 @pytest.mark.anyio

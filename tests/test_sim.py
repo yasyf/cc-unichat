@@ -348,3 +348,227 @@ async def test_prefix_tokens_reads_bedrock_usage_with_no_iterations(monkeypatch:
     monkeypatch.setattr(spawnllm, "run", fake_run)
     monkeypatch.setattr(ClaudeCliBackend, "accounting", lambda self, raw: (None, next(totals) | {"iterations": []}))
     assert await live.prefix_tokens() == 80
+
+
+async def test_cli_shown_serves_scoped_dashboard_routes_links_and_isolated_preview(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import contextlib
+    import re
+    from urllib.parse import quote
+
+    import httpx
+
+    from cc_unichat import cli, web
+    from cc_unichat.daemon import Drives
+
+    prod_home = tmp_path / "prod-home"
+    prod_home.mkdir()
+    monkeypatch.setattr(cli, "HOME", prod_home)
+
+    web_hosts: list[Any] = []
+    real_web = web.Web
+
+    def spy_web(daemon: Any, *a: Any, **kw: Any) -> Any:
+        web_hosts.append(daemon)
+        return real_web(daemon, *a, **kw)
+
+    monkeypatch.setattr(web, "Web", spy_web)
+
+    async def start_shown(scenario: Scenario, home: Path) -> tuple[asyncio.Task[None], str]:
+        ready: asyncio.Future[str] = asyncio.get_running_loop().create_future()
+
+        def capture_echo(msg: Any = "", **kw: Any) -> None:
+            text = str(msg)
+            if text.startswith("dashboard: ") and not ready.done():
+                ready.set_result(text.removeprefix("dashboard: ").split()[0])
+
+        monkeypatch.setattr(cli.click, "echo", capture_echo)
+        task = asyncio.create_task(cli.shown(scenario, home, 0))
+        return task, await asyncio.wait_for(ready, 10.0)
+
+    # 1. Multi-lane dashboard scenario serves scoped Drives/Web with all decisions, visuals, approvals, and pages.
+    dash_home = tmp_path / "dash"
+    dash_home.mkdir()
+    dash_scenario = Scenario.load(Path(__file__).parent.parent / "scenarios/dashboard.toml")
+    t1, base1 = await start_shown(dash_scenario, dash_home)
+    try:
+        assert len(web_hosts) == 1 and isinstance(web_hosts[0], Drives)
+        async with httpx.AsyncClient(base_url=base1) as client:
+            root_html = await client.get("/")
+            assert root_html.status_code == 200 and "one-drive dashboard" in root_html.text
+            drives_res = await client.get("/api/drives")
+            assert drives_res.status_code == 200
+            by_id = {d["id"]: d for d in drives_res.json()["drives"]}
+            assert {"ask-1", "ask-21", "ask-32"} <= set(by_id)
+            assert any(k.endswith(".defect-41.0") for k in by_id)
+
+            inc = (await client.get("/api/drives/ask-21")).json()
+            assert len(inc["decisions"]) == 1
+            inc_dec_id = inc["decisions"][0]["id"]
+            assert inc["decisions"][0]["title"] == "Roll staging back to yesterday's release?"
+            assert inc["decisions"][0]["recommended"] == "Rotate the secret"
+
+            bg = (await client.get("/api/drives/ask-32")).json()
+            assert [d["id"] for d in bg["decisions"]] == ["dec-36"]
+            assert any(b.get("kind") == "visual" and b.get("visual") == "chart" for b in bg["decisions"][0]["card_blocks"])
+            assert any(r["id"] == "run-37" for r in bg["running"])
+
+            q = (await client.get("/api/drives/ask-1")).json()
+            assert len(q["approvals"]) == 1 and q["approvals"][0]["id"] == "acme/queue#412"
+            app_id = q["approvals"][0]["approval"]
+            app_res = await client.get(f"/api/drives/ask-1/lanes/lane-queue/approval?id={quote(app_id, safe='')}")
+            assert app_res.status_code == 200 and app_res.json()["actions"] == ["approve"]
+
+            for pid in (f"page-{inc_dec_id}", "page-dec-36"):
+                pg_res = await client.get(f"/api/pages/{pid}")
+                assert pg_res.status_code == 200 and "<h1>" in pg_res.text
+        assert list(prod_home.iterdir()) == []
+    finally:
+        t1.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await t1
+
+    # 2. Scenario with authored page + inline page/URL links resolves links and isolates preview writes.
+    link_home = tmp_path / "links"
+    link_home.mkdir()
+    linked = Scenario(
+        name="linked",
+        events=[{"kind": "owner.said", "subject": "C1/1.0", "data": {"text": "review rollout", "channel": "C1"}}],
+        judge=[{"lane": "lane-notes", "channel": "C1"}],
+        turns=[
+            {
+                "role": "owner",
+                "calls": [
+                    {
+                        "kind": "page",
+                        "subject": "lane-notes",
+                        "data": {
+                            "page": "page-lane-notes",
+                            "title": "Rollout Notes",
+                            "blocks": [{"kind": "text", "text": "Canary metrics are green."}],
+                        },
+                    },
+                    {
+                        "kind": "decide",
+                        "subject": "ask-1",
+                        "data": {
+                            "doc": {
+                                "title": "Proceed with rollout?",
+                                "blocks": [
+                                    {
+                                        "kind": "text",
+                                        "text": "See {page-lane-notes|rollout notes} and {https://example.com/spec|spec}.",
+                                    },
+                                    {
+                                        "kind": "options",
+                                        "options": [{"label": "Ship"}, {"label": "Hold"}],
+                                        "recommended": "Ship",
+                                        "reason": "Canary metrics are green.",
+                                    },
+                                ],
+                            }
+                        },
+                    },
+                ],
+            }
+        ],
+    )
+    t2, base2 = await start_shown(linked, link_home)
+    try:
+        assert len(web_hosts) == 2 and isinstance(web_hosts[1], Drives)
+        orig_log_bytes = (link_home / "log.db").read_bytes()
+        async with httpx.AsyncClient(base_url=base2) as client:
+            tok_m = re.search(r'<meta name="ccu-token" content="([^"]+)">', (await client.get("/")).text)
+            assert tok_m is not None
+            token = tok_m[1]
+            detail = (await client.get("/api/drives/ask-1")).json()
+            dec = detail["decisions"][0]
+            assert dec["links"]["page-lane-notes"] == "/api/pages/page-lane-notes"
+            assert dec["links"]["https://example.com/spec"] == "https://example.com/spec"
+            pg_html = await client.get("/api/pages/page-lane-notes")
+            assert pg_html.status_code == 200 and "Rollout Notes" in pg_html.text and "Canary metrics are green." in pg_html.text
+
+            ans = await client.post(
+                "/api/answers",
+                headers={"X-CCU-Token": token, "Origin": base2.rstrip("/")},
+                json={
+                    "drive": "ask-1",
+                    "id": dec["id"],
+                    "option_id": dec["options"][0]["id"],
+                    "revision": dec["revision"],
+                    "request_id": "sim-preview-req-1",
+                },
+            )
+            assert ans.status_code == 200 and ans.json()["saved"] is True and ans.json()["label"] == "Ship"
+        assert (link_home / "log.db").read_bytes() == orig_log_bytes
+        assert list(prod_home.iterdir()) == []
+    finally:
+        t2.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await t2
+
+
+async def test_live_shot_captures_scoped_drive_dashboard_with_visuals_and_links(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from cc_unichat.daemon import Drives
+
+    seen_hosts: list[Any] = []
+    seen_captures: list[tuple[str, str, str]] = []
+    real_web, real_capture = live.Web, picture.capture
+
+    def spy_web(daemon: Any, *a: Any, **kw: Any) -> Any:
+        seen_hosts.append(daemon)
+        return real_web(daemon, *a, **kw)
+
+    async def spy_capture(url: str, profile: Path, **kw: Any) -> tuple[str, bytes]:
+        dom, png = await real_capture(url, profile, **kw)
+        seen_captures.append((url, kw.get("wait", ""), dom))
+        return dom, png
+
+    monkeypatch.setattr(live, "Web", spy_web)
+    monkeypatch.setattr(picture, "capture", spy_capture)
+
+    arch = {
+        "arch": 1,
+        "name": "handover",
+        "title": "Dual-write during handover",
+        "nodes": [
+            {"id": "api", "kind": "service", "name": "API"},
+            {"id": "new", "kind": "store", "name": "New store"},
+        ],
+        "edges": [{"from": "api", "to": "new", "label": "writes"}],
+    }
+    doc = {
+        "title": "Move claims writes to the new store?",
+        "blocks": [
+            {"kind": "story", "happened": "Shadow writes passed parity.", "matters": "Cutover unblocks retirement."},
+            {"kind": "text", "text": "Review {https://example.com/runbook|the cutover runbook} before picking."},
+            {"kind": "visual", "visual": "arch", "caption": "Write path", "source": json.dumps(arch)},
+            {
+                "kind": "options",
+                "recommended": "Dual-write",
+                "reason": "Reversible during verification.",
+                "options": [
+                    {"label": "Dual-write", "detail": "Write both stores briefly."},
+                    {"label": "Cut over", "detail": "Switch immediately."},
+                ],
+            },
+        ],
+    }
+
+    out = await live.shot(doc, tmp_path, "page-dec-3")
+    assert out == tmp_path / "shot.png" and out.is_file()
+    assert out.read_bytes().startswith(b"\x89PNG\r\n\x1a\n")
+    assert len(seen_hosts) == 1 and isinstance(seen_hosts[0], Drives)
+    assert len(seen_captures) == 1
+    url, wait_expr, dom = seen_captures[0]
+    assert url.endswith("#/drives/ask-1") and wait_expr == live.SCOPED_READY
+    m = picture.DRAWN.search(dom)
+    assert m is not None and picture.SIZE.fullmatch(m[1]) is not None
+    assert "Move claims writes to the new store?" in dom
+    assert "Shadow writes passed parity." in dom
+    assert "pb-arch" in dom and "Write path" in dom
+    assert "Dual-write" in dom and "Cut over" in dom
+    assert 'href="https://example.com/runbook"' in dom

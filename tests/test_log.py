@@ -1885,11 +1885,10 @@ def test_events_secondary_indexes_are_idempotent_and_used_by_log_and_web_query_p
     reopened.db.close()
 
     daemon = Daemon(Log(db_path), {})
-    channel = web.Web(daemon)
     indexes = {
         r[0] for r in daemon.log.db.execute("select name from sqlite_master where type='index' and tbl_name='events'")
     }
-    assert {"events_kind", "events_subject", "moments"} <= indexes
+    assert {"events_kind", "events_subject"} <= indexes
 
     def plan_of(call: Any) -> list[str]:
         seen: list[str] = []
@@ -1923,29 +1922,39 @@ def test_events_secondary_indexes_are_idempotent_and_used_by_log_and_web_query_p
     last_plan = plan_of(lambda: daemon.log.last_at("decision.answered", ["dec-3"]))
     assert any("USING INDEX events_" in step for step in last_plan)
 
+    daemon.log.db.close()
+
+    drives_path = tmp_path / "drives.db"
+    dstore = log.DriveLog(drives_path)
+    st_d = State()
+    for _, ev_at, kind, subj, raw_d in rows:
+        st_d, _ = dstore.append("drive-a", st_d, ev_at, kind, subj, json.loads(raw_d))
+    drives = Drives(dstore, {})
+    channel = web.Web(drives)
     seen_writer: list[str] = []
-    daemon.log.db.set_trace_callback(seen_writer.append)
+    dstore.db.set_trace_callback(seen_writer.append)
     try:
-        channel.page()
+        channel.page(drive="drive-a")
     finally:
-        daemon.log.db.set_trace_callback(None)
+        dstore.db.set_trace_callback(None)
     assert seen_writer == []
 
-    ro = Log(db_path, readonly=True)
+    ro_store = log.DriveLog(drives_path, readonly=True)
     try:
         ro_seen: list[str] = []
-        ro.db.set_trace_callback(ro_seen.append)
+        ro_store.db.set_trace_callback(ro_seen.append)
         try:
-            with ro.snapshot() as seq_n:
-                web._load_page(ro, seq_n)
+            ro_d = ro_store.of("drive-a")
+            with ro_d.snapshot() as seq_n:
+                web._load_page(ro_d, seq_n)
         finally:
-            ro.db.set_trace_callback(None)
+            ro_store.db.set_trace_callback(None)
         ev_select = next(s for s in ro_seen if " from events " in s.lower())
-        web_plan = [r[3] for r in ro.db.execute(f"explain query plan {ev_select}").fetchall()]
-        assert web_plan == ["SEARCH events USING INDEX moments (seq>? AND seq<?)"]
+        web_plan = [r[3] for r in ro_store.db.execute(f"explain query plan {ev_select}").fetchall()]
+        assert any("events_drive" in step for step in web_plan), web_plan
     finally:
-        ro.db.close()
-    daemon.log.db.close()
+        ro_store.db.close()
+    dstore.db.close()
 
 
 def test_a_text_search_reads_one_drive_from_its_index_and_history_is_filled_offline(tmp_path: Path) -> None:
@@ -2725,8 +2734,9 @@ def test_carry_gives_each_drive_own_ceilings_and_meta_only_to_lane_meta(tmp_path
         for ts, expected in ((before_midnight, want_before[d]), (after_midnight, want_after[d])):
             assert spend.summary(s_d, ts)["ceilings"] == expected
             assert ro.read_request(db_path, "spend", "", {}, now=ts, drive=d)["ceilings"] == expected
-            with sl.snapshot() as seq_n:
-                assert web._load_project(sl, seq_n, ts, d, isolated=True)["cost"]["ceilings"] == expected
+            got_spend = web._load_drive_detail(sl, d, ts)["spend"]
+            exp_usd = spend.summary(s_d, ts)["dollars"]
+            assert (got_spend["usd"] if got_spend else 0.0) == pytest.approx(exp_usd)
         if d != "ask-40":
             assert spend.ceiling(s_d, "meta", before_midnight) == 0.0
             assert spend.ceiling(s_d, "meta", after_midnight) == 0.0

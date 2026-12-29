@@ -9138,7 +9138,6 @@ def test_projection_reads_snapshot_links_without_traversing_unrelated_history(
     monkeypatch.setattr(State, "of", fail_scan)
     monkeypatch.setattr(State, "live", fail_scan)
     monkeypatch.setattr(Subjects, "values", fail_scan)
-    monkeypatch.setattr(pages, "runs_by", fail_scan)
     monkeypatch.setattr(pages, "posts_by", fail_scan)
 
     got_lane, got_task = run.projection(state, "lane-a"), run.projection(state, "task-next")

@@ -754,9 +754,9 @@ def test_deviation_in_fresh_or_ask_closed_lane_creates_answerable_decision_card(
     )
     assert threads.bound(state, "C1", "1") == ("lane-fresh", None, dec)
 
-    board = web.project(state, 6.0)
-    assert [row["id"] for row in board["queue"]] == ["dec-3"]
-    assert board["queue"][0]["ask"] is None
+    board = web.drive_detail("lane-fresh", state, 6.0, {"history": [], "more": None})
+    assert [row["id"] for row in board["decisions"]] == ["dec-3"]
+    assert board["decisions"][0]["ask"] is None
 
     state, _ = log.append(state, 6.0, "owner.said", "web/1", {"text": "Why this option?", "about": "dec-3"})
     assert state["ask-6"].lane == "lane-fresh"
@@ -940,16 +940,10 @@ def test_context_page_shows_chunk_progress_qualifying_deviation_cards_and_open_e
         ],
     )
     assert "page-lane-store" in state.subjects
-    view = pages.view(state, "page-lane-store", 0.0)
-    assert view["title"] == "store-v2"
-    by_kind = {block["kind"]: view["rows"][block["id"]] for block in view["blocks"]}
-    assert [i["id"] for i in by_kind["cards"]["items"]] == ["store-v2/DV-lane-store-01"]
-    assert [i["id"] for i in by_kind["live"]["items"]] == ["store-v2/EC-parser-01"]
-    assert [(i["id"], i["status"]) for i in by_kind["progress"]["items"]] == [
-        ("store-v2/CH01", "working"),
-        ("store-v2/CH02", "done"),
-    ]
-    assert sum(i["status"] == "done" for i in by_kind["progress"]["items"]) == 1
+    assert pages.page_title(state, state["page-lane-store"]) == "store-v2"
+    assert state["store-v2/DV-lane-store-01"].open and not state["store-v2/DV-lane-store-02"].open
+    assert state["store-v2/EC-parser-01"].status == "open"
+    assert (state["store-v2/CH01"].status, state["store-v2/CH02"].status) == ("open", "done")
 
     doc = {**DEC_DOC, "about": "store-v2/DV-lane-store-01"}
     state, _ = replay(
@@ -961,11 +955,8 @@ def test_context_page_shows_chunk_progress_qualifying_deviation_cards_and_open_e
             (5.0, "decide", "ask-3", {"doc": doc}),
         ],
     )
-    after_view = pages.view(state, "page-lane-store", 0.0)
-    after = {block["kind"]: after_view["rows"][block["id"]] for block in after_view["blocks"]}
-    assert [i["id"] for i in after["waits"]["items"]] == ["dec-5"]
-    assert [i["id"] for i in after["live"]["items"]] == ["store-v2/EC-parser-01"]
-    assert sum(i["status"] == "done" for i in after["progress"]["items"]) == 1
+    after_detail = web.drive_detail("ask-3", state, 5.0, {"history": [], "more": None})
+    assert [d["id"] for d in after_detail["decisions"]] == ["dec-5"]
     assert dangling(state) == [] and stalled(state) == []
 
 
@@ -2845,7 +2836,6 @@ async def test_reapplying_lane_context_preserves_existing_ruling_dates_and_proje
     state, _ = log.append(state, 301.0, kb, sb, db)
     assert state["ruling-store-v2/RL001"].at == 100.0
     assert run.projection_diff(before, run.projection(state, "lane-store")) == {}
-    assert web.citation(state, state["ruling-store-v2/RL001"])["at"] == 100.0
 
     (proj / "rulings/RL001-pure.md").write_text(
         "---\nid: RL001\nkind: ruling\nstatus: ruled\nsource: chat Dec 8\n---\n# Pure\n> Keep every parser pass pure.\n"

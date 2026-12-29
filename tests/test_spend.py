@@ -569,19 +569,18 @@ def test_spend_and_web_share_one_ask_attribution_including_page_rewrites_and_che
     assert ask_of(state, dec_page) == "ask-1"
     assert ask_of(state, "page-lane-a") is None
 
-    view = web.project(state, story.at)
-    by_ask = view["cost"]["by"]["ask"]
+    cost = summary(state, story.at)
+    by_ask = cost["by"]["ask"]
     assert by_ask["ask-1"] == pytest.approx(0.20 + 0.12 + 0.15)
     assert by_ask[ask2] == pytest.approx(0.25)
     assert by_ask["unknown"] == pytest.approx(0.30 + 0.40)
-    assert sum(by_ask.values()) == pytest.approx(view["cost"]["dollars"])
-    assert view["cost"]["by"]["lane"]["lane-a"] == pytest.approx(view["cost"]["dollars"])
+    assert sum(by_ask.values()) == pytest.approx(cost["dollars"])
+    assert cost["by"]["lane"]["lane-a"] == pytest.approx(cost["dollars"])
 
-    rows = {r["id"]: r for r in view["runs"]}
-    assert rows[turn1]["ask"] == "ask-1"
-    assert rows[turn2]["ask"] == ask2
-    assert rows["run-multi"]["ask"] is None
-    assert rows["run-multi"]["for_title"] == pages.lane_name(state, "lane-a")
+    names = web.lane_names(state)
+    assert web.about_title(state, turn1, names)[0] == "ask-1"
+    assert web.about_title(state, turn2, names)[0] == ask2
+    assert web.about_title(state, "run-multi", names) == (None, pages.lane_name(state, "lane-a"))
 
 
 def test_steered_drive_start_attributes_first_coordinator_wake_only_when_creating_sole_ask() -> None:
