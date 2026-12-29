@@ -1,25 +1,47 @@
 import * as React from "react";
-import { createRequestId, isPositiveInt, isPositiveSec, isRecord, nonEmptyText, pickDefaultDriveId, type DriveHeaderProps, type DriveSummaryItem } from "./types";
+import { createRequestId, fetchJson, isPositiveInt, isPositiveSec, isRecord, nonEmptyText, normalizePastDecisions, pickDefaultDriveId, readCcuToken, type DriveHeaderProps, type DriveSummaryItem, type PastDecision } from "./types";
+import type { ActionResult, AskPayload, QuestionPayload, StopPayload } from "./actions";
 import type { ApprovalDetail, ApproveRequest, ApproveResult, DriveContextData } from "./context";
-import { canUndoRetained, normalizeOptions, type DecisionGlance, type DecisionItem, type DecisionNotice, type DecisionNoticeKind, type DecisionOption } from "./decision";
+import { canUndoRetained, normalizeOptions, type DecisionGlance, type DecisionItem, type DecisionNotice, type DecisionOption } from "./decision";
 import { mergeLinkMaps, type PageBlock } from "./blocks";
 
-export { canUndoRetained };
-export type { ApprovalDetail, ApproveRequest, ApproveResult, DecisionGlance, DecisionOption, PageBlock as DecisionBlock };
-export type BoardNoticeKind = DecisionNoticeKind;
-export type BoardNotice = DecisionNotice & { receipt?: number; option_id?: string; label?: string };
+type BoardNotice = DecisionNotice & { receipt?: number; option_id?: string; label?: string };
 
-export interface Decision extends DecisionItem { page_content_url?: string | null; bundle?: unknown; }
-export interface PastDecision { id: string; title: string; answer: string; answer_seq: number | null; undo_until: number | null; delivered_at?: number | null; }
-export interface BoardDriveData extends DriveContextData { position?: number | null; decisions: readonly Decision[]; past_decisions: readonly PastDecision[]; }
-export interface RetainedAnswer { drive: string; id: string; decision: Decision; title: string; label: string; option_id: string | null; answer_seq: number; undo_until: number | null | undefined; delivered_at?: number | null; }
-export interface AnswerPayload { drive: string; id: string; option_id: string; revision: string; request_id: string; }
-export interface PendingRetry { payload: AnswerPayload; label: string; }
-export type InFlightAction = { kind: "answer"; payload: AnswerPayload } | { kind: "undo"; drive: string; id: string; answer_seq: number } | { kind: "approve"; url: string; head: string; request_id: string };
-export type BoardRoute = { kind: "drive"; driveId: string | null } | { kind: "approval"; drive: string; lane: string; id: string };
-export interface ApprovalViewState { loading: boolean; status: number | null; data: ApprovalDetail | null; notice: string | null; hasToken: boolean; driveId: string; deliveredAt?: number | null; }
-export interface PageContentPayload { page_blocks: PageBlock[]; story: string | null; glance: DecisionGlance | null; links: Record<string, string | null> | null; }
-export interface BoardState {
+interface Decision extends DecisionItem {
+  page_content_url?: string | null;
+  bundle?: unknown;
+}
+
+interface BoardDriveData extends DriveContextData {
+  position?: number | null;
+  decisions: readonly Decision[];
+  past_decisions: readonly PastDecision[];
+}
+
+interface RetainedAnswer {
+  drive: string; id: string; decision: Decision; title: string; label: string;
+  option_id: string | null; answer_seq: number; undo_until: number | null | undefined; delivered_at?: number | null;
+}
+interface AnswerPayload {
+  drive: string; id: string; option_id: string; revision: string; request_id: string;
+}
+interface PendingRetry { payload: AnswerPayload; label: string; }
+type InFlightAction =
+  | { kind: "answer"; payload: AnswerPayload }
+  | { kind: "undo"; drive: string; id: string; answer_seq: number }
+  | { kind: "approve"; url: string; head: string; request_id: string };
+type BoardRoute =
+  | { kind: "drive"; driveId: string | null }
+  | { kind: "approval"; drive: string; lane: string; id: string };
+interface ApprovalViewState {
+  loading: boolean; status: number | null; data: ApprovalDetail | null;
+  notice: string | null; hasToken: boolean; driveId: string; deliveredAt?: number | null;
+}
+interface PageContentPayload {
+  page_blocks: PageBlock[]; story: string | null;
+  glance: DecisionGlance | null; links: Record<string, string | null> | null;
+}
+interface BoardState {
   route: BoardRoute; drives: readonly DriveSummaryItem[]; drivesLoading: boolean; drivesError: string | null;
   selectedDriveId: string | null; driveData: BoardDriveData | null; driveLoading: boolean; driveError: string | null;
   selectedDecisionId: string | null; retainedAnswer: RetainedAnswer | null; inFlight: InFlightAction | null;
@@ -27,14 +49,6 @@ export interface BoardState {
   focusTitleSeq: number; scrollReceiptSeq: number;
 }
 export interface UseBoardOptions { initialApprovalToken?: string; }
-export interface UseBoardResult extends BoardState {
-  waitingDecisions: readonly Decision[]; pastDecisions: readonly PastDecision[]; activeDecision: Decision | null;
-  canUndo: boolean; headerProps: DriveHeaderProps;
-  reloadDrives: () => Promise<void>; selectDrive: (driveId: string) => Promise<void>; refresh: () => Promise<void>;
-  selectDecision: (decisionId: string) => void; submitAnswer: (decision: Decision, option: DecisionOption) => Promise<void>;
-  retryAnswer: () => Promise<void>; dismissRetryAndRefresh: () => Promise<void>; undoAnswer: () => Promise<void>;
-  postApproval: (payload: ApproveRequest) => Promise<ApproveResult>; reloadApproval: (notice: string) => Promise<void>;
-}
 
 interface InternalRefs {
   mounted: boolean; rowOrder: string[]; pageCacheVersion: number;
@@ -91,23 +105,11 @@ const sameOptions = (a: unknown, b: unknown): boolean => {
   return l.length === r.length && l.every((o, i) => o.id === r[i].id && o.label === r[i].label);
 };
 
-function normalizePastDecision(raw: unknown): PastDecision | null {
-  if (!isRecord(raw)) return null;
-  const id = nonEmptyText(raw.id), answer = nonEmptyText(raw.answer);
-  if (!id || !answer) return null;
-  return {
-    id, title: nonEmptyText(raw.title) || id, answer,
-    answer_seq: isPositiveInt(raw.answer_seq) ? raw.answer_seq : null,
-    undo_until: isPositiveSec(raw.undo_until) ? raw.undo_until : null,
-    delivered_at: isPositiveSec(raw.delivered_at) ? raw.delivered_at : null,
-  };
-}
-
 function pickRecentUndoablePast(past: readonly PastDecision[]): PastDecision | null {
   const nowSec = Date.now() / 1000;
   let best: PastDecision | null = null;
   for (const p of past) {
-    if (isPositiveInt(p.answer_seq) && typeof p.undo_until === "number" && nowSec < p.undo_until && (!best || p.answer_seq >= (best.answer_seq ?? 0))) best = p;
+    if (p.id && p.answer && isPositiveInt(p.answer_seq) && typeof p.undo_until === "number" && nowSec < p.undo_until && (!best || p.answer_seq >= (best.answer_seq ?? 0))) best = p;
   }
   return best;
 }
@@ -129,16 +131,15 @@ function stabilizeOrder(decisions: readonly Decision[], prev: readonly string[])
   return { ordered, order: ordered.map((d) => d.id) };
 }
 
-function readMetaToken(): string {
-  const raw = typeof document !== "undefined" ? (document.querySelector('meta[name="ccu-token"]')?.getAttribute("content") ?? "").trim() : "";
-  return raw && raw !== "{{token}}" && !/[\r\n]/.test(raw) ? raw : "";
-}
-
 function buildAuthJsonHeaders(explicitToken?: string): Record<string, string> {
   const headers: Record<string, string> = { "Content-Type": "application/json" };
-  const token = explicitToken !== undefined ? explicitToken : readMetaToken();
-  if (token && token !== "{{token}}" && !/[\r\n]/.test(token)) headers["X-CCU-Token"] = token;
+  const token = readCcuToken(explicitToken);
+  if (token) headers["X-CCU-Token"] = token;
   return headers;
+}
+
+export function streamMessageHasUpdate(msg: Record<string, unknown>): boolean {
+  return (isRecord(msg.view) && Object.keys(msg.view).length > 0) || (Array.isArray(msg.moments) && msg.moments.length > 0);
 }
 
 function takeTestApprovalToken(override?: string): string {
@@ -149,20 +150,7 @@ function takeTestApprovalToken(override?: string): string {
     try { delete win.__ccuTestApprovalToken; } catch {}
     if (typeof raw === "string" && raw.trim() && !/[\r\n]/.test(raw)) return raw.trim();
   }
-  return readMetaToken();
-}
-
-async function fetchJson<T = unknown>(
-  url: string,
-  options?: { method?: string; body?: string; signal?: AbortSignal; headers?: Record<string, string> },
-): Promise<{ status: number; ok: boolean; data: T | null }> {
-  const res = await fetch(url, {
-    cache: "no-store", credentials: "same-origin", ...options,
-    headers: { Accept: "application/json", ...(options?.headers ?? {}) },
-  });
-  let data: T | null = null;
-  try { data = (await res.json()) as T; } catch { data = null; }
-  return { status: res.status, ok: res.ok, data };
+  return readCcuToken();
 }
 
 async function postJson(url: string, body: unknown, explicitToken?: string): Promise<{ status: number; ok: boolean; data: Record<string, unknown> | null } | null> {
@@ -175,7 +163,7 @@ async function postJson(url: string, body: unknown, explicitToken?: string): Pro
   }
 }
 
-export function useBoard(options: UseBoardOptions = {}): UseBoardResult {
+export function useBoard(options: UseBoardOptions = {}) {
   const stateRef = React.useRef<BoardState | null>(null);
   if (!stateRef.current) {
     stateRef.current = {
@@ -260,7 +248,7 @@ export function useBoard(options: UseBoardOptions = {}): UseBoardResult {
           const wasOpen = rt.streamSawSnapshot;
           rt.streamSawSnapshot = true;
           if (wasOpen && (!prevId || !nextId || nextId !== prevId || (Array.isArray(msg.history) && msg.history.length > 0))) invalidateDrive(driveId);
-        } else if (isRecord(msg.view) && Object.keys(msg.view).length > 0) {
+        } else if (streamMessageHasUpdate(msg)) {
           invalidateDrive(driveId);
         }
       });
@@ -322,7 +310,7 @@ export function useBoard(options: UseBoardOptions = {}): UseBoardResult {
       const rawDecisions = Array.isArray(data.decisions) ? (data.decisions as Decision[]) : [];
       const { ordered, order } = stabilizeOrder(rawDecisions, preserveOrder ? rt.rowOrder : []);
       const hasPast = Array.isArray(data.past_decisions);
-      const pastDecisions = hasPast ? (data.past_decisions as unknown[]).map(normalizePastDecision).filter((x): x is PastDecision => x !== null) : [];
+      const pastDecisions = hasPast ? normalizePastDecisions(data.past_decisions) : [];
       rt.rowOrder = order;
       const nextDrives = s.drives.map((d) =>
         d.id !== driveId ? d : {
@@ -579,9 +567,13 @@ export function useBoard(options: UseBoardOptions = {}): UseBoardResult {
       if (!rt.mounted || seq !== rt.approvalSeq) return;
       patch({
         approval: {
-          loading: false, status: result.ok && result.data ? null : result.status,
-          data: result.ok && result.data ? result.data : null, notice: initialNotice,
-          hasToken: Boolean(rt.approvalToken), driveId, deliveredAt: null,
+          loading: false,
+          status: result.ok && result.data ? null : result.status,
+          data: result.ok && result.data ? result.data : null,
+          notice: initialNotice,
+          hasToken: Boolean(rt.approvalToken),
+          driveId,
+          deliveredAt: null,
         },
       });
     };
@@ -618,10 +610,21 @@ export function useBoard(options: UseBoardOptions = {}): UseBoardResult {
       }
     };
 
+    const postScopedAct = async (payload: AskPayload | StopPayload | QuestionPayload): Promise<ActionResult> => {
+      if (!s.selectedDriveId || payload.drive !== s.selectedDriveId) return { status: 409, ok: false, data: { error: "Selected drive changed." } };
+      const res = await postJson("/act", payload);
+      return res ?? { status: 0, ok: false, data: null };
+    };
+
     return {
       applyRoute, closeStream, cancelPageFetch,
       actions: {
         selectDrive, undoAnswer, postApproval, reloadApproval,
+        askCoordinator: (payload: AskPayload) => postScopedAct(payload),
+        askQuestion: (payload: QuestionPayload) => postScopedAct(payload),
+        stopWorker: (payload: StopPayload) => postScopedAct(payload),
+        refreshContext: () =>
+          s.selectedDriveId && !s.inFlight ? refreshCurrentDrive(s.selectedDriveId, { preserveNotice: true }).then(() => undefined) : Promise.resolve(),
         reloadDrives: () => loadDrivesList({ selectIfEmpty: true }),
         refresh: async () => {
           if (s.inFlight) return;
@@ -663,21 +666,35 @@ export function useBoard(options: UseBoardOptions = {}): UseBoardResult {
   }, [ctrl]);
 
   const scopedRetained = snap.retainedAnswer?.drive === snap.selectedDriveId ? snap.retainedAnswer : null;
-  const rawActive = scopedRetained ? scopedRetained.decision : snap.driveData?.decisions.find((d) => d.id === snap.selectedDecisionId) ?? null;
-  const activeDecision = React.useMemo(() => { void pageCacheVersion; return resolveDecisionForRender(rawActive); }, [rawActive, pageCacheVersion]);
+  const rawActive = scopedRetained
+    ? scopedRetained.decision
+    : snap.driveData?.decisions.find((d) => d.id === snap.selectedDecisionId) ?? null;
+  const activeDecision = React.useMemo(() => {
+    void pageCacheVersion;
+    return resolveDecisionForRender(rawActive);
+  }, [rawActive, pageCacheVersion]);
+
   const headerProps: DriveHeaderProps = React.useMemo(
     () => ({
-      drives: snap.drives, drivesLoading: snap.drivesLoading, selectedDriveId: snap.selectedDriveId,
-      driveData: snap.driveData, busy: Boolean(snap.inFlight),
+      drives: snap.drives,
+      drivesLoading: snap.drivesLoading,
+      selectedDriveId: snap.selectedDriveId,
+      driveData: snap.driveData,
+      busy: Boolean(snap.inFlight),
       titleOverride: snap.route.kind === "approval" ? snap.approval?.data?.lane_title || "Approval" : null,
       hideStatusBadges: snap.route.kind === "approval",
-      onSelectDrive: (id: string) => { void ctrl.actions.selectDrive(id); }, onRefresh: () => { void ctrl.actions.refresh(); },
+      onSelectDrive: (id: string) => { void ctrl.actions.selectDrive(id); },
+      onRefresh: () => { void ctrl.actions.refresh(); },
     }),
     [ctrl.actions, snap.approval?.data?.lane_title, snap.driveData, snap.drives, snap.drivesLoading, snap.inFlight, snap.route.kind, snap.selectedDriveId],
   );
+
   return {
-    ...snap, ...ctrl.actions, retainedAnswer: scopedRetained,
-    waitingDecisions: snap.driveData?.decisions ?? [], pastDecisions: snap.driveData?.past_decisions ?? [],
-    activeDecision, canUndo: canUndoRetained(scopedRetained), headerProps,
+    ...snap,
+    ...ctrl.actions,
+    retainedAnswer: scopedRetained,
+    waitingDecisions: snap.driveData?.decisions ?? [],
+    activeDecision,
+    headerProps,
   };
 }

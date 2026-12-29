@@ -1,7 +1,7 @@
 import * as React from "react";
 import { cn } from "cn";
 import { isRecord, nonEmptyText } from "./types";
-import { Badge, Button, Card, Collapsible, CollapsibleContent, CollapsibleTrigger } from "./ui";
+import { Badge, Button, Card, ChevronIcon, Collapsible, CollapsibleContent, CollapsibleTrigger } from "./ui";
 
 export type LinkMap = Readonly<Record<string, string | null | undefined>>;
 export type Tone = "plain" | "info" | "good" | "warn" | "bad";
@@ -206,7 +206,7 @@ function CodeView({ source, language = "" }: { source: unknown; language?: strin
   );
 }
 
-function normalizeTable(columns: unknown, rows: unknown) {
+export function normalizeTable(columns: unknown, rows: unknown) {
   const cols = Array.isArray(columns) ? columns.map((c) => (typeof c === "string" ? c : String(c ?? ""))) : [];
   const normRows: Array<{ cells: Array<{ text: string; tone: Tone | null }>; tone: Tone | null }> = [];
   for (const row of Array.isArray(rows) ? rows : []) {
@@ -226,7 +226,7 @@ function normalizeTable(columns: unknown, rows: unknown) {
   return normRows.length > 0 && colCount > 0 ? { cols, normRows, hasCols, colCount } : null;
 }
 
-function TableView({ columns, rows, label = "Decision detail table", links = null }: {
+export function TableView({ columns, rows, label = "Decision detail table", links = null }: {
   columns: unknown; rows: unknown; label?: string; links?: LinkMap | null;
 }) {
   const data = normalizeTable(columns, rows);
@@ -542,7 +542,7 @@ function FoldBlock({ title, sub, blockKind, blockId, className, children }: { ti
             <span className="pb-fold-head flex min-w-0 flex-col gap-0.5"><strong>{title}</strong>{sub && <span className="pb-fold-sub text-[0.8125rem] text-muted-foreground">{sub}</span>}</span>
             <Badge variant="outline" className="pb-fold-cue gap-1 bg-card text-primary" aria-hidden="true">
               {open ? "Hide" : "Show"}
-              <svg className={cn("pb-fold-chevron size-3.5 transition-transform", open && "rotate-180")} viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth={1.75} strokeLinecap="round" strokeLinejoin="round"><path d="M4 6l4 4 4-4" /></svg>
+              <ChevronIcon expanded={open} className="pb-fold-chevron size-3.5" />
             </Badge>
           </summary>
         </CollapsibleTrigger>
@@ -727,23 +727,6 @@ function renderInnerNode(rawBlock: PageBlock, links: LinkMap | null, renderCusto
       if (!state && !pt) return null;
       const lbl = state || "waiting", tone = statusTone(lbl);
       return <p className="pb-status-line m-0 flex flex-wrap items-center gap-2 text-sm" data-tone={tone}><Badge variant={pv(tone)} className="badge pb-status-pill" data-tone={tone}>{lbl}</Badge>{pt && <span><InlineText text={pt} links={links} /></span>}</p>;
-    }
-    case "options": {
-      const opts = asRecs(block.options).filter((o) => Boolean(nonEmptyText(o.label)));
-      return opts.length ? (
-        <div className="pb-static-options flex flex-col gap-2">
-          {opts.map((opt, i) => {
-            const isRec = Boolean(block.recommended && opt.label === block.recommended);
-            return (
-              <Card key={i} className="pb-static-option gap-1.5 p-3 shadow-none" data-recommended={isRec ? "true" : undefined}>
-                <div className="pb-compare-header flex items-center justify-between gap-2"><strong className="text-sm font-semibold">{opt.label as string}</strong>{isRec && <Badge className="badge badge-recommended">Recommended</Badge>}</div>
-                {nonEmptyText(opt.detail) && <p className="pb-compare-text m-0 text-sm text-muted-foreground"><InlineText text={opt.detail as string} links={links} /></p>}
-                {nonEmptyText(opt.cost) && <p className="pb-static-cost m-0 text-xs text-muted-foreground"><InlineText text={opt.cost as string} links={links} /></p>}
-              </Card>
-            );
-          })}
-        </div>
-      ) : null;
     }
     case "chart": return <VisualFigure caption={block.caption} visual="chart" links={links}><ChartSvg block={block} /></VisualFigure>;
     case "diagram": {

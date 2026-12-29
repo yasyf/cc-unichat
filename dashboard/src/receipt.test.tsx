@@ -1,6 +1,5 @@
 import { expect, test } from "bun:test";
 import { renderToStaticMarkup } from "react-dom/server";
-import { Blocks, RichText, type PageBlock } from "./blocks";
 import { resolveApprovalOutcome } from "./context";
 import { DecisionPanel, type DecisionItem } from "./decision";
 
@@ -23,12 +22,9 @@ const DEC: DecisionItem = {
   ],
 };
 
-const renderBlocks = (blocks: readonly PageBlock[]) => <Blocks blocks={blocks} renderCustom={() => <div>trial</div>} />;
-const renderRichText = (text: string) => <RichText text={text} />;
-
 test("DecisionPanel hides pre-pick prompts and waiting chrome when answered while preserving context and undo", () => {
   const openHtml = renderToStaticMarkup(
-    <DecisionPanel decision={DEC} renderBlocks={renderBlocks} renderRichText={renderRichText} onAnswer={() => {}} onUndo={() => {}} onRetry={() => {}} />,
+    <DecisionPanel decision={DEC} onAnswer={() => {}} onUndo={() => {}} onRetry={() => {}} />,
   );
   expect(openHtml).toContain("1 waiting on you");
   expect(openHtml).toContain("Choose rollout strategy");
@@ -38,10 +34,7 @@ test("DecisionPanel hides pre-pick prompts and waiting chrome when answered whil
   const answeredHtml = renderToStaticMarkup(
     <DecisionPanel
       decision={DEC}
-      retainedAnswer={{ id: "dec-8", title: DEC.title, label: "Update in place", answer_seq: 16, undo_until: 2000, delivered_at: 1500, decision: DEC }}
-      nowSec={1000}
-      renderBlocks={renderBlocks}
-      renderRichText={renderRichText}
+      retainedAnswer={{ id: "dec-8", title: DEC.title, label: "Update in place", answer_seq: 16, undo_until: Math.floor(Date.now() / 1000) + 3600, delivered_at: 1500, decision: DEC }}
       onAnswer={() => {}}
       onUndo={() => {}}
       onRetry={() => {}}

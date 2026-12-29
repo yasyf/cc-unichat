@@ -1,35 +1,17 @@
 import * as React from "react";
 import { flushSync } from "react-dom";
 import { createRoot } from "react-dom/client";
-import { Blocks, RichText, type LinkMap, type PageBlock } from "./blocks";
+import { ItemQuestionsSection, normalizeQuestions, QuestionsCard, useScopedQuestions } from "./actions";
+import { Blocks, type LinkMap, type PageBlock } from "./blocks";
 import { ApprovalView, DriveContext } from "./context";
-import {
-  DecisionPanel,
-  WaitingList,
-  type InFlightAction as PanelInFlight,
-  type RenderBlocksOptions,
-} from "./decision";
+import { DecisionPanel, WaitingList, type InFlightAction as PanelInFlight } from "./decision";
 import { DriveHeader } from "./drive-header";
+import { KeyboardShortcuts, type QuestionComposerHandle } from "./shortcuts";
 import { TrialFrame, type TrialBlock } from "./trial";
-import { isPositiveInt } from "./types";
+import { isPositiveInt, nonEmptyText } from "./types";
 import { useBoard, type UseBoardOptions } from "./use-board";
 
-export { Blocks, RichText, hasLinkMap, mergeLinkMaps, resolveLinkTarget, resolveSafeHref } from "./blocks";
-export { ApprovalView, DecisionBlockers, DriveContext } from "./context";
-export { DecisionPanel, WaitingList } from "./decision";
-export { DriveHeader, DriveSwitcherMenu, type DriveSwitcherMenuProps } from "./drive-header";
-export { CUSTOM_CSP, TrialFrame, trialDocument, type TrialAssets, type TrialBlock, type TrialFrameProps } from "./trial";
-export * from "./types";
-export * from "./ui";
-export * from "./use-board";
-
 const renderCustomTrial = (block: PageBlock): React.ReactNode => <TrialFrame block={block as TrialBlock} />;
-const renderBlocksNode = (blocks: readonly PageBlock[], opts?: RenderBlocksOptions): React.ReactNode => (
-  <Blocks blocks={blocks} links={opts?.links ?? null} renderCustom={renderCustomTrial} />
-);
-const renderRichTextNode = (text: string, links?: LinkMap | null): React.ReactNode => (
-  <RichText text={text} links={links ?? null} />
-);
 
 export function renderBlocks(blocks: readonly PageBlock[], opts?: { links?: LinkMap | null }): DocumentFragment {
   const host = document.createElement("div");
@@ -61,6 +43,44 @@ export function DashboardApp(options: UseBoardOptions = {}) {
       : null;
   const hasOtherWaiting = board.drives.some((d) => d.id !== board.selectedDriveId && isPositiveInt(d.waiting));
   const hideWaiting = Boolean(board.drivesError || board.driveError || (!board.drivesLoading && board.drives.length === 0));
+  const driveId = board.selectedDriveId ?? "";
+  const driveName = nonEmptyText(board.driveData?.name) || nonEmptyText(board.drives.find((d) => d.id === driveId)?.name) || driveId;
+  const questions = React.useMemo(() => normalizeQuestions(board.driveData?.questions), [board.driveData?.questions]);
+  const questionsCtrl = useScopedQuestions(driveId, board.askQuestion, board.refreshContext, board.driveData);
+  const itemTitles = React.useMemo(() => {
+    const map = new Map<string, string>();
+    const add = (id: unknown, title: unknown) => { const k = nonEmptyText(id), v = nonEmptyText(title); if (k && v && !map.has(k)) map.set(k, v); };
+    for (const d of board.waitingDecisions) add(d.id, d.title);
+    if (board.activeDecision) add(board.activeDecision.id, board.activeDecision.title);
+    for (const p of board.driveData?.past_decisions ?? []) add(p.id, p.title);
+    for (const r of board.driveData?.running ?? []) { add(r.id, r.title); add(r.about, r.title); }
+    for (const q of board.driveData?.queued_stoppable ?? []) add(q.task, q.title);
+    for (const a of board.driveData?.approvals ?? []) { add(a.id, a.title); add(a.approval, a.title); }
+    return map;
+  }, [board.activeDecision, board.driveData, board.waitingDecisions]);
+  const resolveTitle = React.useCallback((id: string) => itemTitles.get(id) ?? id, [itemTitles]);
+  const canAskQuestions = Boolean(board.route.kind === "drive" && driveId && board.driveData && !board.drivesError && !board.driveError && !board.driveLoading);
+  const activeItemId = canAskQuestions && board.activeDecision ? board.activeDecision.id : null;
+  const activeItemTitle = activeItemId ? (nonEmptyText(board.activeDecision?.title) || activeItemId) : "";
+
+  const questionComposer: QuestionComposerHandle = {
+    open: () => {
+      if (!canAskQuestions) return false;
+      const ctxEl = document.activeElement instanceof Element
+        ? document.activeElement.closest("#context-card [data-pr-id], #context-card [data-decision-id], #context-card [data-task-id], #context-card [data-about]")
+        : null;
+      const ctxId = ctxEl
+        ? nonEmptyText(ctxEl.getAttribute("data-pr-id") || ctxEl.getAttribute("data-decision-id") || ctxEl.getAttribute("data-task-id") || ctxEl.getAttribute("data-about"))
+        : "";
+      if (ctxId) {
+        questionsCtrl.openComposer({ about: ctxId, title: resolveTitle(ctxId) }, ctxId !== activeItemId);
+        return true;
+      }
+      questionsCtrl.openComposer(activeItemId ? { about: activeItemId, title: activeItemTitle } : null, false);
+      return true;
+    },
+    close: () => questionsCtrl.closeOpen(),
+  };
 
   return (
     <>
@@ -111,8 +131,12 @@ export function DashboardApp(options: UseBoardOptions = {}) {
               driveError={board.driveError}
               focusToken={board.focusTitleSeq}
               receiptScrollToken={board.scrollReceiptSeq}
-              renderBlocks={renderBlocksNode}
-              renderRichText={renderRichTextNode}
+              footer={activeItemId ? (
+                <ItemQuestionsSection
+                  driveId={driveId} itemId={activeItemId} itemTitle={activeItemTitle}
+                  questions={questions} controller={questionsCtrl}
+                />
+              ) : null}
               onAnswer={(_id, _optId, opt) => { if (board.activeDecision) void board.submitAnswer(board.activeDecision, opt); }}
               onUndo={() => { void board.undoAnswer(); }}
               onRetry={() => { void board.retryAnswer(); }}
@@ -132,11 +156,17 @@ export function DashboardApp(options: UseBoardOptions = {}) {
                 hidden={hideWaiting}
                 onSelect={board.selectDecision}
               />
-              <DriveContext drive={board.driveData} loading={board.driveLoading} error={board.driveError} />
+              <DriveContext drive={board.driveData} loading={board.driveLoading} error={board.driveError} onAsk={board.askCoordinator} onStop={board.stopWorker} onRefreshDrive={board.refreshContext} />
+              <QuestionsCard
+                driveId={driveId} driveName={driveName} activeItemId={activeItemId}
+                questions={questions} controller={questionsCtrl} resolveTitle={resolveTitle}
+                hidden={!canAskQuestions}
+              />
             </aside>
           </>
         )}
       </main>
+      <KeyboardShortcuts board={board} composer={questionComposer} />
     </>
   );
 }
@@ -148,6 +178,6 @@ export function mountDashboard(container: HTMLElement, options: UseBoardOptions 
 }
 
 if (typeof document !== "undefined") {
-  const mountNode = document.getElementById("root") ?? document.getElementById("drive-header-root");
+  const mountNode = document.getElementById("root");
   if (mountNode) mountDashboard(mountNode);
 }

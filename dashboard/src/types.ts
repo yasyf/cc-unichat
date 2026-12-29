@@ -6,6 +6,15 @@ export interface DriveSummaryItem {
   waiting?: number | null;
 }
 
+export interface PastDecision {
+  id: string;
+  title: string;
+  answer: string;
+  answer_seq: number | null;
+  undo_until: number | null;
+  delivered_at?: number | null;
+}
+
 export interface DriveData extends DriveSummaryItem {
   decisions?: readonly { id: string }[] | null;
 }
@@ -29,6 +38,14 @@ export interface DriveHeaderProps {
 }
 
 const DATE_FMT = new Intl.DateTimeFormat("en-US", { month: "short", day: "numeric", hour: "numeric", minute: "2-digit" });
+const USD_FMT = new Intl.NumberFormat("en-US", { style: "currency", currency: "USD", minimumFractionDigits: 2, maximumFractionDigits: 2 });
+
+export const formatUsd = (usd: number): string => USD_FMT.format(usd);
+
+export function joinDistinct(values: readonly unknown[]): string {
+  const seen = new Set<string>();
+  return values.map(nonEmptyText).filter((t) => t && !seen.has(t.toLowerCase()) && seen.add(t.toLowerCase())).join(" · ");
+}
 
 export function isRecord(v: unknown): v is Record<string, unknown> {
   return Boolean(v) && typeof v === "object" && !Array.isArray(v);
@@ -52,10 +69,46 @@ export function formatTimestampSec(v: unknown): { label: string; iso: string } |
   return Number.isNaN(d.getTime()) ? null : { label: DATE_FMT.format(d), iso: d.toISOString() };
 }
 
+export function readCcuToken(explicitToken?: string): string {
+  const raw = explicitToken ?? (typeof document !== "undefined" ? document.querySelector('meta[name="ccu-token"]')?.getAttribute("content") ?? "" : "");
+  const token = raw.trim();
+  return token && token !== "{{token}}" && !/[\r\n]/.test(token) ? token : "";
+}
+
+export async function fetchJson<T = unknown>(
+  url: string,
+  options?: { method?: string; body?: string; signal?: AbortSignal; headers?: Record<string, string> },
+): Promise<{ status: number; ok: boolean; data: T | null }> {
+  const res = await fetch(url, {
+    cache: "no-store", credentials: "same-origin", ...options,
+    headers: { Accept: "application/json", ...(options?.headers ?? {}) },
+  });
+  let data: T | null = null;
+  try { data = (await res.json()) as T; } catch { data = null; }
+  return { status: res.status, ok: res.ok, data };
+}
+
 export function createRequestId(): string {
   return typeof crypto !== "undefined" && typeof crypto.randomUUID === "function"
     ? crypto.randomUUID()
     : `req-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
+}
+
+export function normalizePastDecisions(raw: unknown): PastDecision[] {
+  if (!Array.isArray(raw)) return [];
+  return raw.filter(isRecord).flatMap((e) => {
+    const id = nonEmptyText(e.id), title = nonEmptyText(e.title), answer = nonEmptyText(e.answer);
+    if (!title && !id) return [];
+    const seq = e.answer_seq;
+    return [{
+      id,
+      title: title || id,
+      answer,
+      answer_seq: typeof seq === "number" && Number.isInteger(seq) && seq >= 0 ? seq : null,
+      undo_until: isPositiveSec(e.undo_until) ? e.undo_until : null,
+      delivered_at: isPositiveSec(e.delivered_at) ? e.delivered_at : null,
+    }];
+  });
 }
 
 export function isDriveActive(drv: DriveSummaryItem | null | undefined): boolean {

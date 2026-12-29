@@ -2,7 +2,8 @@ import { expect, test } from "bun:test";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { renderToStaticMarkup } from "react-dom/server";
-import { DriveHeader, DriveSwitcherMenu, pickDefaultDriveId, type DriveSummaryItem } from "./app";
+import { DriveHeader, DriveSwitcherMenu } from "./drive-header";
+import { pickDefaultDriveId, type DriveSummaryItem } from "./types";
 
 const DRIVES: DriveSummaryItem[] = [
   { id: "solstice", name: "Solstice", state: "finished", active: false, waiting: 0 },
