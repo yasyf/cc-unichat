@@ -6301,7 +6301,11 @@ def _run_scoped_undo_and_shortcuts_proof(browser, screenshots_dir: Path | None) 
                         "acme/synth",
                         {"guid": f"g-ext-merge-{label}", "event": "pull_request", "action": "closed", "state": "merged", "numbers": [7], "head": h1, "base": "main", "branch": "feat/shadow"},
                     )
-                    assert h.subject_of("acme/synth#7").status == "merged" and not h.subject_of("acme/synth#7").open
+                    ch_after = h.subject_of("acme/synth#7")
+                    assert ch_after.status == "merged" and not ch_after.open, (
+                        f"github merge did not close ch1 on {label}: ch={ch_after!r} "
+                        f"defects={dict(h.da.state.defects)} app={h.subject_of(app1)!r}"
+                    )
                     try:
                         page.locator(".approval-undo-btn").wait_for(state="hidden", timeout=10000)
                     except Exception as exc:
