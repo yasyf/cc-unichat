@@ -1917,7 +1917,10 @@ def _prove_old_startup(staged_tmp: Path) -> None:
                 dm = Daemon(lg, execs, now=lambda: at)
                 dm.started()
                 dm.resume()
-                await asyncio.sleep(0)
+                loop = asyncio.get_running_loop()
+                tick = loop.create_future()
+                loop.call_soon(tick.set_result, None)
+                await tick
                 assert dict(dm.state.defects) == dict(st.defects), (dm.state.defects, st.defects)
                 if dm.timer:
                     dm.timer.cancel()
