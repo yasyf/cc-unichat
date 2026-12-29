@@ -160,6 +160,7 @@ DRIVE_TABLES = frozenset("events outbox subjects state inbox carried".split())
 FENCE_TABLES = ("events", "outbox", "subjects", "state", "inbox", "deliveries", "heard", "unclaimed", "refs", "carried", "task_agg", "task_ask", "task_progress")
 FENCE_CHECK = "select 1 from sqlite_schema where type = 'trigger' and name = 'fence_events_i'"
 LEGACY_CCI_DRIVES = frozenset("ccu context github trunk".split())
+ZEROED_OLD_FOLLOWERS = frozenset({"cci:github", "cci:trunk"})
 ARCHIVE_REF = "archive"
 CITED_RULING = re.compile(r"(?<![A-Za-z0-9_/-])ruling-[0-9]+(?![A-Za-z0-9_/-])")
 LEGACY_STATE_KEYS = frozenset("seq schema defects inert source_log search.below".split())
@@ -2539,6 +2540,7 @@ class ReturnPreflight:
     archive: Mapping[str, Any]
     queues: Mapping[str, Any]
     alerts: Mapping[str, Any]
+    zeroed_followers: Mapping[str, Mapping[str, Any]]
 
     @property
     def ok(self) -> bool:
@@ -2576,6 +2578,17 @@ class ReturnPreflight:
                     ),
                 ]
                 if (al := self.alerts).get("total")
+                else []
+            ),
+            *(
+                [
+                    f"Followers reset to cursor=0 on OLD {self.target_sha[:12]} (BY HAND — source cursors preserved in retained source and private handoff):",
+                    *(
+                        f"  - {fid}: source_cursors={z['source_cursors']} min={z['source_min_cursor']} max={z['source_max_cursor']} returned_cursor=0 [BY HAND]"
+                        for fid, z in sorted(self.zeroed_followers.items())
+                    ),
+                ]
+                if self.zeroed_followers
                 else []
             ),
             *(["Open holds (carried; clear by hand):", *(f"  - {h['id']} (drives={h['drives']}, deadline={h['deadline']}, why={h['why']})" for h in self.holds)] if self.holds else []),
@@ -3523,14 +3536,43 @@ def _inspect_carry_back(
         att = max(max(1, t.attempt) for t in active_tr)
         subs["transport"] = Transport(id="transport", wait=None, attempt=att, tries=0, up=None)
         return_outbox.append(("return:transport", "subscribe", json.dumps({"attempt": att})))
+    zeroed_followers: dict[str, dict[str, Any]] = {}
     for fid, copies in sorted(followers.items()):
         if not (active_fl := {d: fl for d, fl in sorted(copies.items()) if d not in inerts}):
             continue
         att, fl_curs = max(max(1, fl.attempt) for fl in active_fl.values()), {fl.cursor for fl in active_fl.values()}
-        kept_cur = max_cur if fid == "cci:ccu" else max(fl_curs)
-        if fid != "cci:ccu" and len(fl_curs) > 1:
-            vals = ", ".join(f"{d}={fl.cursor}" for d, fl in active_fl.items())
-            manual.append(f"follower {fid} has skewed cursors across drives ({vals}); kept {kept_cur}")
+        if fid in ZEROED_OLD_FOLLOWERS:
+            kept_cur = 0
+            if (src_max := max(fl_curs)) > 0:
+                src_min = min(fl_curs)
+                src_map = {d: fl.cursor for d, fl in active_fl.items()}
+                vals = ", ".join(f"{d}={c}" for d, c in src_map.items())
+                zeroed_followers[fid] = {
+                    "follower": fid,
+                    "drive": fid.removeprefix("cci:"),
+                    "source_cursors": src_map,
+                    "source_min_cursor": src_min,
+                    "source_max_cursor": src_max,
+                    "skewed": len(fl_curs) > 1,
+                    "returned_cursor": 0,
+                    "preserved_in_source": True,
+                    "notice": (
+                        f"BY HAND (OLD {OLD_RETURN_SHA[:12]} never advances {fid}; returned cursor=0 to restore no-position behavior and avoid replaying old records on reconnect; "
+                        f"source cursors preserved in retained source and private handoff; verify unread tail > {src_min} by hand)"
+                    ),
+                }
+                manual.append(
+                    f"follower {fid} cursor reset to 0 for OLD {OLD_RETURN_SHA[:12]} (source cursors: {vals}; max={src_max}): "
+                    f"OLD never advances {fid} and nonzero since replays old records on reconnect; verify unread tail > {src_min} BY HAND from retained source/handoff"
+                )
+                unrep.append(
+                    f"follower {fid} cursor(s) ({vals}) reset to 0 on OLD {OLD_RETURN_SHA[:12]} (OLD has no cursor advance for {fid}; preserved in retained source and private handoff for BY HAND review)"
+                )
+        else:
+            kept_cur = max_cur if fid == "cci:ccu" else max(fl_curs)
+            if fid != "cci:ccu" and len(fl_curs) > 1:
+                vals = ", ".join(f"{d}={fl.cursor}" for d, fl in active_fl.items())
+                manual.append(f"follower {fid} has skewed cursors across drives ({vals}); kept {kept_cur}")
         subs[fid] = Follower(id=fid, wait=None, attempt=att, tries=0, up=None, cursor=kept_cur)
         return_outbox.append((f"return:{fid}", "cci.follow", json.dumps({"drive": fid.removeprefix("cci:"), "attempt": att})))
     defect_adjustments: list[str] = []
@@ -3601,6 +3643,7 @@ def _inspect_carry_back(
         archive={"inert_drives": sorted(inerts), "carried_rows": len(crows), "carried": [{"drive": cdr, "row": crow, "why": cwhy} for cdr, crow, cwhy in crows], "duplicate_carried": dup_carried, "split_carried": bad_w, "queue_rows": arch_queues},
         queues={"deliveries": q_deliv, "unclaimed": q_uncl, "outbox": q_out, "inbox": q_in},
         alerts=alerts_info,
+        zeroed_followers=zeroed_followers,
     )
     return preflight, {"subs": subs, "states": states, "defects": defects, "sent": sent, "steers": steers, "return_outbox": return_outbox, "held_ids": held_ids, "parked_ids": parked_ids, "paused_lanes": sorted(paused_lanes), "dead_ids": [r["run"] for r in dead_local], "defect_adjustments": defect_adjustments}
 
@@ -3662,14 +3705,13 @@ def carry_back(
                 with suppress(sqlite3.Error):
                     db.execute("rollback")
         merged = sync_lanes(State(), State(MappingProxyType(plan["subs"]), max((s.seq for s in plan["states"].values()), default=0), MappingProxyType(plan["defects"])))
-        old_schema = {k: v for k, v in schema().items() if k != "Alert"}
         _fail(not preflight.alerts["reconciled"], "alert/subject reconciliation failed before OLD conversion")
         with closing((staged := Log("")).db):
             staged.db.executemany("insert into events values(?,?,?,?,?)", ev_rows)
             staged.db.executemany("insert into outbox values(?,?,?)", plan["return_outbox"])
             if heard_rows:
                 staged.db.executemany("insert or ignore into heard values(?)", heard_rows)
-            staged.persist(State(), merged, plan["sent"], full=True, refresh=old_schema)
+            staged.persist(State(), merged, plan["sent"], full=True)
             if plan["steers"]:
                 staged.db.executemany(UPSERT_META, list(plan["steers"].items()))
             staged_cnt = staged.db.execute("select count(*) from subjects").fetchone()[0]

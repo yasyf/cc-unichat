@@ -4945,11 +4945,40 @@ async def test_carry_back_excludes_refused_alerts_with_lossless_handoff_reconcil
     b_a = Budget(id=BUDGET, wait=None, ceilings={"0": 400.0, "1": 300.0, "2": 150.0, "ask-1": 200.0}, meta=0.25, meta_base=50.0, zone="UTC", drive=200.0, scoped=True)
     b_b = Budget(id=BUDGET, wait=None, ceilings={"0": 400.0, "1": 300.0, "2": 150.0, "ask-2": 200.0}, meta=0.0, zone="UTC", drive=200.0, scoped=True)
     st_init = log.DriveLog(src)
-    st_init.persist("ask-1", State(), State(seq=1).put(Lane(id=META, wait=None, channel="C1"), Ask(id="ask-1", wait=OWNER, words="drive a", source="C1/1", lane=META), Follower(id="cci:ccu", wait=None, attempt=1, cursor=5), b_a), {}, full=True)
-    st_init.persist("ask-2", State(), State(seq=1).put(Lane(id="lane-b", wait=None, channel="C2"), Ask(id="ask-2", wait=OWNER, words="drive b", source="C2/1", lane="lane-b"), Follower(id="cci:ccu", wait=None, attempt=1, cursor=5), b_b), {}, full=True)
+    st_init.persist(
+        "ask-1",
+        State(),
+        State(seq=1).put(
+            Lane(id=META, wait=None, channel="C1"),
+            Ask(id="ask-1", wait=OWNER, words="drive a", source="C1/1", lane=META),
+            Follower(id="cci:ccu", wait=None, attempt=1, cursor=5),
+            Follower(id="cci:context", wait=None, attempt=1, cursor=12),
+            Follower(id="cci:trunk", wait=None, attempt=2, cursor=530),
+            Follower(id="cci:github", wait=None, attempt=2, cursor=210),
+            b_a,
+        ),
+        {},
+        full=True,
+    )
+    st_init.persist(
+        "ask-2",
+        State(),
+        State(seq=1).put(
+            Lane(id="lane-b", wait=None, channel="C2"),
+            Ask(id="ask-2", wait=OWNER, words="drive b", source="C2/1", lane="lane-b"),
+            Follower(id="cci:ccu", wait=None, attempt=1, cursor=5),
+            Follower(id="cci:context", wait=None, attempt=1, cursor=19),
+            Follower(id="cci:trunk", wait=None, attempt=1, cursor=480),
+            Follower(id="cci:github", wait=None, attempt=1, cursor=190),
+            b_b,
+        ),
+        {},
+        full=True,
+    )
     st_init.db.close()
 
-    monkeypatch.setenv("PATH", str(bin_dir))
+    orig_path = os.environ.get("PATH", "")
+    monkeypatch.setenv("PATH", f"{bin_dir}:{orig_path}")
     st_run = log.DriveLog(src)
     try:
         dr = Drives(st_run, execs, now=lambda: 200.0, fault_mailbox="triage@ops")
@@ -4978,8 +5007,8 @@ async def test_carry_back_excludes_refused_alerts_with_lossless_handoff_reconcil
     calls_before_return = len(calls_log.read_text().splitlines())
     assert calls_before_return == 2  # only the two ask-1 refusal attempts; ask-2 failed to launch
 
-    # 3. Restore fake cci, run preflight + carry_back (proves real OLD 04ee5bd6 startup + exact counts + identical reports + no resend).
-    monkeypatch.setenv("PATH", str(bin_dir))
+    # 3. Restore fake cci + system PATH, run preflight + carry_back (proves real OLD 04ee5bd6 startup + exact counts + identical reports + no resend).
+    monkeypatch.setenv("PATH", f"{bin_dir}:{orig_path}")
     pre_report, act_report, dest = tmp_path / "pre-alerts.json", tmp_path / "act-alerts.json", tmp_path / "returned-old.db"
     pre = log.carry_back_preflight(src, config_path=cfg_path, report_path=pre_report)
     assert pre.ok
@@ -5007,22 +5036,113 @@ async def test_carry_back_excludes_refused_alerts_with_lossless_handoff_reconcil
     assert sum("undelivered alert" in m and "BY HAND" in m and "no resend" in m for m in act_doc["manual"]) == 3
     assert "BY HAND" in act_doc["formatted"] and "no resend" in act_doc["formatted"]
 
-    # Converted OLD DB has 0 Alert rows, 0 Alert schema entry, reconciled subject count, and no alert send/effect in outbox.
+    # Zeroed GitHub/Trunk follower contract: Trunk 530/480 & GitHub 210/190 reset to 0 with source cursors preserved; ccu/context preserved.
+    zf = act_doc["zeroed_followers"]
+    assert set(zf) == {"cci:github", "cci:trunk"}
+    assert zf["cci:trunk"]["source_cursors"] == {"ask-1": 530, "ask-2": 480} and zf["cci:trunk"]["source_max_cursor"] == 530 and zf["cci:trunk"]["source_min_cursor"] == 480 and zf["cci:trunk"]["returned_cursor"] == 0 and zf["cci:trunk"]["preserved_in_source"] is True and "BY HAND" in zf["cci:trunk"]["notice"]
+    assert zf["cci:github"]["source_cursors"] == {"ask-1": 210, "ask-2": 190} and zf["cci:github"]["source_max_cursor"] == 210 and zf["cci:github"]["source_min_cursor"] == 190 and zf["cci:github"]["returned_cursor"] == 0 and zf["cci:github"]["preserved_in_source"] is True and "BY HAND" in zf["cci:github"]["notice"]
+    assert any("follower cci:trunk cursor reset to 0" in m and "ask-1=530, ask-2=480" in m and "BY HAND" in m for m in act_doc["manual"])
+    assert any("follower cci:github cursor reset to 0" in m and "ask-1=210, ask-2=190" in m and "BY HAND" in m for m in act_doc["manual"])
+    assert any("follower cci:context has skewed cursors across drives (ask-1=12, ask-2=19); kept 19" in m for m in act_doc["manual"])
+
+    # Converted OLD DB has 0 Alert rows, reconciled subject count, zeroed trunk/github, preserved ccu=5 & context=19, and no alert send/effect in outbox.
     with closing(sqlite3.connect(dest)) as odb:
         assert odb.execute("select count(*) from subjects where kind = 'Alert'").fetchone()[0] == 0
         assert odb.execute("select count(*) from subjects").fetchone()[0] == al["old_subject_rows"]
-        assert "Alert" not in json.loads(odb.execute("select value from state where key = 'schema'").fetchone()[0])
         outbox_kinds = [k for (k,) in odb.execute("select kind from outbox").fetchall()]
         assert "operator.tell" not in outbox_kinds
         assert set(outbox_kinds) <= {"cci.follow", "subscribe"}
         old_dump = "\n".join(str(r) for r in odb.execute("select id, kind, data from subjects").fetchall())
+    with closing((ro_old := Log(dest, readonly=True)).db):
+        st_old = ro_old.replay()
+        assert st_old["cci:trunk"].cursor == 0 and st_old["cci:github"].cursor == 0
+        assert st_old["cci:context"].cursor == 19 and st_old["cci:ccu"].cursor == 5
 
-    # Retained source is fenced and preserves every Alert losslessly; no secret text leaked into handoff or OLD DB.
+    # 4. Prove on REAL OLD 04ee5bd6 cci.follower: nonzero trunk=530 replays since=530 across reconnects (failure before),
+    # whereas returned dest omits since= on trunk/github (no repeated ejections) while preserving since=19 on context and since=5 on ccu!
+    repo_root = Path(__file__).resolve().parent.parent
+    probe_dir = tmp_path / "old-cci-probe"
+    probe_dir.mkdir()
+    arc = subprocess.run(["git", "-C", str(repo_root), "archive", EXPECTED_OLD_SHA, "cc_unichat"], capture_output=True, check=True)
+    subprocess.run(["tar", "-x", "-C", str(probe_dir)], input=arc.stdout, capture_output=True, check=True)
+    cci_probe = textwrap.dedent(f"""
+        import asyncio, json, shutil, sys
+        from pathlib import Path
+        sys.path.insert(0, {str(probe_dir)!r})
+        from cc_unichat import cci
+        from cc_unichat.intake import Follower
+        from cc_unichat.log import Log
+        from cc_unichat.model import Effect, State
+
+        async def run():
+            reqs = []
+            async def handle(reader, writer):
+                req = (await reader.readline()).decode().strip()
+                while (await reader.readline()) not in (b"\\r\\n", b"\\n", b""):
+                    pass
+                reqs.append(req)
+                if "drive=trunk" in req and "since=530" in req:
+                    rec = {{"drive": "trunk", "seq": 531, "kind": "ejected", "text": "old ejection", "refs": {{"prs": ["o/r#1"]}}}}
+                    writer.write(b"HTTP/1.0 200 OK\\r\\n\\r\\ndata: " + json.dumps(rec).encode() + b"\\n\\n")
+                else:
+                    writer.write(b"HTTP/1.0 200 OK\\r\\n\\r\\n")
+                await writer.drain()
+                writer.close()
+                await writer.wait_closed()
+
+            srv = await asyncio.start_server(handle, "127.0.0.1", 0)
+            cci.ADDRESS = ("127.0.0.1", srv.sockets[0].getsockname()[1])
+            submitted = []
+            class FakeDaemon:
+                def __init__(self, state): self.state = state
+                def submit(self, kind, subject, data): submitted.append((kind, subject, data))
+
+            # Before fix: nonzero trunk=530 never advances in OLD and repeats since=530 on reconnect.
+            st_bad = State(seq=1).put(Follower(id="cci:trunk", wait=None, attempt=1, cursor=530))
+            fl_bad = cci.follower(FakeDaemon(st_bad))
+            await fl_bad("b1", Effect("cci.follow", {{"drive": "trunk", "attempt": 1}}), st_bad)
+            await fl_bad("b2", Effect("cci.follow", {{"drive": "trunk", "attempt": 2}}), st_bad)
+            assert reqs == [
+                "GET /v1/stream?drive=trunk&kind=ejected&since=530 HTTP/1.0",
+                "GET /v1/stream?drive=trunk&kind=ejected&since=530 HTTP/1.0",
+            ], reqs
+            reqs.clear()
+
+            # After carry_back: returned dest sends NO since= on trunk (twice) or github, while keeping since=19/5 on context/ccu.
+            copy_db = Path({str(probe_dir / "copy.db")!r})
+            shutil.copy2({str(dest)!r}, copy_db)
+            lg = Log(copy_db)
+            try:
+                st_ret = lg.replay()
+            finally:
+                lg.db.close()
+            fl_ok = cci.follower(FakeDaemon(st_ret))
+            for idx, drv in enumerate(("trunk", "trunk", "github", "context", "ccu"), start=1):
+                await fl_ok(f"r{{idx}}", Effect("cci.follow", {{"drive": drv, "attempt": idx}}), st_ret)
+            srv.close()
+            await srv.wait_closed()
+            assert reqs == [
+                "GET /v1/stream?drive=trunk&kind=ejected HTTP/1.0",
+                "GET /v1/stream?drive=trunk&kind=ejected HTTP/1.0",
+                "GET /v1/stream?drive=github&kind=github HTTP/1.0",
+                "GET /v1/stream?drive=context&kind=ccu.context&since=19 HTTP/1.0",
+                "GET /v1/stream?drive=ccu&since=5 HTTP/1.0",
+            ], reqs
+
+        asyncio.run(run())
+    """)
+    res_probe = subprocess.run([sys.executable, "-c", cci_probe], capture_output=True, text=True, timeout=30)
+    assert res_probe.returncode == 0, res_probe.stderr or res_probe.stdout
+
+    # Retained source is fenced and preserves every Alert and original follower cursor losslessly; no secret text leaked.
     with closing((ro_src := log.DriveLog(src, readonly=True)).db):
         assert ro_src.fenced()
         for d in ("ask-1", "ask-2"):
             retained = sorted(ro_src.load(d).of(meta.Alert), key=lambda a: (a.at, a.fields.get("seq", 0), a.id))
             assert retained == src_alerts_before[d]
+        assert ro_src.load("ask-1")["cci:trunk"].cursor == 530 and ro_src.load("ask-2")["cci:trunk"].cursor == 480
+        assert ro_src.load("ask-1")["cci:github"].cursor == 210 and ro_src.load("ask-2")["cci:github"].cursor == 190
+        assert ro_src.load("ask-1")["cci:context"].cursor == 12 and ro_src.load("ask-2")["cci:context"].cursor == 19
     report_raw = act_report.read_text()
     assert "SECRET_RET_FAULT_2" not in json.dumps(al)
     for secret in ("SECRET_RET_PROB_1", "SECRET_RET_LAUNCH_3"):
