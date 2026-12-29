@@ -2274,23 +2274,19 @@ async def stop(id: str, effect: Effect, state: State) -> Outcome:
 
 
 async def ours(pid: int | None, stream: Path) -> bool:
-    if pid is None or not living(pid):
+    if not living(pid):
         return False
     gate = stream.with_suffix(".pid")
     gates = [g for g in stream.parent.glob(f"{stream.stem}*.pid") if read_pid(g) == pid]
     claimed = pid if gates else read_pid(gate)
-    if claimed != pid:
-        try:
-            if claimed is not None or os.getpgid(pid) != pid:
-                return False
-        except OSError:
-            return False
-    code, shown = await spawned("ps", "-ww", "-o", "command=", "-p", str(pid))
+    if claimed not in (None, pid):
+        return False
+    code, shown = await spawned("ps", "-ww", "-o", "pgid=,command=", "-p", str(pid))
     if code or claimed == pid:
         return not code and any(str(g) in shown for g in gates or [gate])
-    exe, _, rest = shown.strip().partition(" -c ")
-    ok = exe in ("sh", "/bin/sh", "/usr/bin/sh") and rest.startswith(f"{DETACH_CLAIM}; ")
-    return ok and f"{DETACH_END} {gate} " in f"{rest} "
+    parts = shown.strip().split(None, 1)
+    cmd = parts[1] if len(parts) == 2 and parts[0] == str(pid) else ""
+    return cmd.startswith(f"sh -c {DETACH_CLAIM}; ") and f"{DETACH_END} {gate} " in f"{cmd} "
 
 
 def closed(
