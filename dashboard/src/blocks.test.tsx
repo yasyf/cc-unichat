@@ -1,7 +1,7 @@
 import { expect, test } from "bun:test";
 import { renderToStaticMarkup } from "react-dom/server";
 import { project as projectArch, validate as validateArch, type ArchDoc } from "cc-ui/arch-map";
-import { Blocks, RichText, mergeLinkMaps, parseLinkedPageId, resolveLinkTarget, type PageBlock } from "./blocks";
+import { Blocks, RichText, archBlockKey, mergeLinkMaps, mountArchAfterPaint, parseLinkedPageId, resolveLinkTarget, type PageBlock } from "./blocks";
 import { DecisionPanel, LinkedPageView, type DecisionItem } from "./decision";
 
 test("RichText and split link maps enforce 4497c093 semantics and explicit {} deny-all", () => {
@@ -365,4 +365,106 @@ test("DecisionPanel keeps card change block and distinct extra card text with pa
   );
   expect(emptyHtml).toContain("Appendix");
   expect(emptyHtml).toContain("No additional details on this page.");
+});
+
+test("DecisionPanel paints enabled answer buttons before deferred cc-ui arch drawing, cancels stale draws on navigation, and keeps stable arch keys", () => {
+  const archDoc: ArchDoc = {
+    arch: 1,
+    name: "order-map",
+    title: "Synthetic write pipeline",
+    nodes: [
+      { id: "api", kind: "service", name: "Write API", role: "Accepts requests" },
+      { id: "log", kind: "log", name: "Commit Log", role: "Appends entries", medium: "disk" },
+    ],
+    edges: [{ from: "api", to: "log", kind: "sync", label: "append" }],
+  };
+  expect(validateArch(archDoc)).toEqual([]);
+  const archJson = JSON.stringify(archDoc);
+
+  // Stable key across re-parsed JSON and visual/diagram forms prevents duplicate mounts on unchanged data
+  expect(archBlockKey({ kind: "visual", visual: "arch", source: `  ${archJson}\n` })).toBe(archBlockKey({ kind: "diagram", arch: JSON.parse(archJson) }));
+  expect(archBlockKey({ kind: "diagram", arch: { ...archDoc, title: "Updated map" } })).not.toBe(archBlockKey({ kind: "diagram", arch: archDoc }));
+
+  const g = globalThis as Record<string, unknown>;
+  const saved = {
+    window: g.window,
+    requestAnimationFrame: g.requestAnimationFrame,
+    cancelAnimationFrame: g.cancelAnimationFrame,
+    setTimeout: g.setTimeout,
+    clearTimeout: g.clearTimeout,
+  };
+  try {
+    g.window = {};
+    const html = renderToStaticMarkup(
+      <DecisionPanel
+        decision={{
+          id: "dec-order",
+          title: "Choose synthetic write path",
+          options: [{ id: "o-fast", label: "Fast path" }, { id: "o-safe", label: "Safe path" }],
+          page_blocks: [{ kind: "visual", visual: "arch", source: archJson }],
+        }}
+        onAnswer={() => {}}
+        onUndo={() => {}}
+        onRetry={() => {}}
+      />,
+    );
+    const titleIdx = html.indexOf("Choose synthetic write path");
+    const btnIdx = html.indexOf('data-option-id="o-fast"');
+    const hostIdx = html.indexOf('data-arch-engine="cc-ui"');
+    expect(titleIdx).toBeGreaterThan(-1);
+    expect(btnIdx).toBeGreaterThan(titleIdx);
+    expect(hostIdx).toBeGreaterThan(btnIdx);
+    const btnTag = html.match(/<button[^>]*data-option-id="o-fast"[^>]*>/)?.[0] ?? "";
+    expect(btnTag).not.toBe("");
+    expect(btnTag).not.toContain("disabled");
+    expect(html).toContain('data-arch-engine="cc-ui"></div>');
+
+    // Deterministic scheduler: commit -> rAF (before paint) -> paint -> user input -> post-paint arch mount
+    let nextId = 1;
+    const rafs = new Map<number, () => void>(), timers = new Map<number, () => void>();
+    g.requestAnimationFrame = (cb: () => void) => { const id = nextId++; rafs.set(id, cb); return id; };
+    g.cancelAnimationFrame = (id: number) => { rafs.delete(id); };
+    g.setTimeout = (cb: () => void) => { const id = nextId++; timers.set(id, cb); return id; };
+    g.clearTimeout = (id: number) => { timers.delete(id); };
+
+    const events: string[] = [];
+    let mounts = 0, destroys = 0;
+    const el = { isConnected: true } as unknown as HTMLElement;
+    const spyMount = () => { mounts += 1; events.push("arch-mount"); return { problems: [] as readonly unknown[], destroy: () => { destroys += 1; } }; };
+
+    events.push("commit");
+    const cleanup = mountArchAfterPaint(() => el, () => archDoc, () => { events.push("error"); }, spyMount);
+    expect(mounts).toBe(0);
+
+    // Flush rAF: schedules post-paint timer without drawing before Frame 1 paint
+    for (const [id, cb] of Array.from(rafs)) { rafs.delete(id); events.push("raf-before-paint"); cb(); }
+    expect(mounts).toBe(0);
+    events.push("paint");
+    events.push("answer-input");
+
+    // Flush post-paint timer: draws once after paint and input
+    for (const [id, cb] of Array.from(timers)) { timers.delete(id); cb(); }
+    expect(mounts).toBe(1);
+    expect(events).toEqual(["commit", "raf-before-paint", "paint", "answer-input", "arch-mount"]);
+    cleanup();
+    expect(destroys).toBe(1);
+
+    // Navigation before rAF or before post-paint timer cancels stale scheduled draws completely
+    const cancelBeforeRaf = mountArchAfterPaint(() => el, () => archDoc, () => {}, spyMount);
+    cancelBeforeRaf();
+    for (const [id, cb] of Array.from(rafs)) { rafs.delete(id); cb(); }
+    for (const [id, cb] of Array.from(timers)) { timers.delete(id); cb(); }
+    expect(mounts).toBe(1);
+
+    const cancelAfterRaf = mountArchAfterPaint(() => el, () => archDoc, () => {}, spyMount);
+    for (const [id, cb] of Array.from(rafs)) { rafs.delete(id); cb(); }
+    cancelAfterRaf();
+    for (const [id, cb] of Array.from(timers)) { timers.delete(id); cb(); }
+    expect(mounts).toBe(1);
+  } finally {
+    for (const [k, v] of Object.entries(saved)) {
+      if (v === undefined) delete g[k];
+      else g[k] = v;
+    }
+  }
 });

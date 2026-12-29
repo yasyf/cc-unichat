@@ -681,8 +681,7 @@ function DirectedGraphSvg({ nodes, edges, ariaLabel, direction = "LR", groups, a
     const el = stageRef.current;
     if (!el) return;
     const update = () => setHasMoreScroll(el.scrollWidth - el.clientWidth > 2 && el.scrollLeft + el.clientWidth < el.scrollWidth - 2);
-    update();
-    const raf = typeof requestAnimationFrame === "function" ? requestAnimationFrame(update) : 0;
+    const raf = typeof requestAnimationFrame === "function" ? requestAnimationFrame(update) : (update(), 0);
     const ro = typeof ResizeObserver !== "undefined" ? new ResizeObserver(update) : null;
     ro?.observe(el);
     el.addEventListener("scroll", update, { passive: true });
@@ -751,18 +750,54 @@ function DirectedGraphSvg({ nodes, edges, ariaLabel, direction = "LR", groups, a
   );
 }
 
-function ArchMapView({ doc, onError }: { doc: ArchDoc; onError: () => void }) {
-  const ref = React.useRef<HTMLDivElement>(null), errRef = React.useRef(onError);
-  errRef.current = onError;
-  React.useEffect(() => {
-    const el = ref.current;
+export function scheduleAfterPaint(task: () => void): () => void {
+  let cancelled = false, rafId = 0, timerId: ReturnType<typeof setTimeout> | null = null;
+  const run = () => { if (!cancelled) task(); };
+  const afterRaf = () => {
+    rafId = 0;
+    if (!cancelled) timerId = setTimeout(() => { timerId = null; run(); }, 0);
+  };
+  if (typeof requestAnimationFrame === "function") rafId = requestAnimationFrame(afterRaf);
+  else timerId = setTimeout(() => { timerId = null; run(); }, 0);
+  return () => {
+    cancelled = true;
+    if (rafId && typeof cancelAnimationFrame === "function") cancelAnimationFrame(rafId);
+    if (timerId !== null) clearTimeout(timerId);
+  };
+}
+
+export function mountArchAfterPaint(
+  getEl: () => HTMLElement | null,
+  getDoc: () => ArchDoc,
+  onError: () => void,
+  mountFn: (el: HTMLElement, doc: ArchDoc, opts?: { key?: boolean; compact?: boolean }) => { problems: readonly unknown[]; destroy: () => void } = mountArchMap,
+): () => void {
+  let handle: { problems: readonly unknown[]; destroy: () => void } | null = null;
+  const cancel = scheduleAfterPaint(() => {
+    const el = getEl();
     if (!el || !el.isConnected) return;
     try {
-      const handle = mountArchMap(el, doc, { key: false, compact: false });
-      if (handle.problems.length) { handle.destroy(); errRef.current(); return; }
-      return () => handle.destroy();
-    } catch { errRef.current(); }
-  }, [doc]);
+      const mounted = mountFn(el, getDoc(), { key: false, compact: false });
+      if (mounted.problems.length) { mounted.destroy(); onError(); return; }
+      handle = mounted;
+    } catch { onError(); }
+  });
+  return () => { cancel(); handle?.destroy(); handle = null; };
+}
+
+function resolveBlock(raw: PageBlock): { block: PageBlock; docKey: string | null } {
+  const block = raw.kind === "visual" ? { ...raw, ...normalizeVisualBlock(raw) } : raw;
+  const docKey = block.kind === "diagram" && block.arch && typeof block.arch === "object" ? JSON.stringify(block.arch) : null;
+  return { block, docKey };
+}
+
+export const archBlockKey = (block: PageBlock): string | null => resolveBlock(block).docKey;
+
+function ArchMapView({ doc, docKey, onError }: { doc: ArchDoc; docKey: string; onError: () => void }) {
+  const ref = React.useRef<HTMLDivElement>(null), docRef = React.useRef(doc), errRef = React.useRef(onError);
+  docRef.current = doc;
+  errRef.current = onError;
+  React.useEffect(() => mountArchAfterPaint(() => ref.current, () => docRef.current, () => errRef.current()), [docKey]);
   return <div ref={ref} className="pb-arch-map w-full min-w-0 max-w-full overflow-hidden" data-arch-engine="cc-ui" />;
 }
 
@@ -774,12 +809,12 @@ const TabStrip = ({ labels, active, onPick, className, ariaLabel }: { labels: st
   </div>
 );
 
-function ArchView({ doc, fallbackTitle, links }: { doc: Rec; fallbackTitle: string; links: LinkMap | null }) {
+function ArchView({ doc, docKey, fallbackTitle, links }: { doc: Rec; docKey: string; fallbackTitle: string; links: LinkMap | null }) {
   const [archErr, setArchErr] = React.useState(false);
-  const validCcUi = React.useMemo(() => validateArchDoc(doc).length === 0, [doc]);
-  React.useEffect(() => { setArchErr(false); }, [doc]);
+  const validCcUi = React.useMemo(() => validateArchDoc(doc).length === 0, [docKey]);
+  React.useEffect(() => { setArchErr(false); }, [docKey]);
   const [storyIdx, setStoryIdx] = React.useState(0), heading = nonEmptyText(doc.title) || nonEmptyText(doc.name);
-  if (validCcUi && !archErr && typeof window !== "undefined") return <ArchMapView doc={doc as unknown as ArchDoc} onError={() => setArchErr(true)} />;
+  if (validCcUi && !archErr && typeof window !== "undefined") return <ArchMapView doc={doc as unknown as ArchDoc} docKey={docKey} onError={() => setArchErr(true)} />;
   const nodes: GraphNode[] = asRecs(doc.nodes).filter((n) => typeof n.id === "string")
     .map((n) => ({ id: n.id as string, label: nonEmptyText(n.name) || (n.id as string), sub: nonEmptyText(n.medium) || nonEmptyText(n.role) || nonEmptyText(n.kind) || undefined }));
   const edges: GraphEdge[] = asRecs(doc.edges).filter((e) => typeof e.from === "string" && typeof e.to === "string")
@@ -1039,8 +1074,7 @@ export function ChangeDetailView({
   );
 }
 
-function renderInnerNode(rawBlock: PageBlock, links: LinkMap | null, renderCustom?: BlocksProps["renderCustom"], changeContext?: ChangeRenderContext | null): React.ReactNode | null {
-  const block = rawBlock.kind === "visual" ? { ...rawBlock, ...normalizeVisualBlock(rawBlock) } : rawBlock;
+function renderInnerNode(block: PageBlock, docKey: string | null, links: LinkMap | null, renderCustom?: BlocksProps["renderCustom"], changeContext?: ChangeRenderContext | null): React.ReactNode | null {
   switch (block.kind) {
     case "change": {
       const cid = nonEmptyText(block.change), detail = normalizeChangeDetail(block.change_detail);
@@ -1220,7 +1254,7 @@ function renderInnerNode(rawBlock: PageBlock, links: LinkMap | null, renderCusto
     case "chart": return <VisualFigure caption={block.caption} visual="chart" links={links}><ChartSvg block={block} /></VisualFigure>;
     case "diagram": {
       if (block.arch && typeof block.arch === "object") {
-        return <VisualFigure caption={block.caption} visual="arch" links={links}><ArchView doc={block.arch as Rec} fallbackTitle={nonEmptyText(block.title) || "Architecture diagram"} links={links} /></VisualFigure>;
+        return <VisualFigure caption={block.caption} visual="arch" links={links}><ArchView doc={block.arch as Rec} docKey={docKey ?? JSON.stringify(block.arch)} fallbackTitle={nonEmptyText(block.title) || "Architecture diagram"} links={links} /></VisualFigure>;
       }
       const fmt: "mermaid" | "dot" = block.format === "dot" ? "dot" : "mermaid", src = typeof block.source === "string" ? block.source : "", parsed = parseSimpleFlow(fmt, src);
       if (parsed?.groups) {
@@ -1250,17 +1284,18 @@ function renderInnerNode(rawBlock: PageBlock, links: LinkMap | null, renderCusto
   }
 }
 
-function renderBlockCard(block: PageBlock, index: number, bare: boolean, links: LinkMap | null, renderCustom?: BlocksProps["renderCustom"], changeContext?: ChangeRenderContext | null): React.ReactNode | null {
-  const inner = renderInnerNode(block, links, renderCustom, changeContext);
+function renderBlockCard(rawBlock: PageBlock, norm: PageBlock, docKey: string | null, index: number, bare: boolean, links: LinkMap | null, renderCustom?: BlocksProps["renderCustom"], changeContext?: ChangeRenderContext | null, key?: React.Key): React.ReactNode | null {
+  const inner = renderInnerNode(norm, docKey, links, renderCustom, changeContext);
   if (inner === null) return null;
-  const Tag = bare ? "div" : "section", blockId = typeof block.id === "string" && block.id ? block.id : undefined;
-  const cls = bare ? "pb-tab-inner flex min-w-0 flex-col gap-2" : block.kind === "custom" ? "pb-block flex min-w-0 flex-col gap-1" : "pb-block flex min-w-0 flex-col gap-2";
-  if (block.kind === "callout" || block.kind === "risk") return <Tag key={blockId ?? index} className={cls} data-block-kind={block.kind} data-block-id={blockId}>{inner}</Tag>;
-  const hasIntro = !bare && !block.fold && nonEmptyText(block.text) && block.kind !== "text" && block.kind !== "status";
+  const Tag = bare ? "div" : "section", blockId = typeof rawBlock.id === "string" && rawBlock.id ? rawBlock.id : undefined;
+  const cls = bare ? "pb-tab-inner flex min-w-0 flex-col gap-2" : rawBlock.kind === "custom" ? "pb-block flex min-w-0 flex-col gap-1" : "pb-block flex min-w-0 flex-col gap-2";
+  const k = key ?? blockId ?? index;
+  if (rawBlock.kind === "callout" || rawBlock.kind === "risk") return <Tag key={k} className={cls} data-block-kind={rawBlock.kind} data-block-id={blockId}>{inner}</Tag>;
+  const hasIntro = !bare && !rawBlock.fold && nonEmptyText(rawBlock.text) && rawBlock.kind !== "text" && rawBlock.kind !== "status";
   return (
-    <Tag key={blockId ?? index} className={cls} data-block-kind={block.kind} data-block-id={blockId}>
-      {!bare && nonEmptyText(block.title) && <h3 className={TITLE_CLS}>{block.title}</h3>}
-      {hasIntro && <p className="pb-block-intro m-0 text-sm leading-relaxed text-muted-foreground break-words"><InlineMultiline text={block.text} links={links} /></p>}
+    <Tag key={k} className={cls} data-block-kind={rawBlock.kind} data-block-id={blockId}>
+      {!bare && nonEmptyText(rawBlock.title) && <h3 className={TITLE_CLS}>{rawBlock.title}</h3>}
+      {hasIntro && <p className="pb-block-intro m-0 text-sm leading-relaxed text-muted-foreground break-words"><InlineMultiline text={rawBlock.text} links={links} /></p>}
       {inner}
     </Tag>
   );
@@ -1281,7 +1316,14 @@ function GroupTabs({ name, members }: { name: string; members: Array<{ label: st
 
 export function Blocks({ blocks, links = null, changeContext = null, renderCustom }: BlocksProps) {
   if (!Array.isArray(blocks) || !blocks.length) return null;
-  const linkMap = isRecord(links) ? (links as LinkMap) : null, seenGroups = new Set<string>(), out: React.ReactNode[] = [];
+  const linkMap = isRecord(links) ? (links as LinkMap) : null, seenGroups = new Set<string>(), seenArch = new Map<string, number>(), out: React.ReactNode[] = [];
+  const keyFor = (b: PageBlock, docKey: string | null, fallback: React.Key): React.Key => {
+    if (typeof b.id === "string" && b.id) return b.id;
+    if (!docKey) return fallback;
+    const occ = seenArch.get(docKey) ?? 0;
+    seenArch.set(docKey, occ + 1);
+    return `arch:${occ}:${docKey}`;
+  };
   for (let i = 0; i < blocks.length; i += 1) {
     const block = blocks[i];
     if (!block || typeof block !== "object" || typeof block.kind !== "string") continue;
@@ -1291,22 +1333,24 @@ export function Blocks({ blocks, links = null, changeContext = null, renderCusto
       seenGroups.add(groupName);
       const members = blocks.flatMap((m, mi) => {
         if (!m || typeof m !== "object" || nonEmptyText(m.group) !== groupName) return [];
-        const node = renderBlockCard(m, mi, true, linkMap, renderCustom, changeContext);
+        const { block: norm, docKey } = resolveBlock(m);
+        const node = renderBlockCard(m, norm, docKey, mi, true, linkMap, renderCustom, changeContext, keyFor(m, docKey, mi));
         return node ? [{ label: nonEmptyText(m.tab) || nonEmptyText(m.title) || m.kind.replace(/_/g, " "), node }] : [];
       });
       if (members.length) out.push(<GroupTabs key={`group-${groupName}`} name={groupName} members={members} />);
       continue;
     }
+    const { block: norm, docKey } = resolveBlock(block);
     if (block.fold === true) {
-      const inner = renderBlockCard(block, i, true, linkMap, renderCustom, changeContext);
+      const inner = renderBlockCard(block, norm, docKey, i, true, linkMap, renderCustom, changeContext);
       if (!inner) continue;
       const sub = nonEmptyText(block.text) && !["text", "callout", "risk", "status"].includes(block.kind) ? (block.text ?? "") : "";
       const id = typeof block.id === "string" && block.id ? block.id : undefined;
       const title = nonEmptyText(block.title) || block.kind.replace(/_/g, " ");
-      out.push(<FoldBlock key={id ?? `${i}-${block.kind}-${title}`} className="pb-block" blockKind={block.kind} blockId={id} title={title} sub={sub}>{inner}</FoldBlock>);
+      out.push(<FoldBlock key={keyFor(block, docKey, `${i}-${block.kind}-${title}`)} className="pb-block" blockKind={block.kind} blockId={id} title={title} sub={sub}>{inner}</FoldBlock>);
       continue;
     }
-    const card = renderBlockCard(block, i, false, linkMap, renderCustom, changeContext);
+    const card = renderBlockCard(block, norm, docKey, i, false, linkMap, renderCustom, changeContext, keyFor(block, docKey, i));
     if (card) out.push(card);
   }
   return <>{out}</>;
