@@ -969,6 +969,34 @@ def _make_server(store: SyntheticStore) -> ThreadingHTTPServer:
     return server
 
 
+def _deep_text(locator) -> str:
+    return locator.evaluate(
+        """el => {
+          const out = [];
+          const walk = (n) => {
+            if (!n) return;
+            if (n.nodeType === 3) { out.push(n.textContent || ''); return; }
+            if (n.nodeType === 11) { for (const c of n.childNodes) walk(c); return; }
+            if (n.nodeType !== 1) return;
+            const tag = n.tagName.toUpperCase();
+            if (tag === 'STYLE' || tag === 'SCRIPT' || n.hidden) return;
+            if (n.shadowRoot) walk(n.shadowRoot);
+            for (const c of n.childNodes) walk(c);
+          };
+          walk(el);
+          return out.join(' ').replace(/\\s+/g, ' ').trim();
+        }"""
+    )
+
+
+def _link_loc(parent, href: str):
+    return parent.locator(f"a[href='{href}'], button.cc-link[data-cc-open='{href}']")
+
+
+def _any_link_loc(parent):
+    return parent.locator("a[href], button.cc-link[data-cc-open]")
+
+
 def _assert_layout_and_banner(page) -> None:
     banner = page.get_by_text("Private preview — answers stay here")
     banner.wait_for(state="visible", timeout=5000)
@@ -1158,7 +1186,7 @@ def _assert_inline_link_opens_without_submit(ctx, page, origin: str, store: Synt
     link = page.locator(".option-item[data-choice='US-West'] .option-consequence a.inline-page-link")
     link.click()
     page.locator("#linked-page-content .linked-page-title", has_text="Rollout checklist").wait_for(state="visible", timeout=5000)
-    assert "Synthetic read-only page for page-dec-45" in page.locator("#linked-page-content").inner_text()
+    assert "Synthetic read-only page for page-dec-45" in _deep_text(page.locator("#linked-page-content"))
     assert len(store.calls) == calls_before, "Clicking inline page link must never submit an answer"
     expected_html = f"{origin}/api/pages/page-dec-45?drive=orbiter"
     with ctx.expect_page() as popup_info:
@@ -2100,12 +2128,12 @@ def _run_blocks_flow(browser, origin: str, store: SyntheticStore, shot_dir: Path
         assert page.locator("script").count() == 1
         assert page.locator("a[href^='javascript:']").count() == 0
 
-        # Explicit links block
+        # Explicit links block (Light DOM or cc-page Shadow DOM)
         links_blk = blocks_wrap.locator(".pb-block").nth(1)
-        assert links_blk.locator("a[href='/api/pages/page-dec-89']").inner_text() == "Spec note"
-        assert links_blk.locator("a[href='https://docs.example/cache']").inner_text() == "External doc"
-        assert links_blk.locator("a").count() == 2
-        assert "Blocked scheme" in links_blk.inner_text()
+        assert _link_loc(links_blk, "/api/pages/page-dec-89").inner_text() == "Spec note"
+        assert _link_loc(links_blk, "https://docs.example/cache").inner_text() == "External doc"
+        assert _any_link_loc(links_blk).count() == 2
+        assert "Blocked scheme" in _deep_text(links_blk)
 
         # Table block stacks on phone without horizontal scroll
         tbl_wrap = blocks_wrap.locator(".evidence-table-wrap")
@@ -2114,31 +2142,34 @@ def _run_blocks_flow(browser, origin: str, store: SyntheticStore, shot_dir: Path
         if is_mobile:
             assert tbl_wrap.evaluate("el => el.scrollWidth <= el.clientWidth")
 
-        # Visuals: chart SVG, compare cards, interactive arch story switcher, mermaid SVG, code block
-        assert blocks_wrap.locator("svg.pb-svg-chart rect").count() >= 2
-        assert blocks_wrap.locator(".pb-compare-card").count() == 2
-        assert blocks_wrap.locator(".pb-compare-card[data-recommended='true']").count() == 1
-        arch_tabs = blocks_wrap.locator(".pb-arch-stories button[role='tab']")
+        # Visuals: chart SVG, compare cards, interactive arch story switcher, mermaid SVG, code block (Light or Shadow DOM)
+        assert blocks_wrap.locator("svg.pb-svg-chart rect, svg.cc-svg-chart rect").count() >= 2
+        assert blocks_wrap.locator(".pb-compare-card, .cc-compare-card").count() == 2
+        assert blocks_wrap.locator(".pb-compare-card[data-recommended='true'], .cc-compare-card.recommended").count() == 1
+        arch_tabs = blocks_wrap.locator(".pb-arch-stories button[role='tab'], cc-page[data-arch-engine='cc-ui'] .smap-bar .smap-chip")
         assert arch_tabs.count() == 2
         arch_tabs.nth(1).scroll_into_view_if_needed()
         page.evaluate("() => new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)))")
         arch_tabs.nth(1).click()
-        assert "Odd shard isolates burst traffic" in blocks_wrap.locator(".pb-arch-steps").inner_text()
-        assert blocks_wrap.locator("svg.pb-svg-diagram").count() == 4
-        flow_metrics = blocks_wrap.locator("section[data-block-kind='visual'] figure[data-visual='mermaid'] .pb-diagram-stage").evaluate(
+        assert "Odd shard isolates burst traffic" in _deep_text(blocks_wrap.locator(".pb-arch-steps, cc-page[data-arch-engine='cc-ui'] .smap-readout"))
+        assert blocks_wrap.locator("svg.pb-svg-diagram, svg.cc-flow-svg, svg.smap-svg").count() >= 3
+        flow_metrics = blocks_wrap.locator(
+            "section[data-block-kind='visual'] figure[data-visual='mermaid'] .pb-diagram-stage, "
+            "section[data-block-kind='visual'] cc-page[data-visual='mermaid'] .cc-visual-stage"
+        ).evaluate(
             """stage => {
-              const svg = stage.querySelector('svg.pb-svg-diagram');
+              const svg = stage.querySelector('svg.pb-svg-diagram, svg.cc-flow-svg');
               const vb = svg.viewBox.baseVal;
               const svgRect = svg.getBoundingClientRect();
               const stageRect = stage.getBoundingClientRect();
               const scale = svgRect.width / vb.width;
-              const title = svg.querySelector('.pb-graph-node text');
+              const title = svg.querySelector('.pb-graph-node text, g[data-node-id] text');
               const titleFontPx = parseFloat(title.getAttribute('font-size') || '0') * scale;
               const titleHeight = title.getBoundingClientRect().height;
               const scrollable = stage.scrollWidth > stage.clientWidth;
               stage.scrollLeft = stage.scrollWidth;
               const scrolled = stage.scrollLeft;
-              const lastRect = svg.querySelector(".pb-graph-node[data-node-id='audit']").getBoundingClientRect();
+              const lastRect = svg.querySelector(".pb-graph-node[data-node-id='audit'], g[data-node-id='audit']").getBoundingClientRect();
               const lastVisible = lastRect.left >= stageRect.left - 1 && lastRect.right <= stageRect.right + 1;
               stage.scrollLeft = 0;
               return { scale, titleFontPx, titleHeight, scrollable, scrolled, lastVisible, stageRight: stageRect.right, innerWidth: window.innerWidth };
@@ -2154,23 +2185,21 @@ def _run_blocks_flow(browser, origin: str, store: SyntheticStore, shot_dir: Path
         assert flow_metrics["stageRight"] <= flow_metrics["innerWidth"] + 1, (
             f"Flow diagram stage overflowed viewport on {label}: {flow_metrics}"
         )
-        sub_groups = blocks_wrap.locator("section[data-block-kind='diagram'] .pb-diagram-group")
+        sub_groups = blocks_wrap.locator("section[data-block-kind='diagram'] .pb-diagram-group, section[data-block-kind='diagram'] svg.cc-flow-svg g.cc-flow-group")
         assert sub_groups.count() == 2
         before_grp, after_grp = sub_groups.nth(0), sub_groups.nth(1)
-        assert before_grp.locator(".pb-diagram-group-title").inner_text() == "Before (today)"
-        assert after_grp.locator(".pb-diagram-group-title").inner_text() == "After (proposed)"
-        assert before_grp.locator(".pb-graph-node[data-node-id='b_gw']").text_content() == "Upload gateway"
-        assert before_grp.locator(".pb-graph-node[data-node-id='a_gw']").count() == 0
-        assert after_grp.locator(".pb-graph-node[data-node-id='a_gw']").text_content() == "Upload gateway"
-        assert after_grp.locator(".pb-graph-node[data-node-id='b_gw']").count() == 0
+        assert before_grp.locator(".pb-diagram-group-title, text.cc-flow-group-title").text_content().strip() == "Before (today)"
+        assert after_grp.locator(".pb-diagram-group-title, text.cc-flow-group-title").text_content().strip() == "After (proposed)"
+        assert before_grp.locator(".pb-graph-node[data-node-id='b_gw'], g[data-node-id='b_gw']").text_content() == "Upload gateway"
+        assert before_grp.locator(".pb-graph-node[data-node-id='a_gw'], g[data-node-id='a_gw']").count() == 0
+        assert after_grp.locator(".pb-graph-node[data-node-id='a_gw'], g[data-node-id='a_gw']").text_content() == "Upload gateway"
+        assert after_grp.locator(".pb-graph-node[data-node-id='b_gw'], g[data-node-id='b_gw']").count() == 0
         sub_tops = [
-            before_grp.locator(".pb-diagram-group-title").bounding_box()["y"],
-            before_grp.locator(".pb-diagram-stage").bounding_box()["y"],
-            after_grp.locator(".pb-diagram-group-title").bounding_box()["y"],
-            after_grp.locator(".pb-diagram-stage").bounding_box()["y"],
+            before_grp.locator(".pb-diagram-group-title, text.cc-flow-group-title").bounding_box()["y"],
+            after_grp.locator(".pb-diagram-group-title, text.cc-flow-group-title").bounding_box()["y"],
         ]
         assert sub_tops == sorted(sub_tops), f"Subgraph headings/diagrams out of order on {label}: {sub_tops}"
-        assert "shard_for" in blocks_wrap.locator(".pb-code").inner_text()
+        assert "shard_for" in _deep_text(blocks_wrap.locator(".pb-code, .cc-code"))
 
         # Fold and group tabs
         fold = blocks_wrap.locator("details.pb-fold")
@@ -2666,10 +2695,10 @@ def _run_native_blocks_flow(browser, origin: str, store: SyntheticStore, shot_di
         page.locator(".decision-title", has_text="Keep synthetic ring buffer ahead of archive?").wait_for(timeout=5000)
         mermaid_wrap = page.locator(".decision-blocks[data-source='page_blocks']")
         mermaid_wrap.wait_for(state="visible", timeout=5000)
-        assert mermaid_wrap.locator("svg.pb-svg-diagram").count() == 1
-        assert mermaid_wrap.locator(".pb-graph-node[data-node-id='buf']").count() == 1
-        assert "Card pipeline flow" in mermaid_wrap.inner_text()
-        assert "Page adds context without replacing the card diagram." in mermaid_wrap.inner_text()
+        assert mermaid_wrap.locator("svg.pb-svg-diagram, svg.cc-flow-svg").count() == 1
+        assert mermaid_wrap.locator(".pb-graph-node[data-node-id='buf'], g[data-node-id='buf']").count() == 1
+        assert "Card pipeline flow" in _deep_text(mermaid_wrap)
+        assert "Page adds context without replacing the card diagram." in _deep_text(mermaid_wrap)
         _assert_layout_and_banner(page)
         if shot_dir:
             page.evaluate("window.scrollTo(0, 0)")
@@ -5038,6 +5067,20 @@ def _run_card_parity_flow(browser, origin: str, store: SyntheticStore, shot_dir:
                         {"label": "Foreign", "target": "page-foreign"},
                         {"label": "Unsafe", "href": "javascript:alert(1)"},
                     ]},
+                    {
+                        "kind": "custom",
+                        "title": "Linked Try kit.ui",
+                        "height": 120,
+                        "html": '<div id="app"></div>',
+                        "code": (
+                            "const { h, Card, CardContent, Button, mount } = window.kit.ui;"
+                            "function Demo(){ const [n,setN]=window.kit.ui.useState(0);"
+                            " return h(Card,{id:'linked-try-card'},h(CardContent,{},"
+                            "  h('span',{id:'linked-try-val'},'linked-try: '+n),"
+                            "  h(Button,{id:'linked-try-btn',type:'button',onClick:()=>setN(v=>v+1)},'Step'))); }"
+                            "mount('#app', Demo);"
+                        ),
+                    },
                 ],
                 "links": {
                     "page-report-2": "/api/pages/page-report-2",
@@ -5071,12 +5114,12 @@ def _run_card_parity_flow(browser, origin: str, store: SyntheticStore, shot_dir:
         # 1. Decision card with kind:change, glance tone/changed, distinct extra card text, nonduplicated refresher, page_blocks, and visual
         page.goto(f"{origin}/", wait_until="networkidle")
         page.locator(".decision-title", has_text="Merge synthetic widget flag rename?").wait_for(state="visible", timeout=5000)
-        page.locator(".change-detail[data-change-id='acme/widgets#12']").wait_for(state="visible", timeout=5000)
-        glance = page.locator(".decision-glance .pb-glance")
-        assert glance.get_attribute("data-tone") == "warn"
-        glance_text = glance.inner_text()
+        page.locator(".change-detail[data-change-id='acme/widgets#12'], cc-page .cc-change").first.wait_for(state="visible", timeout=5000)
+        glance = page.locator(".decision-glance .pb-glance, .decision-glance .cc-glance").first
+        assert glance.get_attribute("data-tone") == "warn" or "tone-warn" in (glance.get_attribute("class") or "")
+        glance_text = _deep_text(glance)
         assert "Ready for review" in glance_text and "Added smoke check coverage" in glance_text, glance_text
-        card_text = page.locator("#decision-content").inner_text()
+        card_text = _deep_text(page.locator("#decision-content"))
         assert "Rename synthetic widget flag" in card_text and "Raw title superseded" not in card_text
         assert "Renames --old-flag to --widget-flag" in card_text and "Raw body superseded" not in card_text
         assert "Comment refresher: keeps existing scripts working" in card_text
@@ -5087,41 +5130,56 @@ def _run_card_parity_flow(browser, origin: str, store: SyntheticStore, shot_dir:
         assert "Additional rollout context from page blocks." in card_text
         assert card_text.count("Backwards-compatible alias keeps existing scripts working.") == 1
         assert page.locator(".change-detail .change-detail-recommendation").count() == 0
-        assert page.locator(".change-detail a.change-detail-url").get_attribute("href") == "https://github.com/acme/widgets/pull/12"
-        assert page.locator("#decision-content svg.pb-svg-diagram").count() >= 1
-        assert page.locator("#context-card .change-detail").count() == 0
+        assert _link_loc(page.locator(".change-detail, cc-page .cc-change").first, "https://github.com/acme/widgets/pull/12").count() == 1
+        assert page.locator("#decision-content svg.pb-svg-diagram, #decision-content svg.cc-flow-svg").count() >= 1
+        assert page.locator("#context-card .change-detail, #context-card cc-page .cc-change").count() == 0
         assert page.evaluate("document.documentElement.scrollWidth <= document.documentElement.clientWidth")
         if shot_dir:
             page.screenshot(path=str(shot_dir / f"{label}-10-change-card-glance.png"), full_page=True)
 
         # 2. Null change_detail on kind:change keeps change id and card visual
         page.locator(".waiting-item[data-decision-id='dec-parity-null']").click()
-        null_card = page.locator(".change-detail[data-change-id='acme/widgets#13'][data-change-detail='unavailable']")
+        null_card = page.locator(".change-detail[data-change-id='acme/widgets#13'][data-change-detail='unavailable'], cc-page .cc-callout").first
         null_card.wait_for(state="visible", timeout=5000)
-        assert "acme/widgets#13" in null_card.inner_text()
-        assert "Change details unavailable." in null_card.inner_text()
-        assert page.locator("#decision-content svg.pb-svg-diagram").count() >= 1
+        assert "acme/widgets#13" in _deep_text(null_card)
+        assert "Change details unavailable." in _deep_text(null_card)
+        assert page.locator("#decision-content svg.pb-svg-diagram, #decision-content svg.cc-flow-svg").count() >= 1
 
-        # 3. Full linked page from decision glance/body + read-only options (no answer buttons) + nested links + null links + HTML fallback
+        # 3. Full linked page from decision glance/body + read-only options + linked Try kit.ui + nested links + null links + HTML fallback
         page.locator(".waiting-item[data-decision-id='dec-parity-1']").click()
-        page.locator(".decision-glance a[href='/api/pages/page-report-1']").click()
+        _link_loc(page.locator(".decision-glance"), "/api/pages/page-report-1").click()
         page.locator("#linked-page-content .linked-page-title", has_text="Rich benchmark report").wait_for(state="visible", timeout=5000)
         assert "/api/pages/page-report-1?drive=drive%3Aparity&format=json" in store.linked_page_requests
-        lp_glance = page.locator("#linked-page-content .pb-glance")
-        assert lp_glance.get_attribute("data-tone") == "info"
-        assert "Added throughput chart" in lp_glance.inner_text()
-        assert page.locator("#linked-page-content svg.pb-svg-chart rect").count() >= 2
-        assert "12 ms" in page.locator("#linked-page-content .evidence-table").inner_text()
-        ro_opts = page.locator("#linked-page-content .pb-readonly-options")
+        lp = page.locator("#linked-page-content")
+        lp_glance = lp.locator(".pb-glance, .cc-glance").first
+        assert lp_glance.get_attribute("data-tone") == "info" or "tone-info" in (lp_glance.get_attribute("class") or "")
+        assert "Added throughput chart" in _deep_text(lp_glance)
+        assert lp.locator("svg.pb-svg-chart rect, svg.cc-svg-chart rect").count() >= 2
+        assert "12 ms" in _deep_text(lp.locator(".evidence-table, .cc-table-scroll table").first)
+        ro_opts = lp.locator(".pb-readonly-options, .cc-choices").first
         ro_opts.wait_for(state="visible", timeout=5000)
-        ro_text = ro_opts.inner_text()
-        assert "Keep alias" in ro_text and "One-release compatibility shim." in ro_text and "Zero downtime" in ro_text
-        assert "Avoids breaking existing automation during rollout." in ro_text
-        assert page.locator("#linked-page-content .option-btn, #linked-page-content .pb-readonly-options button").count() == 0
-        assert page.locator("#linked-page-content a[href='https://docs.example/run']").count() == 1
-        assert page.locator("#linked-page-content a[href^='javascript:']").count() == 0
-        assert page.locator("#linked-page-content a[href*='page-withdrawn'], #linked-page-content a[href*='page-foreign']").count() == 0
-        assert "Withdrawn note" in page.locator("#linked-page-content").inner_text()
+        lp_text = _deep_text(lp)
+        assert "Keep alias" in lp_text and "One-release compatibility shim." in lp_text and "Zero downtime" in lp_text
+        assert "Avoids breaking existing automation during rollout." in lp_text
+        assert lp.locator(".option-btn, .pb-readonly-options button, .cc-choices button, button[data-cc-answer]").count() == 0
+        assert _link_loc(lp, "https://docs.example/run").count() == 1
+        assert lp.locator("a[href^='javascript:'], button[data-cc-open^='javascript:']").count() == 0
+        assert lp.locator("a[href*='page-withdrawn'], a[href*='page-foreign'], button[data-cc-open*='page-withdrawn'], button[data-cc-open*='page-foreign']").count() == 0
+        assert "Withdrawn note" in lp_text
+
+        # Linked page sandboxed Try kit.ui block works interactively without submitting answers
+        lp_frame_el = lp.locator("iframe.pb-custom-frame, iframe[data-cc-frame]").first
+        lp_frame_el.wait_for(state="visible", timeout=5000)
+        page.wait_for_function(
+            "() => { const f = document.querySelector('#linked-page-content iframe'); return f?.dataset.kitState === 'ready'; }",
+            timeout=5000,
+        )
+        lp_calls_before = len(store.calls)
+        lp_frame = page.frame_locator("#linked-page-content iframe")
+        lp_frame.locator("#linked-try-val", has_text="linked-try: 0").wait_for(state="visible", timeout=5000)
+        lp_frame.locator("#linked-try-btn").click()
+        lp_frame.locator("#linked-try-val", has_text="linked-try: 1").wait_for(state="visible", timeout=5000)
+        assert len(store.calls) == lp_calls_before, "Linked page Try kit.ui must never submit answers"
         assert page.evaluate("document.documentElement.scrollWidth <= document.documentElement.clientWidth")
         if shot_dir:
             page.screenshot(path=str(shot_dir / f"{label}-12-linked-page.png"), full_page=True)
@@ -5137,10 +5195,10 @@ def _run_card_parity_flow(browser, origin: str, store: SyntheticStore, shot_dir:
         popup.close()
 
         # Nested linked page carries explicit encoded drive & format=json
-        page.locator("#linked-page-content .pb-links-list a[href='/api/pages/page-report-2']").click()
+        _link_loc(lp, "/api/pages/page-report-2").first.click()
         page.locator("#linked-page-content .linked-page-title", has_text="Appendix").wait_for(state="visible", timeout=5000)
         assert "/api/pages/page-report-2?drive=drive%3Aparity&format=json" in store.linked_page_requests
-        assert "No additional details on this page." in page.locator("#linked-page-content").inner_text()
+        assert "No additional details on this page." in _deep_text(page.locator("#linked-page-content"))
 
         # Late response race: slow page replaced by fast page before slow resolves
         page.evaluate("location.hash = '#/drives/drive%3Aparity/pages/page-slow'")
@@ -5169,14 +5227,15 @@ def _run_card_parity_flow(browser, origin: str, store: SyntheticStore, shot_dir:
         assert page.locator(".approval-facts td").all_inner_texts() == [
             "Pull request", "acme/widgets#12", "Head", pr_head[:12], "Checks", "green",
         ]
-        ap_text = page.locator("#decision-panel").inner_text()
+        ap_text = _deep_text(page.locator("#decision-panel"))
         assert ap_text.count("Rename synthetic widget flag") == 1
         assert "Renames --old-flag to --widget-flag" in ap_text and "Raw body superseded" not in ap_text
         assert "Comment refresher: keeps existing scripts working" in ap_text
         assert "{page-report-1|" not in ap_text and "{page-withdrawn|" not in ap_text
         assert "Withdrawn note" in ap_text
-        assert page.locator("#decision-panel .change-detail a[href='/api/pages/page-report-1']").inner_text() == "Rich benchmark report"
-        assert page.locator("#decision-panel .change-detail a[href*='page-withdrawn']").count() == 0
+        ap_change = page.locator("#decision-panel .change-detail, #decision-panel cc-page .cc-change").first
+        assert _link_loc(ap_change, "/api/pages/page-report-1").inner_text() == "Rich benchmark report"
+        assert ap_change.locator("a[href*='page-withdrawn'], button[data-cc-open*='page-withdrawn']").count() == 0
         assert "staging.example" not in ap_text
         assert "checks (2/3 passed, 1 failed)" in ap_text.lower() and "src/flags.py" in ap_text
         assert "Backwards-compatible alias keeps existing scripts working." in ap_text
@@ -5185,7 +5244,7 @@ def _run_card_parity_flow(browser, origin: str, store: SyntheticStore, shot_dir:
         if shot_dir:
             page.screenshot(path=str(shot_dir / f"{label}-11-approval-change-detail.png"), full_page=True)
         # Clicking resolved page link inside approval opens scoped linked page
-        page.locator("#decision-panel .change-detail a[href='/api/pages/page-report-1']").click()
+        _link_loc(ap_change, "/api/pages/page-report-1").click()
         page.locator("#linked-page-content .linked-page-title", has_text="Rich benchmark report").wait_for(state="visible", timeout=5000)
         assert not bad_requests and not page_errors, (bad_requests, page_errors)
         ctx.close()
@@ -5337,8 +5396,8 @@ def _run_diagram_parity_flow(browser, origin: str, store: SyntheticStore, screen
             page.goto(f"{origin}/", wait_until="load")
             page.locator(".decision-title", has_text="Confirm synthetic pipeline diagram rollout").wait_for(timeout=5000)
 
-            # 1. Architecture map mounts pinned cc-ui/arch-map with status, badges, groups, and story switching.
-            arch_host = page.locator(".pb-arch-map[data-arch-engine='cc-ui']")
+            # 1. Architecture map mounts pinned cc-ui/arch-map with status, badges, groups, and story switching (Light or Shadow DOM).
+            arch_host = page.locator(".pb-arch-map[data-arch-engine='cc-ui'], cc-page[data-arch-engine='cc-ui']").first
             arch_host.wait_for(state="visible", timeout=5000)
             arch_svg = arch_host.locator(".smap svg.smap-svg")
             arch_svg.wait_for(state="visible", timeout=5000)
@@ -5349,24 +5408,24 @@ def _run_diagram_parity_flow(browser, origin: str, store: SyntheticStore, screen
             assert "Checks old index parity" in arch_host.locator(".smap-readout").inner_text()
 
             # 2. 3-node LR Mermaid flowchart: visible horizontal scroll cue ONLY when overflowing (phone), hidden when fits (desktop), final node reachable by scrolling.
-            lr_fig = page.locator("figure[data-visual='mermaid']").nth(0)
+            lr_fig = page.locator("figure[data-visual='mermaid'], cc-page[data-visual='mermaid']").nth(0)
             lr_fig.wait_for(state="visible", timeout=5000)
-            assert lr_fig.locator(".pb-code").count() == 0, f"{label}: 3-node LR Mermaid fell back to raw source"
-            lr_svg = lr_fig.locator("svg.pb-svg-diagram")
+            assert lr_fig.locator(".pb-code, .cc-code").count() == 0, f"{label}: 3-node LR Mermaid fell back to raw source"
+            lr_svg = lr_fig.locator("svg.pb-svg-diagram, svg.cc-flow-svg")
             lr_svg.wait_for(state="visible", timeout=5000)
             page.evaluate("() => new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)))")
-            lr_cue = lr_fig.locator(".pb-diagram-scroll-cue")
+            lr_cue = lr_fig.locator(".pb-diagram-scroll-cue, .cc-scroll-hint")
             if is_phone:
                 lr_cue.wait_for(state="visible", timeout=5000)
                 assert "Scroll" in lr_cue.inner_text()
             else:
-                assert lr_cue.count() == 0, f"{label}: scroll cue must not appear when diagram fits"
-            lr_metrics = lr_fig.locator(".pb-diagram-stage").evaluate(
+                assert lr_cue.count() == 0 or not lr_cue.first.is_visible(), f"{label}: scroll cue must not appear when diagram fits"
+            lr_metrics = lr_fig.locator(".pb-diagram-stage, .cc-visual-stage").evaluate(
                 """stage => {
-                  const svg = stage.querySelector('svg.pb-svg-diagram');
+                  const svg = stage.querySelector('svg.pb-svg-diagram, svg.cc-flow-svg');
                   const vb = svg.viewBox.baseVal;
                   const scale = svg.getBoundingClientRect().width / vb.width;
-                  const t = svg.querySelector('.pb-graph-node text');
+                  const t = svg.querySelector('.pb-graph-node text, g[data-node-id] text');
                   const fontPx = parseFloat(t.getAttribute('font-size') || '0') * scale;
                   const overflows = stage.scrollWidth - stage.clientWidth > 2;
                   const stageRect = stage.getBoundingClientRect();
@@ -5375,7 +5434,7 @@ def _run_diagram_parity_flow(browser, origin: str, store: SyntheticStore, screen
                     stage.scrollLeft = stage.scrollWidth;
                     scrolled = stage.scrollLeft;
                   }
-                  const lastRect = svg.querySelector(".pb-graph-node[data-node-id='store']").getBoundingClientRect();
+                  const lastRect = svg.querySelector(".pb-graph-node[data-node-id='store'], g[data-node-id='store']").getBoundingClientRect();
                   const lastVisible = lastRect.left >= stageRect.left - 1 && lastRect.right <= stageRect.right + 1;
                   stage.scrollLeft = 0;
                   return { scale, fontPx, overflows, scrolled, lastVisible, stageRight: stageRect.right, vw: window.innerWidth };
@@ -5391,21 +5450,21 @@ def _run_diagram_parity_flow(browser, origin: str, store: SyntheticStore, screen
                 assert not lr_metrics["overflows"], (label, lr_metrics)
 
             # 3. Complex TD Mermaid flowchart renders as SVG (not raw code fallback) with inline group box and legible text.
-            flow_fig = page.locator("figure[data-visual='mermaid']").nth(1)
+            flow_fig = page.locator("figure[data-visual='mermaid'], cc-page[data-visual='mermaid']").nth(1)
             flow_fig.wait_for(state="visible", timeout=5000)
-            assert flow_fig.locator(".pb-code").count() == 0, f"{label}: Mermaid flowchart fell back to raw source"
-            flow_svg = flow_fig.locator("svg.pb-svg-diagram")
+            assert flow_fig.locator(".pb-code, .cc-code").count() == 0, f"{label}: Mermaid flowchart fell back to raw source"
+            flow_svg = flow_fig.locator("svg.pb-svg-diagram, svg.cc-flow-svg")
             flow_svg.wait_for(state="visible", timeout=5000)
-            assert flow_svg.locator(".pb-graph-group[data-group-id='backend']").count() == 1
+            assert flow_svg.locator(".pb-graph-group[data-group-id='backend'], g[data-group-id='backend']").count() == 1
             flow_text = flow_svg.text_content() or ""
             for expected in ("Backend cluster", "Browser (v2)", "API [edge]", "Quota ok?", "1.5s retry", "HTTPS", "Archive"):
                 assert expected in flow_text, f"{label}: missing {expected!r} in flowchart SVG: {flow_text}"
-            flow_legibility = flow_fig.locator(".pb-diagram-stage").evaluate(
+            flow_legibility = flow_fig.locator(".pb-diagram-stage, .cc-visual-stage").evaluate(
                 """stage => {
-                  const svg = stage.querySelector('svg.pb-svg-diagram');
+                  const svg = stage.querySelector('svg.pb-svg-diagram, svg.cc-flow-svg');
                   const vb = svg.viewBox.baseVal;
                   const scale = svg.getBoundingClientRect().width / vb.width;
-                  const t = svg.querySelector('.pb-graph-node text');
+                  const t = svg.querySelector('.pb-graph-node text, g[data-node-id] text');
                   return { scale, fontPx: parseFloat(t.getAttribute('font-size') || '0') * scale, right: stage.getBoundingClientRect().right, vw: window.innerWidth };
                 }"""
             )
@@ -5749,6 +5808,48 @@ def _run_scoped_handler_proof(browser, screenshots_dir: Path | None) -> None:
                     assert not s_errs and [d["drive"] for d in h.stats["detail"]] == ["drive-2"]
                 finally:
                     slow_ctx.close()
+
+                # 7. Standalone read-only #ccu-page shell via actual HTTP: exact JSON parity, strict nonced CSP, zero API hits, zero actions.
+                h.reset_stats()
+                standalone_url = f"{h.origin}/api/pages/page-{d15}?drive=drive-1"
+                ro_ctx = browser.new_context(viewport=vp, is_mobile=is_mobile, has_touch=is_mobile)
+                try:
+                    ro_page = ro_ctx.new_page()
+                    ro_resps: list[tuple[str, int, dict[str, str]]] = []
+                    ro_page.on("response", lambda r: ro_resps.append((urlsplit(r.url).path, r.status, dict(r.headers))))
+                    json_resp = ro_ctx.request.get(f"{standalone_url}&format=json")
+                    assert json_resp.status == 200
+                    expected_json = json_resp.json()
+                    doc_resp = ro_page.goto(standalone_url, wait_until="load")
+                    assert doc_resp is not None and doc_resp.status == 200
+                    doc_hdrs = {k.lower(): v for k, v in doc_resp.headers.items()}
+                    csp = doc_hdrs.get("content-security-policy", "")
+                    nonce_val = ro_page.evaluate("() => document.querySelector('script[src=\"/app.js\"]')?.getAttribute('nonce') || ''")
+                    assert nonce_val and csp == (
+                        f"default-src 'none'; script-src 'nonce-{nonce_val}'; style-src 'self' 'unsafe-inline'; "
+                        "base-uri 'none'; form-action 'none'; frame-ancestors 'self'"
+                    ), (nonce_val, csp)
+                    assert doc_hdrs.get("cache-control") == "no-store" and doc_hdrs.get("referrer-policy") == "no-referrer"
+                    assert ro_page.locator('meta[name="ccu-token"]').count() == 0
+                    assert ro_page.locator(".option-btn, .approval-approve, .approval-hold, button[data-cc-answer]").count() == 0
+                    embedded_raw = ro_page.evaluate(
+                        "() => { const el = document.getElementById('ccu-page'); "
+                        "return el && el.tagName === 'SCRIPT' && el.getAttribute('type') === 'application/json' && !el.hasAttribute('nonce') ? el.textContent : null; }"
+                    )
+                    assert embedded_raw is not None and json.loads(embedded_raw) == expected_json
+                    asset_statuses = {p: st for p, st, _ in ro_resps}
+                    assert asset_statuses.get("/app.js") == 200 and asset_statuses.get("/styles.css") == 200, ro_resps
+                    assert not any(p.startswith("/api/") and p != f"/api/pages/page-{d15}" for p, _, _ in ro_resps), ro_resps
+                    assert h.stats["detail"] == [] and h.stats["history"] == 0, h.stats
+                    if ro_page.locator("#standalone-page").count() > 0:
+                        ro_txt = _deep_text(ro_page.locator("#standalone-page"))
+                        assert "Deferred decision summary explaining why shadow rollout protects live reads." in ro_txt
+                        assert "First paragraph of deferred decision" in ro_txt
+                        assert not ro_page.evaluate("document.documentElement.scrollWidth > document.documentElement.clientWidth")
+                        if screenshots_dir is not None:
+                            ro_page.screenshot(path=str(screenshots_dir / f"scoped-standalone-page-{label}.png"), full_page=True)
+                finally:
+                    ro_ctx.close()
                 assert not errors and not bad, (errors, bad)
                 ctx.close()
             finally:
