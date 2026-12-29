@@ -2382,11 +2382,11 @@ async def test_scoped_drive_loaders_parity_ordering_closed_ancestors_and_plans(t
         t_stop, r_stop = f"task-{da.state.seq}", f"run-{da.state.seq}"
         da.submit("task.stopped", t_stop, {"why": "stop", "source": "web"})
         da.submit("run.ended", r_stop, {"outcome": "stopped"})
-        da.submit("task", "ask-1", {"brief": "work done " + ("detail " * 200), "needs": {"node": "work", "criteria": [{"review": True}]}})
+        da.submit("task", "ask-1", {"brief": "work done " + ("detail " * 200), "needs": {"node": "work", "criteria": [{"check": "c1"}]}})
         t_work, r_work = f"task-{da.state.seq}", f"run-{da.state.seq}"
         da.submit("run.ended", r_work, {"outcome": "ok", "dollars": 2.5, "result": "completed successfully " + ("word " * 250)})
         da.submit("titled", r_work, {"title": "Shipped fast loader"})
-        da.submit("task", "ask-1", {"brief": "review ok", "needs": {"node": "review", "work": t_work}})
+        da.submit("task", "ask-1", {"brief": "check ok", "needs": {"node": "check", "work": t_work, "check_id": "c1"}})
         da.submit("run.ended", f"run-{da.state.seq}", {"outcome": "ok", "dollars": 1.25})
         da.submit("task", "ask-1", {"brief": "failing task"})
         da.submit("run.ended", f"run-{da.state.seq}", {"outcome": "failed", "dollars": 0.5, "result": "line 1\n" + ("x" * 1500) + "\nfinal boom"})
