@@ -2446,12 +2446,17 @@ def _run_native_blocks_flow(browser, origin: str, store: SyntheticStore, shot_di
         assert "Copy synthetic logs" in summary
         assert "%" not in summary and " of " not in summary, summary
 
-        # Supporting page blocks render in order, with distinct untitled card text retained once and true duplicates/options dropped
+        # Supporting page blocks render in order, with distinct card comparison table + card text retained once and true duplicates/options dropped
+        cmp_box = page.locator(".decision-comparison")
+        assert cmp_box.count() == 1
+        cmp_text = cmp_box.inner_text()
+        assert "Bucket retention stays 30 days across host swaps." in cmp_text
+        assert "Outlives host" in cmp_text and "Host disk" in cmp_text
         wraps = page.locator(".decision-blocks")
         assert wraps.count() == 1
         assert wraps.get_attribute("data-source") == "page_blocks"
         kinds = wraps.locator(":scope > .pb-block").evaluate_all("els => els.map((e) => e.dataset.blockKind)")
-        assert kinds == ["text", "text", "compare", "risk", "table"], f"{label}: {kinds}"
+        assert kinds == ["text", "compare", "risk", "table"], f"{label}: {kinds}"
 
         # Distinct story (What happened / Why it matters) leads first, followed by distinct summary once
         lead = page.locator(".decision-lead")
