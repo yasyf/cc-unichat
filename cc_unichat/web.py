@@ -588,6 +588,18 @@ def _load_ref_pages(ro: Log, subs: dict[str, Subject], payload: Any) -> None:
         _load_page_deps(ro, subs, loaded.values())
 
 
+def _live_decision_href(
+    state: State, pg: pages.Page, posts: Mapping[str, Sequence[Post]], drive_id: str | None
+) -> str | None:
+    if not drive_id:
+        return None
+    dec_id = pg.id.removeprefix("page-") if pg.id.startswith("page-dec-") else pg.about
+    dec = state.subjects.get(dec_id)
+    if isinstance(dec, Decision) and not isinstance(dec, Approval | PastQueue) and dec.open and not pages.rejected(state, dec, posts):
+        return f"/#/drives/{quote(drive_id, safe='')}/decisions/{quote(dec.id, safe='')}"
+    return None
+
+
 def _page_content_bytes(
     state: State,
     pg: pages.Page,
@@ -597,6 +609,7 @@ def _page_content_bytes(
     drive_id: str | None = None,
     standalone: bool = False,
     at: float = 0.0,
+    inert: bool = False,
 ) -> tuple[bytes, str] | None:
     dec_id = pg.id.removeprefix("page-") if pg.id.startswith("page-dec-") else pg.about
     dec_sub = state.subjects.get(dec_id)
@@ -614,7 +627,9 @@ def _page_content_bytes(
         return None
     links = _scoped_links(state, posts, [page_blks, story, glance], archived=archived, drive_id=drive_id)
     body = {"page_blocks": page_blks, "story": story, "glance": glance, "links": links}
-    payload = ({"id": pg.id, "title": pg.title or pg.id} | body) if standalone else body
+    live_href = _live_decision_href(state, pg, posts, drive_id) if standalone and not inert else None
+    meta_top = {"id": pg.id, "title": pg.title or pg.id} | ({"live_decision_href": live_href} if live_href else {})
+    payload = (meta_top | body) if standalone else body
     raw = _redact(json.dumps(payload, separators=(",", ":"), ensure_ascii=False, default=sorted)).encode("utf-8")
     return raw, hashlib.sha256(raw).hexdigest()
 
@@ -646,7 +661,7 @@ def _change_detail(ch: Change, app: Approval | None = None) -> dict[str, Any]:
     return {
         "title": sub(ch.title) if isinstance(ch.title, str) else "",
         "body": sub(ch.body) if isinstance(ch.body, str) else "",
-        "sections": {k: sub(v) for k in ("title", "description") if isinstance(v := raw.get(k), str) and v},
+        "sections": {k: sub(v) for k in ("title", "description", "staging") if isinstance(v := raw.get(k), str) and v},
         "files": [sub(f) for f in ch.files if isinstance(f, str)],
         "checks": {sub(k): sub(v) for k, v in ch.checks.items() if isinstance(k, str) and isinstance(v, str)},
         "base": sub(ch.base) if isinstance(ch.base, str) else "",
@@ -1948,7 +1963,16 @@ class Web:
                     return _json(503, {"error": STARTING})
             if (loaded := _load_live_page(ro_store.of(drive_id), page_id, with_refs=True)) is None:
                 return _json(404, {"error": "not_found"})
-            pg_bytes = _page_content_bytes(loaded[1], loaded[0], loaded[2], archived=loaded[3], drive_id=drive_id, standalone=True, at=self.daemon.now())
+            pg_bytes = _page_content_bytes(
+                loaded[1],
+                loaded[0],
+                loaded[2],
+                archived=loaded[3],
+                drive_id=drive_id,
+                standalone=True,
+                at=self.daemon.now(),
+                inert=ro_store.inert(drive_id),
+            )
             if pg_bytes is None:
                 return _json(404, {"error": "not_found"})
             if as_json:

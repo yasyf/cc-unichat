@@ -223,7 +223,7 @@ test("cc-page adapter preserves raw valid arch-map input, lets arch-map validato
   ]);
 });
 
-test("toCcPageDoc maps kind:change detail without duplication, omits staging, preserves authored text once, and handles null detail", () => {
+test("toCcPageDoc maps kind:change detail without duplication, renders stored one-line staging without inventing or leaking stored paths, preserves authored text once, and handles null detail", () => {
   const detail = {
     title: "Raw PR title",
     body: "Raw body superseded by description",
@@ -232,6 +232,7 @@ test("toCcPageDoc maps kind:change detail without duplication, omits staging, pr
       description: "Refactors {page-report-1|rollout spec} cleanly. No schema migration.",
       refresher: "Comment refresher: keeps existing CLI flags working.",
       stored_data: "No schema migration.",
+      staging: "Verified on staging copy\nwith 0 errors",
     },
     files: ["src/flags.py", "tests/test_flags.py"],
     checks: { unit: "pass", smoke: "fail", lint: "pending" },
@@ -240,13 +241,14 @@ test("toCcPageDoc maps kind:change detail without duplication, omits staging, pr
     url: "https://github.com/acme/widgets/pull/7",
     recommended: "Approve",
     reason: "Checks cover all flag aliases.",
-    staging: "https://staging.example/should-not-render",
+    stored: ["private/unrelated_migration.db"],
   };
+  const detailNoStaging = { ...detail, sections: { title: "No staging PR", description: "Plain PR." }, staging: "" };
   const doc = toCcPageDoc({
     page_blocks: [
       { kind: "change", change: "acme/widgets#7", text: "Intro note.", change_detail: detail },
       { kind: "change", change: "acme/widgets#8", change_detail: null },
-      { kind: "change", change: "acme/widgets#9", change_detail: { ...detail, url: "javascript:alert(1)" } },
+      { kind: "change", change: "acme/widgets#9", change_detail: { ...detailNoStaging, url: "javascript:alert(1)" } },
     ],
     links: { "page-report-1": "/api/pages/page-report-1" },
     changeContext: { title: "Approve widget flag?", recommended: "Approve", reason: "Checks cover all flag aliases." },
@@ -261,7 +263,8 @@ test("toCcPageDoc maps kind:change detail without duplication, omits staging, pr
     expect(doc.blocks[0].sections?.body).toContain("[rollout spec](/api/pages/page-report-1)");
     expect(doc.blocks[0].sections?.refresher).toBe("Comment refresher: keeps existing CLI flags working.");
     expect(doc.blocks[0].sections?.stored_data).toBeUndefined();
-    expect(doc.blocks[0].sections?.staging).toBeUndefined();
+    expect(doc.blocks[0].sections?.staging).toBe("Verified on staging copy with 0 errors");
+    expect(JSON.stringify(doc.blocks[0])).not.toContain("unrelated_migration.db");
     expect(doc.blocks[0].url).toBe("https://github.com/acme/widgets/pull/7");
     expect(doc.blocks[0].files).toEqual(["src/flags.py", "tests/test_flags.py"]);
     expect(doc.blocks[0].checks).toEqual({ unit: "pass", smoke: "fail", lint: "pending" });
@@ -273,6 +276,7 @@ test("toCcPageDoc maps kind:change detail without duplication, omits staging, pr
     text: "Change `acme/widgets#8`\n\nChange details unavailable.",
   });
   expect(doc.blocks[2]?.kind === "change" ? doc.blocks[2].url : "bad").toBeUndefined();
+  expect(doc.blocks[2]?.kind === "change" ? doc.blocks[2].sections?.staging : "bad").toBeUndefined();
 
   expect(parseLinkedPageId("/api/pages/page-report-1")).toBe("page-report-1");
   expect(parseLinkedPageId("/api/pages/page%2Dreport%2D2")).toBe("page-report-2");

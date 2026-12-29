@@ -6054,13 +6054,13 @@ async def test_scoped_change_detail_cards_approvals_isolation_redaction_stale_an
             body="<!-- internal -->\n## Summary\nUses Authorization: Bearer supersecret999\nSee {page-dec-valid|Valid spec}, {https://docs.example/spec|External}, {page-missing-404|Missing}, {page-dec-wd|Withdrawn}, {page-dec-foreign|Foreign}.\n\nCo-authored-by: Bot <bot@example.test>",
             files=("cc_unichat/web.py", "fixtures/sk-1234567890abcdef.txt"),
             checks={"ci/test": "success", "ci/lint": "failure", "ci/url?token=secretchk99": "success"},
-            base="main", branch="feat/change-detail", staging="https://staging.example/do-not-expose", verdict="red", approval=app_full,
+            base="main", branch="feat/change-detail", staging="Verified on staging copy\nwith Authorization: Bearer stagsecret77", stored=("private/unrelated_path.db",), verdict="red", approval=app_full,
         )
         ap_full = Approval(
             id=app_full, wait=OWNER, ask=ask_a, lane="lane-a", change="acme/alpha#11",
             doc={"blocks": [{"kind": "change", "change": "acme/alpha#11"}, {"kind": "options", "options": [{"label": APPROVE}, {"label": "Hold"}], "recommended": "Hold", "reason": "ci/lint failed with X-CCU-Token: tokensecret99 — see {dec-valid|Baseline}"}]},
         )
-        ch_norec = Change(id="acme/alpha#12", wait=OWNER, repo="acme/alpha", number=12, ask=ask_a, lane="lane-a", head=h2, read=h2, active=100.0, staging="https://staging.example/omit", verdict="green", approval=app_norec)
+        ch_norec = Change(id="acme/alpha#12", wait=OWNER, repo="acme/alpha", number=12, ask=ask_a, lane="lane-a", head=h2, read=h2, active=100.0, staging="", stored=("private/omit_path.db",), verdict="green", approval=app_norec)
         ap_norec = Approval(id=app_norec, wait=OWNER, ask=ask_a, lane="lane-a", change="acme/alpha#12", doc={"blocks": [{"kind": "options", "options": [{"label": APPROVE}]}]})
         ch_stale = Change(id="acme/alpha#13", wait=OWNER, repo="acme/alpha", number=13, ask=ask_a, lane="lane-a", head=h3_new, read=h3_new, active=100.0, title="Stale approval PR", body="Body at new head", base="main", branch="feat/new-head", verdict="green", approval=app_stale)
         ap_stale = Approval(id=app_stale, wait=OWNER, ask=ask_a, lane="lane-a", change="acme/alpha#13", doc={"blocks": [{"kind": "options", "options": [{"label": APPROVE}, {"label": "Hold"}], "recommended": APPROVE, "reason": "old head was green"}]})
@@ -6099,6 +6099,7 @@ async def test_scoped_change_detail_cards_approvals_isolation_redaction_stale_an
             "sections": {
                 "title": "Add change detail with …",
                 "description": "## Summary\nUses Authorization: Bearer …\nSee {page-dec-valid|Valid spec}, {https://docs.example/spec|External}, {page-missing-404|Missing}, {page-dec-wd|Withdrawn}, {page-dec-foreign|Foreign}.",
+                "staging": "Verified on staging copy with Authorization: Bearer …",
             },
             "files": ["cc_unichat/web.py", "fixtures/….txt"],
             "checks": {"ci/test": "success", "ci/lint": "failure", "ci/url?token=…": "success"},
@@ -6114,7 +6115,9 @@ async def test_scoped_change_detail_cards_approvals_isolation_redaction_stale_an
             b"sk-1234567890abcdef",
             b"secretchk99",
             b"tokensecret99",
-            b"staging.example",
+            b"stagsecret77",
+            b"unrelated_path.db",
+            b"omit_path.db",
             b"Foreign secret body",
             b"Foreign page secret",
             b"Withdrawn secret body",
@@ -6177,7 +6180,7 @@ async def test_scoped_change_detail_cards_approvals_isolation_redaction_stale_an
         }
 
         c_n, _, raw_n = await http_get_full(port, url_norec)
-        assert c_n == 200 and b"staging.example" not in raw_n
+        assert c_n == 200 and b"omit_path.db" not in raw_n
         ap_n = json.loads(raw_n)
         assert ap_n["checks"] == "green" and ap_n["links"] == {} and ap_n["change_detail"] == {
             "title": "",
@@ -6191,6 +6194,26 @@ async def test_scoped_change_detail_cards_approvals_isolation_redaction_stale_an
             "recommended": None,
             "reason": None,
         }
+        # Slack PR card (slack-card.pr): inert adapter receives stored one-line staging when present, omits when absent, never leaks --stored paths.
+        from cc_unichat import slack as _slack
+
+        slack_cards: list[dict[str, Any]] = []
+
+        async def _fake_slack(*args: str) -> Mapping[str, Any]:
+            if args[:2] == ("card", "render"):
+                slack_cards.append(json.loads(Path(args[args.index("--card") + 1]).read_text()))
+                return {"blocks": [{"type": "header", "text": {"type": "plain_text", "text": "PR"}}]}
+            return {"permalink": "https://slack.example/archives/C-a/p1"}
+
+        sl_adapter = _slack.Slack(_fake_slack, tmp_path / "pics")
+        p_full = Post(id="post-pr-full", wait=None, about=app_full, channel="C-a", doc=ap_full.doc, at=100.0)
+        p_norec = Post(id="post-pr-norec", wait=None, about=app_norec, channel="C-a", doc={"blocks": [{"kind": "change", "change": "acme/alpha#12"}, {"kind": "options", "options": [{"label": APPROVE}, {"label": "Hold"}]}]}, at=100.0)
+        st_sl = da.state.put(p_full, p_norec)
+        await sl_adapter.draw(p_full, st_sl)
+        await sl_adapter.draw(p_norec, st_sl)
+        assert slack_cards[0]["prs"][0]["staging"] == "Verified on staging copy with Authorization: Bearer stagsecret77"
+        assert "unrelated_path.db" not in json.dumps(slack_cards[0])
+        assert "staging" not in slack_cards[1]["prs"][0] and "omit_path.db" not in json.dumps(slack_cards[1])
         for bad_url in (
             f"/api/drives/drive-a/lanes/lane-a/approval?id={quote(app_stale, safe='')}",
             f"/api/drives/drive-a/lanes/lane-b/approval?id={quote(app_b, safe='')}",
@@ -6384,6 +6407,7 @@ async def test_linked_page_shell_isolation_closing_tags_redaction_links_and_csp(
 
         embedded = json.loads(data_body)
         assert embedded == json_doc
+        assert embedded["live_decision_href"] == f"/#/drives/drive%3Aa/decisions/{dec_id}"
         assert embedded["links"] == {
             "page-linked": "/api/pages/page-linked?drive=drive%3Aa",
             "#/page/page-linked": "/api/pages/page-linked?drive=drive%3Aa",
@@ -6422,6 +6446,7 @@ async def test_linked_page_shell_isolation_closing_tags_redaction_links_and_csp(
             _hosts.DRIVE.reset(tok_drv)
         c_ul, h_ul, b_ul = await http_get_full(port, "/api/pages/page-linked?format=json")
         assert c_ul == 200 and h_ul.get("x-ccu-drive") == "drive%3Aa" and json.loads(b_ul)["id"] == "page-linked"
+        assert "live_decision_href" not in json.loads(b_ul)
         for bad_unscoped in (
             "/api/pages/page-shared?format=json",
             "/api/pages/page-dec-withdrawn?format=json",
@@ -6449,6 +6474,23 @@ async def test_linked_page_shell_isolation_closing_tags_redaction_links_and_csp(
         assert c_deny == 403 and h_deny["cache-control"] == "no-store" and b"ccu-page" not in b_deny
         reply_ref[0] = json.dumps({"UserProfile": {"LoginName": "owner@example.invalid"}})
         assert (await http_get_full(tport, scoped_url))[0] == 200
+
+        # Lane page stays read-only with no live_decision_href and no lane "Waiting on you" section.
+        lane_pg = pages.Page(id="page-lane-a", wait=None, about="lane-a", lane="lane-a", title="Lane status", at=104.0, blocks=({"kind": "text", "text": "Lane overview."},))
+        _persist_subjects(store, "drive:a", lane_pg)
+        da.state = store.load("drive:a")
+        c_lp, _, b_lp = await http_get_full(port, "/api/pages/page-lane-a?drive=drive%3Aa&format=json")
+        assert c_lp == 200 and "live_decision_href" not in json.loads(b_lp) and b"Waiting on you" not in b_lp
+        # Real command.page replacement (page event) and card replacement (decide --replaces) update standalone content while keeping live_decision_href; answering clears it.
+        da.submit("page", dec_id, {"title": "Replaced page title", "blocks": [{"kind": "text", "text": "Replaced page body."}]})
+        da.submit("decide", ask_a, {"replaces": dec_id, "doc": {"title": "Replaced choice?", "blocks": [{"kind": "options", "options": [{"label": "Go"}, {"label": "Stop"}]}]}})
+        c_rp, _, b_rp = await http_get_full(port, f"/api/pages/{page_id}?format=json")
+        rp_doc = json.loads(b_rp)
+        assert c_rp == 200 and rp_doc["title"] == "Replaced choice?" and rp_doc["page_blocks"] == [{"kind": "text", "text": "Replaced page body."}]
+        assert rp_doc["live_decision_href"] == f"/#/drives/drive%3Aa/decisions/{dec_id}"
+        da.submit("decision.answered", dec_id, {"answer": "Go", "source": "web"})
+        c_ans, _, b_ans = await http_get_full(port, f"{scoped_url}&format=json")
+        assert c_ans == 200 and "live_decision_href" not in json.loads(b_ans)
     finally:
         if tailnet is not None:
             tailnet.close()

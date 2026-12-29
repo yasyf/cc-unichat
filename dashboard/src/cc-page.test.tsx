@@ -6,11 +6,13 @@ import { project as projectArch, validate as validateArch, type ArchDoc } from "
 import { bootApp } from "./app";
 import {
   readStandalonePage,
+  resolveLiveDecisionHref,
   resolveStandaloneHref,
   StandalonePageApp,
   toCcPageDoc,
 } from "./cc-page";
 import { LinkedPageView } from "./decision";
+import { parseRoute } from "./use-board";
 
 function fakeDoc(scriptText: string | null, type = "application/json") {
   const scriptEl = scriptText === null
@@ -90,6 +92,23 @@ test("bootApp detects inert #ccu-page JSON before startBoardBoot with zero fetch
 
   const backHtml = renderToStaticMarkup(<StandalonePageApp page={{ id: "page-dec-77", title: "Brief", story: null, glance: null, page_blocks: [], links: {} }} search="?drive=drive%3Aa" />);
   expect(backHtml).toContain('href="/#/drives/drive%3Aa"');
+  expect(backHtml).not.toContain("standalone-live-decision-link");
+  const liveDecHtml = renderToStaticMarkup(
+    <StandalonePageApp
+      page={{ id: "page-dec-77", title: "Brief", story: null, glance: null, page_blocks: [], links: {}, live_decision_href: "/#/drives/drive%3Aa/decisions/dec-77" }}
+      search="?drive=drive%3Aa"
+    />,
+  );
+  expect(liveDecHtml).toContain('class="standalone-live-decision-link');
+  expect(liveDecHtml).toContain('href="/#/drives/drive%3Aa/decisions/dec-77"');
+  expect(liveDecHtml).not.toContain("standalone-back-link");
+  expect(liveDecHtml).not.toContain("<button");
+  expect(liveDecHtml).not.toContain("<form");
+  expect(liveDecHtml).not.toContain("Waiting on you");
+  expect(resolveLiveDecisionHref("/#/drives/drive%3Aa/decisions/dec-77")).toBe("/#/drives/drive%3Aa/decisions/dec-77");
+  expect(resolveLiveDecisionHref("javascript:alert(1)")).toBeNull();
+  expect(resolveLiveDecisionHref("/#/drives/drive-1/pages/page-1")).toBeNull();
+  expect(parseRoute("#/drives/drive%3Aa/decisions/dec-77")).toEqual({ kind: "drive", driveId: "drive:a", decisionId: "dec-77" });
   expect(resolveStandaloneHref("/api/pages/page-dec-78", "?drive=drive%3Aa")).toBe("/api/pages/page-dec-78?drive=drive%3Aa");
   expect(resolveStandaloneHref("/api/drives/drive%3Aa/citations/r1", "?drive=drive%3Aa")).toBe("/api/drives/drive%3Aa/citations/r1");
   expect(resolveStandaloneHref("https://docs.example/spec", "?drive=drive%3Aa")).toBe("https://docs.example/spec");

@@ -11,12 +11,12 @@ export type Tone = "plain" | "info" | "good" | "warn" | "bad";
 export interface DecisionGlance { tone?: string | null; status?: string | null; changed?: string | null; next?: string | null }
 export interface ChangeDetailSections {
   title?: string | null; description?: string | null; summary?: string | null; refresher?: string | null;
-  stored_data?: string | null; surprise?: string | null; hate_most?: string | null; show_me?: string | null; plan?: string | null; port?: string | null;
+  stored_data?: string | null; surprise?: string | null; hate_most?: string | null; show_me?: string | null; plan?: string | null; port?: string | null; staging?: string | null;
 }
 export interface ChangeDetail {
   title?: string | null; body?: string | null; sections?: ChangeDetailSections | null; files?: readonly string[] | null;
   checks?: Readonly<Record<string, string>> | null; base?: string | null; branch?: string | null; url?: string | null;
-  recommended?: string | null; reason?: string | null;
+  recommended?: string | null; reason?: string | null; staging?: string | null;
 }
 export interface ChangeRenderContext { title?: string | null; recommended?: string | null; reason?: string | null; }
 export interface PageBlock {
@@ -28,7 +28,7 @@ export interface PageBlock {
 }
 export interface LinkedPageData {
   id: string; title: string; story: string | null; glance: DecisionGlance | null;
-  page_blocks: readonly PageBlock[]; links: LinkMap | null; withdrawn_reason?: string | null;
+  page_blocks: readonly PageBlock[]; links: LinkMap | null; withdrawn_reason?: string | null; live_decision_href?: string | null;
 }
 export interface RichTextProps { text?: string | null; links?: LinkMap | null; }
 export interface BlocksProps {
@@ -52,8 +52,9 @@ export function PageLinkProvider({ onOpenPage, children }: { onOpenPage: ((pageI
 const VALID_TONES = new Set<Tone>(["plain", "info", "good", "warn", "bad"]);
 const VALID_STATUS_STATES = new Set<StatusState>(["todo", "pending", "working", "waiting", "blocked", "failed", "done", "skipped", "stopped"]);
 const CHANGE_SECTION_KEYS: ReadonlyArray<keyof ChangeDetailSections & keyof PrSections> = [
-  "summary", "refresher", "stored_data", "surprise", "hate_most", "show_me", "plan", "port",
+  "summary", "refresher", "stored_data", "surprise", "hate_most", "show_me", "plan", "port", "staging",
 ];
+const LIVE_DECISION_HREF_RE = /^\/#\/drives\/([A-Za-z0-9._~:%+-]+)\/decisions\/([A-Za-z0-9._~:%+-]+)$/;
 const PAGE_ID_RE = /^page-dec-([0-9]+)$/;
 const LINKED_PAGE_ID_RE = /^page-[A-Za-z0-9._-]+$/;
 const RELATIVE_PATH_RE = /^\/[A-Za-z0-9][A-Za-z0-9._~/-]*(?:\?drive=[A-Za-z0-9._~:%+-]+)?$/;
@@ -357,7 +358,14 @@ function convertBlock(
       const rawSec = isRecord(det?.sections) ? det!.sections : isRecord(b.sections) ? (b.sections as Rec) : null;
       const desc = rw(rawSec?.description ?? det?.body ?? rawSec?.body), sections: PrSections = {};
       if (desc) sections.body = desc;
-      if (rawSec) for (const k of CHANGE_SECTION_KEYS) { const v = rw(rawSec[k]); if (v && (!desc || !desc.toLowerCase().includes(v.toLowerCase()))) sections[k] = v; }
+      if (rawSec) for (const k of CHANGE_SECTION_KEYS) {
+        const v = k === "staging" ? rw(rawSec[k]).replace(/\s+/g, " ") : rw(rawSec[k]);
+        if (v && (k === "staging" || !desc || !desc.toLowerCase().includes(v.toLowerCase()))) sections[k] = v;
+      }
+      if (!sections.staging) {
+        const stg = rw(det?.staging ?? b.staging).replace(/\s+/g, " ");
+        if (stg) sections.staging = stg;
+      }
       const checks: Record<string, string> = {}, rawChecks = isRecord(det?.checks) ? det!.checks : isRecord(b.checks) ? (b.checks as Rec) : null;
       if (rawChecks) for (const [k, v] of Object.entries(rawChecks)) if (nonEmptyText(k) && typeof v === "string" && v.trim()) checks[nonEmptyText(k)] = v.trim();
       const files = (Array.isArray(det?.files) ? det!.files : Array.isArray(b.files) ? (b.files as unknown[]) : []).map(nonEmptyText).filter(Boolean);
@@ -597,6 +605,12 @@ export function Blocks({ blocks, story = null, glance = null, links = null, chan
 
 /* ---------- Standalone read-only page boot contract (<script id="ccu-page">) ---------- */
 
+export function resolveLiveDecisionHref(raw: unknown): string | null {
+  if (typeof raw !== "string") return null;
+  const t = raw.trim();
+  return LIVE_DECISION_HREF_RE.test(t) && !t.includes("..") ? t : null;
+}
+
 export function parseStandalonePagePayload(raw: unknown): LinkedPageData | null {
   if (!isRecord(raw)) return null;
   const id = nonEmptyText(raw.id), title = nonEmptyText(raw.title) || id;
@@ -606,6 +620,7 @@ export function parseStandalonePagePayload(raw: unknown): LinkedPageData | null 
     return { id: id || "page", title: title || "Page", story: null, glance: null, page_blocks: [], links: {}, withdrawn_reason: withdrawnReason };
   }
   const rawBlocks = Array.isArray(raw.page_blocks) ? raw.page_blocks : Array.isArray(raw.blocks) ? raw.blocks : [];
+  const liveDecisionHref = resolveLiveDecisionHref(raw.live_decision_href);
   return {
     id: id || "page",
     title: title || "Page",
@@ -613,6 +628,7 @@ export function parseStandalonePagePayload(raw: unknown): LinkedPageData | null 
     glance: isRecord(raw.glance) ? (raw.glance as DecisionGlance) : null,
     page_blocks: rawBlocks as PageBlock[],
     links: isRecord(raw.links) ? (raw.links as LinkMap) : {},
+    ...(liveDecisionHref ? { live_decision_href: liveDecisionHref } : {}),
   };
 }
 
@@ -639,10 +655,15 @@ export function readStandalonePage(
 export function StandalonePageApp({ page, error = null, search }: { page: LinkedPageData | null; error?: string | null; search?: string }) {
   const withdrawnReason = nonEmptyText(page?.withdrawn_reason);
   const doc = React.useMemo(() => (page && !withdrawnReason ? toCcPageDoc(page, { standalone: true }) : null), [page, withdrawnReason]);
+  const liveDecisionHref = withdrawnReason ? null : resolveLiveDecisionHref(page?.live_decision_href);
   const driveId = readDriveFromSearch(search);
   return (
     <main id="standalone-page" className="standalone-page mx-auto flex w-full max-w-[56rem] flex-col gap-3 px-3 py-4 sm:px-5 sm:py-6" data-readonly-page="true" data-page-id={page?.id || undefined}>
-      {driveId && (
+      {liveDecisionHref ? (
+        <a className="standalone-live-decision-link inline-flex min-h-11 items-center gap-1.5 self-start text-[0.9375rem] font-semibold text-primary underline underline-offset-4 hover:opacity-80 [overflow-wrap:anywhere]" href={liveDecisionHref}>
+          Open live decision →
+        </a>
+      ) : driveId && (
         <a className="standalone-back-link inline-flex min-h-11 items-center gap-1.5 self-start text-[0.9375rem] font-semibold text-primary underline underline-offset-4 hover:opacity-80 [overflow-wrap:anywhere]" href={`/#/drives/${encodeURIComponent(driveId)}`}>
           ← Back to drive
         </a>
