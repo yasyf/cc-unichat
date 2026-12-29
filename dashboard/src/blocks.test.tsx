@@ -1,8 +1,19 @@
 import { expect, test } from "bun:test";
 import { renderToStaticMarkup } from "react-dom/server";
 import { project as projectArch, validate as validateArch, type ArchDoc } from "cc-ui/arch-map";
-import { Blocks, RichText, mergeLinkMaps, parseLinkedPageId, resolveLinkTarget, type PageBlock } from "./blocks";
-import { DecisionPanel, LinkedPageView, type DecisionItem } from "./decision";
+import {
+  archBlockKey,
+  Blocks,
+  mergeLinkMaps,
+  mountCcPageAfterPaint,
+  normalizeArchDoc,
+  parseLinkedPageId,
+  resolveLinkTarget,
+  RichText,
+  toCcPageDoc,
+  type PageBlock,
+} from "./cc-page";
+import { DecisionPanel, deriveDecisionView, LinkedPageView, type DecisionItem } from "./decision";
 
 test("RichText and split link maps enforce 4497c093 semantics and explicit {} deny-all", () => {
   expect(mergeLinkMaps(null, {})).toBeNull();
@@ -36,10 +47,10 @@ test("RichText and split link maps enforce 4497c093 semantics and explicit {} de
   expect(mapped).not.toContain("javascript:");
 });
 
-test("Blocks renders native evidence, pictures, folds, shared ./ui controls, and renderCustom", () => {
+test("Blocks delegates all standard blocks to one cc-page host per non-custom run and keeps renderCustom for custom blocks", () => {
   const blocks: PageBlock[] = [
     { kind: "text", text: "Check {page-dec-88|spec}, {/pages/dec-8|earlier}, [js](javascript:alert(1)), <img src=x>." },
-    { kind: "links", items: [{ target: "page-dec-89", label: "Note" }, { href: "javascript:alert(1)", label: "Blocked" }] },
+    { kind: "links", items: [{ target: "page-dec-89", label: "Note", note: "", description: "Fallback desc" }, { href: "javascript:alert(1)", label: "Blocked" }] },
     { kind: "table", title: "Latency", text: "Measured in ms.", columns: ["Opt", "p95"], rows: [["A", "12 ms"]] },
     { kind: "story", happened: "Queue grew.", matters: "Delays nightly jobs.", rulings: ["Keep it fast."] },
     { kind: "compare", options: [{ title: "Pool", recommended: true, points: ["+ Steady cost"] }, { title: "Burst" }] },
@@ -57,32 +68,31 @@ test("Blocks renders native evidence, pictures, folds, shared ./ui controls, and
   const html = renderToStaticMarkup(
     <Blocks blocks={blocks} renderCustom={(b) => <div data-custom-id={b.id}>custom-slot</div>} />,
   );
-  expect(html).toContain('href="/api/pages/page-dec-88"');
-  expect(html).toContain('href="/pages/dec-8"');
-  expect(html).toContain("[js](javascript:alert(1))");
-  expect(html).not.toContain('href="javascript:');
-  expect(html).toContain('class="evidence-table');
-  expect(html).toContain("evidence-cell-label");
-  expect(html).toContain('data-slot="card"');
-  expect(html).toContain('data-slot="badge"');
-  expect(html).toContain('data-slot="button"');
-  expect(html).toContain('data-slot="collapsible"');
-  expect(html).toContain('data-recommended="true"');
-  expect(html).toContain("pb-svg-chart");
-  expect(html).toContain("pb-diagram-group-title");
-  expect(html).toContain('data-node-id="b_gw"');
-  expect(html).toContain("max-w-none");
-  expect(html).toContain("Unsupported image source.");
-  expect(html).toContain('src="/assets/diagram.png"');
-  expect(html).toContain('<details class="pb-fold');
-  expect(html).toContain("pb-fold-cue");
-  expect(html).toContain('data-block-kind="group"');
+  // Single <cc-page> host for the contiguous non-custom run + custom TrialFrame slot
+  expect(html.match(/<cc-page\b/g)?.length).toBe(1);
+  expect(html).toContain('data-block-kind="custom"');
   expect(html).toContain('data-custom-id="trial-1"');
+
+  const doc = toCcPageDoc({ page_blocks: blocks });
+  expect(doc.blocks.map((b) => b.kind)).toEqual([
+    "text", "text", "table", "story", "compare", "chart", "diagram", "diagram", "text", "image", "text", "text", "text",
+  ]);
+  const text0 = doc.blocks[0]?.kind === "text" ? doc.blocks[0].text : "";
+  expect(text0).toContain("[spec](/api/pages/page-dec-88)");
+  expect(text0).toContain("[js](javascript:alert(1))");
+  const linksText = doc.blocks[1]?.kind === "text" ? doc.blocks[1].text : "";
+  expect(linksText).toContain("[Note](/api/pages/page-dec-89) — Fallback desc");
+  expect(linksText).toContain("- Blocked");
+  expect(linksText).not.toContain("javascript:");
+  expect(doc.blocks[8]?.kind === "text" ? doc.blocks[8].text : "").toBe("Unsupported image source.");
+  expect(doc.blocks[9]?.kind === "image" ? doc.blocks[9].src : "").toBe("/assets/diagram.png");
 
   const withoutCustom = renderToStaticMarkup(<Blocks blocks={[{ kind: "custom", id: "c1" }, { kind: "text", text: "{page-dec-88|plain}" }]} links={{}} />);
   expect(withoutCustom).not.toContain('data-block-kind="custom"');
-  expect(withoutCustom).not.toContain("<a ");
-  expect(withoutCustom).toContain(">plain</p>");
+  expect(withoutCustom).toContain("<cc-page");
+  expect(toCcPageDoc({ page_blocks: [{ kind: "text", text: "{page-dec-88|plain}" }], links: {} }).blocks).toEqual([
+    { kind: "text", text: "plain" },
+  ]);
 });
 
 test("DecisionPanel preserves distinct card Mermaid visual alongside page_blocks, deduplicates matching visuals, and retains consequences", () => {
@@ -111,32 +121,28 @@ test("DecisionPanel preserves distinct card Mermaid visual alongside page_blocks
     />,
   );
   expect(withDistinct).toContain('data-source="page_blocks"');
-  expect(withDistinct).toContain("Card pipeline flow");
-  expect(withDistinct).toContain('data-node-id="buf"');
-  expect(withDistinct).toContain("Page narrative without diagram.");
   expect(withDistinct).toContain("Absorbs nightly bursts.");
   expect(withDistinct).toContain("Saving…");
 
-  const withDuplicate = renderToStaticMarkup(
-    <DecisionPanel
-      decision={{
-        ...base,
-        page_blocks: [
-          ...base.page_blocks!,
-          { kind: "diagram", format: "mermaid", source: "flowchart LR\n ing[Ingest] --> buf[Ring buffer] --> sink[Archive sink]", caption: "Page pipeline flow" },
-        ],
-      }}
-      onAnswer={() => {}}
-      onUndo={() => {}}
-      onRetry={() => {}}
-    />,
-  );
-  expect(withDuplicate.match(/pb-svg-diagram/g)?.length).toBe(1);
-  expect(withDuplicate).toContain("Page pipeline flow");
-  expect(withDuplicate).not.toContain("Card pipeline flow");
+  const distinctDoc = toCcPageDoc({ page_blocks: deriveDecisionView(base).detailBlocks });
+  const distinctDiags = distinctDoc.blocks.filter((b) => b.kind === "diagram");
+  expect(distinctDiags.length).toBe(1);
+  expect(distinctDiags[0]?.kind === "diagram" ? distinctDiags[0].caption : "").toBe("Card pipeline flow");
+  expect(distinctDoc.blocks.some((b) => b.kind === "text" && b.text === "Page narrative without diagram.")).toBe(true);
+
+  const dupView = deriveDecisionView({
+    ...base,
+    page_blocks: [
+      ...base.page_blocks!,
+      { kind: "diagram", format: "mermaid", source: "flowchart LR\n ing[Ingest] --> buf[Ring buffer] --> sink[Archive sink]", caption: "Page pipeline flow" },
+    ],
+  });
+  const dupDiags = toCcPageDoc({ page_blocks: dupView.detailBlocks }).blocks.filter((b) => b.kind === "diagram");
+  expect(dupDiags.length).toBe(1);
+  expect(dupDiags[0]?.kind === "diagram" ? dupDiags[0].caption : "").toBe("Page pipeline flow");
 });
 
-test("Blocks validates pinned cc-ui arch-map metadata and renders public Mermaid flowchart forms without falling back to source", () => {
+test("cc-page adapter normalizes arch-map metadata (incl. underscore IDs and missing roles) and forwards Mermaid/DOT diagrams to built-in cc-page", () => {
   const archDoc: ArchDoc = {
     arch: 1,
     name: "pipeline-map",
@@ -148,14 +154,19 @@ test("Blocks validates pinned cc-ui arch-map metadata and renders public Mermaid
     ],
     nodes: [
       { id: "gw", kind: "service", name: "Write API", role: "Validates requests", group: "edge", status: "live", badges: [{ tone: "ok", text: "Ruled" }] },
-      { id: "wal", kind: "log", name: "Commit Log", role: "Appends entries", medium: "disk", group: "proc-a", status: "planned", badges: [{ tone: "ask", text: "Open: batch" }] },
+      {
+        id: "wal", kind: "log", name: "Commit Log", role: "Appends entries", medium: "disk", group: "proc-a", status: "planned",
+        badges: [{ tone: "ask", text: "Open: batch" }],
+        holds: [{ text: "WAL frames", note: "fsync per batch", sealed: true }],
+        nodes: [{ id: "wal-writer", kind: "worker", name: "Batch writer", role: "Flushes frames" }],
+      },
       { id: "old", kind: "store", name: "Old Index", role: "Legacy scan", medium: "disk", group: "host-a", status: "retired", badges: [{ tone: "warn", text: "Retiring" }] },
     ],
     edges: [
-      { from: "gw", to: "wal", kind: "sync", label: "append" },
+      { from: "gw", to: "wal-writer", kind: "sync", label: "append" },
       { from: "gw", to: "old", kind: "control", label: "shadow" },
     ],
-    stories: [{ id: "happy", label: "Write path", steps: [{ from: "gw", to: "wal", say: "Appends durably" }] }],
+    stories: [{ id: "happy", label: "Write path", steps: [{ from: "gw", to: "wal-writer", say: "Appends durably" }] }],
     notes: [{ on: "wal", text: "Target < 10 ms fsync" }],
   };
 
@@ -166,57 +177,43 @@ test("Blocks validates pinned cc-ui arch-map metadata and renders public Mermaid
     ["host-a", "Worker host", undefined],
     ["proc-a", "Compactor process", "host-a"],
   ]);
-  expect(projected.blocks.map((b) => [b.id, b.group, b.status, b.badges?.map((x) => `${x.tone}:${x.text}`)])).toEqual([
-    ["gw", "edge", "live", ["ok:Ruled"]],
-    ["wal", "proc-a", "planned", ["ask:Open: batch"]],
-    ["old", "host-a", "retired", ["warn:Retiring"]],
+
+  // Legacy arch with underscore IDs and missing name/role normalizes to valid cc-ui/arch-map
+  const legacy = normalizeArchDoc({
+    title: "Legacy map",
+    nodes: [{ id: "api_gw" }, { id: "db_main", medium: "disk" }],
+    edges: [{ from: "api_gw", to: "db_main", label: "writes" }, { from: "api_gw", to: "api_gw" }],
+    stories: [{ label: "Write", steps: [{ from: "api_gw", to: "db_main", say: "Writes row" }] }],
+    notes: [{ on: "db_main", text: "Primary" }],
+  });
+  expect(legacy).not.toBeNull();
+  expect(validateArch(legacy!)).toEqual([]);
+  expect(legacy!.nodes[0]?.role).toBe("api_gw");
+
+  // Unrecoverable arch falls back to JSON code block
+  const emptyArchDoc = toCcPageDoc({ page_blocks: [{ kind: "diagram", arch: { nodes: [] }, caption: "Broken" }] });
+  expect(emptyArchDoc.blocks[0]).toEqual({ kind: "code", language: "json", source: '{\n  "nodes": []\n}', caption: "Broken" });
+
+  // Mermaid (with invisible links & forward subgraphs) and DOT pass straight to cc-page built-in renderer
+  const flowBlocks = toCcPageDoc({
+    page_blocks: [
+      { kind: "visual", visual: "mermaid", title: "Upload flow", caption: "Before vs after", source: 'flowchart LR\n  Before ~~~ After\n  subgraph Before["Before"]\n    b1[Ingest] --> b2[Check]\n  end\n  subgraph After["After"]\n    a1[Ingest] --> a2[Fast check]\n  end' },
+      { kind: "visual", visual: "dot", caption: "DOT graph", source: "digraph { a -> b }" },
+    ],
+  }).blocks;
+  expect(flowBlocks).toEqual([
+    {
+      kind: "diagram",
+      format: "mermaid",
+      title: "Upload flow",
+      caption: "Before vs after",
+      source: 'flowchart LR\n  Before ~~~ After\n  subgraph Before["Before"]\n    b1[Ingest] --> b2[Check]\n  end\n  subgraph After["After"]\n    a1[Ingest] --> a2[Fast check]\n  end',
+    },
+    { kind: "diagram", format: "dot", caption: "DOT graph", source: "digraph { a -> b }" },
   ]);
-
-  const flowSrc = [
-    "flowchart TD",
-    "  %% Synthetic public flowchart forms",
-    '  client(["Browser (v2)<br/>client"]):::live;',
-    '  subgraph backend["Backend cluster"]',
-    '    gw["API [edge]"]:::live',
-    '    dec{"Quota ok?"}',
-    '    db[("Store (NVMe)")]',
-    '    audit[["Audit log"]]',
-    "  end",
-    "  client -- HTTPS --> gw; gw --> dec",
-    "  dec -->|Yes| db & audit",
-    "  dec -. 1.5s retry .-> retry([Retry queue])",
-    "  db ==>|flush| sink((Archive))",
-    "  classDef live fill:#eef",
-  ].join("\n");
-
-  const html = renderToStaticMarkup(
-    <Blocks
-      blocks={[
-        { kind: "visual", visual: "arch", source: JSON.stringify(archDoc) },
-        { kind: "visual", visual: "mermaid", source: flowSrc, caption: "Request pipeline" },
-        { kind: "visual", visual: "mermaid", source: "flowchart TD\n  A --> --> [" },
-        { kind: "visual", visual: "mermaid", source: "sequenceDiagram\n  Alice->>Bob: Hello" },
-      ]}
-    />,
-  );
-
-  expect(html).toContain("Pipeline architecture: settled vs planned");
-  expect(html).toContain("Appends durably");
-  expect(html).toContain('data-group-id="backend"');
-  expect(html).toContain("Backend cluster");
-  expect(html).toContain("Browser (v2)");
-  expect(html).toContain("API [edge]");
-  expect(html).toContain("Quota ok?");
-  expect(html).toContain("1.5s retry");
-  expect(html).toContain("HTTPS");
-  expect(html).toContain("Archive");
-  expect(html).toContain("<polygon");
-  expect(html.match(/pb-code-wrap/g)?.length).toBe(2);
-  expect(html).toContain("--&gt; --&gt; [");
-  expect(html).toContain("sequenceDiagram");
 });
 
-test("Blocks renders kind:change detail without duplication, preserves nonduplicated sections, ignores staging, and handles null detail", () => {
+test("toCcPageDoc maps kind:change detail without duplication, omits staging, preserves authored text once, and handles null detail", () => {
   const detail = {
     title: "Raw PR title",
     body: "Raw body superseded by description",
@@ -235,40 +232,37 @@ test("Blocks renders kind:change detail without duplication, preserves nonduplic
     reason: "Checks cover all flag aliases.",
     staging: "https://staging.example/should-not-render",
   };
-  const html = renderToStaticMarkup(
-    <Blocks
-      blocks={[
-        { kind: "change", change: "acme/widgets#7", change_detail: detail },
-        { kind: "change", change: "acme/widgets#8", change_detail: null },
-      ]}
-      links={{ "page-report-1": "/api/pages/page-report-1" }}
-      changeContext={{ title: "Approve widget flag?", recommended: "Approve", reason: "Checks cover all flag aliases." }}
-    />,
-  );
-  expect(html).toContain('data-change-id="acme/widgets#7"');
-  expect(html).toContain("Clean PR title");
-  expect(html).not.toContain("Raw PR title");
-  expect(html).toContain('href="/api/pages/page-report-1"');
-  expect(html).not.toContain("Raw body superseded by description");
-  expect(html).toContain('data-section="refresher"');
-  expect(html).toContain("Comment refresher: keeps existing CLI flags working.");
-  expect(html.match(/No schema migration\./g)?.length).toBe(1);
-  expect(html).not.toContain("staging.example");
-  expect(html).toContain("feat/flags");
-  expect(html).toContain("main");
-  expect(html).toContain('href="https://github.com/acme/widgets/pull/7"');
-  expect(html).toContain("Checks (1/3 passed, 1 failed)");
-  expect(html).toContain("src/flags.py");
-  expect(html).not.toContain("change-detail-recommendation");
-  expect(html).toContain('data-change-id="acme/widgets#8"');
-  expect(html).toContain('data-change-detail="unavailable"');
-  expect(html).toContain("Change details unavailable.");
+  const doc = toCcPageDoc({
+    page_blocks: [
+      { kind: "change", change: "acme/widgets#7", text: "Intro note.", change_detail: detail },
+      { kind: "change", change: "acme/widgets#8", change_detail: null },
+      { kind: "change", change: "acme/widgets#9", change_detail: { ...detail, url: "javascript:alert(1)" } },
+    ],
+    links: { "page-report-1": "/api/pages/page-report-1" },
+    changeContext: { title: "Approve widget flag?", recommended: "Approve", reason: "Checks cover all flag aliases." },
+  });
 
-  const unsafeUrl = renderToStaticMarkup(
-    <Blocks blocks={[{ kind: "change", change: "acme/widgets#9", change_detail: { ...detail, url: "javascript:alert(1)" } }]} />,
-  );
-  expect(unsafeUrl).not.toContain("javascript:");
-  expect(unsafeUrl).toContain("change-detail-recommendation");
+  // Matching outer recommendation is suppressed; intro text stays only on block.text (not duplicated into sections.summary)
+  expect(doc.blocks[0]?.kind).toBe("change");
+  if (doc.blocks[0]?.kind === "change") {
+    expect(doc.blocks[0].title).toBe("Clean PR title");
+    expect(doc.blocks[0].text).toBe("Intro note.");
+    expect(doc.blocks[0].sections?.summary).toBeUndefined();
+    expect(doc.blocks[0].sections?.body).toContain("[rollout spec](/api/pages/page-report-1)");
+    expect(doc.blocks[0].sections?.refresher).toBe("Comment refresher: keeps existing CLI flags working.");
+    expect(doc.blocks[0].sections?.stored_data).toBeUndefined();
+    expect(doc.blocks[0].sections?.staging).toBeUndefined();
+    expect(doc.blocks[0].url).toBe("https://github.com/acme/widgets/pull/7");
+    expect(doc.blocks[0].files).toEqual(["src/flags.py", "tests/test_flags.py"]);
+    expect(doc.blocks[0].checks).toEqual({ unit: "pass", smoke: "fail", lint: "pending" });
+  }
+  expect(doc.blocks[1]).toEqual({
+    kind: "callout",
+    tone: "plain",
+    title: "acme/widgets#8",
+    text: "Change `acme/widgets#8`\n\nChange details unavailable.",
+  });
+  expect(doc.blocks[2]?.kind === "change" ? doc.blocks[2].url : "bad").toBeUndefined();
 
   expect(parseLinkedPageId("/api/pages/page-report-1")).toBe("page-report-1");
   expect(parseLinkedPageId("/api/pages/page%2Dreport%2D2")).toBe("page-report-2");
@@ -277,37 +271,32 @@ test("Blocks renders kind:change detail without duplication, preserves nonduplic
   expect(parseLinkedPageId("https://docs.example/api/pages/page-report-1")).toBeNull();
 });
 
-test("DecisionPanel keeps card change block and distinct extra card text with page_blocks; LinkedPageView renders read-only options without answer controls", () => {
-  const decHtml = renderToStaticMarkup(
-    <DecisionPanel
-      decision={{
-        id: "dec-pr-1",
-        title: "Merge widget rename?",
-        story: "Flag cleanup lead.",
-        recommended: "Approve",
-        reason: "Flag alias preserved.",
-        options: [{ id: "o1", label: "Approve" }, { id: "o2", label: "Hold" }],
-        glance: { tone: "warn", status: "Ready for review", changed: "Added smoke check", next: "Pick option" },
-        card_blocks: [
-          { kind: "text", text: "Canary runs 24h before full cutover." },
-          { kind: "text", text: "Flag cleanup lead." },
-          { kind: "text", text: "Additional rollout context." },
-          { kind: "change", change: "acme/widgets#7", change_detail: { title: "Rename widget flag", body: "Updates CLI.", files: ["src/cli.py"], checks: { unit: "pass" }, base: "main", branch: "feat/rename", url: "https://github.com/acme/widgets/pull/7", recommended: "Approve", reason: "Flag alias preserved." } },
-        ],
-        page_blocks: [{ kind: "text", text: "Additional rollout context." }],
-      }}
-      onAnswer={() => {}}
-      onUndo={() => {}}
-      onRetry={() => {}}
-    />,
-  );
-  expect(decHtml).toContain('data-tone="warn"');
-  expect(decHtml).toContain("Added smoke check");
-  expect(decHtml).toContain('data-change-id="acme/widgets#7"');
-  expect(decHtml.match(/Flag cleanup lead\./g)?.length).toBe(1);
-  expect(decHtml.match(/Canary runs 24h before full cutover\./g)?.length).toBe(1);
-  expect(decHtml.match(/Additional rollout context\./g)?.length).toBe(1);
-  expect(decHtml.match(/Flag alias preserved\./g)?.length).toBe(1);
+test("DecisionPanel keeps card change block and extra text; LinkedPageView uses cc-page + TrialFrame for custom applets", () => {
+  const dec = {
+    id: "dec-pr-1",
+    title: "Merge widget rename?",
+    story: "Flag cleanup lead.",
+    recommended: "Approve",
+    reason: "Flag alias preserved.",
+    options: [{ id: "o1", label: "Approve" }, { id: "o2", label: "Hold" }],
+    glance: { tone: "warn", status: "Ready for review", changed: "Added smoke check", next: "Pick option" },
+    card_blocks: [
+      { kind: "text", text: "Canary runs 24h before full cutover." },
+      { kind: "text", text: "Flag cleanup lead." },
+      { kind: "text", text: "Additional rollout context." },
+      { kind: "change", change: "acme/widgets#7", change_detail: { title: "Rename widget flag", body: "Updates CLI.", files: ["src/cli.py"], checks: { unit: "pass" }, base: "main", branch: "feat/rename", url: "https://github.com/acme/widgets/pull/7", recommended: "Approve", reason: "Flag alias preserved." } },
+    ],
+    page_blocks: [{ kind: "text", text: "Additional rollout context." }],
+  };
+  const view = deriveDecisionView(dec);
+  const detailDoc = toCcPageDoc({
+    page_blocks: view.detailBlocks,
+    changeContext: { title: dec.title, recommended: view.recommended, reason: view.reason },
+  });
+  expect(detailDoc.blocks.some((b) => b.kind === "change" && b.key === "acme/widgets#7")).toBe(true);
+  expect(detailDoc.blocks.filter((b) => b.kind === "text" && b.text === "Canary runs 24h before full cutover.").length).toBe(1);
+  expect(detailDoc.blocks.filter((b) => b.kind === "text" && b.text === "Additional rollout context.").length).toBe(1);
+  expect(detailDoc.blocks.some((b) => b.kind === "callout")).toBe(false);
 
   const pageHtml = renderToStaticMarkup(
     <LinkedPageView
@@ -321,40 +310,26 @@ test("DecisionPanel keeps card change block and distinct extra card text with pa
         glance: { tone: "info", status: "Complete", changed: "Added visual", next: "Compare {page-report-2|Appendix}" },
         page_blocks: [
           { kind: "table", title: "Metrics", columns: ["Metric", "Value"], rows: [["P95", "12 ms"]] },
+          { kind: "custom", id: "try-linked", title: "Try simulator", html: "<div id='app'></div>", code: "window.kit.ui.mount('#app', null);" },
           {
             kind: "options",
+            card: "dec-live-1",
             recommended: "Keep buffer",
             reason: "Smooths nightly bursts.",
-            options: [
-              { label: "Keep buffer", detail: "Absorbs spikes.", cost: "+16 MB RAM" },
-              { label: "Direct write", detail: "Lower RAM, blocks on burst." },
-            ],
+            options: [{ label: "Keep buffer", detail: "Absorbs spikes.", cost: "+16 MB RAM" }],
           },
-          { kind: "links", items: [{ label: "Docs", target: "https://docs.example/run" }, { label: "Withdrawn", target: "page-withdrawn" }] },
         ],
-        links: {
-          "page-report-2": "/api/pages/page-report-2",
-          "page-withdrawn": null,
-          "https://docs.example/run": "https://docs.example/run",
-        },
+        links: { "page-report-2": "/api/pages/page-report-2", "page-withdrawn": null },
       }}
     />,
   );
   expect(pageHtml).toContain('href="#/drives/drive%3Aa"');
   expect(pageHtml).toContain("Rich benchmark report");
-  expect(pageHtml).toContain('data-tone="info"');
-  expect(pageHtml).toContain("Added visual");
-  expect(pageHtml).toContain('href="/api/pages/page-report-2"');
-  expect(pageHtml).toContain("Withdrawn");
-  expect(pageHtml).not.toContain("page-withdrawn");
-  expect(pageHtml).toContain('data-readonly-options="true"');
-  expect(pageHtml).toContain("Keep buffer");
-  expect(pageHtml).toContain("Absorbs spikes.");
-  expect(pageHtml).toContain("+16 MB RAM");
-  expect(pageHtml).toContain("Smooths nightly bursts.");
+  expect(pageHtml).toContain("<cc-page");
+  expect(pageHtml).toContain('class="pb-custom-frame"');
+  expect(pageHtml).toContain('data-cc-page="dashboard"');
   expect(pageHtml).not.toContain("<button");
   expect(pageHtml).toContain('href="/api/pages/page-report-1?drive=drive%3Aa"');
-  expect(pageHtml).not.toContain("format=json");
 
   const emptyHtml = renderToStaticMarkup(
     <LinkedPageView
@@ -365,4 +340,116 @@ test("DecisionPanel keeps card change block and distinct extra card text with pa
   );
   expect(emptyHtml).toContain("Appendix");
   expect(emptyHtml).toContain("No additional details on this page.");
+});
+
+test("DecisionPanel paints enabled answer buttons before deferred cc-page details mount, keeps lead immediate, avoids blanking on cleanup, and cancels stale mounts", async () => {
+  const archDoc: ArchDoc = {
+    arch: 1,
+    name: "order-map",
+    title: "Synthetic write pipeline",
+    nodes: [
+      { id: "api", kind: "service", name: "Write API", role: "Accepts requests" },
+      { id: "log", kind: "log", name: "Commit Log", role: "Appends entries", medium: "disk" },
+    ],
+    edges: [{ from: "api", to: "log", kind: "sync", label: "append" }],
+  };
+  expect(validateArch(archDoc)).toEqual([]);
+  const archJson = JSON.stringify(archDoc);
+
+  expect(archBlockKey({ kind: "visual", visual: "arch", source: `  ${archJson}\n` })).toBe(archBlockKey({ kind: "diagram", arch: JSON.parse(archJson) }));
+  expect(archBlockKey({ kind: "diagram", arch: { ...archDoc, title: "Updated map" } })).not.toBe(archBlockKey({ kind: "diagram", arch: archDoc }));
+
+  const html = renderToStaticMarkup(
+    <DecisionPanel
+      decision={{
+        id: "dec-order",
+        title: "Choose synthetic write path",
+        options: [{ id: "o-fast", label: "Fast path" }, { id: "o-safe", label: "Safe path" }],
+        card_blocks: [{ kind: "story", beats: [{ label: "Now", text: "Queue fills" }, { label: "Next", text: "Ring buffers" }] }],
+        page_blocks: [{ kind: "visual", visual: "arch", source: archJson }],
+      }}
+      onAnswer={() => {}}
+      onUndo={() => {}}
+      onRetry={() => {}}
+    />,
+  );
+  const titleIdx = html.indexOf("Choose synthetic write path");
+  const btnIdx = html.indexOf('data-option-id="o-fast"');
+  const detailsIdx = html.indexOf('class="decision-blocks');
+  expect(titleIdx).toBeGreaterThan(-1);
+  expect(btnIdx).toBeGreaterThan(titleIdx);
+  expect(detailsIdx).toBeGreaterThan(btnIdx);
+  const btnTag = html.match(/<button[^>]*data-option-id="o-fast"[^>]*>/)?.[0] ?? "";
+  expect(btnTag).not.toBe("");
+  expect(btnTag).not.toMatch(/\sdisabled(?:=|\s|>)/);
+
+  const g = globalThis as Record<string, unknown>;
+  const saved = {
+    requestAnimationFrame: g.requestAnimationFrame,
+    cancelAnimationFrame: g.cancelAnimationFrame,
+    setTimeout: g.setTimeout,
+    clearTimeout: g.clearTimeout,
+  };
+  try {
+    let nextId = 1;
+    const rafs = new Map<number, () => void>(), timers = new Map<number, () => void>();
+    g.requestAnimationFrame = (cb: () => void) => { const id = nextId++; rafs.set(id, cb); return id; };
+    g.cancelAnimationFrame = (id: number) => { rafs.delete(id); };
+    g.setTimeout = (cb: () => void) => { const id = nextId++; timers.set(id, cb); return id; };
+    g.clearTimeout = (id: number) => { timers.delete(id); };
+
+    const events: string[] = [];
+    let mounts = 0, nulls = 0;
+    const fakeHost = {
+      isConnected: true,
+      set doc(val: unknown) { if (val) { mounts += 1; events.push("cc-page-mount"); } else { nulls += 1; } },
+      get doc() { return null; },
+    } as unknown as HTMLElement & { doc: null };
+    const doc = toCcPageDoc({ page_blocks: [{ kind: "diagram", arch: archDoc }] });
+    const ready = () => Promise.resolve();
+
+    // Immediate mount (used for lead story/glance above buttons) does not wait for rAF
+    const immediateCleanup = mountCcPageAfterPaint(() => fakeHost, () => doc, { defer: false, ensureDefined: ready });
+    await Promise.resolve();
+    expect(mounts).toBe(1);
+    immediateCleanup();
+    expect(nulls).toBe(0);
+
+    // Deferred mount (used for details below buttons) waits for rAF -> paint -> timer and never blanks doc on cleanup
+    events.length = 0;
+    events.push("commit");
+    const cleanup = mountCcPageAfterPaint(() => fakeHost, () => doc, { defer: true, ensureDefined: ready });
+    expect(mounts).toBe(1);
+
+    for (const [id, cb] of Array.from(rafs)) { rafs.delete(id); events.push("raf-before-paint"); cb(); }
+    expect(mounts).toBe(1);
+    events.push("paint");
+    events.push("answer-input");
+
+    for (const [id, cb] of Array.from(timers)) { timers.delete(id); cb(); }
+    await Promise.resolve();
+    expect(mounts).toBe(2);
+    expect(events).toEqual(["commit", "raf-before-paint", "paint", "answer-input", "cc-page-mount"]);
+    cleanup();
+    expect(nulls).toBe(0);
+
+    const cancelBeforeRaf = mountCcPageAfterPaint(() => fakeHost, () => doc, { defer: true, ensureDefined: ready });
+    cancelBeforeRaf();
+    for (const [id, cb] of Array.from(rafs)) { rafs.delete(id); cb(); }
+    for (const [id, cb] of Array.from(timers)) { timers.delete(id); cb(); }
+    await Promise.resolve();
+    expect(mounts).toBe(2);
+
+    const cancelAfterRaf = mountCcPageAfterPaint(() => fakeHost, () => doc, { defer: true, ensureDefined: ready });
+    for (const [id, cb] of Array.from(rafs)) { rafs.delete(id); cb(); }
+    cancelAfterRaf();
+    for (const [id, cb] of Array.from(timers)) { timers.delete(id); cb(); }
+    await Promise.resolve();
+    expect(mounts).toBe(2);
+  } finally {
+    for (const [k, v] of Object.entries(saved)) {
+      if (v === undefined) delete g[k];
+      else g[k] = v;
+    }
+  }
 });

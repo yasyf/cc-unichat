@@ -1,5 +1,6 @@
 import { expect, test } from "bun:test";
 import { renderToStaticMarkup } from "react-dom/server";
+import { toCcPageDoc } from "./cc-page";
 import { ApprovalView, DriveContext, driveSpendUrl, fetchDriveSpend, normalizeSpend, resolveApprovalOutcome } from "./context";
 import { linkedPageJsonUrl, parseRoute } from "./use-board";
 
@@ -71,7 +72,7 @@ test("DriveContext normalizes spend, renders $0.00/today collapsed with zero eag
   }
 });
 
-test("ApprovalView reuses ChangeDetailView with top-level links, nonduplicated sections, single Approve guard, and null detail fallback", () => {
+test("ApprovalView delegates change_detail to cc-page with top-level links, nonduplicated sections, single Approve guard, and null detail fallback", () => {
   const detail = {
     title: "Rename the synthetic widget flag",
     body: "Fallback body",
@@ -106,39 +107,41 @@ test("ApprovalView reuses ChangeDetailView with top-level links, nonduplicated s
     />,
   );
   expect(authHtml.match(/Rename the synthetic widget flag/g)?.length).toBe(1);
-  expect(authHtml).toContain('href="/api/pages/page-report-1"');
-  expect(authHtml).toContain("Rich benchmark report");
-  expect(authHtml).not.toContain("{page-report-1|");
-  expect(authHtml).toContain("Withdrawn note");
-  expect(authHtml).toContain("Unmapped note");
-  expect(authHtml).not.toContain("page-withdrawn");
-  expect(authHtml).not.toContain("page-unmapped");
-  expect(authHtml).toContain("Comment refresher: safe to merge ahead of release.");
-  expect(authHtml).not.toContain("Fallback body");
-  expect(authHtml).toContain("Checks (2/2 passed)");
-  expect(authHtml).toContain("src/flags.py");
-  expect(authHtml).toContain("All checks green.");
+  expect(authHtml).toContain('data-change-detail="ready"');
+  expect(authHtml).toContain("<cc-page");
   expect(authHtml.match(/approval-approve/g)?.length).toBe(1);
 
+  const authDoc = toCcPageDoc({
+    page_blocks: [{ kind: "change", change: "acme/widgets#7", change_detail: detail }],
+    links: { "page-report-1": "/api/pages/page-report-1", "page-withdrawn": null },
+    changeContext: { title: "Rename the synthetic widget flag" },
+  });
+  expect(authDoc.blocks[0]).toEqual({ kind: "callout", tone: "info", title: "Recommended: Approve", text: "All checks green." });
+  const changeBlk = authDoc.blocks[1];
+  expect(changeBlk?.kind).toBe("change");
+  if (changeBlk?.kind === "change") {
+    expect(changeBlk.title).toBe("acme/widgets#7");
+    expect(changeBlk.sections?.body).toContain("[Rich benchmark report](/api/pages/page-report-1)");
+    expect(changeBlk.sections?.body).toContain("Withdrawn note");
+    expect(changeBlk.sections?.body).toContain("Unmapped note");
+    expect(changeBlk.sections?.body).not.toContain("page-withdrawn");
+    expect(changeBlk.sections?.body).not.toContain("page-unmapped");
+    expect(changeBlk.sections?.refresher).toBe("Comment refresher: safe to merge ahead of release.");
+    expect(changeBlk.sections?.body).not.toContain("Fallback body");
+    expect(changeBlk.checks).toEqual({ unit: "pass", lint: "pass" });
+    expect(changeBlk.files).toEqual(["src/flags.py"]);
+  }
+
   // When top-level links is absent/empty, unmapped refs render plain label with no guessed URLs or raw tokens
-  const unmappedHtml = renderToStaticMarkup(
-    <ApprovalView
-      driveId="drive:a"
-      authorized={false}
-      approval={{
-        drive_id: "drive:a",
-        id: "acme/widgets#7",
-        title: "Rename the synthetic widget flag",
-        head: "0123456789abcdef",
-        checks: "green",
-        change_detail: detail,
-        links: {},
-      }}
-    />,
-  );
-  expect(unmappedHtml).toContain("Rich benchmark report");
-  expect(unmappedHtml).not.toContain("/api/pages/page-report-1");
-  expect(unmappedHtml).not.toContain("{page-report-1|");
+  const unmappedDoc = toCcPageDoc({
+    page_blocks: [{ kind: "change", change: "acme/widgets#7", change_detail: detail }],
+    links: {},
+    changeContext: { title: "Rename the synthetic widget flag" },
+  });
+  const unmappedBody = unmappedDoc.blocks[1]?.kind === "change" ? unmappedDoc.blocks[1].sections?.body ?? "" : "";
+  expect(unmappedBody).toContain("Rich benchmark report");
+  expect(unmappedBody).not.toContain("/api/pages/page-report-1");
+  expect(unmappedBody).not.toContain("{page-report-1|");
 
   const nullHtml = renderToStaticMarkup(
     <ApprovalView
@@ -156,8 +159,11 @@ test("ApprovalView reuses ChangeDetailView with top-level links, nonduplicated s
     />,
   );
   expect(nullHtml).toContain('data-change-detail="unavailable"');
-  expect(nullHtml).toContain("Change details unavailable.");
+  expect(nullHtml).toContain("<cc-page");
   expect(nullHtml).not.toContain("approval-approve");
+  expect(toCcPageDoc({ page_blocks: [{ kind: "change", change: "acme/widgets#7", change_detail: null }], links: {} }).blocks).toEqual([
+    { kind: "callout", tone: "plain", title: "acme/widgets#7", text: "Change `acme/widgets#7`\n\nChange details unavailable." },
+  ]);
 
   const railHtml = renderToStaticMarkup(
     <DriveContext

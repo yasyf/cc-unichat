@@ -3,7 +3,7 @@ import { createRequestId, fetchJson, isPositiveInt, isPositiveSec, isRecord, non
 import type { ActionResult, AskPayload, QuestionPayload, StopPayload } from "./actions";
 import type { ApprovalDetail, ApproveRequest, ApproveResult, DriveContextData } from "./context";
 import { canUndoRetained, normalizeOptions, type AnswerPayload, type DecisionGlance, type DecisionItem, type DecisionNotice, type DecisionOption, type InFlightAction, type LinkedPageData, type PendingRetry } from "./decision";
-import { mergeLinkMaps, type LinkMap, type PageBlock } from "./blocks";
+import { mergeLinkMaps, type LinkMap, type PageBlock } from "./cc-page";
 
 interface Decision extends DecisionItem {
   page_content_url?: string | null;

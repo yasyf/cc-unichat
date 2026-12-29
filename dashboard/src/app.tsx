@@ -2,27 +2,15 @@ import * as React from "react";
 import { flushSync } from "react-dom";
 import { createRoot } from "react-dom/client";
 import { ItemQuestionsSection, QuestionsCard, useScopedQuestions } from "./actions";
-import { Blocks, PageLinkProvider, type LinkMap, type PageBlock } from "./blocks";
+import { ensureCcPageDefined, PageLinkProvider, readStandalonePage, StandalonePageApp } from "./cc-page";
 import { ApprovalView, DriveContext } from "./context";
-import { DecisionPanel, LinkedPageView, renderCustomTrial, WaitingList } from "./decision";
+import { DecisionPanel, LinkedPageView, WaitingList } from "./decision";
 import { DriveHeader } from "./drive-header";
 import { KeyboardShortcuts } from "./shortcuts";
 import { isDrivePaused, isPositiveInt, nonEmptyText } from "./types";
 import { startBoardBoot, useBoard } from "./use-board";
 
 const APP_START_MS = typeof performance !== "undefined" ? performance.now() : 0;
-
-export function renderBlocks(blocks: readonly PageBlock[], opts?: { links?: LinkMap | null }): DocumentFragment {
-  const host = document.createElement("div");
-  const root = createRoot(host);
-  flushSync(() => {
-    root.render(<Blocks blocks={blocks} links={opts?.links ?? null} renderCustom={renderCustomTrial} />);
-  });
-  const frag = document.createDocumentFragment();
-  for (const child of Array.from(host.childNodes)) frag.appendChild(child.cloneNode(true));
-  root.unmount();
-  return frag;
-}
 
 export function DashboardApp() {
   const board = useBoard();
@@ -162,23 +150,42 @@ export function DashboardApp() {
   );
 }
 
+export function bootApp(
+  doc: Pick<Document, "getElementById">,
+  mountNode: HTMLElement,
+  opts: { startBoot?: typeof startBoardBoot; render?: (node: React.ReactElement) => void; ensurePage?: () => Promise<void> } = {},
+): "standalone" | "dashboard" {
+  const renderInto = opts.render ?? ((el: React.ReactElement) => {
+    const root = createRoot(mountNode);
+    flushSync(() => { root.render(el); });
+  });
+  const embedded = readStandalonePage(doc);
+  if (embedded.found) {
+    const ensure = opts.ensurePage ?? ensureCcPageDefined;
+    void ensure().then(() => {
+      renderInto(<StandalonePageApp page={embedded.page} error={embedded.error} />);
+    });
+    return "standalone";
+  }
+  void (opts.ensurePage ?? ensureCcPageDefined)();
+  const boot = (opts.startBoot ?? startBoardBoot)();
+  if (typeof window !== "undefined") window.__ccuPerf = { bootMs: boot?.t0 ?? null, appStartMs: APP_START_MS, mountEndMs: 0 };
+  const mount = () => {
+    renderInto(<DashboardApp />);
+    if (typeof window !== "undefined" && window.__ccuPerf) window.__ccuPerf.mountEndMs = performance.now();
+  };
+  if (boot) {
+    let done = false;
+    const go = () => { if (!done) { done = true; mount(); } };
+    const timer = setTimeout(go, 120);
+    void boot.readyP.finally(() => { clearTimeout(timer); go(); });
+  } else {
+    mount();
+  }
+  return "dashboard";
+}
+
 if (typeof document !== "undefined") {
   const mountNode = document.getElementById("root");
-  if (mountNode) {
-    const boot = startBoardBoot();
-    if (typeof window !== "undefined") window.__ccuPerf = { bootMs: boot?.t0 ?? null, appStartMs: APP_START_MS, mountEndMs: 0 };
-    const mount = () => {
-      const root = createRoot(mountNode);
-      flushSync(() => { root.render(<DashboardApp />); });
-      if (typeof window !== "undefined" && window.__ccuPerf) window.__ccuPerf.mountEndMs = performance.now();
-    };
-    if (boot) {
-      let done = false;
-      const go = () => { if (!done) { done = true; mount(); } };
-      const timer = setTimeout(go, 120);
-      void boot.readyP.finally(() => { clearTimeout(timer); go(); });
-    } else {
-      mount();
-    }
-  }
+  if (mountNode) bootApp(document, mountNode);
 }

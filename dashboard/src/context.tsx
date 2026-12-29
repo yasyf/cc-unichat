@@ -2,7 +2,7 @@ import * as React from "react";
 import { cn } from "cn";
 import { ActionStatusLine, CoordinatorAsk, StopWorkerControl, useDriveAsk, useDriveStop, type ActionResult, type AskPayload, type QuestionItem, type QuestionTarget, type StopPayload } from "./actions";
 import { Activity, hasActivity, type ActivityMomentInput } from "./activity";
-import { ChangeDetailView, normalizeChangeDetail, type ChangeDetail, type LinkMap } from "./blocks";
+import { CcPageView, toCcPageDoc, type ChangeDetail, type LinkMap } from "./cc-page";
 import { FinishedWorkers, RunSteps, useScopedPages } from "./run-steps";
 import { Badge, badgeVariants, Button, Card, CardContent, CardHeader, CardTitle, ChevronIcon, Collapsible, CollapsibleContent, CollapsibleTrigger, ITEM_CLS, LIST_CLS, ROW_CLS, statusVariant, TimeNote } from "./ui";
 import { createRequestId, fetchJson, formatUsd, isDriveActive, isDrivePaused, isPositiveInt, isPositiveSec, isRecord, joinDistinct, nonEmptyText, normalizePastDecisions, type DriveData, type PastDecision } from "./types";
@@ -405,6 +405,18 @@ export function ApprovalView({ driveId, approval, loading = false, errorStatus =
   const backDrive = nonEmptyText(approval?.drive_id) || driveId;
   const backLink = <a className={BACK_CLS} href={`#/drives/${encodeURIComponent(backDrive)}`}>← Back to drive</a>;
 
+  const changeDoc = React.useMemo(
+    () =>
+      approval && approval.change_detail !== undefined
+        ? toCcPageDoc({
+            page_blocks: [{ kind: "change", change: approval.id, change_detail: approval.change_detail }],
+            links: isRecord(approval.links) ? (approval.links as LinkMap) : {},
+            changeContext: { title: approval.title },
+          })
+        : null,
+    [approval],
+  );
+
   if (!approval) return (
     <Card className="decision-card gap-3 p-5 shadow-xs">
       {loading && errorStatus == null ? <p className="muted-state m-0 text-sm text-muted-foreground">Loading approval…</p> : (
@@ -460,14 +472,10 @@ export function ApprovalView({ driveId, approval, loading = false, errorStatus =
             ))}
           </tbody></table>
         </div>
-        {approval.change_detail !== undefined && (
-          <ChangeDetailView
-            changeId={approval.id}
-            detail={normalizeChangeDetail(approval.change_detail)}
-            showChangeId={false}
-            outerTitle={approval.title}
-            links={isRecord(approval.links) ? (approval.links as LinkMap) : {}}
-          />
+        {changeDoc && changeDoc.blocks.length > 0 && (
+          <div className="approval-change-detail w-full min-w-0" data-change-detail={approval.change_detail === null ? "unavailable" : "ready"}>
+            <CcPageView doc={changeDoc} headless mode="dashboard" />
+          </div>
         )}
         {isAuthorized && phase !== "done" && (
           <div className="approval-actions flex w-full flex-col gap-2 sm:flex-row">
