@@ -140,7 +140,9 @@ def _tone(val: Any, default: str = "plain") -> str:
 
 
 def _badge(label: str, tone: str | None = None, *, extra: str = "") -> str:
-    return f'<span class="badge{" " + extra if extra else ""}"{f" data-tone=\"{tone}\"" if tone else ""}>{_esc(label)}</span>'
+    cls = f"badge {extra}" if extra else "badge"
+    ta = f' data-tone="{tone}"' if tone else ""
+    return f'<span class="{cls}"{ta}>{_esc(label)}</span>'
 
 
 def _fold(title: str, body: str, kind: str = "") -> str:
@@ -176,7 +178,8 @@ def _emph(raw: str) -> str:
 
 def _code_box(source: Any, language: str = "") -> str:
     clean, lang = str(source or "").rstrip("\n"), language.strip()
-    return f'{f"<div class=\"code-head\">{_badge(lang)}</div>" if lang else ""}<pre><code>{_esc(clean)}</code></pre>'
+    head = f'<div class="code-head">{_badge(lang)}</div>' if lang else ""
+    return f"{head}<pre><code>{_esc(clean)}</code></pre>"
 
 
 class _StaticHtmlText(HTMLParser):
@@ -681,7 +684,8 @@ class _Renderer:
         if cap := _text_of(caption):
             parts.append(f"<caption>{self.inline(cap)}</caption>")
         if has_cols:
-            parts.append(f'<thead><tr>{"".join(f"<th scope=\"col\">{self.inline(cols[i] if i < len(cols) else \"\")}</th>" for i in range(ncol))}</tr></thead>')
+            ths = "".join(f'<th scope="col">{self.inline(cols[i] if i < len(cols) else "")}</th>' for i in range(ncol))
+            parts.append(f"<thead><tr>{ths}</tr></thead>")
         body_rows: list[str] = []
         for cells, rtone in norm:
             tds = []
@@ -690,7 +694,8 @@ class _Renderer:
                 ta = f' data-tone="{ctone}"' if ctone else ""
                 la = f' data-label="{_esc(cols[i].strip())}"' if has_cols and i < len(cols) and cols[i].strip() else ""
                 tds.append(f"<td{ta}{la}>{self.inline(txt)}</td>")
-            body_rows.append(f'<tr{f" data-tone=\"{rtone}\"" if rtone else ""}>{"".join(tds)}</tr>')
+            rta = f' data-tone="{rtone}"' if rtone else ""
+            body_rows.append(f"<tr{rta}>{''.join(tds)}</tr>")
         parts.append(f"<tbody>{''.join(body_rows)}</tbody></table></div>")
         return "".join(parts)
 
@@ -972,11 +977,13 @@ class _Renderer:
                 for o in opts:
                     lbl, det, cost = _text_of(o.get("label")), _text_of(o.get("detail")), _text_of(o.get("cost"))
                     is_rec = bool(rec and lbl == rec)
+                    rec_attr = ' data-recommended="true"' if is_rec else ""
+                    rec_b = f' {_badge("Recommended", extra="rec")}' if is_rec else ""
+                    cost_p = f'<p class="muted">Cost: {self.inline(cost)}</p>' if cost else ""
                     lis.append(
-                        f'<li class="option-card"{" data-recommended=\"true\"" if is_rec else ""}>'
-                        f'<div class="card-head"><strong>{_esc(lbl)}</strong>{f" {_badge(\"Recommended\", extra=\"rec\")}" if is_rec else ""}</div>'
-                        f'{f"<p>{self.inline_ml(det)}</p>" if det else ""}'
-                        f'{f"<p class=\"muted\">Cost: {self.inline(cost)}</p>" if cost else ""}</li>'
+                        f'<li class="option-card"{rec_attr}>'
+                        f'<div class="card-head"><strong>{_esc(lbl)}</strong>{rec_b}</div>'
+                        f'{f"<p>{self.inline_ml(det)}</p>" if det else ""}{cost_p}</li>'
                     )
                 parts.append(f'<ul class="options-list">{"".join(lis)}</ul>')
             return "".join((*parts, "</div>")), False
@@ -986,7 +993,8 @@ class _Renderer:
             cards = []
             for o in opts:
                 ttl = _text_of(o.get("title")) or _text_of(o.get("name")) or "Option"
-                cparts = [f'<article class="card"><div class="card-head"><strong>{_esc(ttl)}</strong>{f" {_badge(\"Recommended\", extra=\"rec\")}" if o.get("recommended") else ""}</div>']
+                rec_b = f' {_badge("Recommended", extra="rec")}' if o.get("recommended") else ""
+                cparts = [f'<article class="card"><div class="card-head"><strong>{_esc(ttl)}</strong>{rec_b}</div>']
                 cparts.extend(f"<p>{self.inline(v)}</p>" for k in ("consequence", "detail", "summary") if (v := _text_of(o.get(k))))
                 if cost := _text_of(o.get("cost")):
                     cparts.append(f'<p class="muted">Cost: {self.inline(cost)}</p>')
@@ -1029,13 +1037,14 @@ class _Renderer:
                 if not (lbl := _text_of(it.get("label")) or _text_of(it.get("title")) or (href or "")):
                     continue
                 note = _text_of(it.get("note")) or _text_of(it.get("description"))
-                lis.append(f'<li>{_anchor(href, lbl) if href else _esc(lbl)}{f" — <span class=\"muted\">{self.inline(note)}</span>" if note else ""}</li>')
+                nhtml = f' — <span class="muted">{self.inline(note)}</span>' if note else ""
+                lis.append(f"<li>{_anchor(href, lbl) if href else _esc(lbl)}{nhtml}</li>")
             return (f'<ul class="links-list">{"".join(lis)}</ul>' if lis else ""), False
         if kind == "status":
             if items := [x for x in (block.get("items") or ()) if isinstance(x, Mapping)]:
                 lis = "".join(
                     f'<li>{_badge(_text_of(it.get("state")) or "status", _tone(it.get("state")))} '
-                    f'{f"<strong>{self.inline(it[\"label\"])}</strong> " if _text_of(it.get("label")) else ""}{self.inline(it.get("text", ""))}</li>'
+                    f'{"<strong>" + self.inline(it["label"]) + "</strong> " if _text_of(it.get("label")) else ""}{self.inline(it.get("text", ""))}</li>'
                     for it in items
                 )
                 return f'<ul class="status-list">{lis}</ul>', False
@@ -1072,8 +1081,8 @@ class _Renderer:
             if ts := [t for t in (block.get("tasks") or ()) if isinstance(t, Mapping)]:
                 lis = "".join(
                     f'<li>{_badge(_text_of(t.get("state")) or "todo", _tone(t.get("state")))} <strong>{self.inline(t.get("title", ""))}</strong>'
-                    f'{f" · {_esc(t[\"role\"])}" if _text_of(t.get("role")) else ""}'
-                    f'{f" — {self.inline(d)}" if (d := _text_of(t.get("detail") or t.get("text"))) else ""}</li>'
+                    f'{" · " + _esc(t["role"]) if _text_of(t.get("role")) else ""}'
+                    f'{" — " + self.inline(d) if (d := _text_of(t.get("detail") or t.get("text"))) else ""}</li>'
                     for t in ts
                 )
                 return f'<ul class="status-list">{lis}</ul>', False
@@ -1082,8 +1091,8 @@ class _Renderer:
             if steps := [s for s in (block.get("steps") or ()) if isinstance(s, Mapping)]:
                 lis = "".join(
                     f'<li>{_badge(_text_of(s.get("state")) or "pending", _tone(s.get("state")))} <strong>{self.inline(s.get("label", ""))}</strong>'
-                    f'{_esc(f" ({s[\"done\"]}/{s[\"total\"]})") if isinstance(s.get("done"), int) and isinstance(s.get("total"), int) else ""}'
-                    f'{f" — {self.inline(s[\"text\"])}" if _text_of(s.get("text")) else ""}'
+                    f'{_esc(f" ({s['done']}/{s['total']})") if isinstance(s.get("done"), int) and isinstance(s.get("total"), int) else ""}'
+                    f'{" — " + self.inline(s["text"]) if _text_of(s.get("text")) else ""}'
                     f'{self.media(s["image"], "image") if isinstance(s.get("image"), Mapping) else ""}</li>'
                     for s in steps
                 )
