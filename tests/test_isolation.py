@@ -6288,7 +6288,7 @@ async def test_linked_page_shell_isolation_closing_tags_redaction_links_and_csp(
         try:
             _persist_subjects(store, "drive-b", foreign_p, shared_b)
         finally:
-            store.db.executescript(log.DRIVES_SCHEMA)
+            store.db.executescript(log.DRIVE_SCHEMA)
         db.state = store.load("drive-b")
 
         arc_ruling = Ruling(id="ruling-arch-1", wait=None, words="Archived rule text.", scope="shell", source="ask-0", at=50.0)

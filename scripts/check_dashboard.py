@@ -5695,7 +5695,7 @@ class _ScopedLiveHarness:
                 self.store.of("drive-2").persist(db.state, st2, {})
                 db.state = st2
             finally:
-                self.store.db.executescript(ccu_log.DRIVES_SCHEMA)
+                self.store.db.executescript(ccu_log.DRIVE_SCHEMA)
 
             self._orig = (ccu_web._load_drive_detail_at, ccu_web._load_page, ccu_web._page_content_bytes, ccu_web.COALESCE)
             def _det(*a, **kw):
