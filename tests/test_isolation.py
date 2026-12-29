@@ -493,7 +493,8 @@ async def test_scoped_reads_search_pause_authority_midnight_parity_and_indexed_p
         assert web._load_drive_detail(sl, "ask-10", before_mid)["spend"]["usd"] == pytest.approx(ro_before["dollars"])
         assert web._load_drive_detail(sl, "ask-10", after_mid)["spend"]["usd"] == pytest.approx(ro_after["dollars"])
         assert web._load_drive_detail(sl_b, "ask-20", before_mid)["spend"]["usd"] == pytest.approx(ro_b_before["dollars"])
-        assert web._load_drive_detail(sl_b, "ask-20", after_mid)["spend"] is None
+        got_b_after = web._load_drive_detail(sl_b, "ask-20", after_mid)["spend"]
+        assert (got_b_after["usd"] if got_b_after else 0.0) == pytest.approx(ro_b_after["dollars"])
         # Verify drive_work_rows uses indexed selection (subjects_work) and show LANE --list uses indexed selection.
         traced: list[str] = []
         ro_store.db.set_trace_callback(traced.append)
