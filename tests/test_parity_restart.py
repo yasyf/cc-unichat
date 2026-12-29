@@ -15,7 +15,7 @@ from typing import Any
 import pytest
 from click.testing import CliRunner
 
-from cc_unichat import changes, config, effects, intake, log, picture, reduce, slack, spend
+from cc_unichat import changes, config, effects, intake, log, picture, reduce, slack, spend, web
 from cc_unichat.daemon import Drives
 from cc_unichat.model import OWNER, Ask, Decision, Effect, Lane, Post, Run, State, Task, Undo, Wait
 from ccu import cli
@@ -209,6 +209,8 @@ async def test_slack_reply_once_two_drives_taps_queued_while_down_and_redelivere
     seed_drive(store0, "ask-a", "lane-a", "Ca", "acme/a", H1, H2)
     seed_drive(store0, "ask-b", "lane-b", "Cb", "acme/b", H3, H4)
     dr_down = Drives(store0, execs, now=lambda: now)
+    for dm in dr_down.daemons.values():
+        dm.ready = False
     app_m_a, app_h_a = f"acme/a#1@{H1[:7]}", f"acme/a#2@{H2[:7]}"
     ca_ref = "https://slack.example/archives/Ca"
     frames = [
@@ -381,8 +383,24 @@ async def test_schedule_missed_overdue_undo_and_publish_lease_fire_once_in_order
         assert st1["post-lease"].ref == "https://slack.example/archives/C1/post-lease"
         assert st1["undo-dec-1"].open is False
 
-        late = dr.answer({"kind": "decision.undone", "subject": "dec-1", "drive": "ask-1", "data": {}}, local=True)
-        assert late == {"refused": reduce.UNDO_PASSED}
+        ch = web.Web(dr)
+        try:
+            code_u, raw_u = await ch.act({"action": "undo:dec-1", "answer_seq": 5}, True, dr.daemons["ask-1"])
+        finally:
+            await ch.close()
+        assert code_u == 409
+        assert json.loads(raw_u.partition(b"\r\n\r\n")[2]) == {"error": reduce.UNDO_PASSED}
+        late_slack = intake.event_of(
+            _tap_frame(
+                "fr-late-undo",
+                f"ccu:{slack.wire('dec-1')}:undo",
+                json.dumps({"id": "dec-1", "label": "Undo"}),
+                channel="C1",
+                ref="https://slack.example/archives/C1/p5",
+            ),
+            "U1",
+        )
+        assert late_slack is not None and dr.route_event(*late_slack) is True
         assert dr.daemons["ask-1"].state["dec-1"].answer == "Option A"
         assert dr.daemons["ask-1"].state["dec-1"].open is False
 
@@ -667,7 +685,7 @@ async def test_command_change_hold_beats_ready_staging_stored_persist_across_reo
             Run(
                 id="run-1",
                 wait=OWNER,
-                role="builder",
+                role="operator",
                 about="task-1",
                 lane="lane-a",
                 host="local",
