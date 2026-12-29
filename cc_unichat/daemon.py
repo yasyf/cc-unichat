@@ -20,7 +20,7 @@ from .log import Log
 from .model import Ask, Decision, Effect, Event, Lane, Run, State, Task
 
 Watcher = Callable[[State, State, Event], None]
-SLEPT, PUT_WAIT, START_PREP = 60.0, 25.0, 2
+SLEPT, PUT_WAIT, START_PREP = 60.0, 25.0, {"checkout": 2, "claim": 8}
 STARTING = "daemon is starting up; try again shortly"
 TOOLS = frozenset(
     "say decide page task task.updated task.stopped task.answered lane.stopped ruling change.reported lane.configured "
@@ -295,7 +295,7 @@ class Daemon:
             if effect.kind == "run.follow" and (me := asyncio.current_task()) is not None:
                 self.follows[id] = me
             key = start_prep(self.state, effect.data) if effect.kind == "run.start" else None
-            async with self.prep.setdefault(key, asyncio.Semaphore(START_PREP)) if key else nullcontext():
+            async with self.prep.setdefault(key, asyncio.Semaphore(START_PREP[key])) if key else nullcontext():
                 outcome = None if effect.kind in RETIRED else await self.executors[effect.kind](id, effect, self.state)
         except asyncio.CancelledError:
             if effect.kind == "run.follow" and not self.state[effect.data["run"]].open:
