@@ -3109,7 +3109,7 @@ async def test_kept_returns_a_lost_run_and_skips_a_late_started_workspace_on_ret
         finished=605.0,
     )
     run_z = Run(id="run-5", wait=Wait(deadline=1200.0), role="builder", about="task-3", lane="lane-a")
-    found = await run.kept(State().put(run_x, run_y, run_z), "task-3")
+    found = await run.kept(State().put(run_x, run_y, run_z), "task-3", "run-5", [])
     assert found == {"host": "m-1", "workspace": "w-1", "step": "ccu-3-0", "session": None}
 
     # Full reducer + fake-provider interleaving: loss X -> late start X -> Y unstarted -> Z claims fresh w-2.
@@ -3131,7 +3131,7 @@ async def test_kept_returns_a_lost_run_and_skips_a_late_started_workspace_on_ret
     story.at += 5.0
     retry_effects = story("run.ended", run_y_id, outcome="unstarted", result="unstarted: transient")
     start_z = next(e for e in retry_effects if e.kind == "run.start" and e.data["about"] == "task-3")
-    assert await run.kept(story.state, "task-3") is None
+    assert await run.kept(story.state, "task-3", start_z.data["run"], []) is None
     (fakes / "cc-remote").write_text("")
     kind, subject, data = await run.start("9.0", start_z, story.state)
     assert (kind, subject, data["host"], data["workspace"]) == ("run.started", start_z.data["run"], "m-2", "w-2")
@@ -8255,7 +8255,7 @@ async def test_failed_resume_leaves_box_stopped_logs_error_and_informs_worker(
     fakes: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     story = routed()
-    story("task", "ask-1", brief="first", role="implement")
+    story("task", "ask-1", brief="first", role="implement", repo="o/r")
     t1, r1 = f"task-{story.state.seq}", f"run-{story.state.seq}"
     s1 = tmp_path / "r1.jsonl"
     s1.write_text(json.dumps({"host": "bx_1", "workspace": "w-1", "step": "ccu-1-0", "driver": pi.DRIVER}) + "\n")
@@ -8263,24 +8263,22 @@ async def test_failed_resume_leaves_box_stopped_logs_error_and_informs_worker(
     story.at += 10.0
     story("run.ended", r1, outcome="ok", session="pi-sess-1")
     story("host.released", f"release-{r1}", host="bx_1", workspace="w-1", kept=True)
-    story("task", "ask-1", brief="follow up", role="implement", after=[t1])
+    story("task", "ask-1", brief="follow up", role="implement", repo="o/r", after=[t1])
     t2, r2 = f"task-{story.state.seq}", f"run-{story.state.seq}"
     start2 = Effect("run.start", {"run": r2, "role": "implement", "about": t2, "lane": "lane-a"})
 
-    leaks = ("secret-bearer-123", "secret-query", "ghp_1234567890abcdef")
+    leaks = ("secret-query", "ghp_1234567890abcdef", "sk-1234567890abcdef")
     wrap_cc_remote(
         fakes,
         'if args[:1] == ["resume"]:\n'
         '    sys.stderr.write("early-prefix-marker " + "progress-step " * 25\n'
-        '                     + "Authorization: Bearer secret-bearer-123 "\n'
-        '                     "?token=secret-query ghp_1234567890abcdef snapshot-expired-tail\\n")\n'
+        '                     + "?token=secret-query ghp_1234567890abcdef sk-1234567890abcdef snapshot-expired-tail\\n")\n'
         "    sys.exit(1)\n"
         'if args[:2] == ["pool", "claim"]:\n'
         '    print(json.dumps({"workspace": "w-2", "machine": "bx_2", "allocation": "warm"}))\n'
         "    sys.exit(0)\n",
     )
     sent: list[bytes] = []
-    emitted: list[tuple[str, str, Mapping[str, Any]]] = []
 
     async def fake_detach(*_a: Any, **_kw: Any) -> None:
         return None
@@ -8288,63 +8286,46 @@ async def test_failed_resume_leaves_box_stopped_logs_error_and_informs_worker(
     async def fake_fifo(_host: str, _fifo: str, payload: bytes) -> None:
         sent.append(payload)
 
-    def record(kind: str, subject: str, data: Mapping[str, Any]) -> Any:
-        emitted.append((kind, subject, dict(data)))
-        return story(kind, subject, **data)
-
-    monkeypatch.setenv("FAKE_SUSPEND_FAIL", "1")
-    monkeypatch.setenv("FAKE_RECORDED", '[{"name": "w-1"}]')
+    before = story.state
     monkeypatch.setattr(run, "detach_step", fake_detach)
     monkeypatch.setattr(run, "remote_fifo_write", fake_fifo)
-    tok = run.EMIT.set(record)
+    tok = run.EMIT.set(lambda kind, subject, data: story(kind, subject, **data))
     try:
+        # Path 1: failed resume + successful single suspend -> left stopped, never destroyed or reselected.
         k, _, d = await run.start("10.0", start2, story.state)
         assert (k, d["host"], d["workspace"]) == ("run.started", "bx_2", "w-2")
         calls = (fakes / "cc-remote").read_text().splitlines()
-        assert calls.count("resume w-1 --config c.yaml") == 1
-        assert calls.count("suspend w-1 --config c.yaml") == 1
+        assert calls.count("resume w-1 --config c.yaml") == 1 and calls.count("suspend w-1 --config c.yaml") == 1
         assert not any(c.startswith("destroy ") for c in calls)
-        assert story.state[r1].released is False
-        rel = story.state[f"release-{r1}"]
-        assert rel.open and rel.suspend_only is True and rel.release_after is None
-        assert any(
-            ek == "effect.failed"
-            and es == f"release-{r1}"
-            and ed.get("workspace") == "w-1"
-            and ed.get("host") == "bx_1"
-            and ed.get("suspend_only") is True
-            for ek, es, ed in emitted
-        )
-        assert await run.kept(story.state, t2, resume_pi=True) is None
+        assert story.state[r1].released is True and f"release-{r1}" not in story.state.subjects
+        assert await run.kept(story.state, t2, r2, [], resume_pi=True) is None
         assert (fakes / "cc-remote").read_text().splitlines().count("resume w-1 --config c.yaml") == 1
         prog = story.state[r2].progress or ""
-        assert "w-1" in prog and "bx_1" in prog and "snapshot-expired-tail" in prog
-        assert "early-prefix-marker" not in prog
-        assert "suspend w-1 (bx_1) failed" in prog and "suspend failed" in prog
-        assert all(s not in prog for s in leaks)
-        note = json.loads(json.loads(sent[0].splitlines()[1])["message"])["resume_note"]
-        assert "w-1" in note and "bx_1" in note and "unpushed" in note.lower() and "stopped" not in note.lower()
+        assert "w-1 (bx_1)" in prog and "snapshot-expired-tail" in prog and "suspend" not in prog
+        assert "early-prefix-marker" not in prog and all(s not in prog for s in leaks)
+        note = json.loads(json.loads(sent[-1].splitlines()[1])["message"])["resume_note"]
+        assert "w-1 (bx_1)" in note and "~/box/r" in note and "was left stopped" in note and "unpushed" in note.lower()
         assert all(s not in note for s in leaks)
 
-        story("lane.stopped", "lane-a", why="done")
-        story.at = story.state[f"release-{r1}"].wait.deadline
-        [rel_eff] = [e for e in story("deadline.fired", f"release-{r1}", deadline=story.at) if e.kind == "host.release"]
-        assert rel_eff.data == {"release": f"release-{r1}", "stream": str(s1), "suspend_only": True}
-        with pytest.raises(RuntimeError, match="suspend failed"):
-            await run.release("10.1", rel_eff, story.state)
-        story.at = story.state[f"release-{r1}"].wait.deadline
-        [rel_eff2] = [e for e in story("deadline.fired", f"release-{r1}", deadline=story.at) if e.kind == "host.release"]
-        assert story.state.defects.get("host.unreleased", 0) >= 1 and rel_eff2.data["suspend_only"] is True
-
-        monkeypatch.delenv("FAKE_SUSPEND_FAIL")
-        done_rel = await run.release("10.2", rel_eff2, story.state)
-        assert done_rel == ("host.released", f"release-{r1}", {"host": "bx_1", "workspace": "w-1"})
-        story(done_rel[0], done_rel[1], **done_rel[2])
-        assert f"release-{r1}" not in story.state.subjects and story.state[r1].released is True
-        assert await run.kept(story.state, t2, resume_pi=True) is None
-        calls_end = (fakes / "cc-remote").read_text().splitlines()
-        assert calls_end.count("resume w-1 --config c.yaml") == 1
-        assert not any(c.startswith("destroy ") for c in calls_end)
+        # Path 2: failed resume + failed single suspend -> no destroy, no retry Release, no reselection, both errors recorded.
+        story.state = before
+        (fakes / "cc-remote").write_text("")
+        monkeypatch.setenv("FAKE_SUSPEND_FAIL", "1")
+        k2, _, d2 = await run.start("10.1", start2, story.state)
+        assert (k2, d2["host"], d2["workspace"]) == ("run.started", "bx_2", "w-2")
+        calls2 = (fakes / "cc-remote").read_text().splitlines()
+        assert calls2.count("resume w-1 --config c.yaml") == 1 and calls2.count("suspend w-1 --config c.yaml") == 1
+        assert not any(c.startswith("destroy ") for c in calls2)
+        assert story.state[r1].released is True and f"release-{r1}" not in story.state.subjects
+        assert await run.kept(story.state, t2, r2, [], resume_pi=True) is None
+        assert (fakes / "cc-remote").read_text().splitlines().count("resume w-1 --config c.yaml") == 1
+        prog2 = story.state[r2].progress or ""
+        assert "resume w-1 (bx_1) failed:" in prog2 and "snapshot-expired-tail" in prog2
+        assert "suspend w-1 (bx_1) failed:" in prog2 and "suspend failed" in prog2
+        assert "early-prefix-marker" not in prog2 and all(s not in prog2 for s in leaks)
+        note2 = json.loads(json.loads(sent[-1].splitlines()[1])["message"])["resume_note"]
+        assert "w-1 (bx_1)" in note2 and "~/box/r" in note2 and "could not be suspended" in note2
+        assert "was left stopped" not in note2 and all(s not in note2 for s in leaks)
     finally:
         run.EMIT.reset(tok)
 
@@ -8369,6 +8350,7 @@ async def test_failed_post_resume_start_parks_box(fakes: Path, monkeypatch: pyte
         "resume w-1 --config c.yaml",
         "suspend w-1 --config c.yaml",
     ]
+    assert "suspend w-1 failed" not in d1["result"]
 
     (fakes / "cc-remote").write_text("")
     monkeypatch.setenv("FAKE_SUSPEND_FAIL", "1")
@@ -8377,8 +8359,8 @@ async def test_failed_post_resume_start_parks_box(fakes: Path, monkeypatch: pyte
     assert (fakes / "cc-remote").read_text().splitlines() == [
         "resume w-1 --config c.yaml",
         "suspend w-1 --config c.yaml",
-        "destroy w-1 --config c.yaml",
     ]
+    assert "suspend w-1 failed" in d2["result"] and "suspend failed" in d2["result"]
 
     monkeypatch.delenv("FAKE_SUSPEND_FAIL")
     (fakes / "cc-remote").write_text("")
@@ -8491,7 +8473,7 @@ async def test_detached_step_stop_kept_sandbox_not_ready_and_host_woke_rechecks_
     monkeypatch.setattr(run, "box_workspaces", one_ws)
     monkeypatch.setattr(run, "step_status", dead_sandbox)
     lost_box = replace(box, wait=None, outcome="lost", finished=50.0)
-    assert await run.kept(State().put(lost_box), "task-9") is None
+    assert await run.kept(State().put(lost_box), "task-9", "run-10", []) is None
 
     live_remote = replace(box, lapses=2)
     live_local = Run(

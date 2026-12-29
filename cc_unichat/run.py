@@ -62,8 +62,7 @@ GUARD_HINT = "install or select Git 2.54+ (on macOS, check PATH, /usr/bin/git, a
 PRIVATE = partial(os.open, mode=0o600)
 PUBLIC_GIT = "https://github.com"
 SECRET = re.compile(
-    r"(?i:((?:[?&]|\b)(?:access_token|token|sig(?:nature)?|x-amz-(?:signature|credential)|api[_-]?key|secret|"
-    r"password)=)[^&\s\"'\\]+)|(?i:\bbearer\s+\S+)"
+    r"(?i:([?&](?:access_token|token|signature|sig|x-amz-signature|x-amz-credential)=)[^&\s\"'\\]+)"
     r"|(?:(?<![\w-])|(?<=\\[nrt]))(?:gh[posur]_|github_pat_|sk-|xox[bp]-|xapp-)[A-Za-z0-9_-]{10,}"
 )
 PUBLIC_ENV = (
@@ -1211,11 +1210,12 @@ async def start(id: str, effect: Effect, state: State) -> Outcome:
     pi_live = head.get("driver") == pi.DRIVER and pi.span_started(stream, data["run"])
     started_before = gate.exists() or step_gate.exists() or pi_live
     if not started_before and (not cur.open or reduce.task_stopped(state, cur)):
+        park_err = None
         if head.get("workspace") and (head.get("resumed") or not head.get("kept")):
             keep = bool(head.get("resumed")) and not reduce.lane_stopped(state, reduce.lane_of_run(state, cur))
-            await park_box(head["workspace"], suspend=keep)
+            park_err = await park_box(head["workspace"], suspend=keep)
         extra = reduce.stopped_outcome(state, cur) or {"outcome": "stopped", "result": "stopped before start"}
-        return "run.ended", data["run"], extra
+        return "run.ended", data["run"], extra | ({"result": f"{extra['result']}; {park_err}"} if park_err else {})
     if not (started_before or head.get("workspace")) and spend.stopped(state, cur, time.time()):
         return "run.held", data["run"], dict(data)
     stream.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -1254,9 +1254,7 @@ async def start(id: str, effect: Effect, state: State) -> Outcome:
             if cur.host and cur.workspace:
                 found = {"host": cur.host, "workspace": cur.workspace, "step": None, "session": cur.session}
             else:
-                found = await kept(
-                    state, data["about"], resume_pi=is_pi and resuming, run_id=data["run"], note=resume_note
-                )
+                found = await kept(state, data["about"], data["run"], resume_note, resume_pi=is_pi and resuming)
         if resume_note:
             body = json.dumps(json.loads(body) | {"resume_note": resume_note[0]}, default=sorted).encode()
         if (found and not found["step"]) or (is_pi and head.get("kept") and head.get("session")):
@@ -1372,15 +1370,18 @@ async def start(id: str, effect: Effect, state: State) -> Outcome:
     except Exception as error:
         ws = {r.workspace for r in state.of(Run) if r.about == data["about"] and r.id != data["run"] and r.workspace}
         resumed = found if found and found.get("resumed") else head if head.get("resumed") else None
+        park_err = None
         if resumed and resumed.get("workspace"):
             now = get() if (get := CURRENT.get()) is not None else state
-            await park_box(resumed["workspace"], suspend=not reduce.lane_stopped(now, reduce.lane_of_run(now, cur)))
+            stopped = reduce.lane_stopped(now, reduce.lane_of_run(now, cur))
+            park_err = await park_box(resumed["workspace"], suspend=not stopped)
         elif "workspace" in head and not head.get("kept") and head["workspace"] not in ws:
             await output(*remote("destroy", head["workspace"]))
         await cleanup_checkouts(id, gate)
         outcome = "lost" if found or head.get("kept") or head.get("workspace") in ws else "unstarted"
         held = quota_hold(str(error)) if profile["host"] == "remote" and not found and "workspace" not in head else {}
-        return "run.ended", data["run"], {"outcome": outcome, "result": f"{type(error).__name__}: {error}"} | held
+        msg = f"{type(error).__name__}: {error}" + (f"; {park_err}" if park_err else "")
+        return "run.ended", data["run"], {"outcome": outcome, "result": msg} | held
     extra = {"workspace": head["workspace"], "attach": remote("attach", head["workspace"])} if sprite else {}
     extra |= ({"driver": pi.DRIVER} if is_pi else {}) | ({"session": resume} if is_pi and resume else {})
     return "run.started", data["run"], {"stream": str(stream), "pid": pid, "host": head["host"], "read": read} | extra
@@ -1812,15 +1813,21 @@ class StepWatcher:
 WATCHER = StepWatcher()
 
 
-async def park_box(workspace: str, *, suspend: bool) -> None:
-    for verb in ("suspend", "destroy") if suspend else ("destroy",):
-        with suppress(RuntimeError):
-            await output(*remote(verb, workspace))
-            return
+def _err_tail(error: BaseException) -> str:
+    return " ".join(SECRET.sub(r"\1…", str(error)).split())[-200:]
+
+
+async def park_box(workspace: str, *, suspend: bool, label: str = "") -> str | None:
+    verb = "suspend" if suspend else "destroy"
+    try:
+        await output(*remote(verb, workspace))
+    except RuntimeError as error:
+        return f"{verb} {label or workspace} failed: {_err_tail(error)}"
+    return None
 
 
 async def kept(
-    state: State, about: str, *, resume_pi: bool = False, run_id: str | None = None, note: list[str] | None = None
+    state: State, about: str, run_id: str, note: list[str], *, resume_pi: bool = False
 ) -> dict[str, Any] | None:
     ended = [r for r in state.of(Run) if r.about == about and r.finished and r.role != "judge" and r.workspace]
     last = max(ended, key=lambda r: r.finished, default=None)
@@ -1855,26 +1862,17 @@ async def kept(
     try:
         await output(*remote("resume", prior.workspace))
     except RuntimeError as error:
-        suspend_error: RuntimeError | None = None
-        try:
-            await output(*remote("suspend", prior.workspace))
-        except RuntimeError as err:
-            suspend_error = err
-        why = " ".join(SECRET.sub(r"\1…", str(error)).split())[-200:]
-        swhy = " ".join(SECRET.sub(r"\1…", str(suspend_error)).split())[-200:] if suspend_error else ""
         box = f"{prior.workspace} ({prior.host})" if prior.host and prior.host != prior.workspace else prior.workspace
+        errs = [f"resume {box} failed: {_err_tail(error)}"]
+        if park_err := await park_box(prior.workspace, suspend=True, label=box):
+            errs.append(park_err)
         if emit := EMIT.get():
-            if suspend_error:
-                err_data = {"kind": "host.release", "host": prior.host, "workspace": prior.workspace}
-                emit("effect.failed", f"release-{prior.id}", err_data | {"error": swhy, "suspend_only": True})
-            else:
-                emit("host.released", f"release-{prior.id}", {"host": prior.host, "workspace": prior.workspace})
-            if run_id:
-                msg = f"resume {box} failed: {why}" + (f"; suspend {box} failed: {swhy}" if suspend_error else "")
-                emit("run.alive", run_id, {"progress": msg})
-        if note is not None:
-            status = "could not be suspended (may still be running)" if suspend_error else "was left stopped"
-            note.append(f"Previous box {box} failed to resume and {status}; any unpushed work is there.")
+            emit("host.released", f"release-{prior.id}", {"host": prior.host, "workspace": prior.workspace})
+            emit("run.alive", run_id, {"progress": "; ".join(errs)})
+        status = "could not be suspended (may still be running)" if len(errs) > 1 else "was left stopped"
+        sub = state.subjects.get(about)
+        loc = f"in {t}" if isinstance(sub, Task) and (t := box_tree(sub.repo)[0]) else "there"
+        note.append(f"Previous box {box} failed to resume and {status}; any unpushed work may be {loc}.")
         return None
     return {"host": prior.host, "workspace": prior.workspace, "step": None, "session": prior.session, "resumed": True}
 
@@ -1904,7 +1902,7 @@ class Host:
         return None
 
     async def release(
-        self, stream: Path, head: Mapping[str, Any], state: State, *, run: Run | None = None, suspend_only: bool = False
+        self, stream: Path, head: Mapping[str, Any], state: State, *, run: Run | None = None
     ) -> dict[str, Any]:
         return {"host": head.get("host"), "workspace": head.get("workspace")}
 
@@ -2005,11 +2003,10 @@ class BoxHost(Host):
         return None
 
     async def release(
-        self, stream: Path, head: Mapping[str, Any], state: State, *, run: Run | None = None, suspend_only: bool = False
+        self, stream: Path, head: Mapping[str, Any], state: State, *, run: Run | None = None
     ) -> dict[str, Any]:
         workspace = head.get("workspace")
-        shared = reduce.workspace_held(state, workspace)
-        keep = bool(workspace) and (suspend_only or reduce.keep_box(state, run))
+        shared, keep = reduce.workspace_held(state, workspace), bool(workspace) and reduce.keep_box(state, run)
         if workspace and not shared:
             try:
                 await output(*remote("suspend" if keep else "destroy", workspace))
@@ -2017,7 +2014,7 @@ class BoxHost(Host):
                 if any(w["name"] == workspace for w in await box_workspaces()):
                     raise
                 keep = False
-        flag = {"shared": True} if shared else {"kept": True} if keep and not suspend_only else {}
+        flag = {"shared": True} if shared else {"kept": True} if keep else {}
         return {"host": head.get("host"), "workspace": workspace} | flag
 
 
@@ -2213,10 +2210,7 @@ async def release(id: str, effect: Effect, state: State) -> Outcome:
     stream, head = (p := Path(effect.data["stream"])), header(p)[0]
     rid = effect.data["release"].removeprefix("release-")
     ended = sub if isinstance(sub := state.subjects.get(rid), Run) else None
-    out = await host_driver(head).release(
-        stream, head, state, run=ended, suspend_only=bool(effect.data.get("suspend_only"))
-    )
-    return "host.released", effect.data["release"], out
+    return "host.released", effect.data["release"], await host_driver(head).release(stream, head, state, run=ended)
 
 
 def read_pid(path: Path) -> int | None:
