@@ -2611,6 +2611,10 @@ async def test_local_pi_environment_selects_pi_pack_ids_and_role_plugin(
     monkeypatch.setattr(run, "REPOS", {})
     local_pkgs = hosts.PROFILES["pi"]["local_packages"]
     plugin_pkgs = hosts.PROFILES["pi"]["local_plugin_packages"]
+    remote_pkgs = hosts.PROFILES["pi"]["remote_packages"]
+    ch_pkg, notes_pkg = local_pkgs
+    (ccu_pkg,) = plugin_pkgs
+    pin_of = lambda p: (p if isinstance(p, str) else p["source"]).rsplit("@", 1)[1]
 
     def read_pkgs(env: dict[str, str]) -> list[Any]:
         return json.loads((Path(env["PI_CODING_AGENT_DIR"]) / "settings.json").read_text())["packages"]
@@ -2623,7 +2627,7 @@ async def test_local_pi_environment_selects_pi_pack_ids_and_role_plugin(
     assert read_pkgs(find_pi) == [ch_pkg, notes_pkg]
     assert read_pkgs(op_pi) == read_pkgs(owner_pi) == [ch_pkg, notes_pkg, ccu_pkg]
     impl_default = pi.remote_prepare("implement", hosts.PROFILES["role"]["implement"], step="ccu-1-0")
-    assert json.loads(impl_default["files"]["settings.json"] or "{}")["packages"] == []
+    assert json.loads(impl_default["files"]["settings.json"] or "{}")["packages"] == list(remote_pkgs)
 
     checked: list[tuple[str, str]] = []
 
@@ -2635,15 +2639,15 @@ async def test_local_pi_environment_selects_pi_pack_ids_and_role_plugin(
     op_dir, find_dir = Path(op_pi["PI_CODING_AGENT_DIR"]), Path(find_pi["PI_CODING_AGENT_DIR"])
     await pi.verify_packages(find_dir, hosts.PROFILES["role"]["find"], fake_git)
     assert checked == [
-        (str(find_dir / "git/github.com/yasyf/captain-hook/.git"), "027711374b1a6a48b9162ce495a1c5c2a19ba042"),
-        (str(find_dir / "git/github.com/yasyf/cc-notes/.git"), "9ee480a803b786d906fc06fba8d8f577a25022c9"),
+        (str(find_dir / "git/github.com/yasyf/captain-hook/.git"), pin_of(ch_pkg)),
+        (str(find_dir / "git/github.com/yasyf/cc-notes/.git"), pin_of(notes_pkg)),
     ]
     checked.clear()
     await pi.verify_packages(op_dir, hosts.PROFILES["role"]["operator"], fake_git)
     assert checked == [
-        (str(op_dir / "git/github.com/yasyf/captain-hook/.git"), "027711374b1a6a48b9162ce495a1c5c2a19ba042"),
-        (str(op_dir / "git/github.com/yasyf/cc-notes/.git"), "9ee480a803b786d906fc06fba8d8f577a25022c9"),
-        (str(op_dir / "git/github.com/yasyf/cc-unichat/.git"), "e305411d435e0e26fd41e27ba827d7854a0ca92b"),
+        (str(op_dir / "git/github.com/yasyf/captain-hook/.git"), pin_of(ch_pkg)),
+        (str(op_dir / "git/github.com/yasyf/cc-notes/.git"), pin_of(notes_pkg)),
+        (str(op_dir / "git/github.com/yasyf/cc-unichat/.git"), pin_of(ccu_pkg)),
     ]
 
     async def stale_plugin(*argv: str) -> tuple[int, str]:

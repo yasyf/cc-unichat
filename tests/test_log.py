@@ -133,7 +133,7 @@ def test_writer_lock_across_processes_and_release_on_stop() -> None:
             (h / "config.toml").write_text('owner = "U1"\n')
         live, copy = home_old / "log.db", home_new / "log.db"
         with closing((store := log.DriveLog(live)).db):
-            store.append("ask-1", State(), 1.0, "owner.said", "C1/1.0", {"text": "seed", "channel": "C1"})
+            store.append("ask-1", State(), 1.0, "lane.configured", "lane-a", {"channel": "C1"})
 
         launcher = root / "entry.py"
         launcher.write_text(
@@ -199,6 +199,7 @@ def test_writer_lock_across_processes_and_release_on_stop() -> None:
                             try:
                                 state = store.load("ask-1")
                                 store.append("ask-1", state, 9.0, "owner.said", "C1/rebuilt", {"text": "rebuilt", "channel": "C1"})
+                                store.db.execute("delete from outbox where kind not in ('subscribe', 'cci.follow', 'hear', 'cci.reads')")
                                 print("READY", flush=True)
                                 sys.stdin.readline()
                             finally:
@@ -358,8 +359,15 @@ def test_carry_back_interrupted_at_backup_boundary_is_atomic(tmp_path: Path) -> 
     with closing((store := log.DriveLog(store_path)).db):
         st, _ = store.append("ask-1", State(), 1.0, "owner.said", "C1/1.0", {"text": "seed", "channel": "C1"})
         st, _ = store.append("ask-1", st, 2.0, "judge.answered", "ask-1", {"question": "route", "lane": "lane-a"}, done="1.1")
+        for r in list(st.live(Run)):
+            st, _ = store.append("ask-1", st, 2.5, "run.ended", r.id, {"outcome": "ok", "dollars": 0.0, "result": "", "consumed": list(r.inbox)})
+        base_seq = st.seq
         for idx in (3, 4):
             st, _ = store.append("ask-1", st, float(idx), "owner.said", f"C1/ret-{idx}", {"text": "x" * 40000, "channel": "C1"})
+        for r in list(st.live(Run)):
+            st, _ = store.append("ask-1", st, 4.5, "run.ended", r.id, {"outcome": "ok", "dollars": 0.0, "result": "", "consumed": list(r.inbox)})
+        store.db.execute("delete from outbox")
+        final_seq = st.seq
 
     runner = tmp_path / "kill_return.py"
     runner.write_text(
@@ -406,11 +414,11 @@ def test_carry_back_interrupted_at_backup_boundary_is_atomic(tmp_path: Path) -> 
     assert not out.exists()
     with log.WriterLock("after-during", path=lock):
         pass
-    assert log.carry_back(store_path, out, lock_path=lock) == 4
+    assert log.carry_back(store_path, out, lock_path=lock) == final_seq
     assert (out.stat().st_mode & 0o777) == 0o600
     with closing((reopened := Log(out)).db):
-        assert [e.subject for e in reopened.events(after=2)] == ["C1/ret-3", "C1/ret-4"]
-        assert reopened.replay().seq == 4
+        assert [e.subject for e in reopened.events(after=base_seq) if e.kind == "owner.said"] == ["C1/ret-3", "C1/ret-4"]
+        assert reopened.replay().seq == final_seq
     # 2. Existing destination is never overwritten on repeat return.
     with pytest.raises(StateError, match="already exists"):
         log.carry_back(store_path, out, lock_path=lock)
@@ -3608,7 +3616,7 @@ async def test_carry_back_quiet_return_old_startup_proof(
     at = datetime(2026, 12, 28, 18, 0, tzinfo=la).timestamp()
     startup_at, tdig = at + 60.0, judge.TITLE_DIGEST
     base_cfg = {"ceilings": {"0": 410.0, "1": 290.0, "2": 170.0}, "meta": 0.25, "meta_base": 65.0, "zone": "America/Los_Angeles", "drive": 230.0}
-    base = State().put(
+    base = State(seq=99).put(
         Lane(id="lane-a", wait=None, channel="Ca", asks=frozenset({"ask-10"}), context="org/docs:context/a"),
         Lane(id="lane-b", wait=None, channel="Cb", asks=frozenset({"ask-20"})),
         Lane(id=META, wait=None, channel="Cm", asks=frozenset({"ask-40"})),
@@ -3942,7 +3950,7 @@ async def test_carry_back_quiet_return_old_startup_proof(
     rep_pos, out_pos = run_old_startup(initial_cfg + manual_lines + "\n")
     assert rep_pos["socket_bound"] and rep_pos["config_unchanged"]
     assert {k: (v["spend_ceiling"], v["task_limits"]) for k, v in rep_pos["after_limits"].items()} == expected_before
-    assert "CHANGED" not in out_pos and tomllib.loads(rep_pos["ceilings_toml"]) == {"budget": {"ceilings": {}}}
+    assert "[CHANGED]" not in out_pos and tomllib.loads(rep_pos["ceilings_toml"]) == {"budget": {"ceilings": {}}}
 
 
 def test_carry_back_preflight_independent_mailboxes_and_spend_ceilings(tmp_path: Path) -> None:
@@ -4304,13 +4312,13 @@ def test_carry_back_preserves_question_stop_and_steer_receipts_and_refuses_unsaf
         Ask(id="ask-1", wait=OWNER, words="drive a", source="Ca/1", lane="lane-a"),
         Task(id="task-1.q", wait=None, ask="ask-1", lane="lane-a", brief="queued work", needs={"node": "work"}),
         Follower(id="cci:ccu", wait=None, attempt=1, cursor=5),
-        Budget(id=BUDGET, wait=None, ceilings={"0": 100.0}, zone="UTC", drive=50.0, scoped=True),
+        Budget(id=BUDGET, wait=None, ceilings={"0": 100.0}, meta=0.0, zone="UTC", drive=50.0, scoped=True),
     )
     sb = State().put(
         Lane(id="lane-b", wait=None, channel="Cb", asks=frozenset({"ask-2"})),
         Ask(id="ask-2", wait=OWNER, words="drive b", source="Cb/1", lane="lane-b"),
         Follower(id="cci:ccu", wait=None, attempt=1, cursor=5),
-        Budget(id=BUDGET, wait=None, ceilings={"0": 100.0}, zone="UTC", drive=50.0, scoped=True),
+        Budget(id=BUDGET, wait=None, ceilings={"0": 100.0}, meta=0.0, zone="UTC", drive=50.0, scoped=True),
     )
     st.persist("ask-1", State(), sa, {}, full=True)
     st.persist("ask-2", State(), sb, {}, full=True)
@@ -4319,8 +4327,9 @@ def test_carry_back_preserves_question_stop_and_steer_receipts_and_refuses_unsaf
     sa, _ = st.append("ask-1", sa, 12.0, "cci.record", "cci:ccu", {"seq": 5, "to": ["lane-a@ccu"], "text": "ping", "request_id": "r-1"})
     # Settle any runs/outbox opened by owner.said/cci.record so return is quiet.
     cur = st.load("ask-1")
-    for r in list(cur.live(Run)):
-        cur, _ = st.append("ask-1", cur, 13.0, "run.ended", r.id, {"outcome": "ok", "dollars": 0.0, "result": "", "consumed": list(r.inbox)})
+    while live_runs := list(cur.live(Run)):
+        for r in live_runs:
+            cur, _ = st.append("ask-1", cur, 13.0, "run.ended", r.id, {"outcome": "ok", "dollars": 0.0, "result": "", "consumed": list(r.inbox)})
     st.db.execute("delete from outbox")
     st.db.close()
 

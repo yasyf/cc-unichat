@@ -117,7 +117,7 @@ async def posted(
     port: int, origin: str, token: str | None, payload: dict[str, object] | None = None, *, drive: str = "drive-a"
 ) -> bytes:
     reader, writer = await asyncio.open_connection("127.0.0.1", port)
-    body = json.dumps({"drive": drive, **(payload or {"action": "ask:q1", "value": "hi"})}).encode()
+    body = json.dumps({"drive": drive, **(payload or {"action": "question", "value": "hi", "request_id": "req-1"})}).encode()
     signed = "" if token is None else f"X-Ccu-Token: {token}\r\n"
     head = f"POST /act HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nOrigin: {origin}\r\n{signed}"
     head += f"Content-Length: {len(body)}\r\n\r\n"
@@ -227,7 +227,7 @@ def test_cost_rolls_up_every_runs_dollars() -> None:
     story = board()
     story("run.ended", "run-3", outcome="ok", dollars=1.25, model="opus")
     detail = web.drive_detail("ask-1", story.state, 0.0, {"history": [], "more": None})
-    assert detail["spend"] == {"usd": 1.25, "window": "today UTC"}
+    assert detail["spend"] == {"usd": 1.25, "window": "today UTC", "zone": "UTC"}
 
 
 def test_a_tapped_pr_leaves_approvals() -> None:
@@ -444,11 +444,11 @@ async def test_a_write_from_off_the_tailnet_owner_is_refused(tmp_path: Path) -> 
     store, drives, daemon = make_drives(tmp_path)
     channel = web.Web(drives)
     try:
-        status, reply = await channel.act({"drive": "drive-a", "action": "ask:q1", "value": "hi"}, allowed=False)
+        status, reply = await channel.act({"drive": "drive-a", "action": "ask:q1", "value": "hi"}, False, daemon)
         message = json.loads(reply.partition(b"\r\n\r\n")[2])["error"]
         assert status == 403 and daemon.state.seq == 0
         assert "{" not in message and "}" not in message and "reload" in message.lower()
-        status, reply = await channel.act({"drive": "drive-a", "action": "say:ask-1", "value": "{}"}, allowed=True)
+        status, reply = await channel.act({"drive": "drive-a", "action": "say:ask-1", "value": "{}"}, True, daemon)
         bad = json.loads(reply.partition(b"\r\n\r\n")[2])["error"]
         assert status == 400 and daemon.state.seq == 0 and "{" not in bad and "}" not in bad
     finally:
@@ -467,12 +467,12 @@ async def test_a_tap_the_daemon_refuses_is_an_error_on_the_dashboard(tmp_path: P
     channel = web.Web(drives)
     try:
         status, reply = await channel.act(
-            {"drive": "drive-a", "action": f"answer:{APPROVAL}", "value": "Merge", "head": H2}, allowed=True
+            {"drive": "drive-a", "action": f"answer:{APPROVAL}", "value": "Merge", "head": H2}, True, daemon
         )
         stale = json.loads(reply.partition(b"\r\n\r\n")[2])["error"]
         assert status == 409 and daemon.state[APPROVAL].open and "{" not in stale and "}" not in stale
         status, _ = await channel.act(
-            {"drive": "drive-a", "action": f"answer:{APPROVAL}", "value": "Merge", "head": H1}, allowed=True
+            {"drive": "drive-a", "action": f"answer:{APPROVAL}", "value": "Merge", "head": H1}, True, daemon
         )
         assert status == 200 and daemon.state[PR].approved == H1
     finally:
@@ -518,7 +518,9 @@ async def test_stop_on_the_dashboard_stops_the_task_and_its_run_with_his_reason(
         assert any(w["id"] == task for w in before["work"])
 
         status, reply = await channel.act(
-            {"drive": "drive-a", "action": f"stop:{task}", "value": "not needed anymore"}, allowed=True
+            {"drive": "drive-a", "action": f"stop:{task}", "value": "not needed anymore", "expected_run": worker},
+            True,
+            daemon,
         )
         assert status == 200
         seq_n = json.loads(reply.partition(b"\r\n\r\n")[2])["seq"]
@@ -526,7 +528,7 @@ async def test_stop_on_the_dashboard_stops_the_task_and_its_run_with_his_reason(
         assert (event.kind, event.subject, event.data) == (
             "task.stopped",
             task,
-            {"why": "not needed anymore", "source": "web"},
+            {"why": "not needed anymore", "source": "web", "expected_run": worker},
         )
         assert not daemon.state[task].open and daemon.state[task].outcome == "stopped"
         assert daemon.state[task].why == "not needed anymore"
@@ -542,6 +544,8 @@ async def test_stop_on_the_dashboard_stops_the_task_and_its_run_with_his_reason(
 @pytest.mark.anyio
 async def test_only_a_page_the_dashboard_served_can_write(tmp_path: Path) -> None:
     store, drives, daemon = make_drives(tmp_path)
+    daemon.submit("lane.configured", "lane-a", {"channel": "C1"})
+    before = daemon.state.seq
     channel = web.Web(drives)
     server = await asyncio.start_server(lambda r, w: channel.handle(r, w, True), "127.0.0.1", 0)
     port = server.sockets[0].getsockname()[1]
@@ -550,9 +554,9 @@ async def test_only_a_page_the_dashboard_served_can_write(tmp_path: Path) -> Non
         assert await posted(port, "https://example.com", channel.token) == b"HTTP/1.1 403 Forbidden"
         assert await posted(port, here, None) == b"HTTP/1.1 403 Forbidden"
         assert await posted(port, here, "a-guess") == b"HTTP/1.1 403 Forbidden"
-        assert daemon.state.seq == 0
+        assert daemon.state.seq == before
         assert await posted(port, here, channel.token) == b"HTTP/1.1 200 OK"
-        assert daemon.state.seq >= 1
+        assert daemon.state.seq > before
         r, w = await asyncio.open_connection("127.0.0.1", port)
         w.write(b"GET /stream?drive=drive-a HTTP/1.1\r\nHost: x\r\n\r\n")
         snap = await frames(r)
@@ -1260,10 +1264,13 @@ async def test_run_steps_route_requires_dashboard_token_and_paginates_stream(tmp
 @pytest.mark.anyio
 async def test_act_refuses_every_write_action_from_a_custom_frame(tmp_path: Path) -> None:
     store, drives, daemon = make_drives(tmp_path)
+    daemon.submit("lane.configured", "lane-a", {"channel": "C1"})
+    before = daemon.state.seq
     channel = web.Web(drives)
-    for action in ("answer:dec-1", "key:dec-1", "undo:dec-1", "ask:q1", "review:o/r#1", "stop:task-1"):
+    actions = ("answer:dec-1", "key:dec-1", "undo:dec-1", "question", "ask:q1", "review:o/r#1", "stop:task-1")
+    for action in actions:
         status, reply = await channel.act(
-            {"drive": "drive-a", "action": action, "value": "Merge", "fromCustom": True}, allowed=True
+            {"drive": "drive-a", "action": action, "value": "Merge", "fromCustom": True}, True, daemon
         )
         assert status == 403
         assert json.loads(reply.partition(b"\r\n\r\n")[2])["error"] == web.CUSTOM
@@ -1271,12 +1278,12 @@ async def test_act_refuses_every_write_action_from_a_custom_frame(tmp_path: Path
     port = server.sockets[0].getsockname()[1]
     here = f"http://127.0.0.1:{port}"
     try:
-        for action in ("answer:dec-1", "key:dec-1", "undo:dec-1", "ask:q1", "review:o/r#1", "stop:task-1"):
+        for action in actions:
             payload = {"action": action, "value": "Merge", "fromCustom": True}
             assert await posted(port, here, channel.token, payload) == b"HTTP/1.1 403 Forbidden"
-        assert daemon.state.seq == 0
-        assert await posted(port, here, channel.token, {"action": "ask:q1", "value": "hi"}) == b"HTTP/1.1 200 OK"
-        assert daemon.state.seq >= 1
+        assert daemon.state.seq == before
+        assert await posted(port, here, channel.token, {"action": "question", "value": "hi", "request_id": "req-1"}) == b"HTTP/1.1 200 OK"
+        assert daemon.state.seq > before
     finally:
         server.close()
         cleanup_drives(store, drives)
@@ -1790,9 +1797,9 @@ async def test_undo_window_projects_undo_until_hides_after_deadline_and_refuses_
         daemon.submit("inbox.read", "run-2", {"read": len(daemon.state["run-2"].inbox)})
         daemon.submit("run.ended", "run-2", {"outcome": "ok"})
 
-        status, _ = await channel.act({"drive": "drive-a", "action": "answer:dec-3", "value": "Yes"}, allowed=True)
+        status, _ = await channel.act({"drive": "drive-a", "action": "answer:dec-3", "value": "Yes"}, True, daemon)
         assert status == 200
-        status, _ = await channel.act({"drive": "drive-a", "action": f"answer:{lane_dec}", "value": "No"}, allowed=True)
+        status, _ = await channel.act({"drive": "drive-a", "action": f"answer:{lane_dec}", "value": "No"}, True, daemon)
         assert status == 200
 
         past = {
@@ -1803,13 +1810,13 @@ async def test_undo_window_projects_undo_until_hides_after_deadline_and_refuses_
         assert past[lane_dec]["undo_until"] == 1_700_000_600.0
 
         status, _ = await channel.act(
-            {"drive": "drive-a", "action": "undo:dec-3", "answer_seq": daemon.state["dec-3"].answer_seq}, allowed=True
+            {"drive": "drive-a", "action": "undo:dec-3", "answer_seq": daemon.state["dec-3"].answer_seq}, True, daemon
         )
         assert status == 200 and daemon.state["dec-3"].open
 
         now[0] = 1_700_000_100.0
         daemon.drift = now[0] - time.monotonic()
-        status, _ = await channel.act({"drive": "drive-a", "action": "answer:dec-3", "value": "No"}, allowed=True)
+        status, _ = await channel.act({"drive": "drive-a", "action": "answer:dec-3", "value": "No"}, True, daemon)
         assert status == 200
         past2 = {
             d["id"]: d
@@ -1848,7 +1855,7 @@ async def test_undo_window_projects_undo_until_hides_after_deadline_and_refuses_
             {"drive": "drive-a", "action": "undo:dec-3"},
             {"drive": "drive-a", "action": "key:dec-3", "value": "u"},
         ):
-            status, reply = await channel.act(body, allowed=True)
+            status, reply = await channel.act(body, True, daemon)
             assert status == 409
             assert json.loads(reply.partition(b"\r\n\r\n")[2]) == {"error": reduce.UNDO_PASSED}
         assert daemon.state.seq == seq_before and daemon.state.defects == {} and not daemon.state["dec-3"].open
@@ -1896,7 +1903,7 @@ async def test_late_undo_before_timer_callback_fires_deadline_first_and_keeps_an
 
         now[0] = 1_700_001_601.0
         daemon.drift = now[0] - time.monotonic()
-        status, reply = await web.Web(drives).act({"drive": "drive-a", "action": f"undo:{second_dec}"}, allowed=True)
+        status, reply = await web.Web(drives).act({"drive": "drive-a", "action": f"undo:{second_dec}"}, True, daemon)
         assert status == 409
         assert json.loads(reply.partition(b"\r\n\r\n")[2]) == {"error": reduce.UNDO_PASSED}
         assert not daemon.state[second_dec].open and daemon.state[second_dec].answer == "No"
@@ -1915,15 +1922,15 @@ async def test_a_delayed_undo_from_a_second_tab_never_erases_a_newer_answer(tmp_
         daemon.submit("decide", "ask-1", {"doc": QUESTION})
         daemon.submit("post.published", "post-3", {"ref": "C1/3.0", "drawn": "d3"})
 
-        assert (await channel.act({"drive": "drive-a", "action": "answer:dec-3", "value": "Yes"}, allowed=True))[0] == 200
+        assert (await channel.act({"drive": "drive-a", "action": "answer:dec-3", "value": "Yes"}, True, daemon))[0] == 200
         seen = web.drive_detail("drive-a", daemon.state, daemon.now(), {"history": [], "more": None})["past_decisions"][0][
             "answer_seq"
         ]
         assert seen == max(e.seq for e in daemon.log.events(after=0) if e.kind == "decision.answered")
         assert (
-            await channel.act({"drive": "drive-a", "action": "undo:dec-3", "answer_seq": seen}, allowed=True)
+            await channel.act({"drive": "drive-a", "action": "undo:dec-3", "answer_seq": seen}, True, daemon)
         )[0] == 200
-        assert (await channel.act({"drive": "drive-a", "action": "answer:dec-3", "value": "Yes"}, allowed=True))[0] == 200
+        assert (await channel.act({"drive": "drive-a", "action": "answer:dec-3", "value": "Yes"}, True, daemon))[0] == 200
         newer, before = daemon.state["dec-3"].answer_seq, daemon.state.seq
         assert newer > seen
 
@@ -1936,7 +1943,7 @@ async def test_a_delayed_undo_from_a_second_tab_never_erases_a_newer_answer(tmp_
         ]
         got = [
             (status, json.loads(raw.partition(b"\r\n\r\n")[2]))
-            for status, raw in [await channel.act(body, allowed=True) for body in stale]
+            for status, raw in [await channel.act(body, True, daemon) for body in stale]
         ]
         won = {"error": web.UNDONE, "answer": "Yes", "answer_seq": newer}
         none = {"error": web.UNDONE, "answer": None, "answer_seq": None}
@@ -1973,7 +1980,7 @@ async def test_an_undoable_answer_saved_without_answer_seq_binds_to_its_answerin
             "answer_seq"
         ]
         status, _ = await web.Web(drives2).act(
-            {"drive": "drive-a", "action": "key:dec-3", "value": "u", "answer_seq": seen}, allowed=True
+            {"drive": "drive-a", "action": "key:dec-3", "value": "u", "answer_seq": seen}, True, restarted
         )
         assert (seen, status, restarted.state["dec-3"].answer) == (answering, 200, None)
     finally:
@@ -2271,9 +2278,11 @@ async def test_web_changed_coalesces_bursts_per_drive_without_postponing_steady_
     diffed = 0
     real_detail, real_diff = web._load_drive_detail, web.diff_view
 
-    def count_detail(ro: Any, drive_id: str, at: float, *, inert: bool = False) -> dict[str, Any]:
+    def count_detail(
+        ro: Any, drive_id: str, at: float, *, inert: bool = False, include_history: bool = True
+    ) -> dict[str, Any]:
         projected.append(drive_id)
-        return real_detail(ro, drive_id, at, inert=inert)
+        return real_detail(ro, drive_id, at, inert=inert, include_history=include_history)
 
     def count_diff(prev: Any, curr: Any, view: Any) -> dict[str, Any]:
         nonlocal diffed

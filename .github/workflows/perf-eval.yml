@@ -3,8 +3,11 @@ name: perf-eval
 on:
   push:
     paths:
+      - cc_unichat/**
       - evals/perf.py
       - .github/workflows/perf-eval.yml
+      - pyproject.toml
+      - uv.lock
   workflow_dispatch:
     inputs:
       scales:
