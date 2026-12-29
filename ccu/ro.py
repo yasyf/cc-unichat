@@ -846,11 +846,11 @@ def _local_runs(
         if role_host(r["role"], r.get("host"), roles) == "local" and r.get("started") is not None and r["started"] < end and (r.get("finished") or end) >= start:
             by_rid[rowid] = r
     local_roles = {k for k, cfg in roles.items() if isinstance(cfg, Mapping) and cfg.get("host") == "local"}
-    if local_roles <= {"owner", "side"}:
+    if local_roles <= {"owner", "side", "operator", "find", "research", "review"}:
         q = (
             f"select rowid, data from subjects where {on}kind = 'Run' and json_valid(data) "
             "and json_extract(data, '$.finished') is not null and json_extract(data, '$.started') is not null "
-            "and (json_extract(data, '$.host') = 'local' or json_extract(data, '$.role') in ('owner', 'side')) "
+            "and (json_extract(data, '$.host') = 'local' or json_extract(data, '$.role') in ('owner', 'side', 'operator', 'find', 'research', 'review')) "
             "and json_extract(data, '$.finished') >= ? and json_extract(data, '$.started') < ? order by rowid"
         )
         rows = _indexed(db, "subjects_run_local", q, (*d, start, end))
