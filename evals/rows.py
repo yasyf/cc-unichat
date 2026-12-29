@@ -196,125 +196,133 @@ from typing import Any
 import perf  # Candidate's evals/perf.py (top-level importable under forkserver)
 
 Row = tuple[float, str, str, str, int]
+ROOT_EVENTS_PER_DRIVE = 7
+
+
+class _StreamState:
+    __slots__ = ("seq", "last_at", "due", "curating")
+
+    def __init__(self, start_at: float) -> None:
+        self.seq = 0
+        self.last_at = start_at
+        self.due: list[tuple[float, str, tuple[str, str] | None, int]] = []
+        self.curating: set[str] = set()
+
+    def bump_at(self, cand_at: float) -> float:
+        at = cand_at if cand_at > self.last_at else self.last_at + 1e-4
+        self.last_at = at
+        return at
 
 
 def _emit_segment(
     *,
+    st: _StreamState,
     drives: int,
     drive_start: int,
     target_events: int,
-    start_seq: int,
     start_at: float,
     seed: int,
     leave_open: bool,
     cycle_offset: int,
-) -> tuple[Iterator[Row], int]:
-    """Yield exactly `target_events` representative events in strictly increasing (seq, at) order."""
+) -> Iterator[Row]:
+    """Yield representative events in strictly increasing (seq, at) order, updating shared stream state."""
     step, undo, curate, vocab = perf.STEP, perf.UNDO, perf.CURATE, perf.VOCAB
+    rng = random.Random(seed)
+    emitted = 0
+    c = 0
+    out: list[Row] = []
+    open_window = min(target_events // 4, max(400, 160 * (drives + 1))) if leave_open else 0
+    last_d = drive_start
+    last_thread = f"C{drive_start:04}/{cycle_offset}.0"
 
-    def _gen() -> Iterator[Row]:
-        rng = random.Random(seed)
-        emitted = 0
-        due: list[tuple[float, str, tuple[str, str] | None, int]] = []
-        curating: set[str] = set()
-        c = 0
-        last_at = start_at
-        out: list[Row] = []
-        open_window = min(target_events // 4, max(400, 160 * (drives + 1))) if leave_open else 0
-        last_d = drive_start
-        last_thread = f"C{drive_start:04}/{cycle_offset}.0"
-
-        def bump_at(cand_at: float) -> float:
-            nonlocal last_at
-            at = cand_at if cand_at > last_at else last_at + 1e-4
-            last_at = at
-            return at
-
-        def ev(kind: str, subject: str, data: Mapping[str, Any], drv: int) -> int:
-            nonlocal emitted
-            cand_at = start_at + (emitted + 1) * step
-            while due and due[0][0] <= cand_at:
-                deadline, fired, then, of = heapq.heappop(due)
-                d_at = bump_at(deadline)
-                out.append((d_at, "deadline.fired", fired, json.dumps({"deadline": deadline}), of))
-                emitted += 1
-                if then:
-                    p_at = bump_at(d_at + 1e-4)
-                    out.append((p_at, "post.published", then[0], json.dumps({"ref": then[1]}), of))
-                    emitted += 1
-                curating.discard(fired)
-            at = bump_at(cand_at)
+    def ev(kind: str, subject: str, data: Mapping[str, Any], drv: int) -> int:
+        nonlocal emitted
+        cand_at = start_at + (emitted + 1) * step
+        while st.due and st.due[0][0] <= cand_at:
+            deadline, fired, then, of = heapq.heappop(st.due)
+            d_at = st.bump_at(deadline)
+            st.seq += 1
+            out.append((d_at, "deadline.fired", fired, json.dumps({"deadline": deadline}), of))
             emitted += 1
-            seq = start_seq + emitted
-            out.append((at, kind, subject, json.dumps(data), drv))
-            return seq
-
-        def text(n: int) -> str:
-            return " ".join(rng.choices(vocab, k=n))
-
-        while True:
-            reserve = 80 + (len(due) * 2 if not leave_open else 0)
-            if emitted + reserve >= target_events:
-                break
-            d = drive_start + (c % drives)
-            cid = cycle_offset + c
-            is_last = leave_open and (target_events - emitted) < open_window
-            lane, ch, thread = f"lane-d{d}", f"C{d:04}", f"C{d:04}/{cid}.0"
-            last_d, last_thread = d, thread
-
-            def ref(n: int) -> str:
-                return f"https://slack.example/archives/{ch}/p{n}000000?thread_ts={cid}.000000"
-
-            ask = f"ask-{ev('owner.said', thread, {'text': text(12), 'channel': ch}, d)}"
-            ev("reacted", thread, {"emoji": "eyes"}, d)
-            owner = ev("judge.answered", ask, {"question": "route", "lane": lane, "channel": ch}, d)
-            ev("titled", ask, {"title": text(6), "text": text(12)}, d)
-            task = ev("task", ask, {"run": f"run-{owner}", "brief": text(40)}, d)
-            ev("run.ended", f"run-{owner}", {"outcome": "ok", "dollars": 0.2}, d)
-            ev("titled", f"task-{task}", {"title": text(6), "text": text(12)}, d)
-            for _ in range(20):
-                ev("run.alive", f"run-{task}", {"progress": text(10)}, d)
-            woke = ev("run.ended", f"run-{task}", {"outcome": "ok", "dollars": 1.5}, d)
-            options = {"kind": "options", "options": [{"label": "Yes"}, {"label": "No"}], "recommended": "Yes"}
-            doc = {"title": f"{text(6)}?", "blocks": [{"kind": "text", "text": text(30)}, options | {"reason": text(8)}]}
-            dec = ev("decide", ask, {"run": f"run-{woke}", "doc": doc}, d)
-            ev("run.ended", f"run-{woke}", {"outcome": "ok", "dollars": 0.2}, d)
-            ev("post.published", f"post-{dec}", {"ref": (card := ref(dec))}, d)
-            ev("judge.answered", f"post-{dec}", {"question": "advice", "note": None}, d)
-            if not is_last:
-                answered = ev("decision.answered", f"dec-{dec}", {"answer": "Yes", "source": "slack"}, d)
-                heapq.heappush(due, (out[-1][0] + undo, f"undo-dec-{dec}", (f"post-{dec}", card), d))
-                ev("post.published", f"post-{dec}", {"ref": card}, d)
-                body = {"blocks": [{"kind": "text", "text": text(60)}]}
-                said = ev("say", ask, {"run": f"run-{answered}", "doc": body, "done": True}, d)
-                ev("run.ended", f"run-{answered}", {"outcome": "ok", "dollars": 0.2}, d)
-                ev("post.published", f"post-{said}", {"ref": ref(said)}, d)
-                if (cur := f"curate-{lane}") not in curating:
-                    curating.add(cur)
-                    heapq.heappush(due, (out[-1][0] + curate, cur, None, d))
-                ev("judge.answered", f"post-{said}", {"question": "advice", "note": None}, d)
-            yield from out
-            out.clear()
-            c += 1
-
-        if not leave_open:
-            while due and emitted + 2 <= target_events:
-                deadline, fired, then, of = heapq.heappop(due)
-                d_at = bump_at(deadline)
-                yield (d_at, "deadline.fired", fired, json.dumps({"deadline": deadline}), of)
+            if then:
+                p_at = st.bump_at(d_at + 1e-4)
+                st.seq += 1
+                out.append((p_at, "post.published", then[0], json.dumps({"ref": then[1]}), of))
                 emitted += 1
-                if then and emitted < target_events:
-                    p_at = bump_at(d_at + 1e-4)
-                    yield (p_at, "post.published", then[0], json.dumps({"ref": then[1]}), of)
-                    emitted += 1
-                curating.discard(fired)
+            st.curating.discard(fired)
+        at = st.bump_at(cand_at)
+        emitted += 1
+        st.seq += 1
+        out.append((at, kind, subject, json.dumps(data), drv))
+        return st.seq
 
-        while emitted < target_events:
-            at = bump_at(start_at + (emitted + 1) * step)
+    def text(n: int) -> str:
+        return " ".join(rng.choices(vocab, k=n))
+
+    while True:
+        reserve = 80 + len(st.due) * 2
+        if emitted + reserve >= target_events:
+            break
+        d = drive_start + (c % drives)
+        cid = cycle_offset + c
+        is_last = leave_open and (target_events - emitted) < open_window
+        lane, ch, thread = f"lane-d{d}", f"C{d:04}", f"C{d:04}/{cid}.0"
+        last_d, last_thread = d, thread
+
+        def ref(n: int) -> str:
+            return f"https://slack.example/archives/{ch}/p{n}000000?thread_ts={cid}.000000"
+
+        ask = f"ask-{ev('owner.said', thread, {'text': text(12), 'channel': ch}, d)}"
+        ev("reacted", thread, {"emoji": "eyes"}, d)
+        owner = ev("judge.answered", ask, {"question": "route", "lane": lane, "channel": ch}, d)
+        ev("titled", ask, {"title": text(6), "text": text(12)}, d)
+        task = ev("task", ask, {"run": f"run-{owner}", "brief": text(40)}, d)
+        ev("run.ended", f"run-{owner}", {"outcome": "ok", "dollars": 0.2}, d)
+        ev("titled", f"task-{task}", {"title": text(6), "text": text(12)}, d)
+        for _ in range(20):
+            ev("run.alive", f"run-{task}", {"progress": text(10)}, d)
+        woke = ev("run.ended", f"run-{task}", {"outcome": "ok", "dollars": 1.5}, d)
+        options = {"kind": "options", "options": [{"label": "Yes"}, {"label": "No"}], "recommended": "Yes"}
+        doc = {"title": f"{text(6)}?", "blocks": [{"kind": "text", "text": text(30)}, options | {"reason": text(8)}]}
+        dec = ev("decide", ask, {"run": f"run-{woke}", "doc": doc}, d)
+        ev("run.ended", f"run-{woke}", {"outcome": "ok", "dollars": 0.2}, d)
+        ev("post.published", f"post-{dec}", {"ref": (card := ref(dec))}, d)
+        ev("judge.answered", f"post-{dec}", {"question": "advice", "note": None}, d)
+        if not is_last:
+            answered = ev("decision.answered", f"dec-{dec}", {"answer": "Yes", "source": "slack"}, d)
+            heapq.heappush(st.due, (out[-1][0] + undo, f"undo-dec-{dec}", (f"post-{dec}", card), d))
+            ev("post.published", f"post-{dec}", {"ref": card}, d)
+            body = {"blocks": [{"kind": "text", "text": text(60)}]}
+            said = ev("say", ask, {"run": f"run-{answered}", "doc": body, "done": True}, d)
+            ev("run.ended", f"run-{answered}", {"outcome": "ok", "dollars": 0.2}, d)
+            ev("post.published", f"post-{said}", {"ref": ref(said)}, d)
+            if (cur := f"curate-{lane}") not in st.curating:
+                st.curating.add(cur)
+                heapq.heappush(st.due, (out[-1][0] + curate, cur, None, d))
+            ev("judge.answered", f"post-{said}", {"question": "advice", "note": None}, d)
+        yield from out
+        out.clear()
+        c += 1
+
+    if not leave_open:
+        while st.due:
+            deadline, fired, then, of = heapq.heappop(st.due)
+            d_at = st.bump_at(deadline)
+            st.seq += 1
+            yield (d_at, "deadline.fired", fired, json.dumps({"deadline": deadline}), of)
             emitted += 1
-            yield (at, "reacted", last_thread, '{"emoji": "eyes"}', last_d)
+            if then:
+                p_at = st.bump_at(d_at + 1e-4)
+                st.seq += 1
+                yield (p_at, "post.published", then[0], json.dumps({"ref": then[1]}), of)
+                emitted += 1
+            st.curating.discard(fired)
 
-    return _gen(), start_seq + target_events
+    while emitted < target_events:
+        at = st.bump_at(start_at + (emitted + 1) * step)
+        emitted += 1
+        st.seq += 1
+        yield (at, "reacted", last_thread, '{"emoji": "eyes"}', last_d)
 
 
 def generate_events(mode: str, base_events: int, base_drives: int, end: float) -> Iterator[Row]:
@@ -323,147 +331,145 @@ def generate_events(mode: str, base_events: int, base_drives: int, end: float) -
     start_1x = end - base_events * step
     if mode == "1x":
         drives = base_drives
-        root_events = 4 * drives
+        root_events = ROOT_EVENTS_PER_DRIVE * drives
         tail_target = base_events - root_events
         seg_start = start_1x
     elif mode == "10x_history":
         drives = base_drives
-        root_events = 4 * drives
+        root_events = ROOT_EVENTS_PER_DRIVE * drives
         prefix_target = 9 * base_events
         tail_target = base_events - root_events
         seg_start = start_1x - (prefix_target + 7200) * step
     elif mode == "10x_full":
         drives = 10 * base_drives
-        root_events = 4 * drives
+        root_events = ROOT_EVENTS_PER_DRIVE * drives
         hot_prefix = 9 * (base_events // base_drives)
         other_prefix = 9 * base_events
-        hot_tail = (base_events // base_drives) - 4
-        other_tail = base_events - (base_events // base_drives) - 4 * (drives - 1)
+        hot_tail = (base_events // base_drives) - ROOT_EVENTS_PER_DRIVE
+        other_tail = base_events - (base_events // base_drives) - ROOT_EVENTS_PER_DRIVE * (drives - 1)
         seg_start = start_1x - (hot_prefix + other_prefix + root_events + 7200) * step
     else:
         raise ValueError(f"unknown fixture mode: {mode}")
 
-    seq = 0
-    last_at = seg_start
+    st = _StreamState(seg_start)
 
     # Stage 1: canonical drive root Ask + Lane for every drive (d=0 -> ask-1 across all 3 modes).
+    # Each root owner turn acknowledges the ask via `say` (done=False) before `run.ended` so the
+    # ask stays open and heard and the lane returns to idle (avoiding retried owner-turn deadlock).
     for d in range(drives):
-        lane, ch, thread = f"lane-d{d}", f"C{d:04}", f"C{d:04}/root-{d}.0"
+        lane, ch, thread = f"lane-d{d}", f"C{d:04}", f"C{d:04}/{d}.0"
         title = f"Drive {d:02d}"
-        seq += 1
-        ask_id = f"ask-{seq}"
-        last_at = max(seg_start + seq * step, last_at + 1e-4)
-        yield (last_at, "owner.said", thread, json.dumps({"text": f"{title} root objective", "channel": ch}), d)
-        seq += 1
-        owner_seq = seq
-        last_at = max(seg_start + seq * step, last_at + 1e-4)
-        yield (last_at, "judge.answered", ask_id, json.dumps({"question": "route", "lane": lane, "channel": ch}), d)
-        seq += 1
-        last_at = max(seg_start + seq * step, last_at + 1e-4)
-        yield (last_at, "titled", ask_id, json.dumps({"title": title, "text": f"{title} root objective"}), d)
-        seq += 1
-        last_at = max(seg_start + seq * step, last_at + 1e-4)
-        yield (last_at, "run.ended", f"run-{owner_seq}", json.dumps({"outcome": "ok", "dollars": 0.0}), d)
+
+        def root_step() -> tuple[int, float]:
+            st.seq += 1
+            return st.seq, st.bump_at(seg_start + st.seq * step)
+
+        ask_seq, at = root_step()
+        ask_id = f"ask-{ask_seq}"
+        yield (at, "owner.said", thread, json.dumps({"text": f"{title} root objective", "channel": ch}), d)
+        owner_seq, at = root_step()
+        yield (at, "judge.answered", ask_id, json.dumps({"question": "route", "lane": lane, "channel": ch}), d)
+        _, at = root_step()
+        yield (at, "titled", ask_id, json.dumps({"title": title, "text": f"{title} root objective"}), d)
+        said_seq, at = root_step()
+        body = {"blocks": [{"kind": "text", "text": f"{title} acknowledged"}]}
+        yield (at, "say", ask_id, json.dumps({"run": f"run-{owner_seq}", "doc": body, "done": False}), d)
+        _, at = root_step()
+        yield (at, "run.ended", f"run-{owner_seq}", json.dumps({"outcome": "ok", "dollars": 0.0}), d)
+        _, post_at = root_step()
+        post_ref = f"https://slack.example/archives/{ch}/p{said_seq}000000?thread_ts={d}.000000"
+        yield (post_at, "post.published", f"post-{said_seq}", json.dumps({"ref": post_ref}), d)
+        cur = f"curate-{lane}"
+        st.curating.add(cur)
+        heapq.heappush(st.due, (post_at + perf.CURATE, cur, None, d))
+        _, at = root_step()
+        yield (at, "judge.answered", f"post-{said_seq}", json.dumps({"question": "advice", "note": None}), d)
 
     if mode == "1x":
-        gen, seq = _emit_segment(
+        yield from _emit_segment(
+            st=st,
             drives=drives,
             drive_start=0,
             target_events=tail_target,
-            start_seq=seq,
-            start_at=last_at,
+            start_at=st.last_at,
             seed=1001,
             leave_open=True,
             cycle_offset=10_000_000,
         )
-        yield from gen
         return
 
     if mode == "10x_history":
-        gen_pre, seq = _emit_segment(
+        yield from _emit_segment(
+            st=st,
             drives=drives,
             drive_start=0,
             target_events=prefix_target,
-            start_seq=seq,
-            start_at=last_at,
+            start_at=st.last_at,
             seed=2002,
             leave_open=False,
             cycle_offset=1_000,
         )
-        for row in gen_pre:
-            last_at = row[0]
-            yield row
-        tail_start = max(last_at + 1.0, start_1x + root_events * step)
-        gen_tail, seq = _emit_segment(
+        tail_start = max(st.last_at + 1.0, start_1x + root_events * step)
+        yield from _emit_segment(
+            st=st,
             drives=drives,
             drive_start=0,
             target_events=tail_target,
-            start_seq=seq,
             start_at=tail_start,
             seed=1001,
             leave_open=True,
             cycle_offset=10_000_000,
         )
-        yield from gen_tail
         return
 
     # mode == "10x_full"
-    gen_hp, seq = _emit_segment(
+    yield from _emit_segment(
+        st=st,
         drives=1,
         drive_start=0,
         target_events=hot_prefix,
-        start_seq=seq,
-        start_at=last_at,
+        start_at=st.last_at,
         seed=2002,
         leave_open=False,
         cycle_offset=1_000,
     )
-    for row in gen_hp:
-        last_at = row[0]
-        yield row
-    gen_op, seq = _emit_segment(
+    yield from _emit_segment(
+        st=st,
         drives=drives - 1,
         drive_start=1,
         target_events=other_prefix,
-        start_seq=seq,
-        start_at=last_at + 1.0,
+        start_at=st.last_at + 1.0,
         seed=3003,
         leave_open=False,
         cycle_offset=2_000_000,
     )
-    for row in gen_op:
-        last_at = row[0]
-        yield row
-    tail_start = max(last_at + 1.0, start_1x + 4 * base_drives * step)
-    gen_ht, seq = _emit_segment(
+    tail_start = max(st.last_at + 1.0, start_1x + ROOT_EVENTS_PER_DRIVE * base_drives * step)
+    yield from _emit_segment(
+        st=st,
         drives=1,
         drive_start=0,
         target_events=hot_tail,
-        start_seq=seq,
         start_at=tail_start,
         seed=4004,
         leave_open=True,
         cycle_offset=10_000_000,
     )
-    for row in gen_ht:
-        last_at = row[0]
-        yield row
-    gen_ot, seq = _emit_segment(
+    yield from _emit_segment(
+        st=st,
         drives=drives - 1,
         drive_start=1,
         target_events=other_tail,
-        start_seq=seq,
-        start_at=last_at + 1.0,
+        start_at=st.last_at + 1.0,
         seed=5005,
         leave_open=True,
         cycle_offset=12_000_000,
     )
-    yield from gen_ot
 
 
 def fold_shard(
     mode: str, base_events: int, base_drives: int, end: float, shard: int, shards: int
 ) -> tuple[dict[str, Any], dict[str, int]]:
+    import cc_unichat.cli  # noqa: F401
     from cc_unichat.model import Event, State
     from cc_unichat.reduce import reduce
 
@@ -496,7 +502,7 @@ def build_db(out_path: Path, mode: str, base_events: int, base_drives: int, end:
         )
     subjects = dict(sorted(((k, v) for got, _ in parts for k, v in got.items()), key=lambda kv: perf.born(kv[0])))
     defects = sum((Counter(got) for _, got in parts), Counter())
-    lanes = {f"lane-d{d}": f"ask-{4 * d + 1}" for d in range(drives)}
+    lanes = {f"lane-d{d}": f"ask-{ROOT_EVENTS_PER_DRIVE * d + 1}" for d in range(drives)}
 
     legacy_path = out_path.parent / f".{out_path.name}.legacy.{os.getpid()}.db"
     total_seq = 0
@@ -537,6 +543,7 @@ def build_db(out_path: Path, mode: str, base_events: int, base_drives: int, end:
         "mode": mode,
         "drives": drives,
         "total_seq": total_seq,
+        "defects": dict(defects),
         "mp_method": mp_method,
         "perf_file": str(Path(perf.__file__).resolve()),
     }
@@ -1452,7 +1459,8 @@ def _augment_fixture(
                 id=f"post-{dec1_id}",
                 wait=None,
                 about=dec1_id,
-                lane=lane.id,
+                channel=lane.channel,
+                doc=doc1,
                 ref="https://slack.example/archives/C0/p1",
                 at=now_ts - 120.0,
             ),
@@ -1471,7 +1479,8 @@ def _augment_fixture(
                 id=f"post-{dec2_id}",
                 wait=None,
                 about=dec2_id,
-                lane=lane.id,
+                channel=lane.channel,
+                doc=doc2,
                 ref="https://slack.example/archives/C0/p2",
                 at=now_ts - 90.0,
             ),
@@ -2376,7 +2385,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         return 2
 
     cand = args.candidate_dir.resolve()
-    cand_python = args.candidate_python.resolve()
+    cand_python = Path(os.path.abspath(args.candidate_python.expanduser()))
     sha = subprocess.check_output(["git", "-C", str(cand), "rev-parse", "HEAD"], text=True).strip()
     if args.pin_sha and sha != args.pin_sha:
         print(f"Candidate SHA mismatch: got {sha}, expected --pin-sha {args.pin_sha}", file=sys.stderr)
