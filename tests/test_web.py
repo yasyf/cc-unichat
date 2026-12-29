@@ -3099,7 +3099,7 @@ async def test_legacy_resolve_wait_reason_and_withdrawn_card_page(
     dec_rej = Decision(id="dec-rej-a", wait=None, ask=ask_a, lane="lane-alpha", doc={"title": "Rejected choice", "blocks": []})
     post_rej = Post(id="post-rej-a", wait=None, about="dec-rej-a", channel="C1", doc={"title": "Rejected choice"}, at=now_t - 1200.0, returned=("withdrawn",))
     page_rej = pages.Page(id="page-dec-rej-a", wait=None, about="dec-rej-a", lane="lane-alpha", title="Rejected choice", at=now_t - 1200.0, blocks=({"kind": "text", "text": "SECRET_REJECTED"},))
-    shared_r = Ruling(id="ruling-dup", wait=None, scope="ops", words="shared", source="C1/1", at=now_t)
+    shared_r = web.Ruling(id="ruling-dup", wait=None, scope="ops", words="shared", source="C1/1", at=now_t)
     st_a = da.state.put(run_busy, t_busy, t_slot, t_fail, t_dep, t_due, dec_open, dec_wd, post_wd, page_wd, dec_rej, post_rej, page_rej, shared_r)
     store.of("drive-a").persist(da.state, st_a, {})
     da.state = st_a
