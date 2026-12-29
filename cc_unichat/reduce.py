@@ -572,7 +572,8 @@ def deliver(state: State, lane: str, ev: Event, ask: str | None = None, wake: bo
         return state.put(replace(run, inbox=inbox, wakes=wakes, asks=asks))
     if not wake:
         return state if ev.seq in about.held + about.pending else state.put(replace(about, held=(*about.held, ev.seq)))
-    return state.put(replace(about, pending=(*about.pending, ev.seq), asks=about.asks | ({ask} if ask else set())))
+    pending = about.pending if ev.seq in about.pending else (*about.pending, ev.seq)
+    return state.put(replace(about, pending=pending, asks=about.asks | ({ask} if ask else set())))
 
 
 def ask_kids(state: State, ask: Ask) -> list[Subject]:
@@ -2063,4 +2064,64 @@ def steer_live(before: State, state: State, event: Event, effects: list[Effect])
     return state, [*effects, *extra]
 
 
-AFTER.extend([closed_child, steer_live])
+def _impossible_dep(sub: Subject | None) -> bool:
+    if isinstance(sub, Task):
+        return not sub.open and sub.outcome not in ("ok", "advised")
+    return isinstance(sub, Decision) and not sub.open and (sub.answer is None or sub.closed is not None)
+
+
+def _bad_dep(state: State, task: Task, dep_id: str) -> bool:
+    always = dep_id in (task.needs.get("always_after") or ())
+    st = hosts.dep_state(state, dep_id, always=always, yield_for=task.id)
+    if st not in ("ready", "waiting"):
+        return True
+    return st == "waiting" and not always and isinstance(s := state.subjects.get(dep_id), Task) and hosts.failed_ancestor(state, s)
+
+
+def blocked_deps(before: State, state: State, event: Event, effects: list[Effect]) -> Result:
+    if before.subjects is state.subjects or event.kind == "daemon.started":
+        return state, effects
+    by_lane: dict[str, set[str]] = {}
+    rewait: dict[str, Task] = {}
+    for k in state.changed(before):
+        was, now = before.subjects.get(k), state.subjects.get(k)
+        if _impossible_dep(now) and not _impossible_dep(was):
+            for tid in state.linked("dep", k):
+                t = state[tid]
+                if t.wait.deadline is None and t.role != "parent" and k in blockers(state, t)[1]:
+                    by_lane.setdefault(t.lane, set()).add(t.ask)
+                    live = any((r := state[i]).held is None and not run_fenced(state, r) for i in state.linked("run_about", tid))
+                    if t.wait != OWNER and not live:
+                        rewait[tid] = replace(t, wait=OWNER)
+        elif isinstance(now, Task) and now.open and now.wait.deadline is None and now.role != "parent" and now.after:
+            old = deps(was) if isinstance(was, Task) and was.open else ()
+            if any(_bad_dep(state, now, d) for d in deps(now) if d not in old):
+                by_lane.setdefault(now.lane, set()).add(now.ask)
+    state = state.put(*rewait.values()) if rewait else state
+    if not by_lane:
+        return state, effects
+    started = {e.data["lane"] for e in effects if e.kind == "run.start" and e.data.get("role") == "owner"}
+    for lid, asks in by_lane.items():
+        if lane_inactive(state, lid) or not isinstance(ln := state.subjects.get(lid), Lane):
+            continue
+        if ln.run is not None and (
+            (event.kind == "say" and (event.data.get("run") == ln.run or "run" not in event.data))
+            or (event.kind == "task.stopped" and event.data.get("run") == ln.run)
+        ):
+            continue
+        live = r if ln.run and isinstance(r := state.subjects.get(ln.run), Run) and r.open else None
+        if lid in started or (live is not None and event.seq in live.wakes):
+            if live is not None and live.asks and not asks <= live.asks:
+                state = state.put(replace(live, asks=live.asks | asks))
+        elif event.seq in ln.pending:
+            if ln.asks and not asks <= ln.asks:
+                state = state.put(replace(ln, asks=ln.asks | asks))
+        else:
+            for aid in sorted(asks):
+                state = deliver(state, lid, event, aid)
+            state, more = settle(state, lid, event)
+            effects = [*effects, *more]
+    return state, effects
+
+
+AFTER.extend([closed_child, blocked_deps, steer_live])
