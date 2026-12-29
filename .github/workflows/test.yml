@@ -57,7 +57,7 @@ jobs:
       - name: Test (pytest)
         timeout-minutes: 10
         env:
-          CCU_ARRIVAL_SCREENSHOTS_DIR: ${{ matrix.shard == 'rest' && 'arrival-screenshots' || '' }}
+          ARRIVAL_SCREENSHOTS_DIR: ${{ matrix.shard == 'rest' && format('{0}/arrival-screenshots', github.workspace) || '' }}
         run: uv run pytest ${{ matrix.paths }} --durations=25
 
       - name: Upload answer-arrival screenshots

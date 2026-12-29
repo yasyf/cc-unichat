@@ -2579,13 +2579,13 @@ with sync_playwright() as p:
             page.locator(".decision-title", has_text=cfg["title"]).wait_for(timeout=10000)
             page.locator("#drive-state", has_text="waiting on you").wait_for(timeout=10000)
             page.locator("#drive-waiting", has_text="1 waiting").wait_for(timeout=10000)
-            glance_open = page.locator(".decision-glance").inner_text()
-            assert "1 waiting on you" in glance_open and "Choose rollout strategy" in glance_open, glance_open
-            assert page.locator(".decision-trial-eyebrow").inner_text().strip() == "Try the options"
             page.wait_for_function(
                 "() => document.querySelector('.decision-trial iframe.pb-custom-frame')?.dataset.kitState === 'ready'",
                 timeout=10000,
             )
+            glance_open = page.locator(".decision-glance").inner_text()
+            assert "1 waiting on you" in glance_open and "Choose rollout strategy" in glance_open, glance_open
+            assert page.locator(".decision-trial-eyebrow").inner_text().strip().lower() == "try the options"
             frame = page.frame_locator(".decision-trial iframe.pb-custom-frame")
             frame.locator("#sim-btn").click()
             assert "previewed" in frame.locator("#sim-out").inner_text()
@@ -2605,7 +2605,7 @@ with sync_playwright() as p:
             for stale in ("waiting on you", "choose rollout strategy", "try the options", "does not submit", "merged"):
                 assert stale not in card_saved.lower(), (stale, card_saved)
             assert cfg["title"] in card_saved and "Interactive synthetic applet comparison." in card_saved
-            assert page.locator(".decision-trial-eyebrow").inner_text().strip() == "Option preview"
+            assert page.locator(".decision-trial-eyebrow").inner_text().strip().lower() == "option preview"
             assert page.locator("#decision-content .decision-undo-btn").is_visible()
             write_gate("browser_picked.json", {
                 "result": res, "state_after": state_after, "waiting_after": waiting_after, "summary_after": summary_after,
@@ -2802,7 +2802,7 @@ async def test_joined_browser_answer_arrival_decision_and_approval(
         )
         assert asked["run"] == asking_run.id and asked["request_id"] == orig_req_id
 
-        shots_dir = Path(env_shots) if (env_shots := os.environ.get("CCU_ARRIVAL_SCREENSHOTS_DIR", "").strip()) else tmp_path / "arrival-screenshots"
+        shots_dir = Path(env_shots) if (env_shots := os.environ.get("ARRIVAL_SCREENSHOTS_DIR", "").strip()) else tmp_path / "arrival-screenshots"
         shots_dir.mkdir(parents=True, exist_ok=True)
         if kind == "decision":
             target_id = asked["decision"]
@@ -2846,16 +2846,18 @@ async def test_joined_browser_answer_arrival_decision_and_approval(
         )
 
         # Wait for real browser click + saved receipt (while asking run is STILL waiting before ack).
-        picked_data = await wait_until(
-            lambda: (
-                json.loads((gate_dir / "browser_picked.json").read_text())
-                if (gate_dir / "browser_picked.json").is_file()
-                else (_ for _ in ()).throw(AssertionError(f"browser exited early: {browser_proc.returncode}"))
-                if browser_proc.returncode is not None
-                else None
-            ),
-            timeout=45.0,
-        )
+        async def wait_browser_gate(name: str, *, timeout: float) -> dict[str, Any]:
+            deadline = time.monotonic() + timeout
+            while time.monotonic() < deadline:
+                if (p := gate_dir / name).is_file():
+                    return json.loads(p.read_text())
+                if browser_proc.returncode is not None:
+                    out_e, err_e = await browser_proc.communicate()
+                    raise AssertionError(f"browser exited early ({browser_proc.returncode}): {err_e.decode() or out_e.decode()}")
+                await asyncio.sleep(0.02)
+            raise AssertionError(f"timed out waiting for {name}")
+
+        picked_data = await wait_browser_gate("browser_picked.json", timeout=45.0)
         ans_seq = da.state[target_id].answer_seq
         assert isinstance(ans_seq, int)
 
@@ -2877,16 +2879,7 @@ async def test_joined_browser_answer_arrival_decision_and_approval(
 
         # Release asking run so it wakes through normal delivery, consumes message, and echoes from inside the run!
         (gate_dir / "ack.go").write_text("go")
-        done_browser = await wait_until(
-            lambda: (
-                json.loads((gate_dir / "browser_done.json").read_text())
-                if (gate_dir / "browser_done.json").is_file()
-                else (_ for _ in ()).throw(AssertionError(f"browser exited early: {browser_proc.returncode}"))
-                if browser_proc.returncode is not None
-                else None
-            ),
-            timeout=30.0,
-        )
+        done_browser = await wait_browser_gate("browser_done.json", timeout=30.0)
         out_b, err_b = await asyncio.wait_for(browser_proc.communicate(), timeout=15.0)
         assert browser_proc.returncode == 0, (out_b.decode(), err_b.decode())
 

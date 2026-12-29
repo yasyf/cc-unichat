@@ -3087,7 +3087,7 @@ def _run_qualifiers_flow(browser, origin: str, store: SyntheticStore, shot_dir: 
         card_saved = page.locator("#decision-content").inner_text()
         for stale in ("waiting on your", "compare retrieval fees", "try the options", "does not submit", "merged"):
             assert stale not in card_saved.lower(), (stale, card_saved)
-        assert "Option preview" in card_saved and "Archive retention doubled" in card_saved
+        assert "option preview" in card_saved.lower() and "Archive retention doubled" in card_saved
         assert page.locator("#decision-content .decision-undo-btn").is_visible()
         assert "delivered" not in page.locator("#decision-content .decision-receipt").inner_text().lower()
         assert "delivered" not in page.locator("#status-banner").inner_text().lower()
