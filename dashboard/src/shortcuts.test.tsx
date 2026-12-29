@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test";
 import { readCcuToken } from "./types";
-import { approvalTargetKey, decisionTargetKey } from "./shortcuts";
+import { approvalTargetKey, decisionTargetKey, hasOpenModalDialog } from "./shortcuts";
 
 test("target keys detect drive, decision, revision, title, option, and approval head changes", () => {
   const base = {
@@ -55,5 +55,71 @@ test("readCcuToken reads shipped meta token only on top-level window", () => {
   } finally {
     if (prevDoc === undefined) delete g.document; else g.document = prevDoc;
     if (prevWin === undefined) delete g.window; else g.window = prevWin;
+  }
+});
+
+test("hasOpenModalDialog detects open photo/map dialogs inside cc-page shadow roots regardless of focus and clears on closure", () => {
+  const g = globalThis as { HTMLElement?: unknown; document?: unknown };
+  const prevEl = g.HTMLElement, prevDoc = g.document;
+
+  class FakeElement {
+    isConnected = true;
+    hidden = false;
+    open = false;
+    shadowRoot: FakeRoot | null = null;
+    constructor(public tag: string, public cls = "") {}
+    checkVisibility() { return !this.hidden && this.isConnected; }
+    closest() { return null; }
+  }
+  class FakeRoot {
+    constructor(private nodes: FakeElement[]) {}
+    querySelectorAll(sel: string) {
+      if (sel === "cc-page") return this.nodes.filter((n) => n.tag === "cc-page");
+      if (sel.includes("dialog[open]")) return this.nodes.filter((n) => n.tag === "dialog" && n.open);
+      return [];
+    }
+  }
+
+  g.HTMLElement = FakeElement;
+  try {
+    const lightbox = new FakeElement("dialog", "cc-lightbox");
+    const archModal = new FakeElement("dialog", "smap-dialog");
+    const ccPage = new FakeElement("cc-page");
+    ccPage.shadowRoot = new FakeRoot([lightbox, archModal]);
+    const bgBtn = new FakeElement("button", "option-btn");
+    const lightDialog = new FakeElement("dialog", "keys-dialog");
+    const doc = Object.assign(new FakeRoot([ccPage, bgBtn, lightDialog]), { activeElement: bgBtn });
+    g.document = doc;
+
+    // Closed modals do not block shortcuts
+    expect(hasOpenModalDialog(doc as unknown as Document)).toBe(false);
+
+    // Enlarged photo lightbox in cc-page shadow root blocks shortcuts even when focus is on background option button
+    lightbox.open = true;
+    expect(hasOpenModalDialog(doc as unknown as Document)).toBe(true);
+    // Closing lightbox (e.g., via Escape) immediately restores shortcuts
+    lightbox.open = false;
+    expect(hasOpenModalDialog(doc as unknown as Document)).toBe(false);
+
+    // Enlarged arch map dialog in cc-page shadow root blocks shortcuts regardless of focus and clears on closure
+    archModal.open = true;
+    expect(hasOpenModalDialog(doc as unknown as Document)).toBe(true);
+    archModal.open = false;
+    expect(hasOpenModalDialog(doc as unknown as Document)).toBe(false);
+
+    // Hidden or disconnected shadow dialog does not block shortcuts; light-DOM modal guard remains intact
+    lightbox.open = true;
+    lightbox.hidden = true;
+    expect(hasOpenModalDialog(doc as unknown as Document)).toBe(false);
+    lightbox.hidden = false;
+    lightbox.isConnected = false;
+    expect(hasOpenModalDialog(doc as unknown as Document)).toBe(false);
+    lightDialog.open = true;
+    expect(hasOpenModalDialog(doc as unknown as Document)).toBe(true);
+    lightDialog.open = false;
+    expect(hasOpenModalDialog(doc as unknown as Document)).toBe(false);
+  } finally {
+    if (prevEl === undefined) delete g.HTMLElement; else g.HTMLElement = prevEl;
+    if (prevDoc === undefined) delete g.document; else g.document = prevDoc;
   }
 });
