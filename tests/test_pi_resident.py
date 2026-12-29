@@ -22,7 +22,7 @@ from cc_unichat.daemon import Daemon
 from cc_unichat.effects import EXECUTORS
 from cc_unichat.log import Log
 from cc_unichat.model import OWNER, Ask, Effect, Event, Lane, Run, State, Task
-from tests.test_run import ticking
+from tests.test_run import stub_remote_rpc, ticking
 
 
 @pytest.fixture(autouse=True)
@@ -475,8 +475,6 @@ def setup_fake_env(
     monkeypatch.setattr(run, "HOME", home)
     monkeypatch.setattr(cli, "HOME", home)
     monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path))
-    monkeypatch.setenv("AGENT_CORE_TOOLS_DIR", str(tmp_path / "tools"))
-    monkeypatch.delenv("AGENT_CORE_TOOL_SOCKETS", raising=False)
     monkeypatch.setenv("FAKE_PI_LOG", str(log_file))
     monkeypatch.setenv("FAKE_PI_GATES", str(gate_dir))
     monkeypatch.delenv("FAKE_PI_GIT_MIRROR", raising=False)
@@ -492,6 +490,7 @@ def setup_fake_env(
                 "packages": [],
                 "local_packages": [],
                 "local_plugin_packages": [],
+                "remote_packages": [],
             },
         )
     else:
@@ -1168,7 +1167,7 @@ def test_pi_packages_defaults_sources_and_overrides(tmp_path: Path, monkeypatch:
 
     cmd, _ = run.command("owner", None, True, "pi:anthropic/claude-haiku-5-5", "", root=True)
     assert "--no-approve" in cmd
-    assert cmd[cmd.index("--exclude-tools") + 1] == "enter_plan_mode,exit_plan_mode,AskUserQuestion"
+    assert cmd[cmd.index("--exclude-tools") + 1] == "enter_plan_mode,exit_plan_mode,AskUserQuestion,ask"
     assert "--no-extensions" not in cmd and "--offline" not in cmd and "-e" not in cmd
 
 
@@ -1580,84 +1579,8 @@ def test_prepare_home_replaces_symlinked_destinations_without_following(
     assert stat.S_IMODE((agent_dir / "settings.json").stat().st_mode) == 0o600
 
 
-def test_prepare_home_skips_ccu_mcp_when_native_daemon_registered(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    home, _, _, _ = setup_fake_env(tmp_path, monkeypatch)
-    tools_dir = tmp_path / "tools"
-    tools_dir.mkdir()
-    monkeypatch.setitem(hosts.PROFILES, "pi", {**hosts.PROFILES["pi"], "mcp": True})
-
-    agent_dir, _ = pi.prepare_home(home / "pi", "owner", {}, ("show",))
-    assert pi.mcp_flags({}) == (True, True)
-    assert list(json.loads((agent_dir / "mcp.json").read_text())["mcpServers"]) == ["ccu"]
-
-    sock = tools_dir / "ccu.sock"
-    sock.touch()
-    assert pi.mcp_flags({}) == (False, False)
-    pi.prepare_home(home / "pi", "owner", {}, ("show",))
-    assert not (agent_dir / "mcp.json").exists()
-
-    extra = {"mcp": {"search": {"url": "https://example.invalid"}}}
-    assert pi.mcp_flags(extra) == (True, False)
-    pi.prepare_home(home / "pi", "owner", extra, ("show",))
-    assert list(json.loads((agent_dir / "mcp.json").read_text())["mcpServers"]) == ["search"]
-
-    sock.unlink()
-    ptr = tools_dir / "ccu.json"
-    ptr.write_text(json.dumps({"v": 1, "name": "ccu", "socket": str(tmp_path / "short.sock")}))
-    assert pi.mcp_flags({}) == (False, False)
-    pi.prepare_home(home / "pi", "owner", {}, ("show",))
-    assert not (agent_dir / "mcp.json").exists()
-
-    ptr.unlink()
-    monkeypatch.setenv("AGENT_CORE_TOOL_SOCKETS", f"ccu={tmp_path / 'env.sock'}")
-    assert pi.mcp_flags({}) == (False, False)
-    pi.prepare_home(home / "pi", "owner", {}, ("show",))
-    assert not (agent_dir / "mcp.json").exists()
-
-
-@pytest.mark.anyio
-async def test_resident_relaunches_without_ccu_mcp_when_native_daemon_registers(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    home, _, log_file, _ = setup_fake_env(tmp_path, monkeypatch)
-    tools_dir = tmp_path / "tools"
-    tools_dir.mkdir()
-    monkeypatch.setitem(hosts.PROFILES, "pi", {**hosts.PROFILES["pi"], "mcp": True})
-    d = make_test_daemon(home)
-    lane_id = "lane-pi"
-    try:
-        d.submit("lane.configured", lane_id, {"model": "pi:claude-haiku-5-5", "driver": pi.DRIVER})
-        d.submit("lane.asked", lane_id, {"text": "ECHO_META before daemon"})
-        r1 = await wait_until(lambda: next((x for x in d.state.of(Run) if x.lane == lane_id and not x.open), None))
-        assert r1.outcome == "ok"
-        launches1 = [row for ln in log_file.read_text().splitlines() if (row := json.loads(ln)).get("op") == "launch"]
-        assert len(launches1) == 1
-        assert "--no-mcp" not in launches1[0]["argv"]
-        agent_dir = Path(launches1[0]["agent_dir"])
-        assert list(json.loads((agent_dir / "mcp.json").read_text())["mcpServers"]) == ["ccu"]
-
-        (tools_dir / "ccu.sock").touch()
-        d.submit("lane.asked", lane_id, {"text": "ECHO_META after daemon"})
-        r2 = await wait_until(
-            lambda: next((x for x in d.state.of(Run) if x.lane == lane_id and x.id != r1.id and not x.open), None)
-        )
-        assert r2.outcome == "ok" and r2.pid != r1.pid and r2.session == r1.session
-        assert "resumed=True" in (r2.result or "")
-        launches2 = [row for ln in log_file.read_text().splitlines() if (row := json.loads(ln)).get("op") == "launch"]
-        assert len(launches2) == 2
-        assert "--no-mcp" in launches2[1]["argv"]
-        assert not (agent_dir / "mcp.json").exists()
-    finally:
-        await cleanup_daemon(d, home, lane_id)
-
-
 def test_pi_role_host_and_model_placement_decisions(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     setup_fake_env(tmp_path, monkeypatch)
-    tools_dir = tmp_path / "tools"
-    tools_dir.mkdir()
-    (tools_dir / "ccu.sock").touch()
     pkgs = ["git:github.com/org/repo@abc1234", "npm:pi-notify@1.5.0", "~/box-pkg"]
     monkeypatch.setitem(hosts.PROFILES, "pi", {**hosts.PROFILES["pi"], "packages": pkgs, "mcp": True})
 
@@ -1689,7 +1612,7 @@ def test_pi_role_host_and_model_placement_decisions(tmp_path: Path, monkeypatch:
     assert pi.resolve_binary(local=False) == "pi"
     assert pi.resolve_packages({}) == tuple(pkgs)
     assert pi.resolve_packages({"pi_packages": ["npm:pi-notify@1.5.0"]}) == ("npm:pi-notify@1.5.0",)
-    assert pi.mcp_flags({}, local=True) == (False, False)
+    assert pi.mcp_flags({}, local=True) == (True, True)
     assert pi.mcp_flags({}, local=False) == (False, False)
     with_mcp = {"mcp": {"search": {"url": "https://example.invalid"}}}
     assert pi.mcp_flags(with_mcp, local=False) == (True, False)
@@ -1813,6 +1736,43 @@ def test_remote_prepare_home_writes_box_files_and_secrets_with_private_modes(
         pi.remote_prepare("builder", {}, step="ccu-3-0", secrets={"BAD-KEY": "x"}, env_file=str(env_path))
 
 
+def test_pi_package_role_defaults_overrides_and_isolation(monkeypatch: pytest.MonkeyPatch) -> None:
+    roles, pi_cfg = hosts.PROFILES["role"], hosts.PROFILES["pi"]
+    impl, res = roles["implement"], roles["research"]
+    local, plugin, web, remote = (
+        tuple(pi_cfg[k]) for k in ("local_packages", "local_plugin_packages", "local_web_packages", "remote_packages")
+    )
+    want = {
+        "owner": (*local, *plugin),
+        "operator": (*local, *plugin),
+        "research": (*local, *plugin, *web),
+        "find": local,
+        "review": local,
+        "side": local,
+        "implement": remote,
+        "builder": remote,
+        "rote": remote,
+    }
+    assert web == ("npm:pi-web-access@0.49.0",)
+    assert {r: pi.resolve_packages(p) for r, p in roles.items()} == want
+    assert not any("pi-subagents" in json.dumps(pkgs) for pkgs in want.values())
+    res_json = pi.home_files(res)["settings.json"]
+    assert isinstance(res_json, str) and json.loads(res_json)["packages"] == list(want["research"])
+    assert json.loads(pi.remote_prepare("implement", impl, step="ccu-1-0")["files"]["settings.json"])[
+        "packages"
+    ] == list(remote)
+    assert pi.resolve_packages({**res, "host": "remote"}) == remote
+    assert pi.resolve_packages({**impl, "pi_packages": []}) == ()
+    assert pi.resolve_packages({**res, "pi_packages": []}) == ()
+    existing = ["npm:pi-notify@1.5.0"]
+    monkeypatch.setitem(hosts.PROFILES, "pi", {**pi_cfg, "packages": existing})
+    assert (
+        json.loads(pi.remote_prepare("implement", impl, step="ccu-1-0")["files"]["settings.json"])["packages"]
+        == existing
+    )
+    assert pi.resolve_packages(res) == (*existing, *want["research"])
+
+
 @pytest.mark.anyio
 async def test_remote_pi_builder_start_and_kept_session_resume(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     home, _, log_file, _ = setup_fake_env(tmp_path, monkeypatch)
@@ -1892,12 +1852,14 @@ async def test_remote_pi_builder_start_and_kept_session_resume(tmp_path: Path, m
     shm_dir = tmp_path / "box-shm"
 
     launched: list[tuple[list[str], bytes]] = []
-    fifo_writes: list[tuple[list[str], bytes]] = []
+    fifo_writes: list[tuple[list[str], list[dict[str, Any]]]] = []
+    git_checks: list[list[str]] = []
+    ack = stub_remote_rpc(monkeypatch, clear_packages=False)
 
-    async def fake_output(*argv: str, stdin: str | bytes | None = None) -> bytes:
+    async def fake_spawned(*argv: str, stdin: str | bytes | None = None, **_: Any) -> tuple[int, str]:
         if "destroy" in argv:
             destroyed.append(argv[-1])
-            return b""
+            return 0, ""
         if "python3" in argv and pi.REMOTE_PREP in argv:
             assert stdin is not None
             if fail_prep:
@@ -1915,18 +1877,22 @@ async def test_remote_pi_builder_start_and_kept_session_resume(tmp_path: Path, m
             )
             if proc.returncode:
                 raise RuntimeError(proc.stderr.strip())
-            return proc.stdout.encode()
+            return 0, proc.stdout
         if argv[1:3] == ("step", "--stdin") and "sh" in argv:
-            fifo_writes.append((list(argv), stdin if isinstance(stdin, bytes) else (stdin or "").encode()))
-            return b""
+            fifo_writes.append((list(argv), ack(stdin)))
+            return 0, ""
+        if "git" in argv and "rev-parse" in argv:
+            git_checks.append(list(argv))
+            sha = argv[-1].removesuffix("^{commit}")
+            return 0, f"{sha}\n{sha}\n"
         if argv[1:3] == ("step", "--detach"):
             launched.append((list(argv), stdin if isinstance(stdin, bytes) else (stdin or "").encode()))
-            return json.dumps({"pid": "4242"}).encode()
-        return b""
+            return 0, json.dumps({"pid": "4242"})
+        return 0, ""
 
     monkeypatch.setattr(run, "remember_secrets", no_secrets)
     monkeypatch.setattr(run, "keyed", fake_keyed)
-    monkeypatch.setattr(run, "output", fake_output)
+    monkeypatch.setattr(run, "spawned", fake_spawned)
     monkeypatch.setattr(run, "remote", lambda *a: ["cc-remote", *a])
     monkeypatch.setattr(run, "identities", lambda: ("true", {}))
 
@@ -1944,8 +1910,10 @@ async def test_remote_pi_builder_start_and_kept_session_resume(tmp_path: Path, m
     fifo_path = Path(head["fifo"])
     assert stat.S_ISFIFO(fifo_path.stat().st_mode) and stat.S_IMODE(fifo_path.stat().st_mode) == 0o600
     assert (fifo_path.with_name("sys.md")).is_file()
-    assert len(fifo_writes) == 1 and b"sk-ant-box-secret" not in fifo_writes[0][1]
-    assert [json.loads(ln)["type"] for ln in fifo_writes[0][1].decode().splitlines()] == ["get_state", "prompt"]
+    assert len(fifo_writes) == 2 and all("sk-ant-box-secret" not in json.dumps(w[1]) for w in fifo_writes)
+    assert [[r["type"] for r in w[1]] for w in fifo_writes] == [["get_state"], ["prompt"]]
+    assert len(git_checks) == 1 and "0123456789abcdef0123456789abcdef01234567^{commit}" in git_checks[0]
+    assert "CAPT_HOOK_PACKS=cc-notes@pi" in argv
 
     assert len(prep_seen) == 1
     assert prep_seen[0]["env_file"] == "/dev/shm/ccu-3-1.env"
@@ -2014,7 +1982,7 @@ async def test_remote_pi_builder_start_and_kept_session_resume(tmp_path: Path, m
 
     monkeypatch.setattr(run, "box_workspaces", fake_workspaces)
     monkeypatch.setattr(run, "step_status", fake_step_status)
-    assert await run.kept(State().put(lost_run), "task-3") == {
+    assert await run.kept(State().put(lost_run), "task-3", "run-4", []) == {
         "host": "box-1",
         "workspace": "w-1",
         "step": None,
@@ -2178,6 +2146,7 @@ async def test_remote_pi_implement_start_model_overrides_and_drive_propagation(
     prep_seen: list[dict[str, Any]] = []
     shell_cmds: list[str] = []
     launched: list[tuple[list[str], bytes]] = []
+    ack = stub_remote_rpc(monkeypatch)
 
     async def fake_claim(*args: Any, **kwargs: Any) -> dict[str, Any]:
         claims.append((args, kwargs))
@@ -2203,6 +2172,9 @@ async def test_remote_pi_implement_start_model_overrides_and_drive_propagation(
             if proc.returncode:
                 raise RuntimeError(proc.stderr.strip())
             return proc.stdout.encode()
+        if argv[1:3] == ("step", "--stdin") and "sh" in argv:
+            ack(stdin)
+            return b""
         if argv[1:3] == ("step", "--detach"):
             launched.append((list(argv), stdin if isinstance(stdin, bytes) else (stdin or "").encode()))
             return json.dumps({"pid": "4242"}).encode()
@@ -2344,7 +2316,47 @@ def test_pi_args_override_isolates_roles_and_omits_no_skills(monkeypatch: pytest
         assert "--no-skills" not in over and "--no-approve" in over
         assert over[-2:] == ["--skill", "/skills/demo"]
         assert "--no-skills" in sibling
+        assert sibling[sibling.index("--exclude-tools") + 1] == "enter_plan_mode,exit_plan_mode,AskUserQuestion,ask"
     assert pi.resolve_args({"pi_args": []}) == ()
+
+
+@pytest.mark.skipif(shutil.which("pi") is None, reason="needs the pi CLI, which CI installs")
+@pytest.mark.anyio
+async def test_default_pi_worker_loads_no_skills_while_explicit_overrides_do(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def skill(root: Path, name: str) -> Path:
+        (root / name).mkdir(parents=True)
+        (root / name / "SKILL.md").write_text(f"---\nname: {name}\ndescription: {name}\n---\n")
+        return root / name
+
+    user_home = tmp_path / "user-home"
+    skill(user_home / ".agents" / "skills", "home-user")
+    monkeypatch.setenv("HOME", str(user_home))
+    work = tmp_path / "work"
+    work.mkdir()
+
+    async def loaded(role: str) -> list[str]:
+        env = await run.environment(f"run-{role}", role, task_model="pi:neon")
+        skill(Path(env["PI_CODING_AGENT_DIR"]) / "skills", f"{role}-user")
+        argv, _ = run.command(role, None, True, task_model="pi:neon")
+        ask = b'{"id": "c", "type": "get_commands"}\n'
+        out = subprocess.run(argv, input=ask, capture_output=True, cwd=work, env=env, timeout=60, check=False)
+        reply = next(ev for ev in pi.iter_ndjson(out.stdout) if ev.get("id") == "c")
+        return sorted(c["name"] for c in reply["data"]["commands"] if c["source"] == "skill")
+
+    monkeypatch.setattr(run, "HOME", tmp_path / "home")
+    monkeypatch.setattr(run, "REPOS", {})
+    skill(tmp_path / "pkg" / "skills", "pkg")
+    pkgs = {"packages": [{"source": str(tmp_path / "pkg"), "skills": ["skills/pkg"]}]}
+    no_local = dict.fromkeys(("local_packages", "local_plugin_packages", "local_web_packages"), [])
+    monkeypatch.setitem(hosts.PROFILES, "pi", hosts.PROFILES["pi"] | pkgs | no_local)
+    find = {"pi_args": [a for a in hosts.PROFILES["pi"]["args"] if a != "--no-skills"]}
+    find["args"] = ["--skill", str(skill(tmp_path, "explicit"))]
+    monkeypatch.setitem(hosts.PROFILES["role"], "find", hosts.PROFILES["role"]["find"] | find)
+
+    assert await loaded("builder") == []
+    assert await loaded("find") == ["skill:explicit", "skill:find-user", "skill:home-user", "skill:pkg"]
 
 
 @pytest.mark.skipif(
@@ -2597,9 +2609,8 @@ async def test_local_pi_environment_selects_pi_pack_ids_and_role_plugin(
 ) -> None:
     monkeypatch.setattr(run, "HOME", tmp_path / "home")
     monkeypatch.setattr(run, "REPOS", {})
-    ch_pkg = {"source": "git:github.com/yasyf/captain-hook@027711374b1a6a48b9162ce495a1c5c2a19ba042", "skills": []}
-    notes_pkg = "git:github.com/yasyf/cc-notes@9ee480a803b786d906fc06fba8d8f577a25022c9"
-    ccu_pkg = "git:github.com/yasyf/cc-unichat@e305411d435e0e26fd41e27ba827d7854a0ca92b"
+    local_pkgs = hosts.PROFILES["pi"]["local_packages"]
+    plugin_pkgs = hosts.PROFILES["pi"]["local_plugin_packages"]
 
     def read_pkgs(env: dict[str, str]) -> list[Any]:
         return json.loads((Path(env["PI_CODING_AGENT_DIR"]) / "settings.json").read_text())["packages"]
@@ -2651,16 +2662,11 @@ async def test_local_pi_environment_selects_pi_pack_ids_and_role_plugin(
 
     existing = ["npm:pi-notify@1.5.0"]
     monkeypatch.setitem(hosts.PROFILES, "pi", {**hosts.PROFILES["pi"], "packages": existing})
-    assert read_pkgs(await run.environment("run-find-cfg", "find", task_model="pi:neon")) == [
-        *existing,
-        ch_pkg,
-        notes_pkg,
-    ]
+    assert read_pkgs(await run.environment("run-find-cfg", "find", task_model="pi:neon")) == [*existing, *local_pkgs]
     assert read_pkgs(await run.environment("run-op-cfg", "operator", task_model="pi:neon")) == [
         *existing,
-        ch_pkg,
-        notes_pkg,
-        ccu_pkg,
+        *local_pkgs,
+        *plugin_pkgs,
     ]
     impl_cfg = pi.remote_prepare("implement", hosts.PROFILES["role"]["implement"], step="ccu-1-1")
     assert json.loads(impl_cfg["files"]["settings.json"] or "{}")["packages"] == existing

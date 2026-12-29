@@ -38,7 +38,7 @@ from cc_unichat.reduce import RULES, reduce
 from cc_unichat.sim.grade import dangling, stalled
 from tests.test_cci import record, served
 from tests.test_changes import H2
-from tests.test_run import prompt
+from tests.test_run import prompt, stub_remote_rpc
 from tests.test_webhook import KEY, PULL, Recorder, headers
 
 DEC_DOC = {
@@ -811,6 +811,7 @@ async def test_run_command_and_implement_start_apply_lane_model_and_project_rule
     monkeypatch.setattr(run, "HOME", tmp_path)
 
     sent: dict[str, Any] = {}
+    ack = stub_remote_rpc(monkeypatch)
 
     async def fake_claim(step: str, **kw: Any) -> dict[str, Any]:
         return {"type": "ccu.start", **kw, "host": "bx_1", "workspace": "w-1", "step": step}
@@ -824,7 +825,7 @@ async def test_run_command_and_implement_start_apply_lane_model_and_project_rule
             sent["prep"] = json.loads(stdin)
             return json.dumps({"agent_dir": "/tmp/a", "sess_dir": "/tmp/s"}).encode()
         if argv[1:3] == ("step", "--stdin") and "sh" in argv:
-            sent["fifo"] = stdin
+            sent.setdefault("fifo", []).extend(ack(stdin))
             return b""
         if argv[1:3] == ("step", "--detach"):
             sent["detach"] = list(argv)
@@ -855,7 +856,7 @@ async def test_run_command_and_implement_start_apply_lane_model_and_project_rule
     assert kind == "run.started"
     assert sent["prep"]["rules"].endswith("\n\nRepo rule.\n\nProject rule from git.")
     assert "--append-system-prompt" in sent["detach"] and "-p" not in sent["detach"]
-    lines = [json.loads(ln) for ln in sent["fifo"].decode().splitlines()]
+    lines = sent["fifo"]
     assert [ln["type"] for ln in lines] == ["get_state", "prompt"] and lines[1]["message"].startswith("{")
 
 

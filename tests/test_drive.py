@@ -17,7 +17,7 @@ from cc_unichat.log import Log
 from cc_unichat.model import OWNER, Ask, Decision, Effect, Event, Hold, Run, State, Task, until
 from cc_unichat.sim.grade import dangling, stalled
 from tests.test_reduce import ASKED, Story, refusal
-from tests.test_run import prompt
+from tests.test_run import prompt, stub_remote_rpc
 
 
 def refuse_start(state: State, subject: str, raw: dict[str, Any]) -> str | None:
@@ -4512,9 +4512,14 @@ async def test_review_implement_role_validates_repo_and_never_reuses_prior_box_a
     async def fake_keyed(*_: Any, **__: Any) -> None:
         return None
 
+    ack = stub_remote_rpc(monkeypatch)
+
     async def fake_output(*argv: str, stdin: str | bytes | None = None) -> bytes:
         if "python3" in argv and pi.REMOTE_PREP in argv:
             return json.dumps({"agent_dir": "/tmp/a", "sess_dir": "/tmp/s"}).encode()
+        if argv[1:3] == ("step", "--stdin") and "sh" in argv:
+            ack(stdin)
+            return b""
         if argv[1:3] == ("step", "--detach"):
             launched.append(list(argv))
             return json.dumps({"pid": "42"}).encode()
@@ -8396,8 +8401,9 @@ async def test_boat_start_window_hold_waits_until_frees_at_and_recovers_jobs_and
     monkeypatch.setattr(run, "pi_secrets", fake_pi_secrets)
     claims: list[str] = []
     hold_until, hold_iso = [frees_at], [frees_iso]
+    ack = stub_remote_rpc(monkeypatch)
 
-    async def fake_spawned(*argv: str, **_: Any) -> tuple[int, str]:
+    async def fake_spawned(*argv: str, stdin: str | bytes | None = None, **_: Any) -> tuple[int, str]:
         if argv[:3] == ("cc-remote", "pool", "claim"):
             claims.append(argv[3])
             if now[0] < hold_until[0]:
@@ -8405,6 +8411,9 @@ async def test_boat_start_window_hold_waits_until_frees_at_and_recovers_jobs_and
             return 0, json.dumps({"workspace": f"ws-{len(claims)}", "machine": f"bx_{len(claims)}"})
         if "python3" in argv and pi.REMOTE_PREP in argv:
             return 0, json.dumps({"agent_dir": "/tmp/a", "sess_dir": "/tmp/s"})
+        if argv[:3] == ("cc-remote", "step", "--stdin") and "sh" in argv:
+            ack(stdin, argv[3])
+            return 0, ""
         if argv[:3] == ("cc-remote", "step", "--detach"):
             return 0, json.dumps({"pid": "42"})
         return 0, ""

@@ -371,6 +371,32 @@ def ticking(spool: object) -> Iterator[object]:
     yield lambda: asyncio.sleep(0.02)
 
 
+def stub_remote_rpc(
+    monkeypatch: pytest.MonkeyPatch, *, clear_packages: bool = True
+) -> Callable[..., list[dict[str, Any]]]:
+    entries: dict[str, run.WatchEntry] = {}
+
+    async def add(host: str, step_id: str, pid: str, stream: Path, off: int) -> run.WatchEntry:
+        entries[host] = entry = run.WatchEntry(stream, pid, off)
+        return entry
+
+    def ack(stdin: str | bytes | None, host: str | None = None) -> list[dict[str, Any]]:
+        raw = stdin if isinstance(stdin, bytes) else (stdin or "").encode()
+        entry = entries[host] if host is not None else next(reversed(entries.values()))
+        reqs = [json.loads(ln) for ln in raw.decode().splitlines()]
+        with entry.stream.open("ab") as out:
+            for req in reqs:
+                resp = {"id": req["id"], "type": "response", "command": req["type"], "success": True, "data": {}}
+                out.write((json.dumps(resp) + "\n").encode())
+        entry.changed.set()
+        return reqs
+
+    monkeypatch.setattr(run.WATCHER, "add", add)
+    if clear_packages:
+        monkeypatch.setitem(PROFILES, "pi", {**PROFILES["pi"], "remote_packages": []})
+    return ack
+
+
 @pytest.fixture(autouse=True)
 def woken(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(run, "SENT", {})
@@ -422,6 +448,7 @@ def fakes(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     )
     monkeypatch.setattr(run, "HOME", home)
     monkeypatch.setattr(run, "ALIVE", 0.2)
+    monkeypatch.setitem(PROFILES, "pi", {**PROFILES["pi"], "remote_packages": []})
     monkeypatch.setenv("PATH", f"{bin}{os.pathsep}{os.environ['PATH']}")
     monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path / "state"))
     monkeypatch.setenv("FAKE_LOG", str(log))
@@ -1459,7 +1486,6 @@ async def test_every_role_runs_light_at_high_or_medium_effort_with_no_advisor(
             assert argv[argv.index("--provider") + 1] == provider
         assert argv[argv.index("--model") + 1] == model
         assert argv[argv.index("--thinking") + 1] == profile["effort"]
-        plugin = ["ccu@pi"] if profile.get("plugin") else []
     elif is_codex:
         assert argv[:2] == ["codex", "exec"] and argv[argv.index("-m") + 1] == profile["model"]
         overrides = codex_overrides(argv)
@@ -1478,7 +1504,6 @@ async def test_every_role_runs_light_at_high_or_medium_effort_with_no_advisor(
             assert Path(json.loads(inst_raw)) == Path(codex.__file__).parent / inst
         for item in want:
             assert item in overrides
-        plugin = [str(run.PLUGIN)] if profile.get("plugin") else []
     else:
         assert argv[argv.index("--model") + 1] == profile["model"]
         assert argv[argv.index("--effort") + 1] == profile["effort"]
@@ -1492,12 +1517,15 @@ async def test_every_role_runs_light_at_high_or_medium_effort_with_no_advisor(
             str(run.HOME / "checkouts/**"),
         ]
         assert "allowedMcpServers" not in settings and argv.count("--disallowedTools") == 1
-        plugin = [argv[argv.index("--plugin-dir") + 1]] if "--plugin-dir" in argv else []
+        assert ("--plugin-dir" in argv) is bool(profile.get("plugin") and role != "owner")
+        if "--plugin-dir" in argv:
+            assert argv[argv.index("--plugin-dir") + 1] == str(run.PLUGIN)
     monkeypatch.setattr(run, "REPOS", {})
     env = await environment("run-1", role)
     assert env["CCU_RUN"] == env["HOOKS_CCU_RUN"] == "run-1"
     assert Path(env["HOOKS_CCU"]).name == "ccu"
     packs = PROFILES["session"]["pi_packs" if is_pi else "packs"]
+    plugin = ["ccu@pi" if is_pi else str(run.PLUGIN)] if profile.get("plugin") else []
     assert env["CAPT_HOOK_PACKS"].split(os.pathsep) == [*packs, *plugin]
     assert env["HOOKS_CCN_REPOS"] == ""
     assert env["HOOKS_CCN_LEDGER_NOTE"] == "off"
@@ -3114,7 +3142,7 @@ async def test_kept_returns_a_lost_run_and_skips_a_late_started_workspace_on_ret
         finished=605.0,
     )
     run_z = Run(id="run-5", wait=Wait(deadline=1200.0), role="builder", about="task-3", lane="lane-a")
-    found = await run.kept(State().put(run_x, run_y, run_z), "task-3")
+    found = await run.kept(State().put(run_x, run_y, run_z), "task-3", "run-5", [])
     assert found == {"host": "m-1", "workspace": "w-1", "step": "ccu-3-0", "session": None}
 
     # Full reducer + fake-provider interleaving: loss X -> late start X -> Y unstarted -> Z claims fresh w-2.
@@ -3136,7 +3164,7 @@ async def test_kept_returns_a_lost_run_and_skips_a_late_started_workspace_on_ret
     story.at += 5.0
     retry_effects = story("run.ended", run_y_id, outcome="unstarted", result="unstarted: transient")
     start_z = next(e for e in retry_effects if e.kind == "run.start" and e.data["about"] == "task-3")
-    assert await run.kept(story.state, "task-3") is None
+    assert await run.kept(story.state, "task-3", start_z.data["run"], []) is None
     (fakes / "cc-remote").write_text("")
     kind, subject, data = await run.start("9.0", start_z, story.state)
     assert (kind, subject, data["host"], data["workspace"]) == ("run.started", start_z.data["run"], "m-2", "w-2")
@@ -8122,7 +8150,7 @@ async def test_remote_pi_follow_up_and_rework_resume_kept_box_and_session(
         await advance(reduce.WARM_BOX)
         calls3 = (fakes / "cc-remote").read_text().splitlines()
         assert calls3.count("resume w-1 --config c.yaml") == 1
-        assert "destroy w-1 --config c.yaml" in calls3
+        assert calls3.count("suspend w-1 --config c.yaml") == 2 and "destroy w-1 --config c.yaml" not in calls3
         assert len([c for c in calls3 if c.startswith("pool claim ")]) == 2
         assert "suspend w-2 --config c.yaml" in calls3
         assert not any(c.startswith("extend ") or "--depth" in c for c in calls3)
@@ -8164,7 +8192,7 @@ async def test_remote_pi_follow_up_and_rework_resume_kept_box_and_session(
         assert calls4.count("suspend w-3 --config c.yaml") == 1
         assert len([c for c in calls4 if c.startswith("pool claim ")]) == 3
         assert len((fakes / "uv").read_text().splitlines()) == 3
-        assert [c for c in calls4 if c.startswith("destroy ")] == ["destroy w-1 --config c.yaml"]
+        assert [c for c in calls4 if c.startswith("destroy ")] == []
         assert not any(c.startswith("extend ") for c in calls4)
         pi_log4 = (fakes / "pi").read_text().splitlines()
         assert len(pi_log4) == 5 and pi_log4[3].startswith(f"{fakes / 'bx_3'}|none|") and "--session" not in pi_log4[3]
@@ -8264,9 +8292,88 @@ async def test_held_pi_followup_that_took_over_box_suspends_it_until_budget_rese
     assert "suspend w-2 --config c.yaml" in (fakes / "cc-remote").read_text().splitlines()
 
 
-async def test_failed_resume_destroys_box_and_failed_post_resume_start_parks_it(
-    fakes: Path, monkeypatch: pytest.MonkeyPatch
+async def test_failed_resume_leaves_box_stopped_logs_error_and_informs_worker(
+    fakes: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    story = routed()
+    story("task", "ask-1", brief="first", role="implement", repo="o/r")
+    t1, r1 = f"task-{story.state.seq}", f"run-{story.state.seq}"
+    s1 = tmp_path / "r1.jsonl"
+    s1.write_text(json.dumps({"host": "bx_1", "workspace": "w-1", "step": "ccu-1-0", "driver": pi.DRIVER}) + "\n")
+    story("run.started", r1, host="bx_1", workspace="w-1", stream=str(s1), driver=pi.DRIVER)
+    story.at += 10.0
+    story("run.ended", r1, outcome="ok", session="pi-sess-1")
+    story("host.released", f"release-{r1}", host="bx_1", workspace="w-1", kept=True)
+    story("task", "ask-1", brief="follow up", role="implement", repo="o/r", after=[t1])
+    t2, r2 = f"task-{story.state.seq}", f"run-{story.state.seq}"
+    start2 = Effect("run.start", {"run": r2, "role": "implement", "about": t2, "lane": "lane-a"})
+
+    leaks = ("secret-query", "ghp_1234567890abcdef", "sk-1234567890abcdef")
+    wrap_cc_remote(
+        fakes,
+        'if args[:1] == ["resume"]:\n'
+        '    sys.stderr.write("early-prefix-marker " + "progress-step " * 25\n'
+        '                     + "?token=secret-query ghp_1234567890abcdef sk-1234567890abcdef snapshot-expired-tail\\n")\n'
+        "    sys.exit(1)\n"
+        'if args[:2] == ["pool", "claim"]:\n'
+        '    print(json.dumps({"workspace": "w-2", "machine": "bx_2", "allocation": "warm"}))\n'
+        "    sys.exit(0)\n",
+    )
+    sent: list[dict[str, Any]] = []
+    ack = stub_remote_rpc(monkeypatch)
+
+    async def fake_detach(*_a: Any, **_kw: Any) -> str:
+        return "42"
+
+    async def fake_fifo(host: str, _fifo: str, payload: bytes) -> None:
+        sent.extend(ack(payload, host))
+
+    (fakes / "bx_2" / "box" / "r" / ".git").mkdir(parents=True)
+    before = story.state
+    monkeypatch.setattr(run, "detach_step", fake_detach)
+    monkeypatch.setattr(run, "remote_fifo_write", fake_fifo)
+    tok = run.EMIT.set(lambda kind, subject, data: story(kind, subject, **data))
+    try:
+        # Path 1: failed resume + successful single suspend -> left stopped, never destroyed or reselected.
+        k, _, d = await run.start("10.0", start2, story.state)
+        assert (k, d.get("host"), d.get("workspace")) == ("run.started", "bx_2", "w-2"), (k, d)
+        calls = (fakes / "cc-remote").read_text().splitlines()
+        assert calls.count("resume w-1 --config c.yaml") == 1 and calls.count("suspend w-1 --config c.yaml") == 1
+        assert not any(c.startswith("destroy ") for c in calls)
+        assert story.state[r1].released is True and f"release-{r1}" not in story.state.subjects
+        assert await run.kept(story.state, t2, r2, [], resume_pi=True) is None
+        assert (fakes / "cc-remote").read_text().splitlines().count("resume w-1 --config c.yaml") == 1
+        prog = story.state[r2].progress or ""
+        assert "w-1 (bx_1)" in prog and "snapshot-expired-tail" in prog and "suspend" not in prog
+        assert "early-prefix-marker" not in prog and all(s not in prog for s in leaks)
+        note = json.loads(sent[-1]["message"])["resume_note"]
+        assert "w-1 (bx_1)" in note and "~/box/r" in note and "was left stopped" in note and "unpushed" in note.lower()
+        assert all(s not in note for s in leaks)
+
+        # Path 2: failed resume + failed single suspend -> no destroy, no retry Release, no reselection, both errors recorded.
+        story.state = before
+        (fakes / "cc-remote").write_text("")
+        monkeypatch.setenv("FAKE_SUSPEND_FAIL", "1")
+        k2, _, d2 = await run.start("10.1", start2, story.state)
+        assert (k2, d2["host"], d2["workspace"]) == ("run.started", "bx_2", "w-2")
+        calls2 = (fakes / "cc-remote").read_text().splitlines()
+        assert calls2.count("resume w-1 --config c.yaml") == 1 and calls2.count("suspend w-1 --config c.yaml") == 1
+        assert not any(c.startswith("destroy ") for c in calls2)
+        assert story.state[r1].released is True and f"release-{r1}" not in story.state.subjects
+        assert await run.kept(story.state, t2, r2, [], resume_pi=True) is None
+        assert (fakes / "cc-remote").read_text().splitlines().count("resume w-1 --config c.yaml") == 1
+        prog2 = story.state[r2].progress or ""
+        assert "resume w-1 (bx_1) failed:" in prog2 and "snapshot-expired-tail" in prog2
+        assert "suspend w-1 (bx_1) failed:" in prog2 and "suspend failed" in prog2
+        assert "early-prefix-marker" not in prog2 and all(s not in prog2 for s in leaks)
+        note2 = json.loads(sent[-1]["message"])["resume_note"]
+        assert "w-1 (bx_1)" in note2 and "~/box/r" in note2 and "could not be suspended" in note2
+        assert "was left stopped" not in note2 and all(s not in note2 for s in leaks)
+    finally:
+        run.EMIT.reset(tok)
+
+
+async def test_failed_post_resume_start_parks_box(fakes: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     story = routed()
     story("task", "ask-1", brief="first", role="implement", repo="o/r")
     t1, r1 = f"task-{story.state.seq}", f"run-{story.state.seq}"
@@ -8278,53 +8385,6 @@ async def test_failed_resume_destroys_box_and_failed_post_resume_start_parks_it(
     t2, r2 = f"task-{story.state.seq}", f"run-{story.state.seq}"
     start2 = Effect("run.start", {"run": r2, "role": "implement", "about": t2, "lane": "lane-a"})
 
-    before = story.state
-    tok = run.EMIT.set(lambda kind, subject, data: story(kind, subject, **data))
-    try:
-        monkeypatch.setenv("FAKE_RESUME_FAIL", "1")
-        assert await run.kept(story.state, t2, resume_pi=True) is None
-        assert story.state[r1].released is True
-        assert (fakes / "cc-remote").read_text().splitlines() == [
-            "resume w-1 --config c.yaml",
-            "destroy w-1 --config c.yaml",
-        ]
-
-        (fakes / "cc-remote").write_text("")
-        monkeypatch.delenv("FAKE_RESUME_FAIL")
-        story("run.ended", r2, outcome="failed", result="failed")
-        [start3] = [
-            e
-            for e in story("task", "ask-1", brief="later follow up", role="implement", repo="o/r", after=[t1])
-            if e.kind == "run.start"
-        ]
-        assert await run.kept(story.state, start3.data["about"], resume_pi=True) is None
-        assert (fakes / "cc-remote").read_text().splitlines() == []
-        monkeypatch.setenv("FAKE_GRANT_FAIL", "1")
-        k0, _, d0 = await run.start("11.0", start3, story.state)
-        assert (k0, d0["outcome"]) == ("run.ended", "unstarted")
-        assert (fakes / "cc-remote").read_text().splitlines() == [
-            "pool claim ccu-11-0 --config c.yaml",
-            "destroy w-1 --config c.yaml",
-        ]
-
-        monkeypatch.delenv("FAKE_GRANT_FAIL")
-        story.state = before
-        monkeypatch.setenv("FAKE_RESUME_FAIL", "1")
-        monkeypatch.setenv("FAKE_DESTROY", "1")
-        assert await run.kept(story.state, t2, resume_pi=True) is None
-        assert story.state[r1].released is True
-
-        story.state = before
-        monkeypatch.setenv("FAKE_RECORDED", '[{"name": "w-1"}]')
-        assert await run.kept(story.state, t2, resume_pi=True) is None
-        assert story.state[r1].released is False
-        monkeypatch.delenv("FAKE_RECORDED")
-    finally:
-        run.EMIT.reset(tok)
-    monkeypatch.delenv("FAKE_DESTROY")
-    monkeypatch.delenv("FAKE_RESUME_FAIL")
-    story.state = before
-
     (fakes / "cc-remote").write_text("")
     monkeypatch.setenv("FAKE_GRANT_FAIL", "1")
     k1, _, d1 = await run.start("12.0", start2, story.state)
@@ -8333,6 +8393,7 @@ async def test_failed_resume_destroys_box_and_failed_post_resume_start_parks_it(
         "resume w-1 --config c.yaml",
         "suspend w-1 --config c.yaml",
     ]
+    assert "suspend w-1 failed" not in d1["result"]
 
     (fakes / "cc-remote").write_text("")
     monkeypatch.setenv("FAKE_SUSPEND_FAIL", "1")
@@ -8341,8 +8402,8 @@ async def test_failed_resume_destroys_box_and_failed_post_resume_start_parks_it(
     assert (fakes / "cc-remote").read_text().splitlines() == [
         "resume w-1 --config c.yaml",
         "suspend w-1 --config c.yaml",
-        "destroy w-1 --config c.yaml",
     ]
+    assert "suspend w-1 failed" in d2["result"] and "suspend failed" in d2["result"]
 
     monkeypatch.delenv("FAKE_SUSPEND_FAIL")
     (fakes / "cc-remote").write_text("")
@@ -8453,7 +8514,7 @@ async def test_detached_step_stop_kept_sandbox_not_ready_and_host_woke_rechecks_
     monkeypatch.setattr(run, "box_workspaces", one_ws)
     monkeypatch.setattr(run, "step_status", dead_sandbox)
     lost_box = replace(box, wait=None, outcome="lost", finished=50.0)
-    assert await run.kept(State().put(lost_box), "task-9") is None
+    assert await run.kept(State().put(lost_box), "task-9", "run-10", []) is None
 
     live_remote = replace(box, lapses=2)
     live_local = Run(
@@ -9631,3 +9692,148 @@ async def test_remote_pi_wrapper_propagates_crash_ignores_stale_pid_and_cancels_
     finally:
         stranger.terminate()
         stranger.wait()
+
+
+@pytest.mark.usefixtures("quiet_meta")
+async def test_remote_pi_sets_hook_packs_waits_for_get_state_and_verifies_git_packages(
+    fakes: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def git(*a: str) -> str:
+        cmd = ["git", "-c", "user.name=t", "-c", "user.email=t@t", *a]
+        return subprocess.run(cmd, check=True, capture_output=True, text=True).stdout.strip()
+
+    origin, clone = tmp_path / "origin.git", tmp_path / "clone"
+    git("init", "--bare", "-b", "main", str(origin))
+    git("clone", str(origin), str(clone))
+    (clone / "a.txt").write_text("v1\n")
+    git("-C", str(clone), "add", "a.txt")
+    git("-C", str(clone), "commit", "-m", "old")
+    old_sha = git("-C", str(clone), "rev-parse", "HEAD")
+    (clone / "a.txt").write_text("v2\n")
+    git("-C", str(clone), "commit", "-am", "new")
+    new_sha = git("-C", str(clone), "rev-parse", "HEAD")
+    git("-C", str(clone), "push", "-u", "origin", "main")
+    git("clone", str(origin), str(fakes / "bx_1" / "box" / "r"))
+    monkeypatch.setitem(REPOS, "o/r", Repo("o/r", {}, clone=clone))
+
+    ch_src, notes_src = f"git:github.com/org/captain-hook@{new_sha}", f"git:github.com/org/cc-notes@{new_sha}"
+    monkeypatch.setitem(
+        PROFILES,
+        "pi",
+        {**PROFILES["pi"], "remote_packages": [{"source": ch_src, "skills": []}, notes_src, "npm:pi-notify@1.5.0"]},
+    )
+    monkeypatch.setitem(PROFILES["session"], "pi_packs", ["cc-notes@pi", "extra@pi"])
+
+    rpc_log, mode_file = tmp_path / "rpc.jsonl", tmp_path / "mode"
+    fake_pi = fakes.parent / "bin" / "pi"
+    fake_pi.write_text(
+        f"#!{sys.executable}\n"
+        "import json, os, pathlib, re, shutil, subprocess, sys\n"
+        f"rpc_log, mode = pathlib.Path({str(rpc_log)!r}), pathlib.Path({str(mode_file)!r}).read_text().strip()\n"
+        f"mirror, old_sha = {str(origin)!r}, {old_sha!r}\n"
+        "ad = pathlib.Path(os.environ['PI_CODING_AGENT_DIR'])\n"
+        "git_re = re.compile(r'^git:([^/]+)/([^@]+)@(\\S+)$')\n"
+        "for entry in json.loads((ad / 'settings.json').read_text()).get('packages', []):\n"
+        "    if not (m := git_re.fullmatch(entry if isinstance(entry, str) else entry['source'])):\n"
+        "        continue\n"
+        "    dst = ad / 'git' / m[1] / m[2]\n"
+        "    shutil.rmtree(dst, ignore_errors=True)\n"
+        "    if mode == 'missing' and m[2].endswith('captain-hook'):\n"
+        "        continue\n"
+        "    dst.parent.mkdir(parents=True, exist_ok=True)\n"
+        "    subprocess.run(['git', 'clone', '-q', mirror, str(dst)], check=True)\n"
+        "    ref = old_sha if mode == 'stale' and m[2].endswith('captain-hook') else m[3]\n"
+        "    subprocess.run(['git', '-C', str(dst), 'checkout', '-q', ref], check=True)\n"
+        "def emit(obj):\n"
+        "    sys.stdout.write(json.dumps(obj) + '\\n')\n"
+        "    sys.stdout.flush()\n"
+        "buf = bytearray()\n"
+        "while chunk := os.read(0, 65536):\n"
+        "    buf.extend(chunk)\n"
+        "    while (nl := buf.find(b'\\n')) != -1:\n"
+        "        raw = bytes(buf[:nl]).removesuffix(b'\\r')\n"
+        "        del buf[: nl + 1]\n"
+        "        if not raw:\n"
+        "            continue\n"
+        "        req = json.loads(raw)\n"
+        "        rid, kind = req.get('id', ''), req.get('type')\n"
+        "        bad_k = ('HOOKS_CCU', 'HOOKS_CCN_REPOS', 'HOOKS_CCN_LEDGER_NOTE')\n"
+        "        row = {'mode': mode, 'type': kind, 'packs': os.environ.get('CAPT_HOOK_PACKS'),\n"
+        "            'leaked': [k for k in bad_k if k in os.environ]}\n"
+        "        with rpc_log.open('a') as f:\n"
+        "            f.write(json.dumps(row) + '\\n')\n"
+        "        if kind == 'get_state':\n"
+        "            emit({'id': rid, 'type': 'response', 'command': 'get_state', 'success': True,\n"
+        "                'data': {'sessionId': f'sess-{mode}'}})\n"
+        "        elif kind == 'prompt':\n"
+        "            emit({'id': rid, 'type': 'response', 'command': 'prompt', 'success': True,\n"
+        "                'data': {'disposition': 'started'}})\n"
+        "            with pathlib.Path('feature.txt').open('a') as f:\n"
+        "                f.write(f'{mode}-{rid}\\n')\n"
+        "            g = ['git', '-c', 'user.name=t', '-c', 'user.email=t@t']\n"
+        "            subprocess.run([*g, 'add', 'feature.txt'], check=True)\n"
+        "            subprocess.run([*g, 'commit', '-q', '-m', 'verified'], check=True)\n"
+        "            emit({'type': 'message_end', 'message': {'role': 'assistant', 'model': 'gemini-4-neon',\n"
+        "                'stopReason': 'stop', 'content': [{'type': 'text', 'text': 'VERIFIED'}],\n"
+        "                'usage': {'input': 5, 'output': 3, 'cacheRead': 0, 'cacheWrite': 0}}})\n"
+        "            emit({'type': 'agent_settled', 'aborted': False})\n"
+    )
+    fake_pi.chmod(0o755)
+    wrap_cc_remote(
+        fakes,
+        'if args[:2] == ["pool", "claim"]:\n'
+        '    print(json.dumps({"workspace": "w-1", "machine": "bx_1", "allocation": "warm"}))\n'
+        "    sys.exit(0)\n",
+    )
+
+    server = daemon(run.HOME)
+    try:
+        server.submit("owner.said", "C1/1.0", {"text": "verify remote pi", "channel": "C1"})
+        await settle(server)
+
+        want_packs = os.pathsep.join(["cc-notes@pi", "extra@pi"])
+        stops_before = 0
+        for bad in ("missing", "stale"):
+            mode_file.write_text(bad)
+            rpc_log.unlink(missing_ok=True)
+            seq = server.submit("task", "ask-1", {"brief": f"check {bad}", "role": "implement", "repo": "o/r"}).seq
+            await settle(server)
+            runs = [x for x in server.state.of(Run) if x.about == f"task-{seq}"]
+            assert runs and all(
+                r.outcome == "unstarted" and f"missing or stale pi package checkout: {ch_src}" in (r.result or "")
+                for r in runs
+            )
+            assert [json.loads(ln) for ln in rpc_log.read_text().splitlines()] == [
+                {"mode": bad, "type": "get_state", "packs": want_packs, "leaked": []}
+            ] * len(runs)
+            assert not run.WATCHER.entries and not list((run.HOME / "runs").glob("*.step"))
+            stops = sum(c.startswith("step stop bx_1 ") for c in (fakes / "cc-remote").read_text().splitlines())
+            assert stops == stops_before + len(runs)
+            stops_before = stops
+
+        mode_file.write_text("ok")
+        monkeypatch.setitem(
+            PROFILES["role"], "builder", {**PROFILES["role"]["builder"], "model": "pi:neon", "plugin": True}
+        )
+        want_plugin_packs = os.pathsep.join(["cc-notes@pi", "extra@pi", "ccu@pi"])
+        for role, expected_packs in (("implement", want_packs), ("builder", want_plugin_packs)):
+            rpc_log.unlink(missing_ok=True)
+            seq = server.submit("task", "ask-1", {"brief": f"ok {role}", "role": role, "repo": "o/r"}).seq
+            await settle(server)
+            [r_ok] = [x for x in server.state.of(Run) if x.about == f"task-{seq}"]
+            assert r_ok.outcome == "ok" and r_ok.session == "sess-ok"
+            assert [json.loads(ln) for ln in rpc_log.read_text().splitlines()] == [
+                {"mode": "ok", "type": "get_state", "packs": expected_packs, "leaked": []},
+                {"mode": "ok", "type": "prompt", "packs": expected_packs, "leaked": []},
+            ]
+        agent_dir = fakes / "bx_1" / ".local" / "state" / "cc-unichat" / "pi" / "agents" / "implement"
+        for name in ("captain-hook", "cc-notes"):
+            assert git("-C", str(agent_dir / "git" / "github.com" / "org" / name), "rev-parse", "HEAD") == new_sha
+        remote_log = (fakes / "cc-remote").read_text()
+        assert all(k not in remote_log for k in ("HOOKS_CCU=", "HOOKS_CCN_REPOS=", str(run.PLUGIN)))
+        assert (await run.environment("r-np", "find", task_model="pi:neon"))["CAPT_HOOK_PACKS"] == want_packs
+        assert (await run.environment("r-pl", "operator", task_model="pi:neon"))["CAPT_HOOK_PACKS"] == want_plugin_packs
+    finally:
+        if server.timer:
+            server.timer.cancel()
+        server.log.db.close()

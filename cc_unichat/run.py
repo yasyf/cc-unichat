@@ -15,9 +15,9 @@ import tempfile
 import time
 import tomllib
 import uuid
-from collections import Counter
+from collections import Counter, defaultdict
 from collections.abc import Awaitable, Callable, Collection, Iterable, Iterator, Mapping, Sequence
-from contextlib import closing, contextmanager, suppress
+from contextlib import closing, contextmanager, nullcontext, suppress
 from contextvars import ContextVar
 from dataclasses import asdict
 from datetime import datetime
@@ -63,6 +63,11 @@ MAC_GIT = "/usr/bin/git"
 GUARD_HINT = "install or select Git 2.54+ (on macOS, check PATH, /usr/bin/git, and xcode-select)"
 PRIVATE = partial(os.open, mode=0o600)
 PUBLIC_GIT = "https://github.com"
+SECRET = re.compile(
+    r"(?i:((?:[?&](?:access_token|token|signature|sig|x-amz-signature|x-amz-credential)=|"
+    r"(?:authorization[\"']?\s*[:=]\s*[\"']?(?:bearer|basic)\s+|x-ccu-token[\"']?\s*[:=]\s*[\"']?)))[^&\s\"'\\]+)"
+    r"|(?:(?<![\w-])|(?<=\\[nrt]))(?:gh[posur]_|github_pat_|sk-|xox[bp]-|xapp-)[A-Za-z0-9_-]{10,}"
+)
 PUBLIC_ENV = (
     "PATH TMPDIR SSL_CERT_FILE SSL_CERT_DIR CURL_CA_BUNDLE LANG LC_ALL LC_CTYPE "
     "HTTP_PROXY HTTPS_PROXY NO_PROXY http_proxy https_proxy no_proxy"
@@ -440,6 +445,11 @@ async def pi_secrets(
     return {k: v for k in sorted(names) if (v := os.environ.get(k))} | extra_env
 
 
+def hook_packs(profile: Mapping[str, Any], *, is_pi: bool) -> str:
+    more = ("ccu@pi" if is_pi else str(PLUGIN),) if profile.get("plugin") else ()
+    return os.pathsep.join((*PROFILES["session"]["pi_packs" if is_pi else "packs"], *more))
+
+
 async def environment(
     run: str,
     role: str,
@@ -453,17 +463,15 @@ async def environment(
     is_pi = pi.is_pi(role, profile, lane_model, task_model=task_model)
     is_codex = not is_pi and codex.is_codex(task_model or profile["model"])
     extra = {"CODEX_HOME": str(codex.prepare_home(HOME / "codex"))} if is_codex else {}
-    plugin = ["ccu@pi" if is_pi else str(PLUGIN)] if profile.get("plugin") else []
-    repos = os.pathsep.join(str(r.clone) for r in REPOS.values() if r.clone)
     dr = drive if drive is not None else hosts.DRIVE.get()
     hooks = {
         "CCU_RUN": run,
         **({"CCU_DRIVE": dr} if dr else {}),
         "HOOKS_CCU": str(Path(sys.executable).with_name("ccu")),
         "HOOKS_CCU_RUN": run,
-        "HOOKS_CCN_REPOS": repos,
+        "HOOKS_CCN_REPOS": os.pathsep.join(str(r.clone) for r in REPOS.values() if r.clone),
         "HOOKS_CCN_LEDGER_NOTE": "off",
-        "CAPT_HOOK_PACKS": os.pathsep.join([*session["pi_packs" if is_pi else "packs"], *plugin]),
+        "CAPT_HOOK_PACKS": hook_packs(profile, is_pi=is_pi),
     }
     allow = mcp_allow(profile)
     if is_pi:
@@ -1022,6 +1030,7 @@ async def pi_rpc(
     boot: bool = False,
     stopped: Callable[[], str | None] | None = None,
     box: tuple[str, str] | None = None,
+    wake: Callable[[], Awaitable[None]] | None = None,
     **fields: Any,
 ) -> dict[str, Any]:
     fifo, loop = out_file.with_suffix(".in"), asyncio.get_running_loop()
@@ -1051,7 +1060,7 @@ async def pi_rpc(
         step = min(step * 1.5, 0.05)
     if not out_file.is_file():
         return fail(pi.err_tail(out_file, f"{command} failed"))
-    with out_file.open("rb") as spool, watched(spool) as wake:
+    with out_file.open("rb") as spool, nullcontext(wake) if wake else watched(spool) as wait:
         spool.seek(pos)
         held = b""
         while True:
@@ -1072,7 +1081,7 @@ async def pi_rpc(
                 held += tail
                 continue
             with suppress(TimeoutError):
-                await asyncio.wait_for(wake(), min(rem, 0.05) if (pgid is not None or stopped) else rem)
+                await asyncio.wait_for(wait(), min(rem, 0.05) if (pgid is not None or stopped) else rem)
 
 
 async def pi_state(out_file: Path, *, timeout: float = 5.0, pgid: int | None = None) -> Mapping[str, Any] | None:
@@ -1256,11 +1265,12 @@ async def start(id: str, effect: Effect, state: State) -> Outcome:
     pi_live = head.get("driver") == pi.DRIVER and pi.span_started(stream, data["run"])
     started_before = gate.exists() or step_gate.exists() or pi_live
     if not started_before and (not cur.open or reduce.task_stopped(state, cur)):
+        park_err = None
         if head.get("workspace") and (head.get("resumed") or not head.get("kept")):
             keep = bool(head.get("resumed")) and not reduce.lane_stopped(state, reduce.lane_of_run(state, cur))
-            await park_box(head["workspace"], suspend=keep)
+            park_err = await park_box(head["workspace"], suspend=keep)
         extra = reduce.stopped_outcome(state, cur) or {"outcome": "stopped", "result": "stopped before start"}
-        return "run.ended", data["run"], extra
+        return "run.ended", data["run"], extra | ({"result": f"{extra['result']}; {park_err}"} if park_err else {})
     if not (started_before or head.get("workspace")) and spend.stopped(state, cur, time.time()):
         return "run.held", data["run"], dict(data)
     stream.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -1295,12 +1305,14 @@ async def start(id: str, effect: Effect, state: State) -> Outcome:
         current, body = await prepare_prompt(
             state, data, bound, events_only=events_only, prior_sent=sent, read_limit=read
         )
-        root = not (bound and bound.parent)
+        root, resume_note = not (bound and bound.parent), list[str]()
         if sprite and not head and not fresh:
             if cur.host and cur.workspace:
                 found = {"host": cur.host, "workspace": cur.workspace, "step": None, "session": cur.session}
             else:
-                found = await kept(state, data["about"], resume_pi=is_pi and resuming)
+                found = await kept(state, data["about"], data["run"], resume_note, resume_pi=is_pi and resuming)
+        if resume_note:
+            body = json.dumps(json.loads(body) | {"resume_note": resume_note[0]}, default=sorted).encode()
         if (found and not found["step"]) or (is_pi and head.get("kept") and head.get("session")):
             resume = found["session"] if found and not found["step"] else head["session"]
         fork = live_session(state[data["fork"]]) if data.get("fork") else None
@@ -1369,9 +1381,9 @@ async def start(id: str, effect: Effect, state: State) -> Outcome:
                         )
                         prep_cmd = (*remote("step", "--stdin", head["host"]), "--", "python3", "-c", pi.REMOTE_PREP)
                         got = json.loads(await output(*prep_cmd, stdin=json.dumps(payload)))
-                        pi_env, ef = PROFILES["pi"].get("env", {}), payload["env_file"]
-                        extra |= {"PI_CODING_AGENT_DIR": got["agent_dir"]}
-                        extra["PI_CODING_AGENT_SESSION_DIR"] = got["sess_dir"]
+                        pi_env, ef, ad = PROFILES["pi"].get("env", {}), payload["env_file"], got["agent_dir"]
+                        extra |= {"PI_CODING_AGENT_DIR": ad, "PI_CODING_AGENT_SESSION_DIR": got["sess_dir"]}
+                        extra["CAPT_HOOK_PACKS"] = hook_packs(profile, is_pi=True)
                         sdir = Path(got["sess_dir"]).parent / "steps" / head["step"]
                         fifo, w_pid = str(sdir / "rpc"), str(sdir / "pid")
                         argv += ["--append-system-prompt", str(sdir / "sys.md")] if lead else []
@@ -1391,12 +1403,17 @@ async def start(id: str, effect: Effect, state: State) -> Outcome:
                     guard_stopped(state, cur)
                     if owner and current is not None:
                         _sent()[data["about"]] = (data["run"], current)
-                    await detach_step(stream, head, [*env, *argv], None if is_pi else lead + body)
+                    step_pid = await detach_step(stream, head, [*env, *argv], None if is_pi else lead + body)
                     if is_pi:
-                        prompt = json.dumps({"type": "prompt", "message": body.decode("utf-8")}, ensure_ascii=False)
-                        init = f'{{"type":"get_state"}}\n{prompt}\n'.encode()
+                        host, check_stop = head["host"], partial(stopped_reason, state, cur)
                         try:
-                            await remote_fifo_write(head["host"], fifo, init)
+                            entry = await WATCHER.add(host, head["step"], step_pid, stream, 0)
+                            rpc = partial(pi_rpc, stream, stopped=check_stop, box=(host, fifo), wake=entry.wake)
+                            if not (resp := await rpc("get_state", timeout=120.0)).get("success"):
+                                raise RuntimeError(str(resp.get("error") or "remote pi exited before get_state"))
+                            await pi.verify_packages(Path(ad), profile, partial(spawned, *remote("step", host), "--"))
+                            if not (resp := await rpc("prompt", message=body.decode(), timeout=30.0)).get("success"):
+                                raise RuntimeError(str(resp.get("error") or "remote pi prompt failed"))
                         except BaseException:
                             with suppress(RuntimeError, TimeoutError, OSError):
                                 await BOX_HOST.stop(cur, stream, head, state)
@@ -1416,15 +1433,18 @@ async def start(id: str, effect: Effect, state: State) -> Outcome:
     except Exception as error:
         ws = {r.workspace for r in state.of(Run) if r.about == data["about"] and r.id != data["run"] and r.workspace}
         resumed = found if found and found.get("resumed") else head if head.get("resumed") else None
+        park_err = None
         if resumed and resumed.get("workspace"):
             now = get() if (get := CURRENT.get()) is not None else state
-            await park_box(resumed["workspace"], suspend=not reduce.lane_stopped(now, reduce.lane_of_run(now, cur)))
+            stopped = reduce.lane_stopped(now, reduce.lane_of_run(now, cur))
+            park_err = await park_box(resumed["workspace"], suspend=not stopped)
         elif "workspace" in head and not head.get("kept") and head["workspace"] not in ws:
             await output(*remote("destroy", head["workspace"]))
         await cleanup_checkouts(id, gate)
         outcome = "lost" if found or head.get("kept") or head.get("workspace") in ws else "unstarted"
         held = quota_hold(str(error)) if profile["host"] == "remote" and not found and "workspace" not in head else {}
-        return "run.ended", data["run"], {"outcome": outcome, "result": f"{type(error).__name__}: {error}"} | held
+        msg = f"{type(error).__name__}: {error}" + (f"; {park_err}" if park_err else "")
+        return "run.ended", data["run"], {"outcome": outcome, "result": msg} | held
     extra = {"workspace": head["workspace"], "attach": remote("attach", head["workspace"])} if sprite else {}
     extra |= ({"driver": pi.DRIVER} if is_pi else {}) | ({"session": resume} if is_pi and resume else {})
     return "run.started", data["run"], {"stream": str(stream), "pid": pid, "host": head["host"], "read": read} | extra
@@ -1453,11 +1473,6 @@ STEP_ARGS = tuple("command pattern globPattern query path file_path url targetDi
 STEP_SKIP = frozenset(
     "parsingResult simpleCommands toolCallId conversationId requestId timeoutBehavior "
     "hardTimeout fileOutputThresholdBytes closeStdin timeout description explanation".split()
-)
-SECRET = re.compile(
-    r"(?i:((?:[?&](?:access_token|token|signature|sig|x-amz-signature|x-amz-credential)=|"
-    r"(?:authorization[\"']?\s*[:=]\s*[\"']?(?:bearer|basic)\s+|x-ccu-token[\"']?\s*[:=]\s*[\"']?)))[^&\s\"'\\]+)"
-    r"|(?:(?<![\w-])|(?<=\\[nrt]))(?:gh[posur]_|github_pat_|sk-|xox[bp]-|xapp-)[A-Za-z0-9_-]{10,}"
 )
 
 
@@ -1754,6 +1769,10 @@ class WatchEntry:
     def __init__(self, stream: Path, pid: str, offset: int) -> None:
         self.stream, self.pid, self.offset, self.changed = stream, pid, offset, asyncio.Event()
 
+    async def wake(self) -> None:
+        await self.changed.wait()
+        self.changed.clear()
+
 
 class StepWatcher:
     def __init__(self) -> None:
@@ -1956,14 +1975,22 @@ class StepWatcher:
 WATCHER = StepWatcher()
 
 
-async def park_box(workspace: str, *, suspend: bool) -> None:
-    for verb in ("suspend", "destroy") if suspend else ("destroy",):
-        with suppress(RuntimeError):
-            await output(*remote(verb, workspace))
-            return
+def _err_tail(error: BaseException) -> str:
+    return " ".join(SECRET.sub(r"\1…", str(error)).split())[-200:]
 
 
-async def kept(state: State, about: str, *, resume_pi: bool = False) -> dict[str, Any] | None:
+async def park_box(workspace: str, *, suspend: bool, label: str = "") -> str | None:
+    verb = "suspend" if suspend else "destroy"
+    try:
+        await output(*remote(verb, workspace))
+    except RuntimeError as error:
+        return f"{verb} {label or workspace} failed: {_err_tail(error)}"
+    return None
+
+
+async def kept(
+    state: State, about: str, run_id: str, note: list[str], *, resume_pi: bool = False
+) -> dict[str, Any] | None:
     ended = [r for r in state.of(Run) if r.about == about and r.finished and r.role != "judge" and r.workspace]
     last = max(ended, key=lambda r: r.finished, default=None)
     if last and last.outcome == "lost" and last.host and last.stream and last.released is not True:
@@ -1995,14 +2022,18 @@ async def kept(state: State, about: str, *, resume_pi: bool = False) -> dict[str
         return None
     try:
         await output(*remote("resume", prior.workspace))
-    except RuntimeError:
-        try:
-            await output(*remote("destroy", prior.workspace))
-        except RuntimeError:
-            if any(w.get("name") == prior.workspace for w in await box_workspaces()):
-                return None
+    except RuntimeError as error:
+        box = f"{prior.workspace} ({prior.host})" if prior.host and prior.host != prior.workspace else prior.workspace
+        errs = [f"resume {box} failed: {_err_tail(error)}"]
+        if park_err := await park_box(prior.workspace, suspend=True, label=box):
+            errs.append(park_err)
         if emit := EMIT.get():
             emit("host.released", f"release-{prior.id}", {"host": prior.host, "workspace": prior.workspace})
+            emit("run.alive", run_id, {"progress": "; ".join(errs)})
+        status = "could not be suspended (may still be running)" if len(errs) > 1 else "was left stopped"
+        sub = state.subjects.get(about)
+        loc = f"in {t}" if isinstance(sub, Task) and (t := box_tree(sub.repo)[0]) else "there"
+        note.append(f"Previous box {box} failed to resume and {status}; any unpushed work may be {loc}.")
         return None
     return {"host": prior.host, "workspace": prior.workspace, "step": None, "session": prior.session, "resumed": True}
 
@@ -2102,12 +2133,8 @@ class BoxHost(Host):
                 if (entry := WATCHER.entries.get(key)) is None:
                     return ended_from(run, inspect_stream(stream), stream)
 
-            async def wake() -> None:
-                await entry.changed.wait()
-                entry.changed.clear()
-
             with open(stream, "rb") as spool:
-                result = await appended(spool, run, offset, wake, head=head)
+                result = await appended(spool, run, offset, entry.wake, head=head)
             done_watching = result is None or result[0] == "run.ended"
             return result
         except asyncio.CancelledError:
