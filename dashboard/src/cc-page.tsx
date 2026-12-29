@@ -461,10 +461,13 @@ function patchCcPageShadow(host: HTMLElement): (() => void) | null {
       st.setAttribute("data-ccu-flow-fix", "1");
       st.textContent =
         ".cc-visual-stage svg.cc-flow-svg{width:auto!important;max-width:none!important}" +
-        ":host([headless]) .cc-page-head:empty,:host([headless]) .cc-blocks:empty{display:none}" +
+        ":host([headless]) .cc-page-head:not(:has(*)),:host([headless]) .cc-blocks:not(:has(*)){display:none}" +
         ":host([headless]) .cc-page,:host([headless]) .cc-blocks{gap:8px}" +
         ":host([headless]) .cc-block{padding:8px 12px;box-shadow:none}" +
         ":host([headless]) .cc-glance{padding:8px 12px;gap:6px 12px}" +
+        ":host([headless]) .cc-glance-status{font-size:13px}" +
+        ":host([headless]) .cc-glance-dl{gap:4px}" +
+        ":host([headless]) .cc-prose{gap:6px;font-size:13px;line-height:1.45}" +
         ":host([headless]) .cc-story-doc{gap:6px}";
       sr.appendChild(st);
     }

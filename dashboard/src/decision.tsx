@@ -358,7 +358,10 @@ export function DecisionPanel({
     const keyChanged = receiptKey !== lastReceipt.current.key;
     const tokenBumped = receiptScrollToken > 0 && receiptScrollToken !== lastReceipt.current.token;
     lastReceipt.current = { key: receiptKey, token: receiptScrollToken };
-    if (keyChanged || tokenBumped) revealElement(receiptRef.current, { block: "nearest" });
+    if (keyChanged || tokenBumped) {
+      window.scrollTo(0, 0);
+      revealElement(receiptRef.current, { block: "nearest" });
+    }
   }, [receiptKey, receiptScrollToken, hasTitle]);
 
   const answered = Boolean(retainedAnswer);
