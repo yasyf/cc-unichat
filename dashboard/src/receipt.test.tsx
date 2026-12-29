@@ -1,6 +1,8 @@
 import { expect, test } from "bun:test";
 import { renderToStaticMarkup } from "react-dom/server";
-import { Blocks, DecisionPanel, RichText, resolveApprovalOutcome, type DecisionItem } from "./app";
+import { Blocks, RichText, type PageBlock } from "./blocks";
+import { resolveApprovalOutcome } from "./context";
+import { DecisionPanel, type DecisionItem } from "./decision";
 
 const DEC: DecisionItem = {
   id: "dec-8",
@@ -21,7 +23,7 @@ const DEC: DecisionItem = {
   ],
 };
 
-const renderBlocks = (blocks: readonly import("./blocks").PageBlock[]) => <Blocks blocks={blocks} renderCustom={() => <div>trial</div>} />;
+const renderBlocks = (blocks: readonly PageBlock[]) => <Blocks blocks={blocks} renderCustom={() => <div>trial</div>} />;
 const renderRichText = (text: string) => <RichText text={text} />;
 
 test("DecisionPanel hides pre-pick prompts and waiting chrome when answered while preserving context and undo", () => {
