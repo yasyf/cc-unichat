@@ -20,7 +20,7 @@ import pytest
 from cc_unichat import picture, run
 from cc_unichat.daemon import Daemon
 from cc_unichat.effects import EXECUTORS, Outcome
-from cc_unichat.log import Log
+from cc_unichat.log import DriveLog, Log
 from cc_unichat.model import Effect, Event, Run, State, Task, Wait
 from cc_unichat.reduce import CHECK_LEASE, HEARTBEAT_LIMIT, RUN_LEASE, reduce
 from cc_unichat.sim.grade import dangling, stalled
@@ -409,6 +409,7 @@ async def _run_real_daemon_kill_and_restart(
                 "title": fake_title,
                 "cci.reads": fake_cci_reads,
             }
+            cli.install_ui = lambda *_: asyncio.sleep(0)
             asyncio.run(cli.serve())
             """
         ).replace("__MAC_GIT__", repr(str(mac_git)))
@@ -418,13 +419,17 @@ async def _run_real_daemon_kill_and_restart(
         **os.environ,
         "HOME": str(tmp_path),
         "XDG_STATE_HOME": str(state_root),
+        "CCU_LOG_LOCK": str(tmp_path / "log.lock"),
         "PATH": f"{bin_dir}{os.pathsep}{os.environ['PATH']}",
     }
     sock = home / "ccu.sock"
 
-    async def rpc(kind: str, subject: str, **data: Any) -> dict[str, Any]:
+    async def rpc(kind: str, subject: str, *, drive: str = "lane-a", **data: Any) -> dict[str, Any]:
         reader, writer = await asyncio.open_unix_connection(str(sock))
-        writer.write(json.dumps({"kind": kind, "subject": subject, "data": data}).encode() + b"\n")
+        req: dict[str, Any] = {"kind": kind, "subject": subject, "data": data}
+        if drive:
+            req["drive"] = drive
+        writer.write(json.dumps(req).encode() + b"\n")
         await writer.drain()
         line = await reader.readline()
         writer.close()
@@ -439,16 +444,16 @@ async def _run_real_daemon_kill_and_restart(
             stderr=subprocess.PIPE,
         )
 
-    async def wait_ready(proc: subprocess.Popen[bytes]) -> dict[str, Any]:
+    async def wait_ready(proc: subprocess.Popen[bytes], *, drive: str = "lane-a") -> dict[str, Any]:
         for _ in range(500):
             if proc.poll() is not None:
                 raise AssertionError(f"daemon exited before ready ({proc.returncode})")
             try:
-                reply = await rpc("show", BUDGET)
+                reply = await rpc("show", BUDGET, drive=drive)
             except (FileNotFoundError, ConnectionRefusedError):
                 await asyncio.sleep(0.02)
                 continue
-            if "refused" not in reply:
+            if not drive or "refused" not in reply:
                 return reply
             await asyncio.sleep(0.02)
         raise AssertionError("daemon never became ready")
@@ -457,10 +462,11 @@ async def _run_real_daemon_kill_and_restart(
     proc2: subprocess.Popen[bytes] | None = None
     pids = tracked_pids if tracked_pids is not None else []
     try:
-        budget_shown = await wait_ready(proc1)
+        assert await wait_ready(proc1, drive="") == {"refused": "drive id is required"}
+        assert (await rpc("lane.configured", "lane-a", drive="", model="opus")).get("drive") == "lane-a"
+        budget_shown = await rpc("show", BUDGET)
         assert budget_shown.get("long_run_hours") == DEFAULT["long_run_hours"]
 
-        assert "seq" in await rpc("lane.configured", "lane-a", model="opus")
         ask_seq = (await rpc("lane.asked", "lane-a", text="run spikes"))["seq"]
         ask_id = f"ask-{ask_seq}"
 
@@ -525,7 +531,7 @@ async def _run_real_daemon_kill_and_restart(
 
         # Wait for daemon 2's startup run.check to re-attach SPIKE_LIVE via ours() before releasing it.
         ds_events = (await rpc("log", "daemon", of="daemon.started"))["events"]
-        assert len(ds_events) == 2
+        assert len(ds_events) == 1
         ds2_seq = ds_events[-1]["seq"]
         reattached_mid: list[dict[str, Any]] = []
         r_live_mid: dict[str, Any] = {}
@@ -556,13 +562,13 @@ async def _run_real_daemon_kill_and_restart(
         assert r_live_after["result"] == "live spike completed after restart"
         assert t_live_after["outcome"] == "ok"
 
-        check_log = Log(home / "log.db")
+        check_log = DriveLog(home / "log.db")
         try:
-            events = check_log.events()
+            events = check_log.events("lane-a")
             ended_outcomes = [e.data.get("outcome") for e in events if e.kind == "run.ended"]
             assert "lost" not in ended_outcomes
             ds_seqs = [e.seq for e in events if e.kind == "daemon.started"]
-            assert len(ds_seqs) == 2
+            assert len(ds_seqs) == 1
             reattached = [e for e in events if e.kind == "run.alive" and e.subject == f"run-{t_live_seq}"]
             assert any(e.seq > ds_seqs[-1] for e in reattached)
         finally:

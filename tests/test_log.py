@@ -28,10 +28,10 @@ from cc_unichat import cli, clock, effects, log, reduce, run, spend, web
 from cc_unichat.changes import Approval, Change, PastQueue
 from cc_unichat.context import Pending
 from cc_unichat.curate import Curation
-from cc_unichat.daemon import Daemon, logged
+from cc_unichat.daemon import Daemon, Drives, logged
 from cc_unichat.hosts import META
 from cc_unichat.intake import Follower, Heard, Transport, mailboxes
-from cc_unichat.log import Log, StateError
+from cc_unichat.log import DriveLog, Log, StateError
 from cc_unichat.meta import Defect
 from cc_unichat.model import (
     OWNER,
@@ -275,9 +275,11 @@ def test_writer_lock_across_processes_and_release_on_stop() -> None:
             d.mkdir(parents=True)
         for h in (home_old, home_new):
             (h / "config.toml").write_text('owner = "U1"\n')
-        live, copy = home_old / "log.db", home_new / "log.db"
+        live, copy = root / "legacy-live.db", root / "legacy-copy.db"
         with closing((db := Log(live)).db):
             db.append(State(), 1.0, "owner.said", "C1/1.0", {"text": "seed", "channel": "C1"})
+        with closing((store := DriveLog(home_old / "log.db")).db):
+            store.append("ask-1", State(), 1.0, "lane.configured", "lane-a", {"channel": "C1"})
 
         launcher = root / "entry.py"
         launcher.write_text(
@@ -290,23 +292,22 @@ def test_writer_lock_across_processes_and_release_on_stop() -> None:
                 mode = sys.argv[1]
                 if mode == "old":
                     mark_log, mark_intake = Path(sys.argv[2]), Path(sys.argv[3])
-                    real_log, real_connect = cli.Log, cli.intake.connect
+                    real_dl, real_sub = cli.DriveLog, cli.intake.subscriber
 
-                    def tracked_log(*args, **kw):
+                    def tracked_dl(*args, **kw):
                         mark_log.write_text("opened")
-                        return real_log(*args, **kw)
+                        return real_dl(*args, **kw)
 
-                    async def tracked_connect(*args, **kw):
+                    def tracked_sub(*args, **kw):
                         mark_intake.write_text("started")
-                        return await real_connect(*args, **kw)
+                        return lambda *_: asyncio.sleep(0)
 
-                    cli.Log = tracked_log
-                    cli.intake.connect = tracked_connect
+                    cli.DriveLog = tracked_dl
                     cli.EXECUTORS = dict.fromkeys(cli.EXECUTORS, lambda *_: asyncio.sleep(0))
                     cli.changes.REPOS = {}
                     cli.cci.drives = set
                     cli.intake.SOCKET = cli.HOME / "missing.sock"
-                    cli.intake.subscriber = lambda *_: lambda *_: asyncio.sleep(0)
+                    cli.intake.subscriber = tracked_sub
                     cli.install_ui = lambda *_: asyncio.sleep(0)
                     web.Web.listen = lambda *_, **__: asyncio.sleep(0, result=[])
 
@@ -413,7 +414,7 @@ def test_writer_lock_across_processes_and_release_on_stop() -> None:
             assert old_proc.wait(timeout=15) == 0
             with closing((ro := Log(live, readonly=True)).db):
                 final_seq = log.high_water(ro.db)
-            assert final_seq >= 2
+            assert final_seq >= 1
             ho_ok = subprocess.run(
                 [sys.executable, "-m", "cc_unichat", "handover", str(live), str(copy)],
                 env=sub_env(state_old),
@@ -1113,6 +1114,7 @@ def run_cli_daemon(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Any:
     monkeypatch.setattr(cli, "HOME", tmp_path)
     monkeypatch.setattr(cli, "remember_secrets", lambda: asyncio.sleep(0, result=[]))
     monkeypatch.setattr(web.Web, "listen", lambda *_, **__: asyncio.sleep(0, result=[]))
+    monkeypatch.setenv("CCU_LOG_LOCK", str(tmp_path / "log.lock"))
     return CliRunner().invoke(cli.main, ["daemon"])
 
 
@@ -1180,26 +1182,29 @@ def test_unloadable_saved_state_refuses_to_start_without_refolding(
 ) -> None:
     monkeypatch.setattr(run, "SENT", {})
     db_path = tmp_path / "log.db"
-    events, state = Log(db_path), State()
-    state, _ = events.append(state, 1.0, "budget.configured", BUDGET, DEFAULT)
+    store, state = DriveLog(db_path), State()
+    events = store.of("ask-2")
+    state, _ = events.append(state, 1.0, "budget.configured", BUDGET, DEFAULT | {"scoped": True})
     state, _ = events.append(state, 2.0, "owner.said", "C1/1.0", {"text": "ship it", "channel": "C1"})
     state, _ = events.append(state, 3.0, "judge.answered", "ask-2", {"question": "route", "lane": "lane-a"})
     state, _ = events.append(state, 4.0, "task", "ask-2", {"brief": "work", "role": "research"})
     assert events.sent()
-    assert corrupt(events.db) >= 1
+    assert corrupt(store.db) >= 1
     before_events = len(events.events())
-    events.db.close()
+    store.db.close()
 
     monkeypatch.setattr(log, "reduce", lambda *a: (_ for _ in ()).throw(AssertionError("must not refold")))
     with pytest.raises(StateError, match=expected_pattern):
-        Daemon(Log(db_path), {}, now=lambda: 100.0, replay=run.replay_remembering_sent)
+        with closing((probe := DriveLog(db_path)).db):
+            Drives(probe, {}, now=lambda: 100.0, replay=run.replay_remembering_sent)
 
     result = run_cli_daemon(tmp_path, monkeypatch)
     assert result.exit_code == 1
     err_lines = [line for line in result.stderr.splitlines() if line.startswith("Error:")]
     assert len(err_lines) == 1 and "Traceback" not in result.stderr
     assert re.search(expected_pattern, err_lines[0])
-    assert len(Log(db_path).events()) == before_events
+    with closing((after := DriveLog(db_path)).db):
+        assert len(after.events("ask-2")) == before_events
 
 
 def test_saved_state_without_schema_row_loads_cleanly_and_seeds_schema(
@@ -1703,11 +1708,11 @@ def test_tail_fold_error_refuses_to_start_naming_event_seq(tmp_path: Path, monke
         Daemon(Log(db_path), {}, now=lambda: 100.0, replay=run.replay_remembering_sent)
     assert seen == [4]
 
-    # CLI exits non-zero with one clear error line naming the failing event seq.
+    # Scoped CLI refuses legacy single-log DB directly without discarding or rewriting saved state.
     result = run_cli_daemon(tmp_path, monkeypatch)
     assert result.exit_code == 1
     err_lines = [line for line in result.stderr.splitlines() if line.startswith("Error:")]
-    assert len(err_lines) == 1 and "seq 4" in err_lines[0] and "Traceback" not in result.stderr
+    assert len(err_lines) == 1 and "legacy single-log DB" in err_lines[0] and "Traceback" not in result.stderr
 
     # Saved state on disk was not discarded or rewritten.
     assert log.load_state(Log(db_path).db)[0] == state
@@ -2149,6 +2154,7 @@ async def test_cli_saved_subjects_survive_restart_under_changed_handler(
     cli_daemon: Any, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     served, ccu = cli_daemon
+    monkeypatch.setenv("CCU_DRIVE", "lane-a")
     async with served():
         await ccu("lane", "lane-a", "--fresh")
         s1 = json.loads(await ccu("ruling", "lane-a", "first rule", "--source", "ask-1"))["seq"]
@@ -2193,20 +2199,21 @@ async def test_cli_compare_two_builds_from_same_saved_state(
     tmp_path: Path, cli_daemon: Any, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     served, ccu = cli_daemon
-    monkeypatch.setattr(cli, "Daemon", functools.partial(Daemon, now=lambda: 1_700_000_000.0))
+    monkeypatch.setattr(cli, "Drives", functools.partial(Drives, now=lambda: 1_700_000_000.0))
+    monkeypatch.setenv("CCU_DRIVE", "lane-a")
     (shared := tmp_path / "shared").mkdir()
     (shared / "config.toml").write_text('owner = "U1"\n')
     monkeypatch.setattr(cli, "HOME", shared)
 
-    async def drain(daemon: Daemon) -> None:
-        while pending := [t for t in daemon.running if not t.done()]:
+    async def drain(drives: Drives) -> None:
+        while pending := [*(t for dm in drives.daemons.values() for t in dm.running if not t.done()), *(t for t in drives.tasks if not t.done())]:
             await asyncio.wait(pending)
 
-    async with served() as daemon:
+    async with served() as drives:
         await ccu("lane", "lane-a", "--fresh")
         seqs = [json.loads(await ccu("ruling", "lane-a", f"r{n}", "--source", f"ask-{n}"))["seq"] for n in (1, 2, 3)]
         saved_seq, saved_ids = seqs[-1], ("lane-a", *(f"ruling-{s}" for s in seqs))
-        await drain(daemon)
+        await drain(drives)
         saved_show = {id: await ccu("show", id, "--json") for id in saved_ids}
 
     async def run_build(name: str, *, handler: Any = None) -> dict[str, Any]:
@@ -2222,11 +2229,11 @@ async def test_cli_compare_two_builds_from_same_saved_state(
             mp.setattr(cli.intake, "subscriber", lambda *_: record)
             if handler is not None:
                 mp.setitem(reduce.HANDLERS, "ruling", handler)
-            async with served() as daemon:
+            async with served() as drives:
                 assert {id: await ccu("show", id, "--json") for id in saved_ids} == saved_show
                 r_reply = json.loads(await ccu("ruling", "lane-a", "after copy", "--source", "ask-4"))
                 a_reply = json.loads(await ccu("ask", "lane-a", "check saved state"))
-                await drain(daemon)
+                await drain(drives)
                 ids = (*saved_ids, f"ruling-{r_reply['seq']}", a_reply["id"])
                 show = {id: json.loads(await ccu("show", id, "--json")) for id in ids}
                 log_rows = [json.loads(ln) for ln in (await ccu("log", "--after", str(saved_seq))).splitlines()]
@@ -2245,11 +2252,11 @@ async def test_cli_compare_two_builds_from_same_saved_state(
     a, a2, b = await run_build("a"), await run_build("a2"), await run_build("b", handler=v2_ruling)
 
     assert differences(a, a2, {}) == {"same": True, "differs": []}
-    assert [r["kind"] for r in a["log"]] == "daemon.started budget.configured transport.start ruling lane.asked".split()
+    assert [r["kind"] for r in a["log"]] == ["daemon.started", "ruling", "lane.asked"]
     assert a["effects"] and all(int(json.loads(e)[0].split(".", 1)[0]) > saved_seq for e in a["effects"])
     new_ruling, expected = (nr := f"ruling-{a['replies'][0]['seq']}"), f"show.{nr}.words"
     assert a["show"][new_ruling]["words"] == "after copy" and b["show"][new_ruling]["words"] == "v2:after copy"
-    assert a["log"][3]["data"]["words"] == "after copy"
+    assert a["log"][1]["data"]["words"] == "after copy"
     want = {"same": False, "differs": [], "intended:ruling-handler": [expected]}
     assert differences(a, b, {expected: "intended:ruling-handler"}) == want
 
