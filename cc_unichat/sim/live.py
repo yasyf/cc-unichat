@@ -7,14 +7,14 @@ from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
 from unittest.mock import patch
+from urllib.parse import quote
 
-from .. import changes, config, pi, picture
-from ..daemon import Daemon
+from .. import changes, config, pages, pi, picture
+from ..daemon import Drives
 from ..effects import EXECUTORS
 from ..judge import QUESTIONS, Pick, Yes, answer, sonnet
-from ..log import Log
-from ..model import OWNER, Ask, Decision, Event, Lane, State, Subject
-from ..reduce import reduce
+from ..log import DriveLog
+from ..model import OWNER, Ask, Decision, Lane, State, Subject
 from ..speak import prefix
 from ..web import Web
 from . import Scenario, play
@@ -47,6 +47,23 @@ VERDICTS = {"na": "It does not apply to this post.", "pass": "The post meets it.
 WHOLE = {"good": "The owner would call it good.", "bad": "The owner would call it bad."}
 BREAKS = ("It clearly breaks that criterion.", "It meets it, or the criterion does not apply to this post.")
 READY = "window.__ccuReady()"
+SCOPED_READY = (
+    "(async () => {"
+    "const done = () => {"
+    "  const root = document.getElementById('root');"
+    "  if (!root) return document.readyState === 'complete';"
+    "  if (!root.querySelector('.decision-title, .state-title, .approval-title')) return false;"
+    "  return [...document.querySelectorAll('iframe[data-cc-frame]')].every("
+    "    (f) => f.dataset.kitState === 'ready' || f.dataset.kitState === 'failed'"
+    "  );"
+    "};"
+    "while (!done()) await new Promise((r) => requestAnimationFrame(r));"
+    "if (document.fonts && document.fonts.ready) await document.fonts.ready;"
+    "await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));"
+    "const el = document.documentElement;"
+    "el.setAttribute('data-drawn', `${Math.max(window.innerWidth, el.scrollWidth)}x${Math.max(window.innerHeight, el.scrollHeight)}`);"
+    "})()"
+)
 
 
 def criteria(step: str) -> dict[str, Mapping[str, Any]]:
@@ -175,27 +192,34 @@ async def prefix_tokens() -> int:
 
 
 async def shot(decided: Mapping[str, Any], scratch: Path, page: str) -> Path:
+    store = DriveLog(scratch / "log.db")
     state, at = State(), time.time()
     said = [
         ("owner.said", "sim/1", {"text": "which way should claims move during the handover?", "channel": "C1"}),
         ("judge.answered", "ask-1", {"question": "route", "lane": "lane-claims", "channel": "C1"}),
         ("decide", "ask-1", {"doc": decided}),
     ]
-    for seq, (kind, subject, data) in enumerate(said, 1):
-        state, _ = reduce(state, Event(seq, at, kind, subject, data))
-    daemon = Daemon(Log(scratch / "log.db"), {})
-    daemon.finish(state)
-    channel = Web(daemon)
-    url, out = f"{(await channel.listen(0))[0]}#/page/{page}", scratch / "shot.png"
+    for kind, subject, data in said:
+        state, _ = store.append("ask-1", state, at, kind, subject, data)
+    running = Drives(store, {})
+    channel = Web(running)
+    pg = state.subjects.get(page)
+    use_page = isinstance(pg, pages.Page) and not page.startswith("page-dec-") and bool(pg.blocks or pg.head)
+    base = (await channel.listen(0))[0]
+    url = f"{base}api/pages/{quote(page, safe='')}?drive=ask-1" if use_page else f"{base}#/drives/ask-1"
+    out = scratch / "shot.png"
 
     def full_box(dom: str) -> tuple[int, int]:
         m = (d := picture.DRAWN.search(dom)) and picture.SIZE.fullmatch(d[1])
         return (int(m[1]), int(m[2])) if m else (1280, 720)
 
     try:
-        _, png = await picture.capture(url, scratch / "profile", size=(1280, 720), wait=READY, clip=full_box)
+        _, png = await picture.capture(url, scratch / "profile", size=(1280, 720), wait=SCOPED_READY, clip=full_box)
     finally:
+        for d in running.daemons.values():
+            if d.timer is not None:
+                d.timer.cancel()
         await channel.close()
-        daemon.log.db.close()
+        store.db.close()
     out.write_bytes(png)
     return out

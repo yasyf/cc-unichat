@@ -1456,15 +1456,16 @@ async def test_dashboard_decision_pages_render_unclipped_story_text_and_sticky_n
     )
     long_captions = ("Dual-write path",)
 
-    (short_dir := tmp_path / "short").mkdir()
-    await live.shot(short_dec, short_dir, "page-dec-3")
+    short_base = await _serve_decision(tmp_path, short_dec, "lane-log", "short-dec.db")
+    await picture.capture(
+        f"{short_base}#/page/page-dec-3", tmp_path / "dec-short-desk", size=(1280, 720), wait=live.READY, clip=_full_box
+    )
     p_sd = probe.post[-1]
     assert p_sd["imgSize"][0] == 1280 and 720 <= p_sd["imgSize"][1] < 1200
     _assert_story_paragraphs(p_sd, short_beats)
     _assert_text_visible(p_sd["actions"], expected=("Enable",), min_ink=8)
     assert p_sd["actions"]["rect"][3] <= p_sd["storyPs"][0]["rect"][1]
 
-    short_base = await _serve_decision(tmp_path, short_dec, "lane-log", "short-dec-mob.db")
     await picture.capture(
         f"{short_base}#/page/page-dec-3", tmp_path / "dec-short-mob", size=(390, 720), wait=live.READY, clip=_full_box
     )
@@ -1474,9 +1475,11 @@ async def test_dashboard_decision_pages_render_unclipped_story_text_and_sticky_n
     _assert_text_visible(p_sdm["actions"], expected=("Enable",), min_ink=8)
     assert p_sdm["actions"]["rect"][3] <= p_sdm["storyPs"][0]["rect"][1]
 
-    (long_dir := tmp_path / "long").mkdir()
+    long_base = await _serve_decision(tmp_path, long_dec, "lane-claims", "long-dec.db")
     probe.pre_js = DESKTOP_SIDEBAR_SCROLL_PROBE
-    await live.shot(long_dec, long_dir, "page-dec-3")
+    await picture.capture(
+        f"{long_base}#/page/page-dec-3", tmp_path / "dec-long-desk", size=(1280, 720), wait=live.READY, clip=_full_box
+    )
     probe.pre_js = None
     sb = probe.pre[-1]
     assert sb["scrollY"] >= 1450, f"expected desktop scroll >= 1450px, got {sb}"
@@ -1515,7 +1518,6 @@ async def test_dashboard_decision_pages_render_unclipped_story_text_and_sticky_n
         max_bottom=p_ld["footer"]["rect"][1] + 2,
     )
 
-    long_base = await _serve_decision(tmp_path, long_dec, "lane-claims", "long-dec-mob.db")
     probe.pre_js = MOBILE_HEADER_SCROLL_PROBE
     await picture.capture(
         f"{long_base}#/page/page-dec-3", tmp_path / "dec-long-mob", size=(390, 720), wait=live.READY, clip=_full_box

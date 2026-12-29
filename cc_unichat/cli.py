@@ -26,15 +26,15 @@ import httpx
 import ccu
 
 from . import cci, changes, config, context, drive, hosts, intake, pages, spend, web, webhook
-from .daemon import Daemon, Drives
+from .daemon import Drives
 from .doc import Doc, check_options
 from .effects import EXECUTORS, HOME
 from .hosts import PROFILES
 from .judge import judge
-from .log import DriveLog, Log, StateError, WriterLock, give_back, hand_over
+from .log import DriveLog, StateError, WriterLock, give_back, hand_over
 from .model import Effect
 from .run import WATCHER, remember_secrets, replay_remembering_sent
-from .sim import Scenario, play, scripted
+from .sim import Scenario, play, preview_executors, scoped_store
 from .sim.grade import grade, latency
 from .sim.live import prefix_tokens, run, unready
 from .speak import ROLES
@@ -942,7 +942,20 @@ def serve_tools(socket_path: str, tools_dir: str, verbs: tuple[str, ...]) -> Non
 
 async def shown(scenario: Scenario, home: Path, port: int) -> None:
     await play(scenario, home)
-    running = Daemon(Log(home / "log.db"), {})
-    running.executors = {k: v for k, v in scripted(scenario, running, {}, {}).items() if k != "run.start"}
-    click.echo(f"dashboard: {' '.join(await web.Web(running).listen(port))}")
-    await asyncio.Event().wait()
+    store = scoped_store(home / "log.db", home / "drives.db")
+    running = Drives(store, preview_executors(scenario))
+    dashboard = web.Web(running)
+    try:
+        click.echo(f"dashboard: {' '.join(await dashboard.listen(port))}")
+        await asyncio.Event().wait()
+    finally:
+        for d in running.daemons.values():
+            if d.timer is not None:
+                d.timer.cancel()
+        tasks = [*(t for d in running.daemons.values() for t in d.running), *running.tasks]
+        for task in tasks:
+            task.cancel()
+        if tasks:
+            await asyncio.gather(*tasks, return_exceptions=True)
+        await dashboard.close()
+        store.db.close()
