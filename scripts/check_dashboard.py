@@ -6430,6 +6430,13 @@ def _run_scoped_undo_and_shortcuts_proof(browser, screenshots_dir: Path | None) 
             "options": [{"label": f"Choice {i}"} for i in range(1, 10)],
         }],
     }
+    second_doc = {
+        "title": "Second waiting card?",
+        "blocks": [{
+            "kind": "options",
+            "options": [{"label": "Stage shadow"}, {"label": "Cut over now"}],
+        }],
+    }
     for label, vp, is_mobile in (("phone", {"width": 390, "height": 844}, True), ("desktop", {"width": 1280, "height": 800}, False)):
         with tempfile.TemporaryDirectory(prefix=f"scoped-undo-{label}-") as tmp:
             h = _ScopedLiveHarness(Path(tmp), num_decisions=2, with_receipts=True)
@@ -6467,7 +6474,7 @@ def _run_scoped_undo_and_shortcuts_proof(browser, screenshots_dir: Path | None) 
                     page.locator("#waiting-count", has_text="2").wait_for(timeout=10000)
                     assert h.subject_of(d0).open and h.answer_seq_of(d0) is None
 
-                    # 2. Untouched 10-min expiry via controlled clock: still undoable at +599s, expired at +600s.
+                    # 2. Untouched 10-min expiry via controlled clock: still undoable at +599s, expires in place at +600s with no reload/manual refresh.
                     t0 = h.now_t[0]
                     press(page.locator(".option-btn", has_text="Cut over now"))
                     page.locator(f".decision-receipt[data-decision-id='{d0}']").wait_for(state="visible", timeout=10000)
@@ -6476,9 +6483,15 @@ def _run_scoped_undo_and_shortcuts_proof(browser, screenshots_dir: Path | None) 
                     h.now_t[0] = t0 + 599.0
                     page.reload(wait_until="load")
                     page.locator(".decision-undo-btn:not(:disabled)").wait_for(state="visible", timeout=10000)
+                    _wait_until(lambda: bool(h.channel.notify_streams), label=f"{label} undo expiry notify")
 
                     h.now_t[0] = t0 + 600.0
                     h.drain_da()
+                    page.locator("#decision-content .decision-undo-btn").wait_for(state="hidden", timeout=10000)
+                    assert page.locator("#decision-content .decision-undo-btn").count() == 0
+                    assert page.locator(f".waiting-item[data-decision-id='{d1}']").is_visible()
+                    assert h.subject_of(d1).open and h.answer_seq_of(d1) is None
+
                     page.reload(wait_until="load")
                     page.locator(".decision-title", has_text="Synthetic choice 1?").wait_for(state="visible", timeout=10000)
                     assert page.locator("#decision-content .decision-undo-btn").count() == 0
@@ -6598,6 +6611,69 @@ def _run_scoped_undo_and_shortcuts_proof(browser, screenshots_dir: Path | None) 
                     finally:
                         dropped["block_stream"] = False
                         page.unroute("**/*", drop_after_real_commit)
+
+                    # 4b. With live updates enabled and a second card waiting, losing first answer and Undo responses after real commit recovers with no double write, correct drive, and second card intact.
+                    d2_wait_seq = h.submit_da("decide", h.a1, {"doc": second_doc})
+                    d2_wait = f"dec-{d2_wait_seq}"
+                    page.goto(f"{h.origin}/#/drives/drive-1", wait_until="load")
+                    page.locator("#waiting-count", has_text="2").wait_for(timeout=10000)
+                    page.locator(".decision-title", has_text="Synthetic choice 1?").wait_for(state="visible", timeout=10000)
+                    page.locator(f".waiting-item[data-decision-id='{d2_wait}']").wait_for(state="visible", timeout=10000)
+                    _wait_until(lambda: bool(h.channel.notify_streams), label=f"{label} live lost-reply notify")
+                    base_ans_n = h.event_count("decision.answered", d1)
+                    base_undo_n = h.event_count("decision.undone", d1)
+                    live_dropped = {"answer": False, "undo": False}
+                    live_ans_reqs: list[str] = []
+                    live_undo_reqs: list[str] = []
+
+                    def drop_live_after_commit(route) -> None:
+                        req = route.request
+                        p = urlsplit(req.url).path
+                        if req.method == "POST" and p == "/api/answers":
+                            body_obj = json.loads(req.post_data or "{}")
+                            if body_obj.get("id") == d1:
+                                live_ans_reqs.append(str(body_obj.get("request_id") or ""))
+                                if not live_dropped["answer"]:
+                                    live_dropped["answer"] = True
+                                    real = route.fetch()
+                                    assert real.status == 200
+                                    route.abort("failed")
+                                    return
+                        if req.method == "POST" and p == "/act" and f'"undo:{d1}"' in (req.post_data or ""):
+                            live_undo_reqs.append(str(req.post_data or ""))
+                            if not live_dropped["undo"]:
+                                live_dropped["undo"] = True
+                                real = route.fetch()
+                                assert real.status == 200
+                                route.abort("failed")
+                                return
+                        route.continue_()
+
+                    page.route("**/*", drop_live_after_commit)
+                    try:
+                        press(page.locator(".option-btn", has_text="Stage shadow"))
+                        rec_live = page.locator(f".decision-receipt[data-decision-id='{d1}']")
+                        rec_live.wait_for(state="visible", timeout=10000)
+                        d1_live_seq = h.answer_seq_of(d1)
+                        assert d1_live_seq is not None and f"receipt #{d1_live_seq}" in rec_live.inner_text() and "Stage shadow" in rec_live.inner_text()
+                        assert len(live_ans_reqs) == 1 and h.event_count("decision.answered", d1) == base_ans_n + 1
+                        assert page.evaluate("location.hash") == "#/drives/drive-1"
+                        page.locator("#waiting-count", has_text="1").wait_for(timeout=10000)
+                        assert page.locator(f".waiting-item[data-decision-id='{d2_wait}']").is_visible()
+                        assert h.subject_of(d2_wait).open and h.answer_seq_of(d2_wait) is None
+                        d2_other = ctx.request.get(f"{h.origin}/api/drives/drive-2").json()
+                        assert [d["id"] for d in d2_other["decisions"]] == [h.d2_id]
+
+                        press(page.locator(".decision-undo-btn:not(:disabled)"))
+                        page.locator(".option-btn:not(:disabled)", has_text="Stage shadow").wait_for(state="visible", timeout=10000)
+                        assert len(live_undo_reqs) == 1 and h.event_count("decision.undone", d1) == base_undo_n + 1
+                        assert h.subject_of(d1).open and h.answer_seq_of(d1) is None
+                        assert page.evaluate("location.hash") == "#/drives/drive-1"
+                        page.locator("#waiting-count", has_text="2").wait_for(timeout=10000)
+                        assert page.locator(f".waiting-item[data-decision-id='{d2_wait}']").is_visible()
+                        assert h.subject_of(d2_wait).open and h.answer_seq_of(d2_wait) is None
+                    finally:
+                        page.unroute("**/*", drop_live_after_commit)
 
                     # 5. page.shortcuts: real nine-option card saves Choice 1 on '1' and Choice 9 on '9'.
                     d9_seq_ev = h.submit_da("decide", h.a1, {"doc": nine_doc})
