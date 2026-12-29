@@ -188,6 +188,14 @@ local_packages = [
 local_plugin_packages = [
     "git:github.com/yasyf/cc-unichat@e305411d435e0e26fd41e27ba827d7854a0ca92b",
 ]
+remote_packages = [
+    "git:github.com/yasyf/cc-notes@9ee480a803b786d906fc06fba8d8f577a25022c9",
+    "git:github.com/yasyf/cc-context@772015ec067adbc52d5dfabd3ea2f05818131bc7",
+    "git:github.com/yasyf/cc-unichat@e305411d435e0e26fd41e27ba827d7854a0ca92b",
+    { source = "git:github.com/yasyf/cc-ui@b0cf807a1633dc2a20c1e502e14ed34cdb6dd4de", extensions = [], skills = ["skills/cc-ui"] },
+    { source = "git:github.com/yasyf/captain-hook@027711374b1a6a48b9162ce495a1c5c2a19ba042", skills = [] },
+    "git:github.com/yasyf/pi-harness@bb31f78ef8268de8824e82d1cdb49bbfcf5b8480",
+]
 mcp = true
 exposure = "direct"
 
