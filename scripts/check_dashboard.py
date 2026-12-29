@@ -5621,7 +5621,7 @@ class _ScopedLiveHarness:
 
         async def _setup() -> None:
             async def noop(id: str, effect: Effect, state: State):
-                return "effect.done", id, {}
+                return None
 
             self.store = ccu_log.DriveLog(root / "drives.db")
             self.drives = Drives(
@@ -5671,11 +5671,11 @@ class _ScopedLiveHarness:
                 wd_dec = Decision(id="dec-withdrawn", wait=None, ask=a1, lane="lane-1", doc=choice_doc | {"title": "Withdrawn?"})
                 wd_post = Post(id="post-wd", wait=None, about="dec-withdrawn", channel="C1", doc=wd_dec.doc, at=self.now_t[0], returned=("withdrawn",))
                 wd_pg = ccu_pages.Page(id="page-withdrawn", wait=None, about="dec-withdrawn", lane="lane-1", post="post-wd", title="Withdrawn page", at=self.now_t[0], blocks=({"kind": "text", "text": "WITHDRAWN_SECRET_BODY"},))
-                r_step = Run(id="run-step-ci", wait=Wait(deadline=self.now_t[0] + 600.0), role="implement", about=a1, lane="lane-1", model="sonnet", title="Verify CI pipeline", started=wall_now - 7200.0, progress="Waiting for CI", stepped=wall_now - 180.0)
-                r_d15 = Run(id="run-dec-reconn", wait=Wait(deadline=self.now_t[0] + 600.0), role="find", about=a1, lane="lane-1", inbox=(999,), read=0)
-                r_d16 = Run(id="run-dec-live", wait=Wait(deadline=self.now_t[0] + 600.0), role="find", about=a1, lane="lane-1", inbox=(), read=0)
-                r_a1 = Run(id="run-app-live", wait=Wait(deadline=self.now_t[0] + 600.0), role="find", about=a1, lane="lane-1", inbox=(), read=0)
-                r_a2 = Run(id="run-app-reconn", wait=Wait(deadline=self.now_t[0] + 600.0), role="find", about=a1, lane="lane-1", inbox=(), read=0)
+                r_step = Run(id="run-step-ci", wait=Wait(deadline=self.now_t[0] + 3600.0), role="implement", about=a1, lane="lane-1", model="sonnet", title="Verify CI pipeline", started=wall_now - 7200.0, progress="Waiting for CI", stepped=wall_now - 180.0)
+                r_d15 = Run(id="run-dec-reconn", wait=Wait(deadline=self.now_t[0] + 3600.0), role="find", about=a1, lane="lane-1", inbox=(999,), read=0)
+                r_d16 = Run(id="run-dec-live", wait=Wait(deadline=self.now_t[0] + 3600.0), role="find", about=a1, lane="lane-1", inbox=(), read=0)
+                r_a1 = Run(id="run-app-live", wait=Wait(deadline=self.now_t[0] + 3600.0), role="find", about=a1, lane="lane-1", inbox=(), read=0)
+                r_a2 = Run(id="run-app-reconn", wait=Wait(deadline=self.now_t[0] + 3600.0), role="find", about=a1, lane="lane-1", inbox=(), read=0)
                 app1, app2 = f"acme/synth#7@{h1[:7]}", f"acme/synth#8@{h2[:7]}"
                 self.app_ids = [app1, app2]
                 ch1 = Change(id="acme/synth#7", wait=OWNER, repo="acme/synth", number=7, ask=a1, lane="lane-1", head=h1, active=self.now_t[0], read=h1, ready=True, graded=h1, title="Enable shadow mirror flag", body="Adds mirror flag.", base="main", branch="feat/shadow", checks={"ci": "pass"}, files=("src/mirror.py",), verdict="green", approval=app1)
