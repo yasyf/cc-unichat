@@ -4657,10 +4657,12 @@ def _run_card_parity_flow(browser, origin: str, store: SyntheticStore, shot_dir:
                 "revision": "rev-p1",
                 "card_blocks": [
                     {"kind": "change", "change": "acme/widgets#12", "change_detail": change_detail},
-                    {"kind": "visual", "visual": "mermaid", "source": "flowchart LR\n  CLI[CLI flag] --> Alias[Compat alias]", "caption": "Card flag flow"},
                     {"kind": "options", "recommended": "Approve", "reason": "Backwards-compatible alias keeps existing scripts working.", "options": [{"label": "Approve"}, {"label": "Hold"}]},
                 ],
-                "page_blocks": [{"kind": "text", "text": "Additional rollout context from page blocks."}],
+                "page_blocks": [
+                    {"kind": "text", "text": "Additional rollout context from page blocks."},
+                    {"kind": "visual", "visual": "mermaid", "source": "flowchart LR\n  CLI[CLI flag] --> Alias[Compat alias]", "caption": "Page flag flow"},
+                ],
                 "links": {
                     "page-report-1": "/api/pages/page-report-1",
                     "page-withdrawn": None,
@@ -4673,12 +4675,12 @@ def _run_card_parity_flow(browser, origin: str, store: SyntheticStore, shot_dir:
                 "options": [_opt("opt-ok", "Acknowledge")],
                 "since": 1700002000,
                 "revision": "rev-p2",
-                "card_blocks": [{"kind": "change", "change": "acme/widgets#13", "change_detail": None}],
+                "card_blocks": [
+                    {"kind": "change", "change": "acme/widgets#13", "change_detail": None},
+                    {"kind": "visual", "visual": "mermaid", "source": "flowchart LR\n  Draft[Draft PR] --> Review[Needs detail]", "caption": "Card flow visual"},
+                ],
                 "links": {},
             }
-            split_dec, split_asset = _split_decision_page(drive_id, dec_change)
-            if split_asset:
-                store.page_contents[split_asset[0]] = split_asset[1]
             store.items = {
                 drive_id: {
                     "id": drive_id,
@@ -4687,7 +4689,7 @@ def _run_card_parity_flow(browser, origin: str, store: SyntheticStore, shot_dir:
                     "active": True,
                     "state": "waiting",
                     "position": 10,
-                    "decisions": [split_dec, dec_null],
+                    "decisions": [dec_change, dec_null],
                     "approvals": [
                         {
                             "id": "acme/widgets#12",
@@ -4818,12 +4820,13 @@ def _run_card_parity_flow(browser, origin: str, store: SyntheticStore, shot_dir:
         if shot_dir:
             page.screenshot(path=str(shot_dir / f"{label}-10-change-card-glance.png"), full_page=True)
 
-        # 2. Null change_detail on kind:change keeps change id and shows unavailable note
+        # 2. Null change_detail on kind:change keeps change id and card visual
         page.locator(".waiting-item[data-decision-id='dec-parity-null']").click()
         null_card = page.locator(".change-detail[data-change-id='acme/widgets#13'][data-change-detail='unavailable']")
         null_card.wait_for(state="visible", timeout=5000)
         assert "acme/widgets#13" in null_card.inner_text()
         assert "Change details unavailable." in null_card.inner_text()
+        assert page.locator("#decision-content svg.pb-svg-diagram").count() >= 1
 
         # 3. Full linked page from decision glance/body + nested links + null links + HTML fallback
         page.locator(".waiting-item[data-decision-id='dec-parity-1']").click()
