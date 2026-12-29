@@ -1534,6 +1534,7 @@ def _run_desktop_flow(browser, origin: str, store: SyntheticStore, shot_dir: Pat
     # Switch back to Orbiter, verify immediate pending state, double-submit guard, and retained receipt on save/refresh
     _switch_drive(page, "orbiter")
     page.locator(".decision-title", has_text="Pick staging region for synthetic rollout").wait_for(timeout=5000)
+    _wait_deep_text(page, ".decision-comparison", "Warm standby ready", timeout=5000)
     page.evaluate("window.scrollTo(0, 220)")
     assert page.evaluate("window.scrollY") >= 150
     store.post_delay_s = 0.2
