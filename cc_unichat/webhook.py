@@ -429,7 +429,7 @@ async def listen(daemon: Daemon | Drives, key: bytes, port: int = PORT) -> Serve
             loop.close()
 
     if not any("github" in repo.config.get("follow", ()) for repo in REPOS.values()):
-        targets = [d for dr, d in daemon.daemons.items() if not daemon.store.paused(dr)] if multi else [daemon]
+        targets = [d for dr, d in daemon.daemons.items() if d.ready and not daemon.store.paused(dr)] if multi else [daemon]
         for d in targets:
             d.submit("github.missed", "github", {})
     (thread := threading.Thread(target=run, name="webhook", daemon=True)).start()

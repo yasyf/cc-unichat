@@ -9,8 +9,8 @@ from ccu import ro
 from ccu.ro import BUDGET, RAISED, RANKS, bounds, section, today
 from ccu.ro import age as age
 
+from . import changes, config, model, reduce
 from . import hosts as host
-from . import model, reduce
 from .changes import RED, Approval, Change, PastQueue, read, setting
 from .hosts import JOB, META, PROFILES, capped, local, seq
 from .meta import Defect
@@ -45,6 +45,16 @@ class Raise(Decision):
 
     def edges(self) -> set[tuple[str, str]]:
         return super().edges() | {("raise_day", self.day)}
+
+
+def config_data(raw: Mapping[str, Any] | None = None, *, scoped: bool = False) -> dict[str, Any]:
+    rc = {n: dict(c) for n, r in changes.REPOS.items() if isinstance(c := r.config.get("caps"), Mapping)}
+    cfg = config.merged(DEFAULT, mb) if isinstance(mb := config.machine().get("budget"), Mapping) else dict(DEFAULT)
+    if isinstance(rb := (raw or {}).get("budget"), Mapping):
+        cfg = cfg | rb
+    if rc:
+        cfg["repo_caps"] = rc
+    return cfg | {"scoped": True} if scoped else cfg
 
 
 def budget(state: State) -> Budget:

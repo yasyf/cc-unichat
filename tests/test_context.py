@@ -3638,6 +3638,7 @@ async def test_context_put_cut_reply_retry(tmp_path: Path, monkeypatch: pytest.M
     monkeypatch.setattr(context, "HOME", tmp_path)
     monkeypatch.setattr(context, "gh", fake_gh)
     monkeypatch.setattr(cli, "EXECUTORS", ops)
+    monkeypatch.setenv("CCU_DRIVE", "lane-store")
     cut: list[dict[str, Any]] = []
 
     def cut_write(self: asyncio.StreamWriter, data: bytes) -> None:
@@ -3647,9 +3648,9 @@ async def test_context_put_cut_reply_retry(tmp_path: Path, monkeypatch: pytest.M
 
     (rec := tmp_path / "note.md").write_text("---\nkind: chunk\nstatus: open\n---\n# Cut reply probe\n")
     put_cmd = ("context", "put", str(rec), "--lane", "lane-store")
-    async with served() as daemon:
+    async with served() as drives:
         await ccu("lane", "lane-store", "--context", "o/docs:context/store-v2")
-        while pending := [t for t in daemon.running if not t.done()]:
+        while pending := [t for dm in drives.daemons.values() for t in dm.running if not t.done()]:
             await asyncio.gather(*pending)
         assert json.loads(await ccu("show", "lane-store", "--json"))["indexed"]
         a, b = json.loads(await ccu(*put_cmd)), json.loads(await ccu(*put_cmd))
