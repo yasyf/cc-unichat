@@ -647,24 +647,17 @@ def _drive_notes(repo_name: str | None, drive_id: str) -> tuple[list[Path], list
             cfg = tomllib.loads(cfg_path.read_text())
         except (OSError, tomllib.TOMLDecodeError) as error:
             _notes_error("config", type(error).__name__)
-    repos_cfg = cfg.get("repos") if isinstance(cfg.get("repos"), Mapping) else {}
-    drive_cfg = ((cfg.get("notes") or {}).get("drives") or {}).get(drive_id) if drive_id else None
-    if drive_cfg is not None and not isinstance(drive_cfg, Mapping):
-        _notes_error("config", "invalid drive notes")
-        drive_cfg = None
-    resolve = lambda e: (r.clone if (r := REPOS.get(e)) and r.clone else Path(p).expanduser() if isinstance(p := repos_cfg.get(e), str) and p.strip() else None)
-    raw = [c] if repo_name and (c := resolve(repo_name)) else []
-    raw_repos = drive_cfg.get("repos") if drive_cfg and isinstance(drive_cfg.get("repos"), list) else ()
-    raw += [resolve(e) or Path(e).expanduser() for e in raw_repos if isinstance(e, str) and e.strip()]
+    drive_cfg = ((cfg.get("notes") or {}).get("drives") or {}).get(drive_id) or {} if drive_id else {}
+    raw = [r.clone] if repo_name and (r := REPOS.get(repo_name)) and r.clone else []
+    raw += [r.clone if (r := REPOS.get(e)) and r.clone else Path(e).expanduser() for e in drive_cfg.get("repos") or ()]
     stores = list({p.expanduser().resolve(strict=False): p for p in raw}.values())
-    raw_st = drive_cfg.get("standing") if drive_cfg and isinstance(drive_cfg.get("standing"), list) else ()
-    return stores, list(dict.fromkeys(s.strip().lower() for s in raw_st if isinstance(s, str) and HEX_ID_RE.fullmatch(s.strip())))
+    standing = list(dict.fromkeys(s.strip().lower() for s in drive_cfg.get("standing") or () if HEX_ID_RE.fullmatch(s.strip())))
+    return stores, standing
 
 
 async def _run_cc_notes(label: str, argv: tuple[str, ...], stdin: str | None = None) -> list[dict[str, Any]]:
-    env = {k: v for k, v in os.environ.items() if k != "CCN_REPO"} if "CCN_REPO" in os.environ else None
     try:
-        code, out = await asyncio.wait_for(spawned(*argv, stdin=stdin, env=env), NOTES_MATCH_TIMEOUT)
+        code, out = await asyncio.wait_for(spawned(*argv, stdin=stdin), NOTES_MATCH_TIMEOUT)
     except TimeoutError:
         return _notes_error(label, "timeout") or []
     except (OSError, UnicodeError) as error:
@@ -672,10 +665,9 @@ async def _run_cc_notes(label: str, argv: tuple[str, ...], stdin: str | None = N
     if code:
         return _notes_error(label, f"exit {code}") or []
     try:
-        parsed = json.loads(out) if out.strip() else []
+        return json.loads(out) if out.strip() else []
     except json.JSONDecodeError:
         return _notes_error(label, "invalid json") or []
-    return parsed if isinstance(parsed, list) else (_notes_error(label, "invalid payload") or [])
 
 
 def _answer_ts(raw: Any) -> float:
@@ -685,17 +677,6 @@ def _answer_ts(raw: Any) -> float:
         return 0.0
 
 
-def _ruling_keys(row: Mapping[str, Any]) -> tuple[tuple[str, ...], ...]:
-    raw_tags = row.get("tags")
-    msg = [
-        ("msg", "message" if k in ("msg", "message") else k, v)
-        for t in (raw_tags if isinstance(raw_tags, list) else ())
-        if isinstance(t, str) and (k := t.partition(":")[0].strip().lower()) in ("msg", "message", "ruling") and (v := t.partition(":")[2].strip().lower())
-    ]
-    nt, nb = " ".join(str(row.get("title") or "").split()), " ".join(str(row.get("body") or "").split())
-    return (("id", str(row["id"]).strip().lower()), *msg, *(("content", nt, nb),) * bool(nt or nb))
-
-
 def _merge_durable_answers(
     match_batches: Sequence[Sequence[Mapping[str, Any]]],
     list_batches: Sequence[Sequence[Mapping[str, Any]]] = (),
@@ -703,30 +684,26 @@ def _merge_durable_answers(
     cited: Sequence[str] = (),
     standing: Sequence[str] = (),
 ) -> list[Mapping[str, Any]]:
-    inactive = {aid for rows in (*list_batches, *match_batches) for r in rows if (aid := str(r.get("id") or "").strip().lower()) and (r.get("stale_at") or r.get("superseded_by"))}
-    active_by_id: dict[str, tuple[float, int, Mapping[str, Any]]] = {}
-    for batches in (list_batches, match_batches):
-        for idx, rows in enumerate(batches):
-            for r in rows:
-                if (aid := str(r.get("id") or "").strip().lower()) and aid not in inactive:
-                    if aid not in active_by_id or (cand := (-_answer_ts(r.get("updated_at")), idx, r))[:2] < active_by_id[aid][:2]:
-                        active_by_id[aid] = (-_answer_ts(r.get("updated_at")), idx, r)
+    active = {r["id"].lower(): r for rows in (*match_batches, *list_batches) for r in rows if not r.get("stale_at")}
     scored: list[tuple[float, float, int, str, Mapping[str, Any]]] = []
     for idx, rows in enumerate(match_batches):
-        live = [(aid, float(r["score"]), r) for r in rows if (aid := str(r.get("id") or "").strip().lower()) and aid not in inactive and (r.get("score") or 0) > 0]
-        if live:
+        if live := [(r["id"].lower(), float(r["score"]), r) for r in rows if (r.get("score") or 0) > 0]:
             best = max(sc for _, sc, _ in live)
             scored.extend((-(sc / best), -_answer_ts(r.get("updated_at")), idx, aid, r) for aid, sc, r in live)
     scored.sort(key=lambda item: item[:4])
-    by_prefix = [active_by_id[hits[0]][2] for p in (*cited, *standing) if len(hits := [aid for aid in active_by_id if aid.startswith(p)]) == 1]
-    seen, picked = set[tuple[str, ...]](), list[Mapping[str, Any]]()
+    by_prefix = [active[hits[0]] for p in (*cited, *standing) if len(hits := [aid for aid in active if aid.startswith(p)]) == 1]
+    seen_id, seen_body, picked = set[str](), set[tuple[str, str]](), list[Mapping[str, Any]]()
     for row in [*by_prefix, *(r for *_, r in scored)]:
-        keys = _ruling_keys(row)
-        if not any(k in seen for k in keys):
-            seen.update(keys)
-            picked.append(row)
-            if len(picked) >= NOTES_MATCH_LIMIT:
-                break
+        aid = row["id"].lower()
+        content = (" ".join((row.get("title") or "").split()), " ".join((row.get("body") or "").split()))
+        if aid in seen_id or (any(content) and content in seen_body):
+            continue
+        seen_id.add(aid)
+        if any(content):
+            seen_body.add(content)
+        picked.append(row)
+        if len(picked) >= NOTES_MATCH_LIMIT:
+            break
     return picked
 
 
@@ -740,7 +717,7 @@ async def durable_answers_for(brief: str, repo_name: str | None, drive_id: str) 
     res = await asyncio.gather(*m_tasks, *l_tasks)
     if not (picked := _merge_durable_answers(res[: len(m_tasks)], res[len(m_tasks) :], cited=cited, standing=standing)):
         return ""
-    parts = [f"{h}\n{b}" if (b := str(r.get("body") or "").strip()) else h for r in picked for h in (f"{str(r.get('id') or '').strip()} {str(r.get('title') or '').strip()}".strip(),)]
+    parts = [f"{h}\n{b}" if (b := (r.get("body") or "").strip()) else h for r in picked for h in (f"{r['id']} {(r.get('title') or '').strip()}".strip(),)]
     return "\n\n".join([DURABLE_ANSWERS_HEADING, *parts])
 
 
