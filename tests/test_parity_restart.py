@@ -258,18 +258,51 @@ async def test_slack_reply_once_two_drives_taps_queued_while_down_and_redelivere
     await _stop_drives(dr_down)
 
     enqueued_heads: list[tuple[str, str]] = []
+    published_posts: list[str] = []
 
     async def rec_enqueue(_id: str, eff: Effect, _st: State) -> None:
         enqueued_heads.append((eff.data["change"], eff.data["head"]))
 
+    async def rec_publish(_id: str, eff: Effect, st: State) -> tuple[str, str, dict[str, Any]]:
+        pid = eff.data["post"]
+        published_posts.append(pid)
+        return "post.published", pid, {"ref": st[pid].ref or f"https://slack.example/archives/Ca/{pid}", "drawn": {}}
+
     store1 = log.DriveLog(db_path)
-    dr_up = Drives(store1, execs | {"enqueue": rec_enqueue}, now=lambda: now + 5.0)
+    dr_up = Drives(
+        store1,
+        execs | {"enqueue": rec_enqueue, "publish": rec_publish},
+        now=lambda: now + 5.0,
+    )
     try:
         for dm in dr_up.daemons.values():
             dm.ready = True
         dr_up.started()
         dr_up.resume()
         await _settle(dr_up)
+
+        # Snapshot applied state & effects after initial restart drain (each of the 4 taps applied once).
+        st_a_first = dr_up.daemons["ask-a"].state
+        pub_count_first = len(published_posts)
+        assert st_a_first["dec-opt-ask-a"].answer == "Alpha" and not st_a_first["dec-opt-ask-a"].open
+        assert st_a_first["dec-undo-ask-a"].open is True and st_a_first["dec-undo-ask-a"].answer is None
+        assert st_a_first[app_m_a].answer == changes.APPROVE and st_a_first["acme/a#1"].approved == H1
+        assert (
+            st_a_first[app_h_a].answer == changes.HOLD
+            and st_a_first["acme/a#2"].approved is None
+            and st_a_first["acme/a#2"].held
+        )
+        assert enqueued_heads == [("acme/a#1", H1)]
+        ev_a_first = store1.of("ask-a").events(after=0)
+        assert [e.subject for e in ev_a_first if e.kind == "decision.answered"] == ["dec-opt-ask-a", app_m_a, app_h_a]
+        assert [e.subject for e in ev_a_first if e.kind == "decision.undone"] == ["dec-undo-ask-a"]
+        first_seqs = (
+            st_a_first["dec-opt-ask-a"].answer_seq,
+            st_a_first[app_m_a].answer_seq,
+            st_a_first[app_h_a].answer_seq,
+        )
+
+        # Redeliver all 4 frames again after restart: intake.once must produce zero state changes and zero effects.
         for frame in frames:
             ev = intake.event_of(frame, "U1")
             assert ev is not None
@@ -278,18 +311,18 @@ async def test_slack_reply_once_two_drives_taps_queued_while_down_and_redelivere
 
         st_a = dr_up.daemons["ask-a"].state
         st_b = dr_up.daemons["ask-b"].state
-        assert st_a["dec-opt-ask-a"].answer == "Alpha" and not st_a["dec-opt-ask-a"].open
-        assert st_a["dec-undo-ask-a"].open is True and st_a["dec-undo-ask-a"].answer is None
-        assert st_a[app_m_a].answer == changes.APPROVE and st_a["acme/a#1"].approved == H1
-        assert st_a[app_h_a].answer == changes.HOLD and st_a["acme/a#2"].approved is None and st_a["acme/a#2"].held
+        assert st_a.subjects == st_a_first.subjects
+        assert (
+            st_a["dec-opt-ask-a"].answer_seq,
+            st_a[app_m_a].answer_seq,
+            st_a[app_h_a].answer_seq,
+        ) == first_seqs
         assert enqueued_heads == [("acme/a#1", H1)]
+        assert len(published_posts) == pub_count_first
         for fid in ("fr-opt-a", "fr-undo-a", "fr-merge-a", "fr-hold-a"):
             assert f"heard:{fid}" in st_a.subjects
             assert f"heard:{fid}" not in st_b.subjects
 
-        ev_a = store1.of("ask-a").events(after=0)
-        assert [e.subject for e in ev_a if e.kind == "decision.answered"] == ["dec-opt-ask-a", app_m_a, app_h_a]
-        assert [e.subject for e in ev_a if e.kind == "decision.undone"] == ["dec-undo-ask-a"]
         ev_b = store1.of("ask-b").events(after=0)
         assert not [e for e in ev_b if e.kind in ("decision.answered", "decision.undone")]
         assert st_b["dec-opt-ask-b"].open is True
