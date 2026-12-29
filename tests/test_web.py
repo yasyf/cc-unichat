@@ -2407,7 +2407,7 @@ def measure_open(ctx, label: str, idx: int) -> dict:
         polling="raf", timeout=15000,
     ).json_value(), 1)
     wall_ms = round((time.perf_counter() - t0) * 1000.0, 1)
-    phases = page.evaluate("""() => {
+    phases = page.evaluate('''() => {
         const pick = (re) => {
             const e = performance.getEntriesByType('resource').find((r) => re.test(new URL(r.name).pathname));
             return e ? { start: Math.round(e.startTime * 10) / 10, dur: Math.round(e.duration * 10) / 10, end: Math.round(e.responseEnd * 10) / 10 } : null;
@@ -2415,12 +2415,12 @@ def measure_open(ctx, label: str, idx: int) -> dict:
         const nav = performance.getEntriesByType('navigation')[0];
         return {
             doc_end_ms: nav ? Math.round(nav.responseEnd * 10) / 10 : null,
-            app_js: pick(/^\\/app\\.js$/),
-            drives_api: pick(/^\\/api\\/drives$/),
-            drive_detail: pick(/^\\/api\\/drives\\/[^/]+$/),
-            page_fetch: pick(/^\\/api\\/drives\\/[^/]+\\/pages\\//),
+            app_js: pick(/^\\\\/app\\\\.js$/),
+            drives_api: pick(/^\\\\/api\\\\/drives$/),
+            drive_detail: pick(/^\\\\/api\\\\/drives\\\\/[^/]+$/),
+            page_fetch: pick(/^\\\\/api\\\\/drives\\\\/[^/]+\\\\/pages\\\\//),
         };
-    }""")
+    }''')
     title = page.locator(".decision-title").inner_text()
     assert not errors, errors
     signal(f"after_{label}_{idx}.json", {
