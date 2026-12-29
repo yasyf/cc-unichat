@@ -18,6 +18,42 @@ jobs:
         # Exit 1 lists each match; exit 2 means the check could not run. Either fails the job.
         run: python3 .github/denylist.py
 
+  readonly-page-proof:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v8.2.0
+        with:
+          python-version: "3.14"
+          cache-dependency-glob: uv.lock
+
+      - name: Sync (dev)
+        run: uv sync --extra dev
+
+      - name: Run read-only page HTML HTTP, isolation, redaction and rendered phone/desktop proof
+        env:
+          ARRIVAL_SCREENSHOTS_DIR: ${{ github.workspace }}/readonly-page-screenshots
+        run: |
+          uv run pytest -vv \
+            tests/test_web.py::test_render_page_html_redacts_values_once_and_preserves_following_html \
+            tests/test_web.py::test_api_steps_and_board_redact_tokens_and_query_secrets \
+            tests/test_isolation.py::test_board_scoped_wal_reads_split_pages_links_progress_approvals_and_isolation \
+            tests/test_isolation.py::test_tailnet_owner_only_reads_gate_all_board_endpoints_before_routing \
+            tests/test_isolation.py::test_carry_cross_drive_ruling_citations_link_to_inert_archive_across_reopen \
+            tests/test_isolation.py::test_scoped_change_detail_cards_approvals_isolation_redaction_stale_and_auth \
+            tests/test_isolation.py::test_readonly_decision_page_html_complete_scoped_safe_and_rendered_proof
+
+      - name: Upload read-only page phone and desktop captures
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: readonly-page-screenshots
+          path: readonly-page-screenshots/
+          if-no-files-found: error
+
   test:
     runs-on: ubuntu-latest
     strategy:
