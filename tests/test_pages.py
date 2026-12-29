@@ -735,7 +735,7 @@ async def test_install_renames_atomically_and_replaces_older_versions(
         (cwd / "node_modules/cc-ui/partial.js").write_text("half")
         raise subprocess.CalledProcessError(1, cmd)
 
-    monkeypatch.setattr(pages.anyio, "run_process", failing_bun)
+    monkeypatch.setattr(pages, "_run_bun", failing_bun)
     with pytest.raises(subprocess.CalledProcessError):
         await pages.install()
     assert not modules.exists()
@@ -754,7 +754,7 @@ async def test_install_renames_atomically_and_replaces_older_versions(
         (ui / "dist").mkdir()
         (ui / "dist/cc-page.js").write_text("export {};")
 
-    monkeypatch.setattr(pages.anyio, "run_process", clean_bun)
+    monkeypatch.setattr(pages, "_run_bun", clean_bun)
     await pages.install()
     assert pages.installed()
     assert (modules / "cc-ui/dist/cc-page.js").is_file()
@@ -771,7 +771,7 @@ async def test_install_renames_atomically_and_replaces_older_versions(
         ui.mkdir(parents=True)
         (ui / "package.json").write_text(json.dumps({"version": "0.4.0"}))
 
-    monkeypatch.setattr(pages.anyio, "run_process", upgrade_bun)
+    monkeypatch.setattr(pages, "_run_bun", upgrade_bun)
     await pages.install()
     assert pages.installed()
     assert not (modules / "cc-ui/old-only.txt").exists()
@@ -791,7 +791,7 @@ async def test_install_renames_atomically_and_replaces_older_versions(
         await release.wait()
 
     shutil.rmtree(modules)
-    monkeypatch.setattr(pages.anyio, "run_process", racing_bun)
+    monkeypatch.setattr(pages, "_run_bun", racing_bun)
     await asyncio.gather(pages.install(), pages.install())
     assert pages.installed()
     assert not (site / "node_modules").exists()

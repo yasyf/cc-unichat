@@ -1253,6 +1253,8 @@ def test_packaged_wheel_serves_only_its_own_shared_dashboard_assets_isolated_fro
         for name, rel in zip(assets, rels, strict=True):
             assert rel in names and rel in record_paths
             assert zf.read(rel) == expected[name]
+        for cli_rel in ("ccu/__init__.py", "ccu/cli.py", "cc_unichat/cli.py"):
+            assert cli_rel in names and cli_rel in record_paths
         zf.extractall(site_a)
         zf.extractall(site_b)
 
@@ -1316,6 +1318,43 @@ print("BOARD_WHEEL_OK")
         check=True,
     )
     assert ran.stdout.strip() == "BOARD_WHEEL_OK"
+
+    # Packaged wheel's ccu CLI serves help/errors isolated from checkout without importing cc_unichat.
+    cli_probe = """
+import io, sys
+from contextlib import redirect_stdout
+from pathlib import Path
+
+frozen_site, other_site, repo_root = (Path(sys.argv[i]).resolve() for i in (1, 2, 3))
+sys.path = [str(frozen_site)] + [p for p in sys.path if Path(p).resolve() not in (repo_root, other_site)]
+import ccu
+assert Path(ccu.__file__).resolve().is_relative_to(frozen_site)
+for argv, needle in (
+    (["--help"], "Waiting work, or one subject as JSON."),
+    (["show", "--help"], "Waiting work, or one subject as JSON."),
+    (["task", "--help"], "--role"),
+    (["drive", "check", "--help"], "Fields of a"),
+    (["return-preflight", "--help"], "OLD_RETURN_SHA"),
+):
+    buf, sys.argv = io.StringIO(), ["ccu", *argv]
+    with redirect_stdout(buf):
+        try:
+            ccu.main()
+        except SystemExit as exc:
+            assert exc.code in (0, None), (argv, exc.code)
+    assert needle in buf.getvalue(), (argv, buf.getvalue()[:200])
+assert not any(m == "cc_unichat" or m.startswith("cc_unichat.") for m in sys.modules)
+print("CLI_WHEEL_OK")
+"""
+    cli_ran = subprocess.run(
+        [sys.executable, "-P", "-c", cli_probe, str(frozen_site), str(site_b), str(repo_root)],
+        cwd=tmp_path,
+        env=env,
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert cli_ran.stdout.strip() == "CLI_WHEEL_OK"
 
 
 def test_clean_git_tool_install_serves_packaged_dashboard_assets(tmp_path: Path) -> None:
@@ -2131,14 +2170,20 @@ def test_scoped_serve_subprocess_startup_read_and_durable_write_timings_and_no_h
         launcher.write_text(
             textwrap.dedent(
                 """
-                import asyncio, contextlib, json, sys, time
+                import sys, time
+                t_child_mono, t_child0 = time.monotonic(), time.perf_counter()
+                parent_mono = float(sys.argv[2])
+                import asyncio, contextlib, json
                 from pathlib import Path
                 from cc_unichat import cli, log, web
 
                 report_path = Path(sys.argv[1])
-                phases, ev_queries, db_ref = {}, [], []
                 t_start = time.perf_counter()
-                real_dl = cli.DriveLog
+                phases, ev_queries, db_ref = {
+                    "spawn_to_child_ms": round((t_child_mono - parent_mono) * 1000, 1),
+                    "child_import_ms": round((t_start - t_child0) * 1000, 1),
+                }, [], []
+                real_dl, real_drives = cli.DriveLog, cli.Drives
 
                 def traced_dl(path, *a, **kw):
                     t0 = time.perf_counter()
@@ -2146,7 +2191,44 @@ def test_scoped_serve_subprocess_startup_read_and_durable_write_timings_and_no_h
                     db_ref.append(dl.db)
                     phases["open_store_ms"] = round((time.perf_counter() - t0) * 1000, 1)
                     dl.db.set_trace_callback(lambda sql: ev_queries.append(sql) if "from events" in sql.lower() else None)
+                    real_of = dl.of
+
+                    def traced_of(drive):
+                        sl = real_of(drive)
+                        real_append = sl.append
+
+                        def traced_append(state, at, kind, subject, data, *args, **kwargs):
+                            if kind == "task.updated":
+                                tc0 = time.perf_counter()
+                                out = real_append(state, at, kind, subject, data, *args, **kwargs)
+                                phases["daemon_commit_ms"] = round((time.perf_counter() - tc0) * 1000, 2)
+                                return out
+                            return real_append(state, at, kind, subject, data, *args, **kwargs)
+
+                        sl.append = traced_append
+                        return sl
+
+                    dl.of = traced_of
                     return dl
+
+                class _TracedDrives(real_drives):
+                    async def respond(self, request, *, local=True):
+                        if isinstance(request, dict) and request.get("kind") == "task.updated":
+                            tr0 = time.perf_counter()
+                            out = await super().respond(request, local=local)
+                            phases["daemon_respond_ms"] = round((time.perf_counter() - tr0) * 1000, 2)
+                            phases["daemon_write_count"] = phases.get("daemon_write_count", 0) + 1
+                            return out
+                        return await super().respond(request, local=local)
+
+                    async def handle(self, reader, writer):
+                        th0 = time.perf_counter()
+                        before = phases.get("daemon_write_count", 0)
+                        try:
+                            await super().handle(reader, writer)
+                        finally:
+                            if phases.get("daemon_write_count", 0) > before:
+                                phases["daemon_ack_ms"] = round((time.perf_counter() - th0) * 1000, 2)
 
                 def is_indexed_max_seq(db, sql):
                     if " ".join(sql.lower().split()) not in {
@@ -2159,6 +2241,7 @@ def test_scoped_serve_subprocess_startup_read_and_durable_write_timings_and_no_h
                     return "Last" in ops and "Rewind" not in ops and "Next" not in ops and "SCAN" not in plan.upper()
 
                 cli.DriveLog = traced_dl
+                cli.Drives = _TracedDrives
                 cli.EXECUTORS = dict.fromkeys(cli.EXECUTORS, lambda *_: asyncio.sleep(0))
                 cli.changes.REPOS = {}
                 cli.cci.drives = set
@@ -2180,9 +2263,9 @@ def test_scoped_serve_subprocess_startup_read_and_durable_write_timings_and_no_h
                         phases["startup_event_queries"] = len(bad)
                         if bad:
                             phases["startup_bad_queries"] = bad
-                        report_path.write_text(json.dumps(phases))
                         stopper = asyncio.create_task(asyncio.to_thread(sys.stdin.readline))
                         stopper.add_done_callback(lambda _: task.cancel())
+                        print("READY", flush=True)
                         return contextlib.nullcontext()
 
                     cli.webhook.listen = on_webhook
@@ -2194,6 +2277,7 @@ def test_scoped_serve_subprocess_startup_read_and_durable_write_timings_and_no_h
                     finally:
                         if stopper is not None:
                             stopper.cancel()
+                        report_path.write_text(json.dumps(phases))
 
                 asyncio.run(run_entry())
                 """
@@ -2208,9 +2292,9 @@ def test_scoped_serve_subprocess_startup_read_and_durable_write_timings_and_no_h
 
         def measure(label: str, prio: int) -> dict[str, Any]:
             rep = root / f"{label}.json"
-            t0 = _time.perf_counter()
+            t0, t0_mono = _time.perf_counter(), _time.monotonic()
             proc = subprocess.Popen(
-                [sys.executable, str(launcher), str(rep)],
+                [sys.executable, str(launcher), str(rep), repr(t0_mono)],
                 env=env,
                 stdin=subprocess.PIPE,
                 stdout=subprocess.PIPE,
@@ -2223,34 +2307,51 @@ def test_scoped_serve_subprocess_startup_read_and_durable_write_timings_and_no_h
                 read_ms = round((_time.perf_counter() - t0) * 1000, 1)
                 assert why is None and got_read is not None and got_read["id"] == task_a
 
-                # 2. Measure first durable write directly via task.updated over ccu.sock (no socket-path or read proxy!).
+                # 2. Explicit daemon-launch probe via task.updated over ccu.sock (retains original spawn-to-receipt
+                # timing AND adds first_attempt_to_receipt_ms never reset across failed connects/sleeps).
                 write_req = json.dumps(
                     {"drive": ask_a, "kind": "task.updated", "subject": task_a, "data": {"priority": prio}}
                 ).encode() + b"\n"
                 receipt: dict[str, Any] | None = None
+                poll_connect_errors, write_attempts, starting_up_refusals = 0, 0, 0
+                t_first_attempt = _time.perf_counter()
+                t_req0 = t_connected = t_req1 = t_first_attempt
                 deadline = t0 + 10.0
                 while _time.perf_counter() < deadline:
                     if proc.poll() is not None:
                         raise AssertionError(f"daemon exited ({proc.returncode}): {proc.stderr.read()}")
                     try:
+                        t_req0 = _time.perf_counter()
                         with socket.socket(socket.AF_UNIX) as client:
                             client.settimeout(1.0)
                             client.connect(str(home / "ccu.sock"))
+                            t_connected = _time.perf_counter()
+                            write_attempts += 1
                             client.sendall(write_req)
                             line = client.makefile().readline().strip()
+                        t_req1 = _time.perf_counter()
                         if line:
                             ans = json.loads(line)
                             if "seq" in ans:
                                 receipt = ans
                                 break
-                            if "refused" in ans and "starting up" not in ans["refused"]:
+                            if "refused" in ans and "starting up" in ans["refused"]:
+                                starting_up_refusals += 1
+                            elif "refused" in ans:
                                 raise AssertionError(f"{label}: unexpected refusal: {ans}")
                     except OSError:
+                        poll_connect_errors += 1
                         _time.sleep(0.01)
-                write_ms = round((_time.perf_counter() - t0) * 1000, 1)
+                write_ms = round((t_req1 - t0) * 1000, 1)
+                first_attempt_to_receipt_ms = round((t_req1 - t_first_attempt) * 1000, 1)
+                startup_gap_ms = round((t_req0 - t_first_attempt) * 1000, 1)
+                setup_before_write_ms = round((t_req0 - t0) * 1000, 1)
+                client_connect_ms = round((t_connected - t_req0) * 1000, 2)
+                successful_connect_write_ms = round((t_req1 - t_req0) * 1000, 2)
                 assert receipt is not None, f"{label}: no task.updated receipt within 10s"
 
                 # 3. Verify receipt against owning drive's committed event in SQLite.
+                t_obs0 = _time.perf_counter()
                 ro_store = log.DriveLog(home / "log.db", readonly=True)
                 try:
                     row = ro_store.db.execute(
@@ -2260,19 +2361,109 @@ def test_scoped_serve_subprocess_startup_read_and_durable_write_timings_and_no_h
                     assert json.loads(row[3])["priority"] == prio
                 finally:
                     ro_store.db.close()
+                t_verify1 = _time.perf_counter()
 
-                # Wait briefly for phase report then cleanly stop daemon.
-                for _ in range(200):
-                    if rep.is_file():
-                        break
-                    _time.sleep(0.01)
-                phases = json.loads(rep.read_text()) if rep.is_file() else {}
+                # Cleanly stop daemon and read final phase report (written on exit after durable ack).
                 assert proc.stdin is not None
                 proc.stdin.write("stop\n")
                 proc.stdin.flush()
                 proc.stdin.close()
                 assert proc.wait(timeout=15) == 0, proc.stderr.read()
-                return {"label": label, "cli_read_ms": read_ms, "durable_write_ms": write_ms, **phases}
+                phases = json.loads(rep.read_text()) if rep.is_file() else {}
+                t_stop1 = _time.perf_counter()
+                return {
+                    "label": label,
+                    "cli_read_ms": read_ms,
+                    "durable_write_ms": write_ms,
+                    "first_attempt_to_receipt_ms": first_attempt_to_receipt_ms,
+                    "startup_gap_ms": startup_gap_ms,
+                    "setup_before_write_ms": setup_before_write_ms,
+                    "poll_connect_errors": poll_connect_errors,
+                    "write_attempts": write_attempts,
+                    "starting_up_refusals": starting_up_refusals,
+                    "client_connect_ms": client_connect_ms,
+                    "successful_connect_write_ms": successful_connect_write_ms,
+                    "observe_verify_ms": round((t_verify1 - t_obs0) * 1000, 2),
+                    "observe_stop_ms": round((t_stop1 - t_verify1) * 1000, 2),
+                    "observe_total_ms": round((t_stop1 - t_obs0) * 1000, 2),
+                    **phases,
+                }
+            finally:
+                if proc.poll() is None:
+                    proc.kill()
+                    proc.wait(timeout=5)
+
+        cli_home = root / "state-cli/cc-unichat"
+        cli_home.mkdir(parents=True)
+        (cli_home / "config.toml").write_text('owner = "U1"\n')
+        cli_store = log.DriveLog(cli_home / "log.db")
+        log.carry(Log(root / "legacy.db", readonly=True), cli_store, {"lane-a": ask_a, "lane-b": ask_b})
+        cli_store.db.close()
+        ccu_bin = Path(sys.executable).with_name("ccu")
+        assert ccu_bin.is_file(), f"missing shipped ccu executable next to {sys.executable}"
+        cli_env = env | {"XDG_STATE_HOME": str(root / "state-cli"), "CCU_LOG_LOCK": str(root / "log-cli.lock")}
+
+        def measure_user_cli(label: str, prio: int) -> dict[str, Any]:
+            rep = root / f"{label}.json"
+            t0, t0_mono = _time.perf_counter(), _time.monotonic()
+            proc = subprocess.Popen(
+                [sys.executable, str(launcher), str(rep), repr(t0_mono)],
+                env=cli_env,
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+            )
+            try:
+                assert proc.stdout is not None
+                for line in proc.stdout:
+                    if line.strip() == "READY":
+                        break
+                else:
+                    raise AssertionError(f"{label}: daemon exited before READY ({proc.wait()}): {proc.stderr.read()}")
+                t_ready = _time.perf_counter()
+
+                # Actual shipped client command invocation through durable receipt, zero priming or retries.
+                t_u0 = _time.perf_counter()
+                ran = subprocess.run(
+                    [str(ccu_bin), "schedule", task_a, "--priority", str(prio)],
+                    env=cli_env | {"CCU_DRIVE": ask_a},
+                    capture_output=True,
+                    text=True,
+                    timeout=10.0,
+                )
+                t_u1 = _time.perf_counter()
+                assert ran.returncode == 0, f"{label}: ccu schedule failed ({ran.returncode}): {ran.stderr}"
+                receipt = json.loads(ran.stdout.strip())
+                assert "seq" in receipt, f"{label}: unexpected receipt {receipt}"
+
+                t_obs0 = _time.perf_counter()
+                ro_store = log.DriveLog(cli_home / "log.db", readonly=True)
+                try:
+                    row = ro_store.db.execute(
+                        "select drive, kind, subject, data from events where seq = ?", (receipt["seq"],)
+                    ).fetchone()
+                    assert row is not None and (row[0], row[1], row[2]) == (ask_a, "task.updated", task_a)
+                    assert json.loads(row[3])["priority"] == prio
+                finally:
+                    ro_store.db.close()
+                t_verify1 = _time.perf_counter()
+
+                assert proc.stdin is not None
+                proc.stdin.write("stop\n")
+                proc.stdin.flush()
+                proc.stdin.close()
+                assert proc.wait(timeout=15) == 0, proc.stderr.read()
+                phases = json.loads(rep.read_text()) if rep.is_file() else {}
+                t_stop1 = _time.perf_counter()
+                return {
+                    "label": label,
+                    "daemon_launch_ready_ms": round((t_ready - t0) * 1000, 1),
+                    "user_cli_write_ms": round((t_u1 - t_u0) * 1000, 2),
+                    "observe_verify_ms": round((t_verify1 - t_obs0) * 1000, 2),
+                    "observe_stop_ms": round((t_stop1 - t_verify1) * 1000, 2),
+                    **phases,
+                }
             finally:
                 if proc.poll() is None:
                     proc.kill()
@@ -2280,10 +2471,31 @@ def test_scoped_serve_subprocess_startup_read_and_durable_write_timings_and_no_h
 
         first = measure("first", 1)
         reopen = measure("reopen", 2)
+        first_user_cli = measure_user_cli("first_user_cli", 3)
+        reopen_user_cli = measure_user_cli("reopen_user_cli", 4)
+        summary = {
+            "first": first,
+            "reopen": reopen,
+            "first_user_cli": first_user_cli,
+            "reopen_user_cli": reopen_user_cli,
+        }
         with capsys.disabled():
-            print(f"\nSCOPED_STARTUP_TIMINGS={json.dumps({'first': first, 'reopen': reopen})}", flush=True)
-        assert first["startup_event_queries"] == 0 and reopen["startup_event_queries"] == 0
-        assert first["durable_write_ms"] < 2000.0 and reopen["durable_write_ms"] < 2000.0
+            print(f"\nSCOPED_STARTUP_TIMINGS={json.dumps(summary)}", flush=True)
+        for sample in (first, reopen):
+            assert sample["startup_event_queries"] == 0
+            assert sample["write_attempts"] == 1 and sample["starting_up_refusals"] == 0
+            assert sample["daemon_write_count"] == 1
+            assert sample["cli_read_ms"] <= 100.0
+            assert sample["successful_connect_write_ms"] <= 100.0
+            assert sample["daemon_ack_ms"] <= 100.0
+            assert sample["daemon_commit_ms"] <= 100.0
+            assert sample["durable_write_ms"] < 2000.0
+        for sample in (first_user_cli, reopen_user_cli):
+            assert sample["startup_event_queries"] == 0
+            assert sample["daemon_write_count"] == 1
+            assert sample["user_cli_write_ms"] <= 100.0
+            assert sample["daemon_ack_ms"] <= 100.0
+            assert sample["daemon_commit_ms"] <= 100.0
 
 
 @pytest.mark.anyio

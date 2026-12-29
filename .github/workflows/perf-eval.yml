@@ -4,6 +4,7 @@ on:
   push:
     paths:
       - cc_unichat/**
+      - ccu/**
       - evals/perf.py
       - .github/workflows/perf-eval.yml
       - pyproject.toml
