@@ -31,7 +31,7 @@ from .doc import Doc, check_options
 from .effects import EXECUTORS, HOME
 from .hosts import PROFILES
 from .judge import judge
-from .log import DriveLog, Log, StateError, WriterLock, give_back, hand_over, is_drive_log, load_state
+from .log import DriveLog, Log, StateError, WriterLock, carry_back_preflight, give_back, hand_over, is_drive_log, load_state
 from .model import Effect
 from .run import WATCHER, remember_secrets, replay_remembering_sent
 from .sim import Scenario, play, scripted
@@ -233,6 +233,25 @@ def handover(source: Path, target: Path, back: bool) -> None:
         click.echo(f"{target} holds seq {(give_back if back else hand_over)(source, target)}")
     except StateError as error:
         raise click.ClickException(str(error)) from None
+
+
+@main.command("return-preflight", hidden=True)
+@click.argument("source", type=click.Path(exists=True, dir_okay=False, path_type=Path))
+@click.option("--handoff", type=click.Path(dir_okay=False, path_type=Path), default=None)
+@click.option("--config", "config_path", type=click.Path(dir_okay=False, path_type=Path), default=None)
+@click.option("--home", type=click.Path(file_okay=False, path_type=Path), default=None)
+@click.option("--json", "as_json", is_flag=True)
+def return_preflight(
+    source: Path, handoff: Path | None, config_path: Path | None, home: Path | None, as_json: bool
+) -> None:
+    """Read-only preflight before stopping the daemon or returning a DriveLog to OLD_RETURN_SHA."""
+    try:
+        rep = carry_back_preflight(source, handoff=handoff, config_path=config_path, home=home)
+    except StateError as error:
+        raise click.ClickException(str(error)) from None
+    click.echo(json.dumps(rep.to_dict(), indent=2, sort_keys=True) if as_json else rep.format(), nl=as_json)
+    if not rep.ok:
+        raise SystemExit(1)
 
 
 async def install_ui(daemon: Daemon) -> None:

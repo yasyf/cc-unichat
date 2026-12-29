@@ -3310,8 +3310,10 @@ async def test_carry_back_quiet_round_trip_manual_handoff_fence_and_old_reader(
 
     ev7_file = tmp_path / "rec7.txt"
     ev7_file.write_text("paused drive urgent note\n")
+    indep_file = tmp_path / "indep-drain.txt"
+    indep_file.write_text("cci head verified drained\n")
     handoff_path = tmp_path / "manual-handoff.json"
-    handoff_doc = {
+    shared_only_doc = {
         "mailbox": "cci:ccu",
         "cursor": 10,
         "cursors": {"ask-10": 10, "ask-20": 4, "ask-40": 10, "lane-new": 7},
@@ -3324,13 +3326,37 @@ async def test_carry_back_quiet_round_trip_manual_handoff_fence_and_old_reader(
             {"seq": 9, "drive": "lane-new", "lane": "lane-new", "mailbox": "cci:ccu", "to": ["lane-new@ccu"], "text": "for new"},
         ],
     }
-    handoff_path.write_text(json.dumps(handoff_doc, indent=2) + "\n")
+    handoff_path.write_text(json.dumps(shared_only_doc, indent=2) + "\n")
     os.chmod(handoff_path, 0o600)
 
-    # Without handoff, quiet store with skewed cci:ccu cursors still refuses without mutation.
+    # Without handoff, quiet store with skewed cci:ccu cursors AND independent mailboxes refuses without mutation.
     with pytest.raises(StateError, match="durable manual handoff list"):
         log.carry_back(store_path, dest, lock_path=lock)
     assert not dest.exists()
+    # With shared cci:ccu handoff ONLY (missing independent cci:ccu-* evidence), carry_back refuses without mutation.
+    with pytest.raises(StateError, match="missing independent mailbox evidence"):
+        log.carry_back(store_path, dest, lock_path=lock, handoff=handoff_path)
+    assert not dest.exists()
+
+    handoff_doc = shared_only_doc | {
+        "independent": {
+            "cci:ccu-ask-10": {
+                "mailbox": "cci:ccu-ask-10", "drive": "ask-10", "cursor": 55, "since": 55, "through": 55,
+                "drained": True, "covered_seqs": [], "entries": [], "text": "cci head=55; drained",
+            },
+            "cci:ccu-ask-20": {
+                "mailbox": "cci:ccu-ask-20", "drive": "ask-20", "cursor": 0, "since": 0, "through": 2,
+                "drained": False, "covered_seqs": [2],
+                "entries": [{"seq": 2, "drive": "ask-20", "target": "lane-b", "mailbox": "cci:ccu-ask-20", "to": ["lane-b@ccu-ask-20"], "text": "unread indep beta"}],
+            },
+            f"cci:ccu-{new_ask_id}": {
+                "mailbox": f"cci:ccu-{new_ask_id}", "drive": "lane-new", "cursor": 88, "since": 88, "through": 88,
+                "drained": True, "covered_seqs": [], "entries": [], "refs": {"path": str(indep_file)},
+            },
+        },
+    }
+    handoff_path.write_text(json.dumps(handoff_doc, indent=2) + "\n")
+    os.chmod(handoff_path, 0o600)
 
     # Rerun with verified manual handoff succeeds, writes fresh 0o600 dest, and durably fences source against any writer.
     expected_sent = store.sent("ask-10") | store.sent("lane-new")
@@ -3823,6 +3849,20 @@ async def test_carry_back_quiet_return_old_startup_proof(
             {"seq": 7, "drive": "ask-20", "lane": "lane-b", "mailbox": "cci:ccu", "to": ["lane-b@ccu"], "text": "beta"},
             {"seq": 9, "drive": "lane-new", "lane": "lane-new", "mailbox": "cci:ccu", "to": ["lane-new@ccu"], "text": "new"},
         ],
+        "independent": {
+            "cci:ccu-ask-10": {
+                "mailbox": "cci:ccu-ask-10", "drive": "ask-10", "cursor": 55, "since": 55, "through": 55,
+                "drained": True, "covered_seqs": [], "entries": [], "text": "head=55 drained",
+            },
+            "cci:ccu-ask-20": {
+                "mailbox": "cci:ccu-ask-20", "drive": "ask-20", "cursor": 0, "since": 0, "through": 0,
+                "drained": True, "covered_seqs": [], "entries": [], "text": "head=0 drained",
+            },
+            f"cci:ccu-{new_ask_id}": {
+                "mailbox": f"cci:ccu-{new_ask_id}", "drive": "lane-new", "cursor": 88, "since": 88, "through": 88,
+                "drained": True, "covered_seqs": [], "entries": [], "text": "head=88 drained",
+            },
+        },
     }) + "\n")
     os.chmod(handoff_path, 0o600)
     store.db.close()
@@ -4039,3 +4079,355 @@ async def test_carry_back_quiet_return_old_startup_proof(
     assert {k: (v["spend_ceiling"], v["task_limits"]) for k, v in rep["after_limits"].items()} == expected_after
     assert "flag (ask-10): CHANGED / UNSUPPORTED" in res.stdout and "flag (ask-20): CHANGED / UNSUPPORTED" in res.stdout
     assert "[budget.ceilings]" in res.stdout and tomllib.loads(rep["ceilings_toml"]) == {"budget": {"ceilings": {"ask-10": 420.0, "ask-20": 275.0}}}
+
+
+def test_carry_back_preflight_independent_mailboxes_and_spend_ceilings(tmp_path: Path) -> None:
+    import tomllib
+
+    from click.testing import CliRunner
+
+    from cc_unichat import cli
+
+    def make_indep_store(name: str, *, shared: tuple[int, int] = (10, 10), cur_a: int = 55, ask_cur_a: int | None = None) -> Path:
+        p = tmp_path / f"{name}.db"
+        st = log.DriveLog(p)
+        b_a = Budget(id=BUDGET, wait=None, ceilings={"0": 410.0, "1": 290.0, "2": 170.0, "ask-1": 420.0}, meta=0.25, meta_base=65.0, zone="UTC", drive=230.0, scoped=True)
+        b_b = Budget(id=BUDGET, wait=None, ceilings={"0": 410.0, "1": 290.0, "2": 170.0, "ask-2": 275.0}, meta=0.0, zone="UTC", drive=230.0, scoped=True)
+        s_a = State(seq=10).put(
+            Lane(id=META, wait=None, channel="Cm"),
+            Ask(id="ask-1", wait=OWNER, words="a", source="Cm/1", lane=META, mail="ccu-ask-1", operator="op-a", mail_cursor=cur_a if ask_cur_a is None else ask_cur_a),
+            Task(id="task-1.w", wait=None, ask="ask-1", lane=META, brief="w", needs={"node": "work"}),
+            Follower(id="cci:ccu", wait=None, attempt=1, cursor=shared[0]),
+            Follower(id="cci:ccu-ask-1", wait=None, attempt=1, cursor=cur_a),
+            b_a,
+        )
+        s_b = State(seq=10).put(
+            Lane(id="lane-b", wait=None, channel="Cb"),
+            Ask(id="ask-2", wait=OWNER, words="b", source="Cb/1", lane="lane-b", mail="ccu-ask-2", operator="op-b", mail_cursor=3),
+            Task(id="task-2.w", wait=None, ask="ask-2", lane="lane-b", brief="w", needs={"node": "work"}),
+            Follower(id="cci:ccu", wait=None, attempt=1, cursor=shared[1]),
+            b_b,
+        )
+        st.persist("ask-1", State(), s_a, {}, full=True)
+        st.persist("ask-2", State(), s_b, {}, full=True)
+        st.db.close()
+        return p
+
+    src = make_indep_store("indep-main")
+    cfg_path = tmp_path / "config.toml"
+    cfg_text = 'owner = "U1"\n[budget]\nmeta = 0.25\nmeta_base = 65.0\nzone = "UTC"\ndrive = 230.0\n[budget.ceilings]\n0 = 410.0\n1 = 290.0\n2 = 170.0\n'
+    cfg_path.write_text(cfg_text)
+
+    # Read-only standalone preflight runs BEFORE daemon stop (even while WriterLock is held!) and mutates nothing.
+    lock = tmp_path / "held.lock"
+    before_db, before_cfg = src.read_bytes(), cfg_path.read_text()
+    with log.WriterLock("live-daemon", path=lock):
+        pre = log.carry_back_preflight(src, config_path=cfg_path)
+    assert not pre.ok and src.read_bytes() == before_db and cfg_path.read_text() == before_cfg
+    assert any("independent mailbox(es)" in b and "cci:ccu-ask-1" in b and "cci:ccu-ask-2" in b for b in pre.blockers)
+    assert pre.spend_ceilings["drives"] == {"ask-1": 420.0, "ask-2": 275.0}
+    assert {d["key"] for d in pre.spend_ceilings["config_diffs"]} == {"ceilings.ask-1", "ceilings.ask-2"}
+    assert tomllib.loads(pre.spend_ceilings["review_toml"]) == {"budget": {"ceilings": {"ask-1": 420.0, "ask-2": 275.0}}}
+    rendered = pre.format()
+    assert "BLOCKED" in rendered and "cci:ccu-ask-1" in rendered and "cci:ccu-ask-2" in rendered and "ask-1 = 420.0" in rendered
+
+    # CLI standalone preflight reports readable output / JSON and exits 1 when blocked, without editing config.toml.
+    runner = CliRunner()
+    cli_blocked = runner.invoke(cli.main, ["return-preflight", str(src), "--config", str(cfg_path)])
+    assert cli_blocked.exit_code == 1 and "BLOCKED" in cli_blocked.output and "ask-1 = 420.0" in cli_blocked.output
+    cli_json = runner.invoke(cli.main, ["return-preflight", str(src), "--config", str(cfg_path), "--json"])
+    assert cli_json.exit_code == 1 and json.loads(cli_json.output)["ok"] is False
+    assert cfg_path.read_text() == before_cfg
+
+    # Valid independent-only handoff (cci:ccu not skewed at 10): ask-1 drained (file evidence), ask-2 unread listed (lane + operator targets in own seq space).
+    drain_ev = tmp_path / "drain-1.txt"
+    drain_ev.write_text("cci drive=ccu-ask-1 head=55 unread=0\n")
+    op_ev = tmp_path / "unread-op.txt"
+    op_ev.write_text("operator alert on independent mailbox\n")
+    valid_indep = {
+        "independent": {
+            "cci:ccu-ask-1": {
+                "mailbox": "cci:ccu-ask-1", "drive": "ask-1", "cursor": 55, "since": 55, "through": 55,
+                "drained": True, "covered_seqs": [], "entries": [], "refs": {"path": str(drain_ev)},
+            },
+            "cci:ccu-ask-2": {
+                "mailbox": "cci:ccu-ask-2", "drive": "ask-2", "cursor": 3, "since": 3, "through": 5,
+                "drained": False, "covered_seqs": [4, 5],
+                "entries": [
+                    {"seq": 4, "drive": "ask-2", "target": "lane-b", "mailbox": "cci:ccu-ask-2", "to": ["lane-b@ccu-ask-2"], "text": "for lane-b"},
+                    {"seq": 5, "drive": "ask-2", "target": "op-b", "mailbox": "cci:ccu-ask-2", "to": ["op-b@ccu-ask-2"], "refs": {"path": str(op_ev)}},
+                ],
+            },
+        },
+    }
+    ho_ok = tmp_path / "ho-indep-ok.json"
+    ho_ok.write_text(json.dumps(valid_indep))
+    pre_ok = log.carry_back_preflight(src, handoff=ho_ok, config_path=cfg_path)
+    assert pre_ok.ok and pre_ok.independent_mailboxes["cci:ccu-ask-1"]["status"] == "drained"
+    assert pre_ok.independent_mailboxes["cci:ccu-ask-2"]["status"] == "unread_listed"
+    cli_ok = runner.invoke(cli.main, ["return-preflight", str(src), "--handoff", str(ho_ok), "--config", str(cfg_path)])
+    assert cli_ok.exit_code == 0 and "READY" in cli_ok.output
+
+    # Negative fail-closed independent mailbox regressions (all must fail BOTH preflight and carry_back with zero mutation).
+    def bad_ho(name: str, payload: Any, pattern: str, *, db_path: Path = src) -> None:
+        hp = tmp_path / f"{name}.json"
+        hp.write_text(json.dumps(payload))
+        before = db_path.read_bytes()
+        rep = log.carry_back_preflight(db_path, handoff=hp)
+        assert not rep.ok and re.search(pattern, "\n".join(rep.blockers)), f"{name}: {rep.blockers}"
+        out = tmp_path / f"fail-{name}.db"
+        with pytest.raises(StateError, match=pattern):
+            log.carry_back(db_path, out, lock_path=tmp_path / f"lk-{name}", handoff=hp)
+        assert not out.exists() and db_path.read_bytes() == before
+
+    bad_ho("missing-one", {"independent": {"cci:ccu-ask-1": valid_indep["independent"]["cci:ccu-ask-1"]}}, "missing independent mailbox evidence for cci:ccu-ask-2")
+    bad_ho("shared-in-indep", {"independent": valid_indep["independent"] | {"cci:ccu": {}}}, "must not contain shared cci:ccu")
+    bad_ho("wrong-cursor-shared", {"independent": valid_indep["independent"] | {"cci:ccu-ask-1": valid_indep["independent"]["cci:ccu-ask-1"] | {"cursor": 10, "since": 10, "through": 10}}}, "cursor 10 does not match saved cursor 55")
+    bad_ho("drained-contradict", {"independent": valid_indep["independent"] | {"cci:ccu-ask-1": valid_indep["independent"]["cci:ccu-ask-1"] | {"through": 56, "covered_seqs": [56]}}}, "drained=true conflicts")
+    bad_ho("drained-no-ev", {"independent": valid_indep["independent"] | {"cci:ccu-ask-1": {k: v for k, v in valid_indep["independent"]["cci:ccu-ask-1"].items() if k != "refs"}}}, "missing retrievable record evidence")
+    bad_ho("unread-no-through-cov", {"independent": valid_indep["independent"] | {"cci:ccu-ask-2": valid_indep["independent"]["cci:ccu-ask-2"] | {"covered_seqs": [4]}}}, "must exceed cursor=3 and be in covered_seqs")
+    bad_ho("unread-wrong-box-to", {"independent": valid_indep["independent"] | {"cci:ccu-ask-2": valid_indep["independent"]["cci:ccu-ask-2"] | {"entries": [valid_indep["independent"]["cci:ccu-ask-2"]["entries"][0] | {"to": ["lane-b@ccu"]}]}}}, "does not target lane-b on cci:ccu-ask-2")
+    bad_ho("unread-wrong-mb", {"independent": valid_indep["independent"] | {"cci:ccu-ask-2": valid_indep["independent"]["cci:ccu-ask-2"] | {"entries": [valid_indep["independent"]["cci:ccu-ask-2"]["entries"][0] | {"mailbox": "cci:ccu"}]}}}, "has wrong mailbox")
+    bad_ho("unread-dup", {"independent": valid_indep["independent"] | {"cci:ccu-ask-2": valid_indep["independent"]["cci:ccu-ask-2"] | {"entries": [valid_indep["independent"]["cci:ccu-ask-2"]["entries"][0], dict(valid_indep["independent"]["cci:ccu-ask-2"]["entries"][0])]}}}, "duplicate independent handoff entry")
+    bad_ho("unread-no-ev", {"independent": valid_indep["independent"] | {"cci:ccu-ask-2": valid_indep["independent"]["cci:ccu-ask-2"] | {"entries": [valid_indep["independent"]["cci:ccu-ask-2"]["entries"][0] | {"text": "  "}]}}}, "missing retrievable record evidence")
+    bad_ho("unread-empty-entries-no-ev", {"independent": valid_indep["independent"] | {"cci:ccu-ask-2": valid_indep["independent"]["cci:ccu-ask-2"] | {"entries": []}}}, "missing retrievable record evidence")
+    # Conflicting follower cursor vs Ask.mail_cursor fails closed.
+    p_cur_conflict = make_indep_store("cur-conflict", cur_a=55, ask_cur_a=50)
+    bad_ho("cur-conflict", valid_indep, "conflicting cursors \\[50, 55\\]", db_path=p_cur_conflict)
+
+    # DB known unread event on independent mailbox must be listed with matching payload.
+    p_known = make_indep_store("indep-known")
+    with closing(log.DriveLog(p_known).db) as db:
+        db.execute("insert into events values(10, 'ask-2', 1.0, 'cci.record', 'cci:ccu-ask-2', ?)", (json.dumps({"seq": 4, "to": ["lane-b@ccu-ask-2"], "text": "for lane-b"}),))
+    bad_ho("known-miss", {"independent": valid_indep["independent"] | {"cci:ccu-ask-2": valid_indep["independent"]["cci:ccu-ask-2"] | {"entries": [valid_indep["independent"]["cci:ccu-ask-2"]["entries"][1]]}}}, "missing unread targeted record \\(4, lane-b\\)", db_path=p_known)
+    bad_ho("known-mismatch", {"independent": valid_indep["independent"] | {"cci:ccu-ask-2": valid_indep["independent"]["cci:ccu-ask-2"] | {"entries": [valid_indep["independent"]["cci:ccu-ask-2"]["entries"][0] | {"text": "tampered"}]}}}, "payload mismatch", db_path=p_known)
+
+    # Authoritative recheck under WriterLock catches mutation arriving AFTER a clean preflight!
+    p_race = make_indep_store("race")
+    assert log.carry_back_preflight(p_race, handoff=ho_ok).ok
+    with closing(log.DriveLog(p_race).db) as db:
+        db.execute("insert into inbox (drive, kind, subject, data) values ('ask-1', 'owner.said', 'Cm/9', '{}')")
+    before_race = p_race.read_bytes()
+    with pytest.raises(StateError, match="queued inbox row"):
+        log.carry_back(p_race, tmp_path / "race-out.db", lock_path=tmp_path / "lk-race", handoff=ho_ok)
+    assert not (tmp_path / "race-out.db").exists() and p_race.read_bytes() == before_race
+
+    # Clean carry_back succeeds: shared cci:ccu cursor stays 10 (NEVER advanced by independent 55 or 5), cci:ccu-* dropped.
+    dest_ok = tmp_path / "indep-returned.db"
+    log.carry_back(src, dest_ok, lock_path=tmp_path / "lk-ok", handoff=ho_ok)
+    with closing((ro := Log(dest_ok, readonly=True)).db):
+        st_ret = ro.replay()
+        assert st_ret["cci:ccu"].cursor == 10
+        assert not any(sid.startswith("cci:ccu-") for sid in st_ret.subjects)
+
+
+async def test_carry_back_liveness_dead_local_passthrough_and_old_startup(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def spawn_dead_pid() -> int:
+        p = subprocess.Popen([sys.executable, "-c", "pass"])
+        p.wait(timeout=10)
+        return p.pid
+
+    def write_stream(name: str, head: Mapping[str, Any], pid: int | None = None, *, step: bool = False) -> Path:
+        sp = tmp_path / f"{name}.jsonl"
+        sp.write_text(json.dumps(head) + "\n")
+        if pid is not None:
+            sp.with_suffix(".pid").write_text(f"{pid}\n")
+        if step:
+            sp.with_suffix(".step").write_text(json.dumps({"pid": "1", "offset": 0}) + "\n")
+        return sp
+
+    def make_liveness_db(name: str, subs: Sequence[Subject]) -> Path:
+        p = tmp_path / f"{name}.db"
+        st = log.DriveLog(p)
+        b = Budget(id=BUDGET, wait=None, ceilings={"0": 400.0, "1": 200.0, "2": 100.0}, meta=0.25, zone="UTC", drive=150.0, scoped=True)
+        base = State(seq=10).put(
+            Lane(id="lane-a", wait=OWNER, channel="Ca"),
+            Ask(id="ask-1", wait=OWNER, words="drive a", source="Ca/1", lane="lane-a"),
+            Task(id="task-1.loc", wait=OWNER, ask="ask-1", lane="lane-a", role="find", brief="local lookup", needs={"node": "work"}),
+            Follower(id="cci:ccu", wait=None, attempt=1, cursor=4),
+            b,
+            *subs,
+        )
+        st.persist("ask-1", State(), base, {}, full=True)
+        st.db.close()
+        return p
+
+    # Positive: demonstrably dead nonresident local coordinator + worker pass preflight & carry_back UNCHANGED.
+    dead_c, dead_w = spawn_dead_pid(), spawn_dead_pid()
+    c_stream = write_stream("coord-dead", {"type": "ccu.start", "host": "local"}, dead_c)
+    w_stream = write_stream("work-dead", {"type": "ccu.start", "host": "local"}, dead_w)
+    orig_coord = Run(id="run-11", wait=Wait(deadline=999.0), role="owner", about="lane-a", lane="lane-a", host="local", stream=str(c_stream), pid=dead_c)
+    orig_work = Run(id="run-12", wait=Wait(deadline=999.0), role="find", about="task-1.loc", lane="lane-a", host="local", stream=str(w_stream), pid=dead_w)
+    p_dead = make_liveness_db(
+        "dead-local",
+        [
+            Lane(id="lane-a", wait=until("run-11"), channel="Ca", run="run-11"),
+            Task(id="task-1.loc", wait=until("run-12"), ask="ask-1", lane="lane-a", role="find", brief="local lookup", needs={"node": "work"}),
+            orig_coord,
+            orig_work,
+        ],
+    )
+    pre_dead = log.carry_back_preflight(p_dead)
+    assert pre_dead.ok and {r["run"] for r in pre_dead.dead_local_runs} == {"run-11", "run-12"}
+    assert "Dead local runs passing unchanged" in pre_dead.format()
+    dest_dead = tmp_path / "dead-returned.db"
+    log.carry_back(p_dead, dest_dead, lock_path=tmp_path / "lk-dead")
+    with closing((ro := Log(dest_dead, readonly=True)).db):
+        st_d = ro.replay()
+        assert st_d["run-11"] == orig_coord and st_d["run-12"] == orig_work
+        assert st_d["lane-a"].run == "run-11" and st_d["task-1.loc"].wait == until("run-12")
+        assert not any(e.kind == "run.ended" for e in ro.events())
+
+    # Prove ACTUAL OLD b50a26b8 startup + real OLD run.check ends and retries each dead local row ONCE!
+    with tempfile.TemporaryDirectory(dir="/tmp", prefix="ccu-old-dead-") as td_str:
+        td = Path(td_str)
+        _archive_old_package(td)
+        old_db = td / "log.db"
+        shutil.copy2(dest_dead, old_db)
+        probe = textwrap.dedent(f"""
+            import asyncio, sys
+            from pathlib import Path
+            sys.path.insert(0, {str(td)!r})
+            import cc_unichat
+            assert Path(cc_unichat.__file__).resolve().is_relative_to(Path({str(td)!r}).resolve())
+            from cc_unichat import run as old_run
+            from cc_unichat.daemon import Daemon
+            from cc_unichat.log import Log
+
+            async def main() -> None:
+                async def stall(*_):
+                    await asyncio.Event().wait()
+                lg = Log(Path({str(old_db)!r}))
+                execs = dict.fromkeys(["cci.follow", "cci.reads", "hear", "publish", "run.follow", "run.start", "run.steer", "subscribe"], stall)
+                dm = Daemon(lg, execs, now=lambda: 1000.0)
+                dm.started()
+                checks = [(oid, eff) for oid, eff in lg.pending("run.check")]
+                assert {{eff.data["run"] for _, eff in checks}} == {{"run-11", "run-12"}}
+                for oid, eff in checks:
+                    kind, subj, data = await old_run.check(oid, eff, dm.state)
+                    assert kind == "run.ended" and data["outcome"] == "lost"
+                    dm.submit(kind, subj, data, done=oid)
+                assert not dm.state["run-11"].open and dm.state["run-11"].outcome == "lost"
+                assert not dm.state["run-12"].open and dm.state["run-12"].outcome == "lost"
+                starts = [eff.data for _, eff in lg.pending("run.start")]
+                assert [s["role"] for s in starts if s["about"] == "lane-a"] == ["owner"]
+                assert [s["role"] for s in starts if s["about"] == "task-1.loc"] == ["find"]
+                if dm.timer:
+                    dm.timer.cancel()
+                for t in list(dm.running):
+                    t.cancel()
+                await asyncio.gather(*dm.running, return_exceptions=True)
+
+            asyncio.run(main())
+        """)
+        res = subprocess.run([sys.executable, "-c", probe], capture_output=True, text=True, env=_old_subprocess_env(td))
+        assert res.returncode == 0, res.stderr
+
+    # Negative liveness regressions: live, reused PID, unknown, resident Pi (open run AND idle pi/*.json),
+    # working/unreleased remote boxes, unsupported roles/states — ALL blocked in BOTH preflight and carry_back!
+    def assert_blocked(name: str, db_path: Path, pattern: str, *, home: Path | None = None) -> None:
+        before = db_path.read_bytes()
+        rep = log.carry_back_preflight(db_path, home=home)
+        assert not rep.ok and re.search(pattern, "\n".join(rep.blockers)), f"{name}: {rep.blockers}"
+        out = tmp_path / f"blk-{name}.db"
+        with pytest.raises(StateError, match=pattern):
+            log.carry_back(db_path, out, lock_path=tmp_path / f"lk-{name}", home=home)
+        assert not out.exists() and db_path.read_bytes() == before
+
+    # 1. Live local process
+    live_stream = tmp_path / "live.jsonl"
+    live_gate = live_stream.with_suffix(".pid")
+    live_proc = subprocess.Popen(["sh", "-c", "sleep 60", str(live_gate)], start_new_session=True)
+    try:
+        live_stream.write_text(json.dumps({"type": "ccu.start", "host": "local"}) + "\n")
+        live_gate.write_text(f"{live_proc.pid}\n")
+        p_live = make_liveness_db("live", [
+            Lane(id="lane-a", wait=until("run-20"), channel="Ca", run="run-20"),
+            Run(id="run-20", wait=Wait(deadline=999.0), role="owner", about="lane-a", lane="lane-a", host="local", stream=str(live_stream), pid=live_proc.pid),
+        ])
+        assert_blocked("live", p_live, "live: pid .* is running")
+    finally:
+        live_proc.terminate()
+        live_proc.wait(timeout=10)
+
+    # 2. Reused PID (unrelated live process holding recorded PID)
+    reuse_proc = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"])
+    try:
+        reuse_stream = write_stream("reused", {"type": "ccu.start", "host": "local"}, reuse_proc.pid)
+        p_reused = make_liveness_db("reused", [
+            Lane(id="lane-a", wait=until("run-21"), channel="Ca", run="run-21"),
+            Run(id="run-21", wait=Wait(deadline=999.0), role="owner", about="lane-a", lane="lane-a", host="local", stream=str(reuse_stream), pid=reuse_proc.pid),
+        ])
+        assert_blocked("reused", p_reused, "reused: reused PID")
+    finally:
+        reuse_proc.terminate()
+        reuse_proc.wait(timeout=10)
+
+    # 3. Unknown liveness: missing stream, missing pid, PermissionError on os.kill
+    p_nostream = make_liveness_db("nostream", [
+        Lane(id="lane-a", wait=until("run-22"), channel="Ca", run="run-22"),
+        Run(id="run-22", wait=Wait(deadline=999.0), role="owner", about="lane-a", lane="lane-a", host="local", stream=str(tmp_path / "gone.jsonl"), pid=dead_c),
+    ])
+    assert_blocked("nostream", p_nostream, "unknown liveness: missing stream")
+    nopid_stream = write_stream("nopid", {"type": "ccu.start", "host": "local"})
+    p_nopid = make_liveness_db("nopid", [
+        Lane(id="lane-a", wait=until("run-23"), channel="Ca", run="run-23"),
+        Run(id="run-23", wait=Wait(deadline=999.0), role="owner", about="lane-a", lane="lane-a", host="local", stream=str(nopid_stream), pid=None),
+    ])
+    assert_blocked("nopid", p_nopid, "unknown liveness: no pid")
+    perm_stream = write_stream("perm", {"type": "ccu.start", "host": "local"}, dead_c)
+    p_perm = make_liveness_db("perm", [
+        Lane(id="lane-a", wait=until("run-24"), channel="Ca", run="run-24"),
+        Run(id="run-24", wait=Wait(deadline=999.0), role="owner", about="lane-a", lane="lane-a", host="local", stream=str(perm_stream), pid=dead_c),
+    ])
+    monkeypatch.setattr(os, "kill", lambda _pid, _sig: (_ for _ in ()).throw(PermissionError("denied")))
+    assert_blocked("perm", p_perm, "unknown: pid .* permission denied")
+    monkeypatch.undo()
+
+    # 4. Resident Pi: open resident Pi Run (even with dead PID!) AND idle lane with live resident Pi in pi/*.json
+    res_stream = write_stream("res-pi", {"type": "ccu.start", "driver": "pi", "host": "local", "resident": str(tmp_path / "res.jsonl")}, dead_c)
+    p_res_run = make_liveness_db("res-run", [
+        Lane(id="lane-a", wait=until("run-25"), channel="Ca", run="run-25", driver="pi"),
+        Run(id="run-25", wait=Wait(deadline=999.0), role="owner", about="lane-a", lane="lane-a", host="local", driver="pi", stream=str(res_stream), pid=dead_c),
+    ])
+    assert_blocked("res-run", p_res_run, "resident Pi")
+    pi_home = tmp_path / "pi-home"
+    (pi_home / "pi").mkdir(parents=True)
+    res_out = pi_home / "pi" / "res-live.jsonl"
+    res_gate = res_out.with_suffix(".pid")
+    res_proc = subprocess.Popen(["sh", "-c", "sleep 60", str(res_gate)], start_new_session=True)
+    try:
+        (pi_home / "pi" / "lane.json").write_text(json.dumps({"pgid": res_proc.pid, "pi_pid": res_proc.pid, "out": str(res_out)}))
+        p_idle = make_liveness_db("idle-res", [])
+        assert_blocked("res-dir", p_idle, "resident Pi .* is live", home=pi_home)
+    finally:
+        res_proc.terminate()
+        res_proc.wait(timeout=10)
+    # Stale dead resident Pi metadata does not false-block an idle store.
+    (pi_home / "pi" / "lane.json").write_text(json.dumps({"pgid": dead_c, "pi_pid": dead_c, "out": str(res_out)}))
+    assert log.carry_back_preflight(p_idle, home=pi_home).ok
+
+    # 5. Working & unreleased remote boxes + unsupported local roles (side/judge) + held run
+    rem_stream = write_stream("rem", {"type": "ccu.start", "host": "box-1", "step": "ccu-1", "workspace": "ws-1"}, dead_c, step=True)
+    p_rem = make_liveness_db("rem-open", [
+        Task(id="task-1.rem", wait=until("run-26"), ask="ask-1", lane="lane-a", role="builder", brief="remote", needs={"node": "work"}),
+        Run(id="run-26", wait=Wait(deadline=999.0), role="builder", about="task-1.rem", lane="lane-a", host="box-1", workspace="ws-1", stream=str(rem_stream), pid=dead_c),
+    ])
+    assert_blocked("rem-open", p_rem, "working remote box")
+    p_unrel = make_liveness_db("rem-unrel", [
+        Run(id="run-27", wait=None, role="builder", about="task-1.loc", lane="lane-a", host="box-1", workspace="ws-2", finished=100.0, outcome="ok", released=False),
+    ])
+    assert_blocked("rem-unrel", p_unrel, "unreleased remote box ws-2")
+    side_stream = write_stream("side-dead", {"type": "ccu.start", "host": "local"}, dead_c)
+    p_side = make_liveness_db("side-dead", [
+        Run(id="run-28", wait=Wait(deadline=999.0), role="side", about="ask-1", lane="lane-a", host="local", stream=str(side_stream), pid=dead_c),
+    ])
+    assert_blocked("side-dead", p_side, "unsupported role side")
+    p_held = make_liveness_db("held-dead", [
+        Lane(id="lane-a", wait=until("run-29"), channel="Ca", run="run-29"),
+        Run(id="run-29", wait=Wait(deadline=999.0), role="owner", about="lane-a", lane="lane-a", host="local", stream=str(c_stream), pid=dead_c, held={"reason": "cap"}),
+    ])
+    assert_blocked("held-dead", p_held, "run-29 \\(held\\)")
+
