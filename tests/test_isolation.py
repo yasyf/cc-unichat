@@ -6099,7 +6099,7 @@ async def test_readonly_decision_page_html_complete_scoped_safe_and_rendered_pro
         }
         head_a = "1111111222222233333334444444555555566666"
         app_a = f"acme/synth#7@{head_a[:7]}"
-        ch_a = Change(id="acme/synth#7", wait=OWNER, repo="acme/synth", number=7, ask=ask_a, lane="lane-a", head=head_a, active=100.0, read=head_a, title="Add shadow mirror flag", body="Enables read-only shadow mirroring.", base="main", branch="feat/shadow", url="https://github.com/acme/synth/pull/7", checks={"unit": "pass"}, files=("src/mirror.py",), verdict="green", approval=app_a)
+        ch_a = Change(id="acme/synth#7", wait=OWNER, repo="acme/synth", number=7, ask=ask_a, lane="lane-a", head=head_a, active=100.0, read=head_a, title="Add shadow mirror flag", body="Enables read-only shadow mirroring.", base="main", branch="feat/shadow", checks={"unit": "pass"}, files=("src/mirror.py",), verdict="green", approval=app_a)
         ap_a = Approval(id=app_a, wait=OWNER, ask=ask_a, lane="lane-a", change="acme/synth#7", doc=_choice_doc("Approve", [{"label": APPROVE}]))
 
         rich_page = pages.Page(

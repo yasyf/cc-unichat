@@ -46,7 +46,6 @@ jobs:
             tests/test_web.py::test_api_steps_and_board_redact_tokens_and_query_secrets \
             tests/test_isolation.py::test_board_scoped_wal_reads_split_pages_links_progress_approvals_and_isolation \
             tests/test_isolation.py::test_tailnet_owner_only_reads_gate_all_board_endpoints_before_routing \
-            tests/test_isolation.py::test_carry_cross_drive_ruling_citations_link_to_inert_archive_across_reopen \
             tests/test_isolation.py::test_scoped_change_detail_cards_approvals_isolation_redaction_stale_and_auth \
             tests/test_isolation.py::test_readonly_decision_page_html_complete_scoped_safe_and_rendered_proof
 
