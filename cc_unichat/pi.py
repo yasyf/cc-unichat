@@ -548,11 +548,11 @@ class Translator:
                     return {"type": "assistant", "message": m | {"usage": self._add_usage(self.model, u)}}
                 return {}
             case "tool_execution_start":
-                args = event.get("args") if isinstance(event.get("args"), Mapping) else {}
+                args = raw if isinstance(raw := event.get("args"), Mapping) else {}
                 desc = args.get("description") or args.get("explanation")
                 if tool_name(str(event.get("toolName") or "")) != "Bash" or (isinstance(desc, str) and desc.strip()):
                     return {}
-                cmd = args.get("command") if isinstance(args.get("command"), str) else ""
+                cmd = c if isinstance(c := args.get("command"), str) else ""
                 watch = bool(CI_WATCH.search(cmd) or (CI_POLL.search(cmd) and re.search(r"\bsleep\b", cmd)))
                 return {"type": "pi.step", "text": "Waiting for CI" if watch else "Running command"}
             case "auto_retry_start":
