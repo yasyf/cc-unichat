@@ -75,11 +75,12 @@ jobs:
 
           delivery.ensure_isolated(sys.argv)
           perf = delivery.load_perf()
-          tmp = Path(os.environ["RUNNER_TEMP"])
+          tmp = Path(sys.argv[1])
+          base_fixture_sha, joined_sha, gcfreeze_sha, prejoin_sha = sys.argv[2:6]
           fix = tmp / "shared-delivery-1.db"
 
           print(f"Runner: {platform.platform()} python={sys.version.split()[0]} cpus={os.cpu_count()}")
-          print(f"[{time.strftime('%H:%M:%S', time.gmtime())}] Building shared 1x fixture via {os.environ['BASE_FIXTURE_SHA'][:12]}...")
+          print(f"[{time.strftime('%H:%M:%S', time.gmtime())}] Building shared 1x fixture via {base_fixture_sha[:12]}...")
           t_fix = time.perf_counter()
           subprocess.run(
               [str(tmp / "env-base/bin/python"), "evals/delivery.py", "fixture", str(fix), "--scale", "1"],
@@ -450,9 +451,9 @@ jobs:
               return {"name": name, "sha": sha, "metrics": metrics, "failures": failures, "max_gc": max_gc, "gc_over100": len(over100)}
 
           arms = [
-              ("joined", os.environ["JOINED_SHA"], tmp / "env-joined/bin/ccu"),
-              ("c656a85e", os.environ["GCFREEZE_SHA"], tmp / "env-c656a85e/bin/ccu"),
-              ("02126407", os.environ["PREJOIN_SHA"], tmp / "env-02126407/bin/ccu"),
+              ("joined", joined_sha, tmp / "env-joined/bin/ccu"),
+              ("c656a85e", gcfreeze_sha, tmp / "env-c656a85e/bin/ccu"),
+              ("02126407", prejoin_sha, tmp / "env-02126407/bin/ccu"),
           ]
           summary = [run_arm(*a) for a in arms]
           print("=== THREE-ARM SIDE-BY-SIDE SUMMARY ===")
@@ -466,4 +467,4 @@ jobs:
                   f"{m['restart ms']:9.1f} {m['memory peak MB']:8.1f}  {st}"
               )
           PY
-          python3 "$RUNNER_TEMP/diag_compare.py"
+          python3 "$RUNNER_TEMP/diag_compare.py" "$RUNNER_TEMP" "$BASE_FIXTURE_SHA" "$JOINED_SHA" "$GCFREEZE_SHA" "$PREJOIN_SHA"
