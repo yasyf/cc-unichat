@@ -5739,6 +5739,15 @@ def test_the_coordinator_prompt_names_only_commands_and_flags_its_usage_lists() 
     assert "{{" not in run.system("owner")
 
 
+def test_both_coordinator_prompts_forbid_stopping_workers_on_quiet_or_stale_steps_alone() -> None:
+    for name in ("owner", "running"):
+        text = run.config.text(f"roles/{name}.md")
+        assert "dead, past its own limit, or doing wrong work" in text
+        assert "quiet or an unchanged step alone is not a reason" in text
+        assert "same session from its last push" in text
+        assert "last step" not in text and "silent workers" not in text
+
+
 def test_the_coordinator_prompt_shows_a_drive_definition_the_compiler_accepts() -> None:
     [definition] = re.findall(r"```json\n(.*?)\n```", run.config.text("roles/owner.md"), re.S)
     plan = drive.compile_drive(json.loads(definition), lane="lane-a", base_seq=5)
