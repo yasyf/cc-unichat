@@ -13,6 +13,7 @@ from .model import OWNER, Ask, Effect, Event, Lane, Run, State, Subject, Task, W
 from .reduce import AFTER, HANDLERS, JUDGE_LEASE, WAKE, Result, deliver, drive_of, lane_of, mail, on, schedule, settle
 
 BLOCKING, REPORTED, BUS_DOWN, RETELL, tell_wait = "ask.", "reported: ", 75, 30.0, wait
+ALERT_KINDS = frozenset(("problem", "fault", "unclaimed"))
 MAILBOX: ContextVar[str | None] = ContextVar("ccu_fault_mailbox", default=None)
 
 
@@ -187,9 +188,17 @@ async def tell(id: str, effect: Effect, state: State) -> Outcome:
             found = next((a for a in state.of(Ask) if a.id in works and a.lane == data.get("lane")), None)
         box = box or (found.mail or f"ccu-{found.id}" if isinstance(found, Ask) else "ccu")
         op = op or f"{(found.operator if isinstance(found, Ask) else None) or 'operator'}@{box}"
-    argv = ["--drive", box, "--lane", data["lane"], "--kind", data.get("kind", "report"), "--id", f"ccu-{id}"]
+    raw_kind = data.get("kind")
+    kind, text, post_id = raw_kind or "report", data["text"], f"ccu-{id}"
+    if raw_kind in ALERT_KINDS:
+        kind = "report"
+        if not text.startswith(tag := f"[{raw_kind}] "):
+            text = f"{tag}{text}"
+        if scope := ("" if raw_kind == "unclaimed" else (data.get("drive") or DRIVE.get() or box.removeprefix("ccu-"))):
+            post_id = f"ccu-{scope}-{id}"
+    argv = ["--drive", box, "--lane", data["lane"], "--kind", kind, "--id", post_id]
     argv += ["--to", data.get("to") or op, "--path", "-"]
-    while (posted := await spawned("cci", "post", *argv, stdin=data["text"], warned=True))[0] == BUS_DOWN:
+    while (posted := await spawned("cci", "post", *argv, stdin=text, warned=True))[0] == BUS_DOWN:
         await tell_wait(RETELL)  # cci stored nothing; the same --id lands the tell once its bus answers
     code, said = posted
     if code and "to" not in data:
