@@ -51,51 +51,10 @@ const queryVisible = <T extends HTMLElement>(sel: string): T[] => Array.from(doc
 const firstVisible = (sels: readonly string[]): HTMLElement | null => sels.map((s) => document.querySelector(s)).find(isVisible) ?? null;
 const focusEl = (el: HTMLElement | null, scrollTop = false): boolean => isVisible(el) && revealElement(el, { focus: true, scrollTop });
 
-function ShortcutsHelp({ open, rows, onClose }: { open: boolean; rows: readonly ShortcutRow[]; onClose: () => void }) {
-  const ref = React.useRef<HTMLDialogElement>(null);
-  const handleClose = React.useEffectEvent(onClose);
-  React.useEffect(() => {
-    const d = ref.current;
-    if (!open || !d) return;
-    d.addEventListener("close", handleClose);
-    if (!d.open) d.showModal();
-    return () => d.removeEventListener("close", handleClose);
-  }, [open]);
-  if (!open) return null;
-  return (
-    <dialog
-      ref={ref}
-      id="keys-dialog"
-      role="dialog"
-      aria-modal="true"
-      aria-labelledby="keys-title"
-      className="m-auto w-[calc(100%-1.5rem)] max-w-md max-h-[85vh] overflow-visible bg-transparent p-0 text-foreground backdrop:bg-black/50"
-      onClick={(ev) => { if (ev.target === ev.currentTarget) ev.currentTarget.close(); }}
-    >
-      <Card className="max-h-[85vh] gap-3 overflow-y-auto py-4 shadow-lg">
-        <CardHeader className="flex flex-row items-center justify-between gap-2 px-4 py-0">
-          <CardTitle className="m-0"><h2 id="keys-title" className="m-0 text-base font-semibold tracking-tight">Keyboard shortcuts</h2></CardTitle>
-          <Button type="button" variant="outline" size="xs" aria-label="Close shortcuts" onClick={() => ref.current?.close()}>Close</Button>
-        </CardHeader>
-        <CardContent className="px-4">
-          <dl className="m-0 flex flex-col gap-2 text-sm">
-            {rows.map((item) => (
-              <div key={item.keys} className="flex items-center justify-between gap-3 border-b border-border/60 pb-1.5 last:border-b-0 last:pb-0">
-                <dt className="shrink-0"><Badge variant="secondary" className="font-mono text-xs">{item.keys}</Badge></dt>
-                <dd className="m-0 text-right text-xs text-muted-foreground sm:text-sm">{item.label}</dd>
-              </div>
-            ))}
-          </dl>
-        </CardContent>
-      </Card>
-    </dialog>
-  );
-}
-
 export function KeyboardShortcuts({ board, composer }: { board: UseBoardResult; composer: QuestionComposerHandle }) {
-  const [helpOpen, setHelpOpen] = React.useState(false);
   const [refocusNote, setRefocusNote] = React.useState<string | null>(null);
 
+  const helpRef = React.useRef<HTMLDialogElement>(null);
   const prevFocusRef = React.useRef<HTMLElement | null>(null);
   const goAtRef = React.useRef(0);
   const pendingJumpRef = React.useRef<JumpKey | null>(null);
@@ -169,7 +128,7 @@ export function KeyboardShortcuts({ board, composer }: { board: UseBoardResult; 
   };
 
   const shortcuts: readonly ShortcutRow[] = [
-    { keys: "?", label: "Show keyboard shortcuts", match: (k) => k === "?", run: () => { prevFocusRef.current = document.activeElement instanceof HTMLElement ? document.activeElement : null; setHelpOpen(true); return true; } },
+    { keys: "?", label: "Show keyboard shortcuts", match: (k) => k === "?", run: () => { const d = helpRef.current; if (!d || d.open) return false; prevFocusRef.current = document.activeElement instanceof HTMLElement ? document.activeElement : null; d.showModal(); return true; } },
     { keys: "g q", label: "Jump to waiting decisions", chord: "q", run: () => jump("q") },
     { keys: "g n", label: "Jump to current work", chord: "n", run: () => jump("n") },
     { keys: "g a", label: "Jump to agents", chord: "a", run: () => jump("a") },
@@ -231,9 +190,18 @@ export function KeyboardShortcuts({ board, composer }: { board: UseBoardResult; 
   });
 
   React.useEffect(() => {
+    const d = helpRef.current;
+    const onDialogClose = () => {
+      if (d?.open) return;
+      const p = prevFocusRef.current;
+      prevFocusRef.current = null;
+      if (p?.isConnected) p.focus();
+    };
+    d?.addEventListener("close", onDialogClose);
     document.addEventListener("focusin", onFocusIn);
     document.addEventListener("keydown", onKeyDown);
     return () => {
+      d?.removeEventListener("close", onDialogClose);
       document.removeEventListener("focusin", onFocusIn);
       document.removeEventListener("keydown", onKeyDown);
     };
@@ -241,7 +209,32 @@ export function KeyboardShortcuts({ board, composer }: { board: UseBoardResult; 
 
   return (
     <>
-      <ShortcutsHelp open={helpOpen} rows={shortcuts} onClose={() => { setHelpOpen(false); const p = prevFocusRef.current; prevFocusRef.current = null; if (p?.isConnected) p.focus(); }} />
+      <dialog
+        ref={helpRef}
+        id="keys-dialog"
+        role="dialog"
+        aria-modal="true"
+        aria-labelledby="keys-title"
+        className="m-auto w-[calc(100%-1.5rem)] max-w-md max-h-[85vh] overflow-visible bg-transparent p-0 text-foreground backdrop:bg-black/50"
+        onClick={(ev) => { if (ev.target === ev.currentTarget) ev.currentTarget.close(); }}
+      >
+        <Card className="max-h-[85vh] gap-3 overflow-y-auto py-4 shadow-lg">
+          <CardHeader className="flex flex-row items-center justify-between gap-2 px-4 py-0">
+            <CardTitle className="m-0"><h2 id="keys-title" className="m-0 text-base font-semibold tracking-tight">Keyboard shortcuts</h2></CardTitle>
+            <Button type="button" variant="outline" size="xs" aria-label="Close shortcuts" onClick={() => helpRef.current?.close()}>Close</Button>
+          </CardHeader>
+          <CardContent className="px-4">
+            <dl className="m-0 flex flex-col gap-2 text-sm">
+              {shortcuts.map((item) => (
+                <div key={item.keys} className="flex items-center justify-between gap-3 border-b border-border/60 pb-1.5 last:border-b-0 last:pb-0">
+                  <dt className="shrink-0"><Badge variant="secondary" className="font-mono text-xs">{item.keys}</Badge></dt>
+                  <dd className="m-0 text-right text-xs text-muted-foreground sm:text-sm">{item.label}</dd>
+                </div>
+              ))}
+            </dl>
+          </CardContent>
+        </Card>
+      </dialog>
       {refocusNote && (
         <div className="container mx-auto w-full max-w-[66rem] px-2.5 pt-1.5 sm:px-4 sm:pt-2">
           <div id="shortcut-status" role="status" aria-live="polite" className="rounded-lg border border-[var(--warn-border)] bg-[var(--warn-bg)] px-3 py-2 text-xs font-medium text-[var(--warn-fg)]">
