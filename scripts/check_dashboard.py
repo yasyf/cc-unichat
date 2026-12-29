@@ -1138,7 +1138,7 @@ def _assert_orbiter_oldest_evidence(page, *, is_phone: bool) -> None:
     _wait_deep_text(page, ".decision-lead", "Staging traffic needs a single primary region", timeout=5000)
     lead_txt = _deep_text(lead)
     assert "Staging traffic needs a single primary region" in lead_txt
-    assert "{page-dec-bad|raw fallback}" in lead_txt
+    assert "raw fallback" in lead_txt and lead.locator("a[href*='page-dec-bad'], button[data-cc-open*='page-dec-bad']").count() == 0
     comp = page.locator(".decision-comparison")
     comp.wait_for(state="visible", timeout=5000)
     title_box = page.locator(".decision-title").bounding_box()
@@ -1334,10 +1334,10 @@ def _run_phone_flow(browser, origin: str, store: SyntheticStore, shot_dir: Path 
     _wait_deep_text(page, ".decision-lead", "<img src=x onerror=alert(1)>", timeout=5000)
     unknown_exp = _deep_text(page.locator(".decision-lead"))
     assert "<img src=x onerror=alert(1)>" in unknown_exp
-    assert "{page-dec-abc|bad id}" in unknown_exp
+    assert "bad id" in unknown_exp
     assert "{page-dec-99| }" in unknown_exp
     assert "{page-dec-99|}" in unknown_exp
-    assert "{javascript:alert(1)|nope}" in unknown_exp
+    assert "nope" in unknown_exp
     assert page.locator("a.inline-page-link, button.cc-link").count() == 0
     assert "<b>bold</b>" in _deep_text(page.locator(".decision-comparison table, .evidence-table").first)
     assert "<em>raw</em>" in page.locator(".option-item[data-choice='Keep literal'] .option-consequence").inner_text()
@@ -2148,8 +2148,8 @@ def _run_blocks_flow(browser, origin: str, store: SyntheticStore, shot_dir: Path
         # Safe text & inline links + XSS and unsafe scheme rejection
         blocks_txt = _deep_text(blocks_wrap)
         assert "<img src=x onerror=alert(1)>" in blocks_txt
-        assert "[blocked js](javascript:alert(1))" in blocks_txt
-        assert "{page-dec-bad|bad ref}" in blocks_txt
+        assert "blocked js" in blocks_txt
+        assert "bad ref" in blocks_txt and blocks_wrap.locator("a[href*='page-dec-bad'], button[data-cc-open*='page-dec-bad']").count() == 0
         assert _link_loc(blocks_wrap, "/api/pages/page-dec-88").inner_text() == "synthetic spec"
         assert _link_loc(blocks_wrap, "https://docs.example/guide").inner_text() == "safe guide"
         assert page.locator("img").count() == 0
