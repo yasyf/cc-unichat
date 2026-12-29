@@ -53,7 +53,7 @@ from pathlib import Path
 from typing import Any
 
 EVENTS_1X, DRIVES_1X, STEP, UNDO, CURATE, HORIZON, BYTES_PER_EVENT = 820_000, 24, 0.5, 600.0, 1800.0, 1300, 400
-PORT, ABSENT, COLD, WARM, MISS_MS = 41330, "perf-absent-text", 3, 5, 100.0
+PORT, HIT, ABSENT, COLD, WARM, MISS_MS = 41330, "progress", "perf-absent-text", 3, 5, 100.0
 START_TIMEOUT, STOP_TIMEOUT, KILL_TIMEOUT = 120.0, 10.0, 5.0
 VOCAB = "the queue claim host retry page card drive build merge test review store read write slot lane".split()
 CLI = {
@@ -62,7 +62,7 @@ CLI = {
     "cli show unknown": ["show", "ask-0"],
     "cli show drive list": ["show", "{lane}", "--list"],
     "cli log ask": ["log", "{ask}", "--limit", "5"],
-    "cli search hit": ["log", "--text", "eyes", "--limit", "5"],
+    "cli search hit": ["log", "--text", HIT, "--limit", "5"],
     "cli search miss": ["log", "--text", ABSENT, "--limit", "5"],
     "cli spend": ["spend"],
     "cli show summary": ["show"],
@@ -422,7 +422,7 @@ def check_cli(name: str, res: subprocess.CompletedProcess[bytes], ids: Mapping[s
             raise RuntimeError(f"invalid log output: {out[:120]!r}")
         if name == "cli log ask" and not all(ev.get("subject") == ids["ask"] for ev in rows):
             raise RuntimeError(f"unexpected log subjects: {[ev.get('subject') for ev in rows[:3]]!r}")
-        if name == "cli search hit" and not any("eyes" in json.dumps(ev) for ev in rows):
+        if name == "cli search hit" and not any(HIT in json.dumps(ev) for ev in rows):
             raise RuntimeError(f"search hit missing needle: {out[:120]!r}")
         return
     got = json.loads(out)
