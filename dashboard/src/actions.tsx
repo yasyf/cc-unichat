@@ -323,16 +323,6 @@ export function useScopedQuestions(
     const about = nonEmptyText(target?.about) || null, title = nonEmptyText(target?.title);
     updateSlot(about, title, (s) => ({ ...s, title: title || s.title, open: true, focusSeq: s.focusSeq + 1 }), showInCard && about ? about : null);
   };
-  const closeOpen = (): boolean => {
-    if (!Object.values(stRef.current.slots).some((s) => s.open)) return false;
-    setSt((p) => {
-      if (p.driveId !== driveId) return p;
-      const next: Record<string, QuestionSlot> = {};
-      for (const [k, s] of Object.entries(p.slots)) next[k] = s.open ? { ...s, open: false } : s;
-      return { ...p, slots: next, extraAbout: null };
-    });
-    return true;
-  };
   const setOpen = (about: string | null, title: string, nextOpen: boolean) =>
     updateSlot(about, title, (s) => ({ ...s, title: title || s.title, open: nextOpen, focusSeq: nextOpen ? s.focusSeq + 1 : s.focusSeq }), !nextOpen && about && cur.extraAbout === about ? null : undefined);
   const setText = (about: string | null, title: string, nextText: string) =>
@@ -367,7 +357,7 @@ export function useScopedQuestions(
     });
     if (out.outcome === "ok" || out.outcome === "conflict") { reveal.arm(k); onRefresh?.(); }
   };
-  return { driveId, paused, extraAbout: cur.extraAbout, getSlot, openComposer, closeOpen, setOpen, setText, submit };
+  return { driveId, paused, extraAbout: cur.extraAbout, getSlot, openComposer, setOpen, setText, submit };
 }
 
 export type ScopedQuestionsController = ReturnType<typeof useScopedQuestions>;
@@ -410,7 +400,7 @@ function QuestionComposer({
   return (
     <Collapsible open={slot.open} onOpenChange={(open) => controller.setOpen(about, title, open)} className="question-composer flex min-w-0 flex-col gap-1.5" data-drive-id={driveId} data-about={about ?? undefined} data-target-kind={kind}>
       <CollapsibleTrigger asChild>
-        <Button type="button" variant="outline" size="sm" className="question-trigger h-auto min-h-10 w-full justify-between px-2.5 py-1.5 text-left text-xs font-semibold whitespace-normal" data-question-trigger={about ?? "general"}>
+        <Button type="button" variant="outline" size="sm" className="question-trigger h-auto min-h-10 w-full justify-between px-2.5 py-1.5 text-left text-xs font-semibold whitespace-normal" data-question-trigger={about ?? "general"} data-paused={controller.paused ? "true" : undefined}>
           <span className="min-w-0 flex-1 [overflow-wrap:anywhere]">{triggerLabel}</span>
           <ChevronIcon expanded={slot.open} className="size-3.5 text-muted-foreground" />
         </Button>

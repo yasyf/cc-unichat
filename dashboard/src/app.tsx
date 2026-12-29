@@ -6,12 +6,9 @@ import { Blocks, type LinkMap, type PageBlock } from "./blocks";
 import { ApprovalView, DriveContext } from "./context";
 import { DecisionPanel, renderCustomTrial, WaitingList, type InFlightAction as PanelInFlight } from "./decision";
 import { DriveHeader } from "./drive-header";
-import { KeyboardShortcuts, type QuestionComposerHandle } from "./shortcuts";
+import { KeyboardShortcuts } from "./shortcuts";
 import { isDrivePaused, isPositiveInt, nonEmptyText } from "./types";
 import { useBoard, type UseBoardOptions } from "./use-board";
-
-const CTX_ITEM_ATTRS = ["data-pr-id", "data-decision-id", "data-task-id", "data-about"] as const;
-const CTX_ITEM_SEL = CTX_ITEM_ATTRS.map((a) => `#context-card [${a}]`).join(", ");
 
 export function renderBlocks(blocks: readonly PageBlock[], opts?: { links?: LinkMap | null }): DocumentFragment {
   const host = document.createElement("div");
@@ -66,21 +63,9 @@ export function DashboardApp(options: UseBoardOptions = {}) {
   const canAskQuestions = Boolean(board.route.kind === "drive" && driveId && board.driveData && !board.drivesError && !board.driveError && !board.driveLoading);
   const activeItemId = canAskQuestions && board.activeDecision ? board.activeDecision.id : null;
   const activeItemTitle = activeItemId ? (nonEmptyText(board.activeDecision?.title) || activeItemId) : "";
-
-  const questionComposer: QuestionComposerHandle = {
-    open: () => {
-      if (!canAskQuestions || drivePaused) return false;
-      const ctxEl = document.activeElement instanceof Element ? document.activeElement.closest(CTX_ITEM_SEL) : null;
-      const ctxId = ctxEl ? CTX_ITEM_ATTRS.map((a) => nonEmptyText(ctxEl.getAttribute(a))).find(Boolean) ?? "" : "";
-      if (ctxId) {
-        questionsCtrl.openComposer({ about: ctxId, title: resolveTitle(ctxId) }, ctxId !== activeItemId);
-        return true;
-      }
-      questionsCtrl.openComposer(activeItemId ? { about: activeItemId, title: activeItemTitle } : null, false);
-      return true;
-    },
-    close: () => questionsCtrl.closeOpen(),
-  };
+  const openItemQuestion = canAskQuestions && !drivePaused
+    ? (target: { about: string | null; title?: string }) => questionsCtrl.openComposer(target, target.about !== activeItemId)
+    : undefined;
 
   return (
     <>
@@ -97,7 +82,7 @@ export function DashboardApp(options: UseBoardOptions = {}) {
       </div>
 
       <DriveHeader {...board.headerProps} />
-      <KeyboardShortcuts board={board} composer={questionComposer} />
+      <KeyboardShortcuts board={board} />
 
       <main id="workspace" className="container workspace mx-auto grid w-full max-w-[66rem] grid-cols-1 items-start gap-2 px-2.5 pt-1.5 pb-5 sm:gap-3.5 sm:px-4 sm:pt-3 sm:pb-8 min-[860px]:grid-cols-[minmax(0,1fr)_19.5rem] min-[860px]:gap-5">
         {board.route.kind === "approval" ? (
@@ -156,7 +141,7 @@ export function DashboardApp(options: UseBoardOptions = {}) {
                 hidden={hideWaiting}
                 onSelect={board.selectDecision}
               />
-              <DriveContext drive={board.driveData} loading={board.driveLoading} error={board.driveError} onAsk={board.postAct} onStop={board.postAct} onRefreshDrive={board.refreshContext} />
+              <DriveContext drive={board.driveData} loading={board.driveLoading} error={board.driveError} onAsk={board.postAct} onStop={board.postAct} onAskItem={openItemQuestion} onRefreshDrive={board.refreshContext} />
               <QuestionsCard
                 driveId={driveId} driveName={driveName} activeItemId={activeItemId}
                 questions={questions} controller={questionsCtrl} resolveTitle={resolveTitle}

@@ -1,6 +1,6 @@
 import * as React from "react";
 import { cn } from "cn";
-import { ActionStatusLine, CoordinatorAsk, StopWorkerControl, useDriveAsk, useDriveStop, type ActionResult, type AskPayload, type QuestionItem, type StopPayload } from "./actions";
+import { ActionStatusLine, CoordinatorAsk, StopWorkerControl, useDriveAsk, useDriveStop, type ActionResult, type AskPayload, type QuestionItem, type QuestionTarget, type StopPayload } from "./actions";
 import { Activity, hasActivity, type ActivityMomentInput } from "./activity";
 import { FinishedWorkers, RunSteps, useScopedPages, type PageResult } from "./run-steps";
 import { Badge, badgeVariants, Button, Card, CardContent, CardHeader, CardTitle, ChevronIcon, Collapsible, CollapsibleContent, CollapsibleTrigger, ITEM_CLS, LIST_CLS, ROW_CLS, statusVariant, TimeNote } from "./ui";
@@ -43,6 +43,7 @@ export interface DriveContextProps {
   fetchSpend?: FetchDriveSpend;
   onAsk?: (payload: AskPayload) => Promise<ActionResult>;
   onStop?: (payload: StopPayload) => Promise<ActionResult>;
+  onAskItem?: (target: QuestionTarget) => void;
   onRefreshDrive?: () => void;
 }
 export interface ApprovalDetail {
@@ -60,6 +61,7 @@ export interface ApprovalViewProps {
 
 const STALE_NOTICE = "This pull request changed before your approval. Review the new head, then approve again.";
 const WORKER_ROW_CLS = "flex flex-wrap items-baseline justify-between gap-x-2 gap-y-0.5 rounded-sm bg-secondary px-2.5 py-1.5 text-sm leading-snug [overflow-wrap:anywhere]";
+const ROW_ASK_CLS = "question-trigger shrink-0 rounded-sm px-1 text-xs font-medium text-muted-foreground underline-offset-2 hover:text-foreground hover:underline";
 const BACK_CLS = "approval-back-link inline-flex min-h-11 items-center gap-1.5 text-[0.9375rem] font-semibold text-primary underline underline-offset-4 hover:opacity-80 [overflow-wrap:anywhere]";
 const shortHead = (h: string): string => (/^[0-9a-fA-F]{12,40}$/.test(h) ? h.slice(0, 7) : h);
 const approvalRouteHref = (driveId: string, laneId: string, approvalId: string): string =>
@@ -205,7 +207,24 @@ function SpendDisclosure({ driveId, spend, fetchSpend = fetchDriveSpend }: {
   );
 }
 
-export function DriveContext({ drive, loading = false, error = null, fetchSpend, onAsk, onStop, onRefreshDrive }: DriveContextProps) {
+function RowAskLink({ about, title, onAskItem, badge = false }: {
+  about: string; title: string; onAskItem?: (target: QuestionTarget) => void; badge?: boolean;
+}) {
+  if (!onAskItem || !about) return null;
+  return (
+    <a
+      href="#questions-card"
+      className={badge ? cn(badgeVariants({ variant: "outline" }), "question-trigger bg-card text-foreground hover:bg-accent") : ROW_ASK_CLS}
+      data-question-trigger={about}
+      aria-label={`Ask about ${title}`}
+      onClick={(ev) => { ev.preventDefault(); onAskItem({ about, title }); }}
+    >
+      Ask
+    </a>
+  );
+}
+
+export function DriveContext({ drive, loading = false, error = null, fetchSpend, onAsk, onStop, onAskItem, onRefreshDrive }: DriveContextProps) {
   const driveId = drive?.id ?? "";
   const coordinator = nonEmptyText(drive?.coordinator);
   const ask = useDriveAsk(driveId, coordinator, onAsk, onRefreshDrive, drive);
@@ -261,6 +280,7 @@ export function DriveContext({ drive, loading = false, error = null, fetchSpend,
                     <li key={item.id || `${item.title}-${i}`} className={`running-item ${WORKER_ROW_CLS}`} data-run-id={item.id || undefined} data-about={item.about || undefined}>
                       <span className="running-title min-w-0 flex-1 [overflow-wrap:anywhere]">{item.title}</span>
                       {item.who && <span className="running-who max-w-full text-xs font-medium text-muted-foreground [overflow-wrap:anywhere]">{item.who}</span>}
+                      <RowAskLink about={item.about} title={item.title} onAskItem={onAskItem} />
                       <TimeNote sec={item.started} prefix="Started" className="running-started w-full text-xs text-muted-foreground tabular-nums" />
                       {item.runId && <RunSteps key={`${drive.id}:${item.runId}`} driveId={drive.id} runId={item.runId} live />}
                       {stopTask && <StopWorkerControl driveId={drive.id} taskId={stopTask} runId={item.runId} title={item.title} onSubmitStop={stop.submit} />}
@@ -277,6 +297,7 @@ export function DriveContext({ drive, loading = false, error = null, fetchSpend,
                   <li key={item.task} className={`queued-item ${WORKER_ROW_CLS}`} data-task-id={item.task}>
                     <span className="queued-title min-w-0 flex-1 [overflow-wrap:anywhere]">{item.title}</span>
                     <Badge variant="waiting" className="queued-badge">Queued</Badge>
+                    <RowAskLink about={item.task} title={item.title} onAskItem={onAskItem} />
                     {item.stoppable && <StopWorkerControl driveId={drive.id} taskId={item.task} runId={null} title={item.title} onSubmitStop={stop.submit} />}
                   </li>
                 ))}
@@ -312,9 +333,10 @@ export function DriveContext({ drive, loading = false, error = null, fetchSpend,
                         <span className="approval-id min-w-0 flex-1 text-[0.8125rem] font-semibold text-foreground [overflow-wrap:anywhere]">{pr.title || pr.id}</span>
                         {pr.head && <code className="approval-head whitespace-nowrap rounded-sm border border-border bg-card px-1.5 py-0.5 font-mono text-xs text-muted-foreground" data-head={pr.head} title={pr.head}>{shortHead(pr.head)}</code>}
                       </div>
-                      {(pr.checks || href) && <div className="approval-badges flex flex-wrap gap-1.5">
+                      {(pr.checks || href || onAskItem) && <div className="approval-badges flex flex-wrap gap-1.5">
                         {pr.checks && <Badge variant={statusVariant(pr.checks)} data-field="checks">Checks: {pr.checks}</Badge>}
                         {href && <a className={cn(badgeVariants({ variant: "secondary" }), "approval-open bg-card text-foreground hover:bg-accent")} href={href}>Open approval</a>}
+                        <RowAskLink about={pr.id} title={pr.title || pr.id} onAskItem={onAskItem} badge />
                       </div>}
                     </li>
                   );
@@ -330,6 +352,7 @@ export function DriveContext({ drive, loading = false, error = null, fetchSpend,
                     <div className={`past-decision-head ${ROW_CLS}`}>
                       <span className="past-decision-title min-w-0 flex-1 text-[0.8125rem] font-semibold text-foreground [overflow-wrap:anywhere]">{item.title}</span>
                       {item.answer && <Badge variant="ok" className="past-decision-answer max-w-full whitespace-normal [overflow-wrap:anywhere]">{item.answer}</Badge>}
+                      <RowAskLink about={item.id} title={item.title} onAskItem={onAskItem} />
                     </div>
                     <TimeNote sec={item.undo_until !== null && item.undo_until > now ? item.undo_until : null} prefix="Reversible until" className="past-decision-window text-xs text-muted-foreground tabular-nums" />
                   </li>

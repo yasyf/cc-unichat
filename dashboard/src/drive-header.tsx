@@ -155,17 +155,9 @@ export function DriveHeader({
         closeSwitcher();
       }
     };
-    const onKeyDown = (ev: KeyboardEvent) => {
-      if (ev.key === "Escape") {
-        closeSwitcher();
-        triggerRef.current?.focus();
-      }
-    };
     document.addEventListener("click", onDocClick);
-    document.addEventListener("keydown", onKeyDown);
     return () => {
       document.removeEventListener("click", onDocClick);
-      document.removeEventListener("keydown", onKeyDown);
     };
   }, [menuOpen, closeSwitcher]);
 

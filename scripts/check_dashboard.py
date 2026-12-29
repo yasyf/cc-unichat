@@ -4279,7 +4279,13 @@ def _run_shortcuts_flow(browser, origin: str, store: SyntheticStore, screenshots
                     "checks": "green",
                     "approval": "acme/demo#77@1234567",
                     "lane": "lane-orbiter",
-                }
+                },
+                {
+                    "id": "acme/demo#78",
+                    "title": "Synthetic unlinked PR",
+                    "head": "abcdef012345",
+                    "checks": "red",
+                },
             ]
             store.items[APPROVAL["drive_id"]] = {
                 "id": APPROVAL["drive_id"],
@@ -4407,12 +4413,17 @@ def _run_shortcuts_flow(browser, origin: str, store: SyntheticStore, screenshots
             page.keyboard.press("q")
             assert page.evaluate("Boolean(document.activeElement?.closest('#waiting-card, #decision-content'))")
 
-            # 5. Mixed queue j / k steps across both waiting decisions ([d-unknown, d-oldest, d-ten]) and waiting PRs; 1-9 disabled for >9 options; o opens full view page.
+            # 5. Mixed queue j / k steps across both waiting decisions ([d-unknown, d-oldest, d-ten]) and waiting PRs; 1-9 disabled for >9 options; o scoped to focused row (never falls back to unrelated row).
             page.keyboard.press("j")
             page.locator(".decision-title", has_text="Pick synthetic shard bucket (10 options)").wait_for(timeout=5000)
             page.keyboard.press("1")
             page.keyboard.press("9")
             assert len(store.calls) == 0, "1-9 must not fire when decision has >9 options"
+            # Regression: decision without page_url must not fall back to unrelated PR approval link on 'o'.
+            pages_before_o = len(ctx.pages)
+            page.keyboard.press("o")
+            page.evaluate("() => new Promise((r) => requestAnimationFrame(r))")
+            assert "/approval" not in page.url and len(ctx.pages) == pages_before_o
             page.keyboard.press("j")
             assert page.evaluate("document.activeElement === document.querySelector(\"#context-card .approval-item[data-pr-id='acme/demo#77'] .approval-open\")")
             page.keyboard.press("a")
@@ -4427,6 +4438,18 @@ def _run_shortcuts_flow(browser, origin: str, store: SyntheticStore, screenshots
             page.locator(".decision-title", has_text="Keep <script>alert(1)</script> literal?").wait_for(timeout=5000)
             page.keyboard.press("j")
             page.locator(".decision-title", has_text="Pick staging region for synthetic rollout").wait_for(timeout=5000)
+            # Regression: focused PR row without .approval-open (or focused running row) must not fall back to d-oldest page link or acme/demo#77.
+            page.evaluate("() => { const el = document.querySelector(\"#context-card .approval-item[data-pr-id='acme/demo#78']\"); el.tabIndex = -1; el.focus(); }")
+            page.keyboard.press("o")
+            page.evaluate("() => new Promise((r) => requestAnimationFrame(r))")
+            assert "/approval" not in page.url and len(ctx.pages) == pages_before_o
+            page.keyboard.press("g")
+            page.keyboard.press("n")
+            page.keyboard.press("o")
+            page.evaluate("() => new Promise((r) => requestAnimationFrame(r))")
+            assert "/approval" not in page.url and len(ctx.pages) == pages_before_o
+            page.keyboard.press("g")
+            page.keyboard.press("q")
             with page.expect_popup() as popup_info:
                 page.keyboard.press("o")
             popup = popup_info.value
