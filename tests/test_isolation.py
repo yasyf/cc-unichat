@@ -907,8 +907,9 @@ async def test_board_scoped_wal_reads_split_pages_links_progress_approvals_and_i
         assert all(set(r) == {"id", "title", "about", "role", "model", "started"} for r in det_a["running"])
         assert {"id": "run-a1", "title": "Building index", "about": "task-work-a", "role": "builder", "model": "sonnet", "started": 1_700_009_500.0} in det_a["running"]
         assert det_a["work"] == [{"id": "task-work-a", "title": "Build index", "status": "working"}]
-        # Head-bound approval stays in approvals only; unrelated non-drive PR excluded.
+        # Head-bound approval stays in approvals only (rail list omits change_detail); unrelated non-drive PR excluded.
         assert [a["id"] for a in det_a["approvals"]] == ["acme/alpha#7"]
+        assert "change_detail" not in det_a["approvals"][0]
         assert all(d["id"] != app_a for d in det_a["decisions"])
 
         # 4. Split immutable page GET: exact SHA-256 of UTF-8 bytes, immutable cache header only on 200, logs link survives split, cross-drive denied, stale hash 404 no-store.
@@ -960,6 +961,18 @@ async def test_board_scoped_wal_reads_split_pages_links_progress_approvals_and_i
             "checks": "green",
             "approval": app_a,
             "actions": ["approve"],
+            "change_detail": {
+                "title": "Ship alpha PR",
+                "body": "",
+                "sections": {"title": "Ship alpha PR"},
+                "files": [],
+                "checks": {},
+                "base": "",
+                "branch": "",
+                "url": "https://github.com/acme/alpha/pull/7",
+                "recommended": None,
+                "reason": None,
+            },
         }
         for bad_ap in (
             f"/api/drives/drive%3Aa/lanes/wrong-lane/approval?id={quote(app_a, safe='')}",
@@ -3723,4 +3736,191 @@ async def test_scoped_board_queued_task_stop_atomic_race_isolation_and_reopen(
         assert st2.of("drive-a").receipt("stop", "qstop-1") is not None and not any("from events" in q.lower() for q in sql_s)
     finally:
         await shutdown(st2, dr2, ch2, tsrv2)
+
+
+@pytest.mark.anyio
+async def test_scoped_change_detail_cards_approvals_isolation_redaction_stale_and_auth(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    async def noop(_id: str, _effect: Effect, _state: State) -> None:
+        return None
+
+    execs = {k: noop for k in ("run.start", "run.follow", "publish", "react", "judge", "title", "enqueue", "withdraw", "change.read", "change.grade")}
+    store = log.DriveLog(tmp_path / "change-detail.db")
+    drives = Drives(store, execs, now=lambda: 100.0)
+    ch = web.Web(drives, owner="owner@example.test")
+    urls = await ch.listen(port=0)
+    port = int(urls[0].rsplit(":", 1)[1].rstrip("/"))
+    opened_drives: list[str] = []
+    orig_of = log.DriveLog.of
+    monkeypatch.setattr(log.DriveLog, "of", lambda self, dr: (opened_drives.append(dr), orig_of(self, dr))[1])
+    h1 = "1111111122222222333333334444444455555555"
+    h2 = "2222222233333333444444445555555566666666"
+    h3_old = "3333333344444444555555556666666677777777"
+    h3_new = "4444444455555555666666667777777788888888"
+    hb = "5555555566666666777777778888888899999999"
+    app_full = f"acme/alpha#11@{h1[:7]}"
+    app_norec = f"acme/alpha#12@{h2[:7]}"
+    app_stale = f"acme/alpha#13@{h3_old[:7]}"
+    app_b = f"acme/beta#21@{hb[:7]}"
+    try:
+        da, db = drives.open("drive-a"), drives.open("drive-b")
+        da.submit("lane.configured", "lane-a", {"channel": "C-a"})
+        da.submit("lane.asked", "lane-a", {"text": "Alpha drive"})
+        ask_a = next(a.id for a in da.state.live(Ask))
+        db.submit("lane.configured", "lane-b", {"channel": "C-b"})
+        db.submit("lane.asked", "lane-b", {"text": "Beta drive"})
+        ask_b = next(a.id for a in db.state.live(Ask))
+        ch_full = Change(
+            id="acme/alpha#11", wait=OWNER, repo="acme/alpha", number=11, ask=ask_a, lane="lane-a", head=h1, read=h1, active=100.0,
+            title="feat(api): ✨ Add change detail with ghp_1234567890abcdef",
+            body="<!-- internal -->\n## Summary\nUses Authorization: Bearer supersecret999\n\nCo-authored-by: Bot <bot@example.test>",
+            files=("cc_unichat/web.py", "fixtures/sk-1234567890abcdef.txt"),
+            checks={"ci/test": "success", "ci/lint": "failure", "ci/url?token=secretchk99": "success"},
+            base="main", branch="feat/change-detail", staging="https://staging.example/do-not-expose", verdict="red", approval=app_full,
+        )
+        ap_full = Approval(
+            id=app_full, wait=OWNER, ask=ask_a, lane="lane-a", change="acme/alpha#11",
+            doc={"blocks": [{"kind": "change", "change": "acme/alpha#11"}, {"kind": "options", "options": [{"label": APPROVE}, {"label": "Hold"}], "recommended": "Hold", "reason": "ci/lint failed with X-CCU-Token: tokensecret99"}]},
+        )
+        ch_norec = Change(id="acme/alpha#12", wait=OWNER, repo="acme/alpha", number=12, ask=ask_a, lane="lane-a", head=h2, read=h2, active=100.0, staging="https://staging.example/omit", verdict="green", approval=app_norec)
+        ap_norec = Approval(id=app_norec, wait=OWNER, ask=ask_a, lane="lane-a", change="acme/alpha#12", doc={"blocks": [{"kind": "options", "options": [{"label": APPROVE}]}]})
+        ch_stale = Change(id="acme/alpha#13", wait=OWNER, repo="acme/alpha", number=13, ask=ask_a, lane="lane-a", head=h3_new, read=h3_new, active=100.0, title="Stale approval PR", body="Body at new head", base="main", branch="feat/new-head", verdict="green", approval=app_stale)
+        ap_stale = Approval(id=app_stale, wait=OWNER, ask=ask_a, lane="lane-a", change="acme/alpha#13", doc={"blocks": [{"kind": "options", "options": [{"label": APPROVE}, {"label": "Hold"}], "recommended": APPROVE, "reason": "old head was green"}]})
+        ch_unrel = Change(id="acme/other#99", wait=OWNER, repo="acme/other", number=99, ask=None, lane="lane-a", head=h1, read=h1, active=100.0, title="Non-drive PR", body="Must not expose")
+        ch_b = Change(id="acme/beta#21", wait=OWNER, repo="acme/beta", number=21, ask=ask_b, lane="lane-b", head=hb, read=hb, active=100.0, title="Foreign drive PR", body="Foreign secret body", approval=app_b)
+        ap_b = Approval(id=app_b, wait=OWNER, ask=ask_b, lane="lane-b", change="acme/beta#21", doc={"blocks": [{"kind": "options", "options": [{"label": APPROVE}], "recommended": APPROVE, "reason": "foreign"}]})
+        visual_blk = {"kind": "visual", "visual": "mermaid", "source": "graph LR\nA-->B", "caption": "Rollout flow"}
+        dec_doc = {
+            "title": "Pick rollout order",
+            "blocks": [
+                {"kind": "text", "text": "Review changes before shipping."},
+                visual_blk,
+                {"kind": "change", "change": "acme/alpha#11"},
+                {"kind": "change", "change": "acme/alpha#13"},
+                {"kind": "change", "change": "acme/beta#21"},
+                {"kind": "change", "change": "acme/other#99"},
+                {"kind": "change", "change": "acme/missing#404"},
+                {"kind": "options", "options": [{"label": "Ship first"}, {"label": "Wait"}], "recommended": "Ship first", "reason": "Decision-level rationale"},
+            ],
+        }
+        da.submit("decide", ask_a, {"doc": dec_doc})
+        _persist_subjects(store, "drive-a", ch_full, ap_full, ch_norec, ap_norec, ch_stale, ap_stale, ch_unrel)
+        _persist_subjects(store, "drive-b", ch_b, ap_b)
+        da.state, db.state = store.load("drive-a"), store.load("drive-b")
+
+        expected_full = {
+            "title": "feat(api): ✨ Add change detail with …",
+            "body": "<!-- internal -->\n## Summary\nUses Authorization: Bearer …\n\nCo-authored-by: Bot <bot@example.test>",
+            "sections": {
+                "title": "Add change detail with …",
+                "description": "## Summary\nUses Authorization: Bearer …",
+            },
+            "files": ["cc_unichat/web.py", "fixtures/….txt"],
+            "checks": {"ci/test": "success", "ci/lint": "failure", "ci/url?token=…": "success"},
+            "base": "main",
+            "branch": "feat/change-detail",
+            "url": "https://github.com/acme/alpha/pull/11",
+            "recommended": "Hold",
+            "reason": "ci/lint failed with X-CCU-Token: …",
+        }
+        forbidden_bytes = (
+            b"ghp_1234567890abcdef",
+            b"supersecret999",
+            b"sk-1234567890abcdef",
+            b"secretchk99",
+            b"tokensecret99",
+            b"staging.example",
+            b"Foreign secret body",
+            b"Must not expose",
+        )
+
+        # 1. GET /api/drives/drive-a: same-drive indexed reads only, redaction, exact shape, unchanged visual/decision rec, rail list unchanged.
+        opened_drives.clear()
+        code_a, hdrs_a, raw_a = await http_get_full(port, "/api/drives/drive-a")
+        assert code_a == 200 and hdrs_a["cache-control"] == "no-store"
+        assert set(opened_drives) == {"drive-a"}
+        for secret_b in forbidden_bytes:
+            assert secret_b not in raw_a
+        det_a = json.loads(raw_a)
+        assert {a["id"] for a in det_a["approvals"]} == {"acme/alpha#11", "acme/alpha#12", "acme/alpha#13"}
+        assert all(set(a) == {"id", "title", "head", "checks", "approval", "lane", "actions"} for a in det_a["approvals"])
+
+        dec = det_a["decisions"][0]
+        assert dec["recommended"] == "Ship first" and dec["reason"] == "Decision-level rationale"
+        blks = dec["card_blocks"]
+        assert blks[1] == visual_blk
+        assert blks[2] == {"kind": "change", "change": "acme/alpha#11", "change_detail": expected_full}
+        assert blks[3] == {
+            "kind": "change",
+            "change": "acme/alpha#13",
+            "change_detail": {
+                "title": "Stale approval PR",
+                "body": "Body at new head",
+                "sections": {"title": "Stale approval PR", "description": "Body at new head"},
+                "files": [],
+                "checks": {},
+                "base": "main",
+                "branch": "feat/new-head",
+                "url": "https://github.com/acme/alpha/pull/13",
+                "recommended": None,
+                "reason": None,
+            },
+        }
+        assert blks[4] == {"kind": "change", "change": "acme/beta#21", "change_detail": None}
+        assert blks[5] == {"kind": "change", "change": "acme/other#99", "change_detail": None}
+        assert blks[6] == {"kind": "change", "change": "acme/missing#404", "change_detail": None}
+
+        # 2. Scoped lane approval GET detail: preserves outer verdict, exact change_detail, never invents rec/reason, rejects stale/cross-drive/wrong-lane.
+        url_full = f"/api/drives/drive-a/lanes/lane-a/approval?id={quote(app_full, safe='')}"
+        url_norec = f"/api/drives/drive-a/lanes/lane-a/approval?id={quote(app_norec, safe='')}"
+        opened_drives.clear()
+        c_f, h_f, raw_f = await http_get_full(port, url_full)
+        assert c_f == 200 and h_f["cache-control"] == "no-store" and set(opened_drives) == {"drive-a"}
+        for secret_b in forbidden_bytes:
+            assert secret_b not in raw_f
+        ap_f = json.loads(raw_f)
+        assert ap_f["checks"] == "red" and ap_f["actions"] == ["approve"] and ap_f["change_detail"] == expected_full
+
+        c_n, _, raw_n = await http_get_full(port, url_norec)
+        assert c_n == 200 and b"staging.example" not in raw_n
+        ap_n = json.loads(raw_n)
+        assert ap_n["checks"] == "green" and ap_n["change_detail"] == {
+            "title": "",
+            "body": "",
+            "sections": {},
+            "files": [],
+            "checks": {},
+            "base": "",
+            "branch": "",
+            "url": "https://github.com/acme/alpha/pull/12",
+            "recommended": None,
+            "reason": None,
+        }
+        for bad_url in (
+            f"/api/drives/drive-a/lanes/lane-a/approval?id={quote(app_stale, safe='')}",
+            f"/api/drives/drive-a/lanes/lane-b/approval?id={quote(app_b, safe='')}",
+            f"/api/drives/drive-b/lanes/lane-a/approval?id={quote(app_full, safe='')}",
+            f"/api/drives/drive-a/lanes/wrong-lane/approval?id={quote(app_full, safe='')}",
+        ):
+            assert (await http_get_full(port, bad_url))[0] == 404
+
+        # 3. Approval POST authorization & stale head unchanged; once approved, closed approval is no longer substituted.
+        assert (await http_post_full(port, url_full, {"action": "approve", "head": h1, "request_id": "cd-ap-1"}, None))[0] == 403
+        assert (await http_post_full(port, url_full, {"action": "approve", "head": h1, "request_id": "cd-ap-1"}, ch.token, origin="http://other.invalid"))[0] == 403
+        assert (await http_post_full(port, url_full, {"action": "approve", "head": h2, "request_id": "cd-ap-stale"}, ch.token))[0] == 409
+        c_ok, _, b_ok = await http_post_full(port, url_full, {"action": "approve", "head": h1, "request_id": "cd-ap-1"}, ch.token)
+        assert c_ok == 200 and json.loads(b_ok)["approved"] is True
+        assert (await http_get_full(port, url_full))[0] == 404
+        det_after = json.loads((await http_get(port, "/api/drives/drive-a"))[1])
+        cd_after = det_after["decisions"][0]["card_blocks"][2]["change_detail"]
+        assert cd_after["recommended"] is None and cd_after["reason"] is None
+    finally:
+        await ch.close()
+        for d in drives.daemons.values():
+            if d.timer is not None:
+                d.timer.cancel()
+            for t in list(d.running):
+                t.cancel()
+        store.db.close()
 

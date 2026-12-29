@@ -1053,6 +1053,44 @@ def _page_content_bytes(state: State, pg: pages.Page, posts: Mapping[str, Sequen
     return raw, hashlib.sha256(raw).hexdigest()
 
 
+def _doc_recommendation(d: Decision | None) -> tuple[str | None, str | None]:
+    if d is None or not isinstance(d.doc, Mapping):
+        return None, None
+    for b in d.doc.get("blocks") or ():
+        if isinstance(b, Mapping) and b.get("kind") == "options":
+            opts = decision_options(d)
+            labels, by_id = {o["label"] for o in opts}, {o["id"]: o["label"] for o in opts}
+            rec = b.get("recommended")
+            lbl = rec if isinstance(rec, str) and rec in labels else by_id.get(rec) if isinstance(rec, str) else None
+            return (lbl if isinstance(lbl, str) and lbl.strip() else None), (r.strip() if isinstance(r := b.get("reason"), str) and r.strip() else None)
+    return None, None
+
+
+def _exact_approval(state: State, ch: Change, posts: Mapping[str, Sequence[Post]]) -> Approval | None:
+    if not ch.open or ch.status != "open" or not ch.head or not ch.approval or ch.approval != f"{ch.id}@{ch.head[:7]}":
+        return None
+    app = state.subjects.get(ch.approval)
+    return app if isinstance(app, Approval) and app.open and app.change == ch.id and not pages.rejected(state, app, posts) else None
+
+
+def _change_detail(ch: Change, app: Approval | None = None) -> dict[str, Any]:
+    sub = lambda s: SECRET.sub(r"\1…", s)
+    raw = prcard.row(ch.prs[0])
+    rec, reason = _doc_recommendation(app)
+    return {
+        "title": sub(ch.title) if isinstance(ch.title, str) else "",
+        "body": sub(ch.body) if isinstance(ch.body, str) else "",
+        "sections": {k: sub(v) for k in ("title", "description") if isinstance(v := raw.get(k), str) and v},
+        "files": [sub(f) for f in ch.files if isinstance(f, str)],
+        "checks": {sub(k): sub(v) for k, v in ch.checks.items() if isinstance(k, str) and isinstance(v, str)},
+        "base": sub(ch.base) if isinstance(ch.base, str) else "",
+        "branch": sub(ch.branch) if isinstance(ch.branch, str) else "",
+        "url": sub(ch.url) if isinstance(ch.url, str) else "",
+        "recommended": sub(rec) if rec is not None else None,
+        "reason": sub(reason) if reason is not None else None,
+    }
+
+
 def _decision_detail(drive_id: str, state: State, d: Decision, posts: Mapping[str, Sequence[Post]], held: Mapping[str, set[str]]) -> dict[str, Any]:
     cell = lambda v: v.strip() if isinstance(v, str) else str(v) if isinstance(v, int | float) and not isinstance(v, bool) else ""
     norm = lambda s: " ".join(s.strip().strip("`*_").split()).casefold()
@@ -1062,6 +1100,9 @@ def _decision_detail(drive_id: str, state: State, d: Decision, posts: Mapping[st
             blk = {k: b[k] for k in ("kind", *fields) if k in b}
             if "options" in blk:
                 blk["options"] = [{k: o[k] for k in ("label", "detail", "cost") if k in o} for o in blk["options"] if isinstance(o, Mapping)]
+            elif kind == "change":
+                ch = state.subjects.get(cid) if isinstance(cid := b.get("change"), str) else None
+                blk["change_detail"] = _change_detail(ch, _exact_approval(state, ch, posts)) if isinstance(ch, Change) and _in_drive_asks(state, ch.ask) else None
             card_blks.append(blk)
         if kind == "text" and isinstance(t := b.get("text"), str) and t.strip():
             texts.append(t.strip())
@@ -1114,7 +1155,7 @@ def _decision_detail(drive_id: str, state: State, d: Decision, posts: Mapping[st
         "page_url": f"/api/pages/{pg.id}" if pg and split else None,
         "page_content_url": page_content_url,
         "card_blocks": card_blks,
-        "links": _scoped_links(state, posts, card_blks),
+        "links": _scoped_links(state, posts, [{k: v for k, v in b.items() if k != "change_detail"} for b in card_blks]),
     }
 
 
@@ -1461,7 +1502,7 @@ def _load_lane_approval(
             return None
         subs.update(ro.by_ids((app.change,)))
         ch = subs.get(app.change)
-        if not isinstance(ch, Change) or not ch.open or ch.status != "open" or ch.lane != lane_id or ch.approval != approval_id or approval_id != f"{ch.id}@{ch.head[:7]}":
+        if not isinstance(ch, Change) or not ch.open or ch.status != "open" or ch.lane != lane_id or not ch.head or ch.approval != approval_id or approval_id != f"{ch.id}@{ch.head[:7]}":
             return None
         subs.update(ro.by_kind("Ask"))
         subs.update(ro.by_field("about", (approval_id,), ("Post",)))
@@ -1479,6 +1520,7 @@ def _load_lane_approval(
             "checks": ch.verdict or "pending",
             "approval": approval_id,
             "actions": ["approve"] if _approval_eligible(st, ch, app, writable=writable) else [],
+            "change_detail": _change_detail(ch, app),
         }
 
 
