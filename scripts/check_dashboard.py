@@ -2017,8 +2017,8 @@ def _synthetic_blocks_decision() -> dict:
                     "title": "Synthetic cache topology",
                     "nodes": [
                         {"id": "req", "kind": "service", "name": "Router", "role": "Dispatches lookups"},
-                        {"id": "s1", "kind": "store", "name": "Shard A", "medium": "memory"},
-                        {"id": "s2", "kind": "store", "name": "Shard B", "medium": "memory"},
+                        {"id": "s1", "kind": "store", "name": "Shard A", "role": "Holds even keys", "medium": "memory"},
+                        {"id": "s2", "kind": "store", "name": "Shard B", "role": "Holds odd keys", "medium": "memory"},
                     ],
                     "edges": [
                         {"from": "req", "to": "s1", "kind": "sync", "label": "hash even"},
