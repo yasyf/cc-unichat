@@ -34,8 +34,8 @@ from .log import DriveLog, Log
 from .model import WEB, Ask, Decision, Effect, Event, Lane, Post, Record, Ruling, Run, State, Subject, Task, Wait
 from .picture import response
 from .reduce import (
-    HANDLERS, JUDGE_LEASE, MAIN, RULES, Result, current_task_run, digest, drive_of, lane_of, on, owning, route,
-    stopped_msg, task_runs, task_stopped, undo_until,
+    HANDLERS, JUDGE_LEASE, MAIN, RULES, UNDO_PASSED, Result, current_task_run, digest, drive_of, lane_of, on, owning,
+    route, stopped_msg, task_runs, task_stopped, undo_until,
 )
 from .run import SECRET, steps, transcript, transcript_source
 from .threads import placed
@@ -219,6 +219,18 @@ def delivered_at(state: State, d: Decision) -> float | None:
     return d.answered_at if d.answered_at and d.answered_at > 0 else 1.0
 
 
+def _undo_until(state: State, id: str, at: float) -> float | None:
+    dl = undo_until(state, id)
+    return dl if dl is not None and at < dl else None
+
+
+def _approval_undo_until(state: State, app: Approval, at: float) -> float | None:
+    ch = state.subjects.get(app.change)
+    if not isinstance(ch, Change) or not ch.open or ch.status != "open" or ch.approval != app.id:
+        return None
+    return _undo_until(state, app.id, at)
+
+
 def _approval_delivery(state: State, app: Approval) -> dict[str, Any]:
     if (o := _origin(state, app)) is None:
         return {}
@@ -345,7 +357,7 @@ def fingerprints(view: Mapping[str, Any]) -> dict[str, Any]:
     return {
         k: {sk: digest(sv) for sk, sv in items.items()} if (items := keyed(k, v)) is not None else digest(v)
         for k, v in view.items()
-        if k not in ("position", "history", "history_more")
+        if k not in ("position", "history", "history_more", "server_now")
     }
 
 
@@ -1051,11 +1063,11 @@ def drive_detail(
         )[:PAGE]
     )
     past = [
-        {"id": d.id, "title": title(d.doc) or d.title or "", "answer": pages.answer_label(d), "answer_seq": d.answer_seq, "undo_until": undo_until(state, d.id), "delivered_at": delivered_at(state, d)}
+        {"id": d.id, "title": title(d.doc) or d.title or "", "answer": pages.answer_label(d), "answer_seq": d.answer_seq, "undo_until": _undo_until(state, d.id, at), "delivered_at": delivered_at(state, d)}
         for d in past_src
     ]
     approval_delivery = {
-        a.id: {"delivered_at": delivered_at(state, a)}
+        a.id: {"delivered_at": delivered_at(state, a), "undo_until": _approval_undo_until(state, a, at)}
         for a in state.of(Approval)
         if not a.open and a.answer is not None and not pages.rejected(state, a, posts)
     }
@@ -1095,6 +1107,7 @@ def drive_detail(
         "past_decisions": past,
         "history": list(hist["history"]),
         "history_more": hist["more"],
+        "server_now": at,
     }
 
 
@@ -2328,12 +2341,17 @@ class Web:
         if (rule := RULES.get(outcome[0])) and (why := rule(dm.state.subjects, outcome[1], outcome[2])):
             return out(409, {"error": why})
         d = outcome[0] == "decision.undone" and dm.state[outcome[1]]
-        if d and (d.answer_seq is None or d.answer_seq != body.get("answer_seq")):
-            won = {"answer": pages.answer_label(d) if d.answer else None, "answer_seq": d.answer_seq}
-            return out(409, {"error": UNDONE} | won)
+        if d:
+            if d.answer_seq is None or d.answer_seq != body.get("answer_seq"):
+                won = {"answer": pages.answer_label(d) if d.answer else None, "answer_seq": d.answer_seq}
+                return out(409, {"error": UNDONE} | won)
+            if isinstance(d, Approval) and _approval_undo_until(dm.state, d, dm.now()) is None:
+                return out(409, {"error": UNDO_PASSED})
         state = dm.submit(*outcome)
         if outcome[0] == "decision.answered" and state[outcome[1]].answer is None:
             return out(409, {"error": STALE})
+        if outcome[0] == "decision.undone" and not state[outcome[1]].open:
+            return out(409, {"error": UNDONE})
         return out(200, {"seq": state.seq})
 
     async def stream(

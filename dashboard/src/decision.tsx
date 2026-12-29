@@ -45,6 +45,7 @@ export interface DecisionPanelProps {
   driveError?: string | null;
   focusToken?: number;
   receiptScrollToken?: number;
+  nowSec?: number;
   footer?: React.ReactNode;
   onAnswer: (decisionId: string, optionId: string, option: DecisionOption) => void;
   onUndo: (decisionId: string, answerSeq: number) => void;
@@ -94,8 +95,12 @@ const isRedundant = (v: unknown, seen: ReadonlySet<string>) => {
   for (const s of seen) if (s === n || (n.length >= 24 && s.includes(n))) return true;
   return false;
 };
-export const canUndoRetained = (r: { answer_seq?: number | null; undo_until?: number | null } | null | undefined) =>
-  Boolean(r && isPositiveInt(r.answer_seq)) && (r!.undo_until === undefined || (isPositiveSec(r!.undo_until) && Date.now() / 1000 < r!.undo_until));
+export const canUndoRetained = (
+  r: { answer_seq?: number | null; undo_until?: number | null } | null | undefined,
+  nowSec = Date.now() / 1000,
+) =>
+  Boolean(r && isPositiveInt(r.answer_seq)) &&
+  (r!.undo_until === undefined || (isPositiveSec(r!.undo_until) && nowSec < r!.undo_until));
 export const normalizeOptions = (raw: unknown): DecisionOption[] =>
   Array.isArray(raw) ? raw.filter((o): o is DecisionOption => isRecord(o) && typeof o.id === "string" && Boolean(o.id) && typeof o.label === "string" && Boolean(o.label)).map((o) => ({ id: o.id, label: o.label })) : [];
 const blockKey = (b: PageBlock) => JSON.stringify([b.kind, nonEmptyText(b.text), nonEmptyText(b.happened), nonEmptyText(b.matters), b.beats]);
@@ -330,7 +335,7 @@ export const renderCustomTrial = (block: PageBlock): React.ReactNode => <TrialFr
 export function DecisionPanel({
   decision, retainedAnswer = null, notice = null, pendingRetry = null, inFlight = null, loading = false,
   hasDrives = true, hasOtherWaitingDrives = false, drivesError = null, driveError = null,
-  focusToken = 0, receiptScrollToken = 0, footer = null,
+  focusToken = 0, receiptScrollToken = 0, nowSec, footer = null,
   onAnswer, onUndo, onRetry, onRefreshDrive, onRetryLoad,
 }: DecisionPanelProps) {
   const titleRef = React.useRef<HTMLHeadingElement>(null);
@@ -401,7 +406,7 @@ export function DecisionPanel({
     const since = formatTimestampSec(activeDecision.since);
     const options = normalizeOptions(activeDecision.options);
     const lockedForRetry = Boolean(pendingRetry && pendingRetry.payload.id === activeDecision.id);
-    const canUndo = canUndoRetained(retainedAnswer);
+    const canUndo = canUndoRetained(retainedAnswer, nowSec);
     const undoingThis = Boolean(retainedAnswer && inFlight?.kind === "undo" && inFlight.id === retainedAnswer.id);
 
     cardBody = (

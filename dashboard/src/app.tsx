@@ -73,7 +73,10 @@ export function DashboardApp() {
                 notice={board.approval?.notice ?? null}
                 authorized={board.approval?.hasToken ?? false}
                 delivered={Boolean(board.approval?.deliveredAt)}
+                undoUntil={board.approval?.undoUntil}
+                nowSec={board.approval?.serverNow ?? board.nowSec}
                 onApprove={board.postApproval}
+                onUndo={board.undoApproval}
                 onStale={(msg) => { void board.reloadApproval(msg); }}
               />
             </section>
@@ -110,6 +113,7 @@ export function DashboardApp() {
               driveError={board.driveError}
               focusToken={board.focusTitleSeq}
               receiptScrollToken={board.scrollReceiptSeq}
+              nowSec={board.nowSec}
               footer={activeItemId ? (
                 <ItemQuestionsSection
                   driveId={driveId} itemId={activeItemId} itemTitle={activeItemTitle}
