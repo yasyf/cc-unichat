@@ -289,9 +289,10 @@ test("DecisionPanel keeps card change block and distinct extra card text with pa
         options: [{ id: "o1", label: "Approve" }, { id: "o2", label: "Hold" }],
         glance: { tone: "warn", status: "Ready for review", changed: "Added smoke check", next: "Pick option" },
         card_blocks: [
+          { kind: "text", text: "Canary runs 24h before full cutover." },
+          { kind: "text", text: "Flag cleanup lead." },
+          { kind: "text", text: "Additional rollout context." },
           { kind: "change", change: "acme/widgets#7", change_detail: { title: "Rename widget flag", body: "Updates CLI.", files: ["src/cli.py"], checks: { unit: "pass" }, base: "main", branch: "feat/rename", url: "https://github.com/acme/widgets/pull/7", recommended: "Approve", reason: "Flag alias preserved." } },
-          { kind: "text", title: "Canary note", text: "Canary runs 24h before full cutover." },
-          { kind: "text", title: "Repeated page note", text: "Additional rollout context." },
         ],
         page_blocks: [{ kind: "text", text: "Additional rollout context." }],
       }}
@@ -303,7 +304,8 @@ test("DecisionPanel keeps card change block and distinct extra card text with pa
   expect(decHtml).toContain('data-tone="warn"');
   expect(decHtml).toContain("Added smoke check");
   expect(decHtml).toContain('data-change-id="acme/widgets#7"');
-  expect(decHtml).toContain("Canary runs 24h before full cutover.");
+  expect(decHtml.match(/Flag cleanup lead\./g)?.length).toBe(1);
+  expect(decHtml.match(/Canary runs 24h before full cutover\./g)?.length).toBe(1);
   expect(decHtml.match(/Additional rollout context\./g)?.length).toBe(1);
   expect(decHtml.match(/Flag alias preserved\./g)?.length).toBe(1);
 

@@ -2288,7 +2288,8 @@ def _native_drive() -> dict:
         "revision": "rev-n1",
         "card_blocks": [
             story,
-            {"kind": "text", "text": "Card summary line that the page repeats."},
+            {"kind": "text", "text": page_summary},
+            {"kind": "text", "text": "Bucket retention stays 30 days across host swaps."},
             {"kind": "table", "columns": ["Option", "Outlives host"], "rows": [["Bucket", "yes"], ["Host disk", "no"]]},
             {
                 "kind": "options",
@@ -2366,7 +2367,8 @@ def _native_drive() -> dict:
         "bundle": None,
         "revision": "rev-n3",
         "card_blocks": [
-            {"kind": "text", "text": "Card lead that decision.story replaces."},
+            {"kind": "text", "text": "Card caveat: rollout skips the Friday freeze window."},
+            {"kind": "text", "text": story_summary},
             {"kind": "options", "options": [{"label": "Publish"}, {"label": "Hold"}], "recommended": "Publish"},
         ],
         "page_blocks": [
@@ -2430,12 +2432,12 @@ def _run_native_blocks_flow(browser, origin: str, store: SyntheticStore, shot_di
         assert "Copy synthetic logs" in summary
         assert "%" not in summary and " of " not in summary, summary
 
-        # Supporting page blocks render in order, with custom hoisted to trial and options/duplicates dropped
+        # Supporting page blocks render in order, with distinct untitled card text retained once and true duplicates/options dropped
         wraps = page.locator(".decision-blocks")
         assert wraps.count() == 1
         assert wraps.get_attribute("data-source") == "page_blocks"
         kinds = wraps.locator(":scope > .pb-block").evaluate_all("els => els.map((e) => e.dataset.blockKind)")
-        assert kinds == ["text", "compare", "risk", "table"], f"{label}: {kinds}"
+        assert kinds == ["text", "text", "compare", "risk", "table"], f"{label}: {kinds}"
 
         # Distinct story (What happened / Why it matters) leads first, followed by distinct summary once
         lead = page.locator(".decision-lead")
@@ -2470,10 +2472,11 @@ def _run_native_blocks_flow(browser, origin: str, store: SyntheticStore, shot_di
         ]
         assert tops == sorted(tops), f"{label}: shared reading order broken {tops}"
 
-        # No repeated summary, card detail, legacy explanation/tables, or second set of choices
+        # True duplicate summary appears once (in lead); distinct untitled card text appears once (in details); no legacy explanation/tables
         content = page.locator("#decision-content").inner_text()
         assert content.count("The synthetic collector stays as it is") == 1
-        assert "Card summary line" not in content
+        assert content.count("Bucket retention stays 30 days across host swaps.") == 1
+        assert "Bucket retention stays 30 days across host swaps." not in lead.inner_text()
         assert "Legacy explanation" not in content
         assert "legacy table row" not in content
         assert page.locator(".decision-explanation").count() == 0
@@ -2499,7 +2502,7 @@ def _run_native_blocks_flow(browser, origin: str, store: SyntheticStore, shot_di
         assert tbl_fold.locator(".pb-fold-cue").is_visible()
 
         # {url|label} links and a relative page_url
-        why = wraps.locator(".pb-block[data-block-kind='text']")
+        why = wraps.locator(".pb-block[data-block-kind='text']", has_text="the log note")
         assert why.locator("a[href='https://docs.example/logs']").inner_text() == "the log note"
         assert why.locator("a[href='/pages/dec-8']").inner_text() == "the earlier pick"
         assert page.locator(".decision-page-link").get_attribute("href") == "/pages/dec-7"
@@ -2566,7 +2569,9 @@ def _run_native_blocks_flow(browser, origin: str, store: SyntheticStore, shot_di
         assert story_tops == sorted(story_tops), f"{label}: story layout out of order {story_tops}"
         story_content = page.locator("#decision-content").inner_text()
         assert story_content.count("Head summary links") == 1
-        assert "Card lead that decision.story replaces." not in story_content
+        # Run 879041 regression: first untitled server-shaped card paragraph stays visible once in details while story leads first and true duplicate story_summary appears once.
+        assert story_content.count("Card caveat: rollout skips the Friday freeze window.") == 1
+        assert "Card caveat: rollout skips the Friday freeze window." not in page.locator(".decision-lead").inner_text()
         for raw_ref in ("{dec-42|", "{doc-runbook|", "{dec-77|", "{page-dec-99|", "{bad-js|"):
             assert raw_ref not in story_content, f"{label}: raw ref leaked: {raw_ref}"
         for plain in ("unsaved note", "missing page", "pending draft", "unlisted page", "unsafe ref"):
@@ -2577,7 +2582,7 @@ def _run_native_blocks_flow(browser, origin: str, store: SyntheticStore, shot_di
         story_kinds = page.locator(".decision-blocks > .pb-block").evaluate_all(
             "els => els.map((e) => e.dataset.blockKind)"
         )
-        assert story_kinds == ["text"], f"{label}: {story_kinds}"
+        assert story_kinds == ["text", "text"], f"{label}: {story_kinds}"
         assert page.locator(".decision-blocks a[href='/api/pages/page-dec-42']").inner_text() == "brief copy"
         assert page.locator(".decision-blocks a[href='https://docs.example/runbook']").inner_text() == "ops guide"
         assert page.locator(".decision-blocks a").count() == 2
@@ -2592,6 +2597,9 @@ def _run_native_blocks_flow(browser, origin: str, store: SyntheticStore, shot_di
         assert page.evaluate(
             "document.documentElement.scrollWidth <= document.documentElement.clientWidth"
         ), f"Horizontal overflow on story/links {label}"
+        if shot_dir:
+            page.evaluate("window.scrollTo(0, 0)")
+            page.screenshot(path=str(shot_dir / f"{label}-06b-native-story-card-text.png"), full_page=True)
 
         # Audit 876273 regression: distinct card Mermaid visual stays visible alongside page_blocks
         with store.lock:

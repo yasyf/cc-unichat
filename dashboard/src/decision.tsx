@@ -229,10 +229,9 @@ function deriveDecisionView(decision: DecisionItem, keepOptions = false) {
       for (const f of [b.text, b.status, b.changed, b.next, b.caption, b.reason]) { const n = normText(f); if (n) representedTexts.add(n); }
     }
   }
-  const supersededCardLead = hasPage && summaryText ? card.find((b) => b?.kind === "text" && !nonEmptyText(b.title)) ?? null : null;
   const cardExtras = hasPage
     ? card.filter((b) => {
-      if (!b || typeof b !== "object" || usedCardBlocks.has(b) || b === supersededCardLead || isDupLead(b)) return false;
+      if (!b || typeof b !== "object" || usedCardBlocks.has(b) || isDupLead(b)) return false;
       const sig = visualSig(b);
       if (sig !== null) return !pageVisualSigs!.has(sig);
       if (b.kind === "text" || b.kind === "callout" || b.kind === "risk") {
