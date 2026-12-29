@@ -327,9 +327,22 @@ class SyntheticStore:
             self.post_delay_s = 0.0
             self.drive_delays_s: dict[str, float] = {}
             self.approvable = APPROVAL | {"lane_id": "approve-lane", "actions": ["approve"]}
+            self.extra_approvals: list[dict] = []
             self.approvals: list[dict[str, str]] = []
             self.approve_replies: list[str] = []
             self.approval_token: str | None = None
+            self.linked_pages: dict[tuple[str, str], dict] = {
+                ("orbiter", "page-dec-45"): {
+                    "id": "page-dec-45",
+                    "title": "Rollout checklist",
+                    "story": "Synthetic rollout checklist for US-West mirror.",
+                    "glance": {"tone": "info", "status": "Ready", "changed": "Verified mirror", "next": "Pick target"},
+                    "page_blocks": [{"kind": "text", "text": "Synthetic read-only page for page-dec-45"}],
+                    "links": {},
+                }
+            }
+            self.linked_page_delays_s: dict[tuple[str, str], float] = {}
+            self.linked_page_requests: list[str] = []
             self.stream_seq: dict[str, int] = {}
             self.stream_history: dict[str, list[dict]] = {}
             self.stream_requests: list[dict] = []
@@ -602,7 +615,19 @@ class SyntheticStore:
 
     def approval(self, key: tuple) -> dict | None:
         with self.lock:
-            return next((dict(a) for a in (APPROVAL, self.approvable) if key == (a["drive_id"], a["lane_id"], [a["approval"]])), None)
+            return next(
+                (copy.deepcopy(a) for a in (APPROVAL, self.approvable, *self.extra_approvals) if key == (a["drive_id"], a["lane_id"], [a["approval"]])),
+                None,
+            )
+
+    def linked_page(self, drive_id: str, page_id: str) -> dict | None:
+        with self.lock:
+            delay = self.linked_page_delays_s.get((drive_id, page_id), 0.0)
+        if delay > 0:
+            time.sleep(delay)
+        with self.lock:
+            item = self.linked_pages.get((drive_id, page_id))
+            return copy.deepcopy(item) if item is not None else None
 
     def set_approval_token(self, token: str | None) -> None:
         with self.lock:
@@ -622,8 +647,11 @@ class SyntheticStore:
         time.sleep(delay)
         with self.lock:
             self.approvals.append(dict(body))
-            a = self.approvable
-            if key != (a["drive_id"], a["lane_id"], [a["approval"]]):
+            a = next(
+                (cand for cand in (self.approvable, *self.extra_approvals) if key == (cand["drive_id"], cand["lane_id"], [cand["approval"]])),
+                None,
+            )
+            if a is None:
                 return 404, {"error": "not_found"}
             receipt = {"request_id": body["request_id"], "head": body["head"], "action": "approve", "approved": True}
             match self.approve_replies.pop(0) if self.approve_replies else "ok":
@@ -796,13 +824,42 @@ def _make_server(store: SyntheticStore) -> ThreadingHTTPServer:
                 else:
                     self._send_json(200, item)
                 return
-            if path.startswith("/api/pages/page-dec-") and path[20:].isdigit():
-                self._send(
-                    200,
-                    f"Synthetic read-only page for {path[11:]}\n".encode("utf-8"),
-                    "text/plain; charset=utf-8",
-                    {"Cache-Control": "no-store"},
-                )
+            if path.startswith("/api/pages/"):
+                page_id = unquote(path[11:])
+                qs = parse_qs(urlsplit(self.path).query, keep_blank_values=True)
+                qdrive = qs["drive"][0] if "drive" in qs else None
+                as_json = qs.get("format") == ["json"]
+                if not re.fullmatch(r"page-[A-Za-z0-9._-]+", page_id):
+                    self._send_json(404, {"error": "not_found"})
+                    return
+                if as_json:
+                    with store.lock:
+                        store.linked_page_requests.append(self.path)
+                    if qdrive is not None and not qdrive:
+                        self._send_json(400, {"error": "invalid_drive"})
+                        return
+                    item = store.linked_page(qdrive or "", page_id)
+                    if item is None:
+                        self._send_json(404, {"error": "not_found"})
+                    else:
+                        self._send(
+                            200,
+                            json.dumps(item).encode("utf-8"),
+                            "application/json; charset=utf-8",
+                            {"Cache-Control": "no-store", "X-Content-Type-Options": "nosniff"},
+                        )
+                    return
+                if (page_id.startswith("page-dec-") and page_id[9:].isdigit()) or (
+                    qdrive and store.linked_page(qdrive, page_id) is not None
+                ):
+                    self._send(
+                        200,
+                        f"<!doctype html><html><body><main><h1>Synthetic read-only page for {page_id}</h1></main></body></html>\n".encode("utf-8"),
+                        "text/html; charset=utf-8",
+                        {"Cache-Control": "no-store"},
+                    )
+                    return
+                self._send_json(404, {"error": "not_found"})
                 return
             if path == "/api" or path.startswith("/api/"):
                 self._send_json(404, {"error": "not_found"})
@@ -1069,22 +1126,26 @@ def _assert_orbiter_oldest_evidence(page, *, is_phone: bool) -> None:
 
 def _assert_inline_link_opens_without_submit(ctx, page, origin: str, store: SyntheticStore) -> None:
     calls_before = len(store.calls)
-    expected_url = f"{origin}/api/pages/page-dec-45"
     link = page.locator(".option-item[data-choice='US-West'] .option-consequence a.inline-page-link")
+    link.click()
+    page.locator("#linked-page-content .linked-page-title", has_text="Rollout checklist").wait_for(state="visible", timeout=5000)
+    assert "Synthetic read-only page for page-dec-45" in page.locator("#linked-page-content").inner_text()
+    assert len(store.calls) == calls_before, "Clicking inline page link must never submit an answer"
+    expected_html = f"{origin}/api/pages/page-dec-45?drive=orbiter"
     with ctx.expect_page() as popup_info:
-        link.click()
+        page.locator(".linked-page-html-link").click()
     popup = popup_info.value
     try:
-        popup.wait_for_url(expected_url, wait_until="domcontentloaded", timeout=5000)
+        popup.wait_for_url(expected_html, wait_until="domcontentloaded", timeout=5000)
     except PlaywrightTimeoutError as exc:
         raise AssertionError(
-            f"Popup did not reach {expected_url!r}; observed URL: {popup.url!r}"
+            f"Popup did not reach {expected_html!r}; observed URL: {popup.url!r}"
         ) from exc
-    assert popup.url == expected_url, f"Expected popup URL {expected_url!r}; observed URL: {popup.url!r}"
     assert "Synthetic read-only page for page-dec-45" in popup.locator("body").inner_text()
     popup.close()
-    assert len(store.calls) == calls_before, "Clicking inline page link must never submit an answer"
-    assert page.locator(".decision-title").inner_text() == "Pick staging region for synthetic rollout"
+    page.locator(".linked-page-back-link").click()
+    page.locator(".decision-title", has_text="Pick staging region for synthetic rollout").wait_for(state="visible", timeout=5000)
+    assert len(store.calls) == calls_before, "Navigating linked page must never submit an answer"
     assert page.locator("#status-banner").is_hidden()
 
 
@@ -4543,6 +4604,321 @@ def _run_shortcuts_flow(browser, origin: str, store: SyntheticStore, screenshots
             auth_ctx.close()
 
 
+def _run_card_parity_flow(browser, origin: str, store: SyntheticStore, shot_dir: Path | None) -> None:
+    """Change details on both entry points, null detail, full linked pages with HTML fallback & isolation, and glance tone/changed."""
+    drive_id = "drive:parity"
+    other_id = "drive:other"
+    pr_head = "abcdef0123456789abcdef0123456789abcdef01"
+    pr_approval_id = "acme/widgets#12@abcdef0"
+    null_approval_id = "acme/widgets#13@1122334"
+    change_detail = {
+        "title": "Raw title superseded",
+        "body": "Raw body superseded by sections.description",
+        "sections": {
+            "title": "Rename synthetic widget flag",
+            "description": (
+                "Renames `--old-flag` to `--widget-flag` across CLI and tests.\n\n"
+                "- Preserves compatibility alias for one release\n"
+                "- Benchmarks documented in {page-report-1|Rich benchmark report}"
+            ),
+        },
+        "files": ["src/flags.py", "tests/test_flags.py"],
+        "checks": {"unit": "pass", "lint": "pass", "smoke": "fail"},
+        "base": "main",
+        "branch": "feat/widget-flag",
+        "url": "https://github.com/acme/widgets/pull/12",
+        "recommended": "Approve",
+        "reason": "Backwards-compatible alias keeps existing scripts working.",
+        "staging": "https://staging.example/should-not-appear",
+    }
+
+    for label, viewport, is_mobile in (
+        ("phone", {"width": 390, "height": 844}, True),
+        ("desktop", {"width": 1280, "height": 800}, False),
+    ):
+        store.reset()
+        token = f"synthetic-parity-{secrets.token_hex(12)}"
+        store.set_approval_token(token)
+        with store.lock:
+            dec_change = {
+                "id": "dec-parity-1",
+                "title": "Merge synthetic widget flag rename?",
+                "story": "CLI flag cleanup ready for decision.",
+                "glance": {
+                    "tone": "warn",
+                    "status": "Ready for review",
+                    "changed": "Added smoke check coverage",
+                    "next": "Inspect {page-report-1|Rich benchmark report}",
+                },
+                "recommended": "Approve",
+                "reason": "Backwards-compatible alias keeps existing scripts working.",
+                "options": [_opt("opt-approve", "Approve"), _opt("opt-hold", "Hold")],
+                "since": 1700001000,
+                "revision": "rev-p1",
+                "card_blocks": [
+                    {"kind": "change", "change": "acme/widgets#12", "change_detail": change_detail},
+                    {"kind": "visual", "visual": "mermaid", "source": "flowchart LR\n  CLI[CLI flag] --> Alias[Compat alias]", "caption": "Card flag flow"},
+                    {"kind": "options", "recommended": "Approve", "reason": "Backwards-compatible alias keeps existing scripts working.", "options": [{"label": "Approve"}, {"label": "Hold"}]},
+                ],
+                "page_blocks": [{"kind": "text", "text": "Additional rollout context from page blocks."}],
+                "links": {
+                    "page-report-1": "/api/pages/page-report-1",
+                    "page-withdrawn": None,
+                },
+                "page_url": "/api/pages/page-dec-120",
+            }
+            dec_null = {
+                "id": "dec-parity-null",
+                "title": "Review change with unavailable detail",
+                "options": [_opt("opt-ok", "Acknowledge")],
+                "since": 1700002000,
+                "revision": "rev-p2",
+                "card_blocks": [{"kind": "change", "change": "acme/widgets#13", "change_detail": None}],
+                "links": {},
+            }
+            split_dec, split_asset = _split_decision_page(drive_id, dec_change)
+            if split_asset:
+                store.page_contents[split_asset[0]] = split_asset[1]
+            store.items = {
+                drive_id: {
+                    "id": drive_id,
+                    "name": "Parity Drive",
+                    "waiting": 2,
+                    "active": True,
+                    "state": "waiting",
+                    "position": 10,
+                    "decisions": [split_dec, dec_null],
+                    "approvals": [
+                        {
+                            "id": "acme/widgets#12",
+                            "title": "Rename synthetic widget flag",
+                            "head": pr_head,
+                            "checks": "green",
+                            "approval": pr_approval_id,
+                            "lane": "parity-lane",
+                            "actions": ["approve"],
+                        }
+                    ],
+                    "counts": {"review": 1},
+                    "running": [],
+                    "spend": None,
+                },
+                other_id: {
+                    "id": other_id,
+                    "name": "Other Drive",
+                    "waiting": 0,
+                    "active": True,
+                    "state": "idle",
+                    "position": 3,
+                    "decisions": [],
+                    "counts": {},
+                    "running": [],
+                    "spend": None,
+                },
+            }
+            store.extra_approvals = [
+                {
+                    "drive_id": drive_id,
+                    "drive_title": "Parity Drive",
+                    "lane_id": "parity-lane",
+                    "lane_title": "Synthetic parity lane",
+                    "id": "acme/widgets#12",
+                    "title": "Rename synthetic widget flag",
+                    "head": pr_head,
+                    "checks": "green",
+                    "approval": pr_approval_id,
+                    "actions": ["approve"],
+                    "change_detail": copy.deepcopy(change_detail),
+                },
+                {
+                    "drive_id": drive_id,
+                    "drive_title": "Parity Drive",
+                    "lane_id": "null-lane",
+                    "lane_title": "Synthetic null detail lane",
+                    "id": "acme/widgets#13",
+                    "title": "Unavailable detail PR",
+                    "head": "11223344556677889900aabbccddeeff11223344",
+                    "checks": "pending",
+                    "approval": null_approval_id,
+                    "actions": ["approve"],
+                    "change_detail": None,
+                },
+            ]
+            store.linked_pages[(drive_id, "page-report-1")] = {
+                "id": "page-report-1",
+                "title": "Rich benchmark report",
+                "story": "Benchmark walkthrough with {page-report-2|Appendix} and {page-withdrawn|Withdrawn note}.",
+                "glance": {
+                    "tone": "info",
+                    "status": "Complete",
+                    "changed": "Added throughput chart",
+                    "next": "Compare {page-report-2|Appendix}",
+                },
+                "page_blocks": [
+                    {"kind": "visual", "visual": "chart", "source": json.dumps({"data": [{"x": "Old", "y": 14}, {"x": "New", "y": 28}]}), "caption": "Throughput chart"},
+                    {"kind": "table", "title": "Metrics", "columns": ["Metric", "Value"], "rows": [["P95", "12 ms"]]},
+                    {"kind": "links", "title": "Related", "items": [
+                        {"label": "Docs", "target": "https://docs.example/run"},
+                        {"label": "Appendix", "target": "page-report-2"},
+                        {"label": "Withdrawn", "target": "page-withdrawn"},
+                        {"label": "Foreign", "target": "page-foreign"},
+                        {"label": "Unsafe", "href": "javascript:alert(1)"},
+                    ]},
+                ],
+                "links": {
+                    "page-report-2": "/api/pages/page-report-2",
+                    "page-withdrawn": None,
+                    "page-foreign": None,
+                    "https://docs.example/run": "https://docs.example/run",
+                },
+            }
+            store.linked_pages[(drive_id, "page-report-2")] = {
+                "id": "page-report-2",
+                "title": "Appendix",
+                "story": None,
+                "glance": None,
+                "page_blocks": [],
+                "links": {},
+            }
+            store.linked_pages[(drive_id, "page-slow")] = {
+                "id": "page-slow",
+                "title": "Slow synthetic page",
+                "story": "SHOULD_NOT_LEAK_AFTER_SWITCH",
+                "glance": {"tone": "bad", "status": "Delayed", "changed": "Late payload"},
+                "page_blocks": [{"kind": "text", "text": "LATE_BODY_SENTINEL"}],
+                "links": {},
+            }
+            store.linked_page_delays_s[(drive_id, "page-slow")] = 0.45
+
+        ctx = browser.new_context(viewport=viewport, is_mobile=is_mobile, has_touch=is_mobile)
+        page = ctx.new_page()
+        bad_requests, page_errors = _attach_guards(page, origin)
+
+        # 1. Decision card with kind:change, glance tone/changed, page_blocks, and card visual
+        page.goto(f"{origin}/", wait_until="networkidle")
+        page.locator(".decision-title", has_text="Merge synthetic widget flag rename?").wait_for(state="visible", timeout=5000)
+        page.locator(".change-detail[data-change-id='acme/widgets#12']").wait_for(state="visible", timeout=5000)
+        glance = page.locator(".decision-glance .pb-glance")
+        assert glance.get_attribute("data-tone") == "warn"
+        glance_text = glance.inner_text()
+        assert "Ready for review" in glance_text and "Added smoke check coverage" in glance_text, glance_text
+        card_text = page.locator("#decision-content").inner_text()
+        assert "Rename synthetic widget flag" in card_text and "Raw title superseded" not in card_text
+        assert "Renames --old-flag to --widget-flag" in card_text and "Raw body superseded" not in card_text
+        assert "staging.example" not in card_text and "should-not-appear" not in card_text
+        assert "feat/widget-flag" in card_text and "main" in card_text
+        assert "Checks (2/3 passed, 1 failed)" in card_text and "src/flags.py" in card_text
+        assert "Additional rollout context from page blocks." in card_text
+        assert card_text.count("Backwards-compatible alias keeps existing scripts working.") == 1
+        assert page.locator(".change-detail .change-detail-recommendation").count() == 0
+        assert page.locator(".change-detail a.change-detail-url").get_attribute("href") == "https://github.com/acme/widgets/pull/12"
+        assert page.locator("#decision-content svg.pb-svg-diagram").count() >= 1
+        assert page.locator("#context-card .change-detail").count() == 0
+        assert page.evaluate("document.documentElement.scrollWidth <= document.documentElement.clientWidth")
+        if shot_dir:
+            page.screenshot(path=str(shot_dir / f"{label}-10-change-card-glance.png"), full_page=True)
+
+        # 2. Null change_detail on kind:change keeps change id and shows unavailable note
+        page.locator(".waiting-item[data-decision-id='dec-parity-null']").click()
+        null_card = page.locator(".change-detail[data-change-id='acme/widgets#13'][data-change-detail='unavailable']")
+        null_card.wait_for(state="visible", timeout=5000)
+        assert "acme/widgets#13" in null_card.inner_text()
+        assert "Change details unavailable." in null_card.inner_text()
+
+        # 3. Full linked page from decision glance/body + nested links + null links + HTML fallback
+        page.locator(".waiting-item[data-decision-id='dec-parity-1']").click()
+        page.locator(".decision-glance a[href='/api/pages/page-report-1']").click()
+        page.locator("#linked-page-content .linked-page-title", has_text="Rich benchmark report").wait_for(state="visible", timeout=5000)
+        assert "/api/pages/page-report-1?drive=drive%3Aparity&format=json" in store.linked_page_requests
+        lp_glance = page.locator("#linked-page-content .pb-glance")
+        assert lp_glance.get_attribute("data-tone") == "info"
+        assert "Added throughput chart" in lp_glance.inner_text()
+        assert page.locator("#linked-page-content svg.pb-svg-chart rect").count() >= 2
+        assert "12 ms" in page.locator("#linked-page-content .evidence-table").inner_text()
+        assert page.locator("#linked-page-content a[href='https://docs.example/run']").count() == 1
+        assert page.locator("#linked-page-content a[href^='javascript:']").count() == 0
+        assert page.locator("#linked-page-content a[href*='page-withdrawn'], #linked-page-content a[href*='page-foreign']").count() == 0
+        assert "Withdrawn note" in page.locator("#linked-page-content").inner_text()
+        assert page.evaluate("document.documentElement.scrollWidth <= document.documentElement.clientWidth")
+        if shot_dir:
+            page.screenshot(path=str(shot_dir / f"{label}-12-linked-page.png"), full_page=True)
+
+        # HTML fallback link omits format=json
+        html_link = page.locator(".linked-page-html-link")
+        assert html_link.get_attribute("href") == "/api/pages/page-report-1?drive=drive%3Aparity"
+        with ctx.expect_page() as popup_info:
+            html_link.click()
+        popup = popup_info.value
+        popup.wait_for_url(f"{origin}/api/pages/page-report-1?drive=drive%3Aparity", wait_until="domcontentloaded", timeout=5000)
+        assert "Synthetic read-only page for page-report-1" in popup.locator("body").inner_text()
+        popup.close()
+
+        # Nested linked page carries explicit encoded drive & format=json
+        page.locator("#linked-page-content .pb-links-list a[href='/api/pages/page-report-2']").click()
+        page.locator("#linked-page-content .linked-page-title", has_text="Appendix").wait_for(state="visible", timeout=5000)
+        assert "/api/pages/page-report-2?drive=drive%3Aparity&format=json" in store.linked_page_requests
+        assert "No additional details on this page." in page.locator("#linked-page-content").inner_text()
+
+        # Late response race: slow page replaced by fast page before slow resolves
+        page.evaluate("location.hash = '#/drives/drive%3Aparity/pages/page-slow'")
+        page.evaluate("location.hash = '#/drives/drive%3Aparity/pages/page-report-2'")
+        page.locator("#linked-page-content .linked-page-title", has_text="Appendix").wait_for(state="visible", timeout=5000)
+        time.sleep(0.55)
+        assert page.locator("#linked-page-content .linked-page-title").inner_text() == "Appendix"
+        assert "SHOULD_NOT_LEAK_AFTER_SWITCH" not in page.locator("main").inner_text()
+
+        # Drive-switch isolation: slow linked page on Parity Drive aborted/ignored when switching to Other Drive
+        page.evaluate("location.hash = '#/drives/drive%3Aparity/pages/page-slow'")
+        _switch_drive(page, other_id)
+        page.locator("#drive-name", has_text="Other Drive").wait_for(state="visible", timeout=5000)
+        time.sleep(0.55)
+        assert page.locator("#linked-page-content").count() == 0
+        assert "SHOULD_NOT_LEAK_AFTER_SWITCH" not in page.locator("main").inner_text()
+        assert "LATE_BODY_SENTINEL" not in page.locator("main").inner_text()
+
+        # 4. Scoped Approval detail GET with change_detail (unauth -> read-only, single shared renderer)
+        approval_url = f"{origin}/#/drives/drive%3Aparity/lanes/parity-lane/approval?id={quote(pr_approval_id, safe='')}"
+        page.goto(approval_url, wait_until="networkidle")
+        page.locator(".approval-title", has_text="Rename synthetic widget flag").wait_for(state="visible", timeout=5000)
+        assert page.locator(".approval-facts td").all_inner_texts() == [
+            "Pull request", "acme/widgets#12", "Head", pr_head[:12], "Checks", "green",
+        ]
+        ap_text = page.locator("#decision-panel").inner_text()
+        assert ap_text.count("Rename synthetic widget flag") == 1
+        assert "Renames --old-flag to --widget-flag" in ap_text and "Raw body superseded" not in ap_text
+        assert "staging.example" not in ap_text
+        assert "Checks (2/3 passed, 1 failed)" in ap_text and "src/flags.py" in ap_text
+        assert "Backwards-compatible alias keeps existing scripts working." in ap_text
+        assert page.locator(".approval-approve").count() == 0
+        assert page.evaluate("document.documentElement.scrollWidth <= document.documentElement.clientWidth")
+        if shot_dir:
+            page.screenshot(path=str(shot_dir / f"{label}-11-approval-change-detail.png"), full_page=True)
+        assert not bad_requests and not page_errors, (bad_requests, page_errors)
+        ctx.close()
+
+        # Authorized approval path: single Approve button with head/auth guard + null change_detail approval
+        auth_ctx = browser.new_context(viewport=viewport, is_mobile=is_mobile, has_touch=is_mobile)
+        auth_ctx.add_init_script(
+            f"if (window === window.top && location.origin === {json.dumps(origin)}) "
+            f"window.__ccuTestApprovalToken = {json.dumps(token)};"
+        )
+        page = auth_ctx.new_page()
+        ap_bad, ap_errs = _attach_guards(page, origin)
+        page.goto(approval_url, wait_until="networkidle")
+        assert page.locator(".approval-approve").count() == 1
+        page.locator(".approval-approve").click()
+        page.locator(".approval-title ~ [role=status]", has_text=f"Approved head {pr_head[:12]}.").wait_for(timeout=5000)
+        assert page.locator(".approval-approve").count() == 0
+        assert len(store.approvals) == 1 and store.approvals[0]["head"] == pr_head
+
+        null_url = f"{origin}/#/drives/drive%3Aparity/lanes/null-lane/approval?id={quote(null_approval_id, safe='')}"
+        page.goto(null_url, wait_until="networkidle")
+        page.locator(".change-detail[data-change-detail='unavailable']").wait_for(state="visible", timeout=5000)
+        assert page.locator(".approval-approve").count() == 1
+        assert not ap_bad and not ap_errs, (ap_bad, ap_errs)
+        auth_ctx.close()
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="Verify dashboard/ on phone and desktop viewports.")
     parser.add_argument("--screenshots-dir", type=Path, default=None)
@@ -4591,6 +4967,7 @@ def main() -> int:
                 _run_undo_flow(browser, origin, store)
                 _run_qualifiers_flow(browser, origin, store, args.screenshots_dir)
                 _run_approval_flow(browser, origin, store, args.screenshots_dir)
+                _run_card_parity_flow(browser, origin, store, args.screenshots_dir)
                 _run_stream_flow(browser, origin, store)
                 _run_trial_contrast_flow(browser, origin, store)
                 _run_trial_dark_controls_flow(browser, origin, store)

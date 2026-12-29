@@ -2,8 +2,8 @@ import * as React from "react";
 import { createRequestId, fetchJson, isPositiveInt, isPositiveSec, isRecord, nonEmptyText, normalizePastDecisions, pickDefaultDriveId, readCcuToken, type DriveHeaderProps, type DriveSummaryItem, type PastDecision } from "./types";
 import type { ActionResult, AskPayload, QuestionPayload, StopPayload } from "./actions";
 import type { ApprovalDetail, ApproveRequest, ApproveResult, DriveContextData } from "./context";
-import { canUndoRetained, normalizeOptions, type DecisionGlance, type DecisionItem, type DecisionNotice, type DecisionOption } from "./decision";
-import { mergeLinkMaps, type PageBlock } from "./blocks";
+import { canUndoRetained, normalizeOptions, type DecisionGlance, type DecisionItem, type DecisionNotice, type DecisionOption, type LinkedPageData } from "./decision";
+import { mergeLinkMaps, type LinkMap, type PageBlock } from "./blocks";
 
 type BoardNotice = DecisionNotice & { receipt?: number; option_id?: string; label?: string };
 
@@ -32,10 +32,15 @@ type InFlightAction =
   | { kind: "approve"; url: string; head: string; request_id: string };
 type BoardRoute =
   | { kind: "drive"; driveId: string | null }
-  | { kind: "approval"; drive: string; lane: string; id: string };
+  | { kind: "approval"; drive: string; lane: string; id: string }
+  | { kind: "page"; drive: string; pageId: string };
 interface ApprovalViewState {
   loading: boolean; status: number | null; data: ApprovalDetail | null;
   notice: string | null; hasToken: boolean; driveId: string;
+}
+interface LinkedPageViewState {
+  driveId: string; pageId: string; loading: boolean; status: number | null;
+  data: LinkedPageData | null; error: string | null;
 }
 interface PageContentPayload {
   page_blocks: PageBlock[]; story: string | null;
@@ -46,7 +51,7 @@ interface BoardState {
   selectedDriveId: string | null; driveData: BoardDriveData | null; driveLoading: boolean; driveError: string | null;
   selectedDecisionId: string | null; retainedAnswer: RetainedAnswer | null; inFlight: InFlightAction | null;
   pendingRetry: PendingRetry | null; notice: BoardNotice | null; approval: ApprovalViewState | null;
-  focusTitleSeq: number; scrollReceiptSeq: number;
+  linkedPage: LinkedPageViewState | null; focusTitleSeq: number; scrollReceiptSeq: number;
 }
 export interface UseBoardOptions { initialApprovalToken?: string; }
 
@@ -54,6 +59,7 @@ interface InternalRefs {
   mounted: boolean; rowOrder: string[]; pageCacheVersion: number;
   drivesListSeq: number; driveFetchSeq: number; driveAbort: AbortController | null;
   pageFetchSeq: number; pageAbort: AbortController | null;
+  linkedPageSeq: number; linkedPageAbort: AbortController | null;
   stream: EventSource | null; streamDriveId: string | null; streamSawSnapshot: boolean;
   streamLastEventId: string; streamPendingDriveId: string | null;
   approvalSeq: number; approvalToken: string;
@@ -62,7 +68,9 @@ interface InternalRefs {
 
 const PAGE_CONTENT_URL_RE = /^\/api\/drives\/[^/?#]+\/pages\/[^/?#]+\/[0-9a-f]{64}$/;
 const APPROVAL_HASH_RE = /^#\/drives\/([^/?#]+)\/lanes\/([^/?#]+)\/approval\?id=([^&#]+)$/;
+const PAGE_HASH_RE = /^#\/drives\/([^/?#]+)\/pages\/([^/?#]+)\/?$/;
 const DRIVE_HASH_RE = /^#\/drives\/([^/?#]+)\/?$/;
+const LINKED_PAGE_ID_RE = /^page-[A-Za-z0-9._-]+$/;
 
 // Content-addressed immutable page cache keyed only by page_content_url; never caches drives/decisions/tokens/answers.
 const pageContentCache = new Map<string, PageContentPayload>();
@@ -71,6 +79,10 @@ const isAbort = (err: unknown): boolean => err instanceof Error && err.name === 
 const safeDecode = (raw: string): string => { try { return decodeURIComponent(raw); } catch { return raw; } };
 const approvalUrl = (drive: string, lane: string, id: string): string =>
   `/api/drives/${encodeURIComponent(safeDecode(drive))}/lanes/${encodeURIComponent(safeDecode(lane))}/approval?id=${encodeURIComponent(safeDecode(id))}`;
+export const linkedPageJsonUrl = (driveId: string, pageId: string): string =>
+  `/api/pages/${encodeURIComponent(pageId)}?drive=${encodeURIComponent(driveId)}&format=json`;
+export const linkedPageRouteHref = (driveId: string, pageId: string): string =>
+  `#/drives/${encodeURIComponent(driveId)}/pages/${encodeURIComponent(pageId)}`;
 
 export function isValidPageContentUrl(url: unknown): url is string {
   return typeof url === "string" && PAGE_CONTENT_URL_RE.test(url) && !url.split("/").includes("..");
@@ -79,6 +91,8 @@ export function isValidPageContentUrl(url: unknown): url is string {
 export function parseRoute(hash: string): BoardRoute {
   const m = APPROVAL_HASH_RE.exec(hash || "");
   if (m) return { kind: "approval", drive: m[1], lane: m[2], id: m[3] };
+  const p = PAGE_HASH_RE.exec(hash || "");
+  if (p) return { kind: "page", drive: p[1], pageId: p[2] };
   const d = DRIVE_HASH_RE.exec(hash || "");
   return { kind: "drive", driveId: d ? safeDecode(d[1]) : null };
 }
@@ -169,7 +183,7 @@ export function useBoard(options: UseBoardOptions = {}) {
       drives: [], drivesLoading: true, drivesError: null,
       selectedDriveId: null, driveData: null, driveLoading: false, driveError: null,
       selectedDecisionId: null, retainedAnswer: null, inFlight: null, pendingRetry: null, notice: null,
-      approval: null, focusTitleSeq: 0, scrollReceiptSeq: 0,
+      approval: null, linkedPage: null, focusTitleSeq: 0, scrollReceiptSeq: 0,
     };
   }
   const [snap, setSnap] = React.useState<BoardState>(() => stateRef.current!);
@@ -179,7 +193,8 @@ export function useBoard(options: UseBoardOptions = {}) {
   if (!rtRef.current) {
     rtRef.current = {
       mounted: true, rowOrder: [], pageCacheVersion: 0, drivesListSeq: 0, driveFetchSeq: 0, driveAbort: null,
-      pageFetchSeq: 0, pageAbort: null, stream: null, streamDriveId: null, streamSawSnapshot: false,
+      pageFetchSeq: 0, pageAbort: null, linkedPageSeq: 0, linkedPageAbort: null,
+      stream: null, streamDriveId: null, streamSawSnapshot: false,
       streamLastEventId: "", streamPendingDriveId: null, approvalSeq: 0,
       approvalToken: takeTestApprovalToken(options.initialApprovalToken), approvalRoute: null,
     };
@@ -191,6 +206,7 @@ export function useBoard(options: UseBoardOptions = {}) {
     const getSelected = (): Decision | null => s.driveData?.decisions.find((d) => d.id === s.selectedDecisionId) ?? null;
     const getRetained = (): RetainedAnswer | null => (s.retainedAnswer?.drive === s.selectedDriveId ? s.retainedAnswer : null);
     const cancelPageFetch = () => { rt.pageFetchSeq += 1; rt.pageAbort?.abort(); rt.pageAbort = null; };
+    const cancelLinkedPage = () => { rt.linkedPageSeq += 1; rt.linkedPageAbort?.abort(); rt.linkedPageAbort = null; };
     const closeStream = () => {
       rt.stream?.close();
       rt.stream = null; rt.streamDriveId = null; rt.streamSawSnapshot = false;
@@ -373,11 +389,12 @@ export function useBoard(options: UseBoardOptions = {}) {
 
     const selectDrive = async (driveId: string) => {
       if (!driveId) return;
-      rt.driveAbort?.abort(); rt.driveAbort = null; cancelPageFetch(); rt.rowOrder = [];
-      if (typeof location !== "undefined" && typeof history !== "undefined" && DRIVE_HASH_RE.test(location.hash)) {
+      rt.driveAbort?.abort(); rt.driveAbort = null; cancelPageFetch(); cancelLinkedPage();
+      rt.approvalSeq += 1; rt.approvalRoute = null; rt.rowOrder = [];
+      if (typeof location !== "undefined" && typeof history !== "undefined" && (DRIVE_HASH_RE.test(location.hash) || PAGE_HASH_RE.test(location.hash) || APPROVAL_HASH_RE.test(location.hash))) {
         history.replaceState(null, "", `#/drives/${encodeURIComponent(driveId)}`);
       }
-      patch({ selectedDriveId: driveId, driveData: null, driveError: null, driveLoading: true, selectedDecisionId: null, retainedAnswer: null, pendingRetry: null, notice: null });
+      patch({ route: { kind: "drive", driveId }, approval: null, linkedPage: null, selectedDriveId: driveId, driveData: null, driveError: null, driveLoading: true, selectedDecisionId: null, retainedAnswer: null, pendingRetry: null, notice: null });
       connectStream(driveId);
       await fetchDrive(driveId, { preserveOrder: false, preserveNotice: false });
     };
@@ -570,14 +587,81 @@ export function useBoard(options: UseBoardOptions = {}) {
       if (ar) await loadApproval(ar.drive, ar.lane, ar.id, msg);
     };
 
+    const loadLinkedPage = async (drive: string, pageId: string) => {
+      cancelLinkedPage();
+      closeStream(); rt.driveAbort?.abort(); rt.driveAbort = null; cancelPageFetch();
+      const seq = rt.linkedPageSeq;
+      const driveId = safeDecode(drive), id = safeDecode(pageId);
+      const resetDrive = s.selectedDriveId !== driveId
+        ? { selectedDriveId: driveId, driveData: null, driveError: null, driveLoading: false, selectedDecisionId: null, retainedAnswer: null, pendingRetry: null, notice: null }
+        : {};
+      if (!driveId || !LINKED_PAGE_ID_RE.test(id) || id.includes("..")) {
+        patch({ ...resetDrive, linkedPage: { driveId, pageId: id, loading: false, status: 404, data: null, error: "This page is not available in this drive." } });
+        return;
+      }
+      const ac = typeof AbortController !== "undefined" ? new AbortController() : null;
+      rt.linkedPageAbort = ac;
+      patch({ ...resetDrive, linkedPage: { driveId, pageId: id, loading: true, status: null, data: null, error: null } });
+
+      let result: { ok: boolean; status: number; data: Record<string, unknown> | null };
+      try { result = await fetchJson<Record<string, unknown>>(linkedPageJsonUrl(driveId, id), { signal: ac?.signal }); }
+      catch (err) {
+        if (isAbort(err) || !rt.mounted || seq !== rt.linkedPageSeq || s.route.kind !== "page") return;
+        patch({ linkedPage: { driveId, pageId: id, loading: false, status: 0, data: null, error: "Could not load this page. Check the preview server and try again." } });
+        return;
+      }
+      if (!rt.mounted || seq !== rt.linkedPageSeq || s.route.kind !== "page" || safeDecode(s.route.drive) !== driveId || safeDecode(s.route.pageId) !== id) return;
+      if (!result.ok || !isRecord(result.data)) {
+        const error = result.status === 404 ? "This page is not available in this drive." : `Could not load this page (HTTP ${result.status}).`;
+        patch({ linkedPage: { driveId, pageId: id, loading: false, status: result.status, data: null, error } });
+        return;
+      }
+      const d = result.data;
+      const data: LinkedPageData = {
+        id: nonEmptyText(d.id) || id,
+        title: nonEmptyText(d.title) || nonEmptyText(d.id) || id,
+        story: typeof d.story === "string" && d.story.trim() ? d.story : null,
+        glance: isRecord(d.glance) ? (d.glance as DecisionGlance) : null,
+        page_blocks: Array.isArray(d.page_blocks) ? (d.page_blocks as PageBlock[]) : [],
+        links: isRecord(d.links) ? (d.links as LinkMap) : {},
+      };
+      patch({ linkedPage: { driveId, pageId: id, loading: false, status: null, data, error: null } });
+    };
+
+    const openLinkedPage = (pageId: string) => {
+      const driveId = s.route.kind === "page"
+        ? safeDecode(s.route.drive)
+        : s.route.kind === "approval"
+          ? (s.approval?.driveId || safeDecode(s.route.drive))
+          : s.selectedDriveId;
+      if (!driveId || !LINKED_PAGE_ID_RE.test(pageId) || pageId.includes("..")) return;
+      const hash = linkedPageRouteHref(driveId, pageId);
+      if (typeof location !== "undefined" && location.hash !== hash) {
+        location.hash = hash;
+      } else {
+        patch({ route: { kind: "page", drive: encodeURIComponent(driveId), pageId: encodeURIComponent(pageId) }, approval: null });
+        void loadLinkedPage(driveId, pageId);
+      }
+    };
+
     const applyRoute = () => {
       const next = typeof location !== "undefined" ? parseRoute(location.hash) : { kind: "drive" as const, driveId: null };
-      if (next.kind === "approval") { patch({ route: next }); void loadApproval(next.drive, next.lane, next.id); return; }
+      if (next.kind === "approval") { cancelLinkedPage(); patch({ route: next, linkedPage: null }); void loadApproval(next.drive, next.lane, next.id); return; }
+      if (next.kind === "page") { rt.approvalSeq += 1; rt.approvalRoute = null; patch({ route: next, approval: null }); void loadLinkedPage(next.drive, next.pageId); return; }
+      cancelLinkedPage();
       rt.approvalSeq += 1; rt.approvalRoute = null;
-      patch({ route: next, approval: null });
+      const keepDecision = next.driveId && next.driveId === s.selectedDriveId ? s.selectedDecisionId : null;
+      patch({ route: next, approval: null, linkedPage: null });
       if (s.drives.length > 0) {
         const target = next.driveId && s.drives.some((d) => d.id === next.driveId) ? next.driveId : s.selectedDriveId ?? pickDefaultDriveId(s.drives);
-        if (target) void selectDrive(target);
+        if (target) {
+          if (target === s.selectedDriveId && s.driveData?.id === target) {
+            connectStream(target);
+            void fetchDrive(target, { preserveOrder: true, preserveNotice: false, keepDecisionId: keepDecision });
+          } else {
+            void selectDrive(target);
+          }
+        }
       } else {
         void loadDrivesList({ selectIfEmpty: true, preferredDriveId: next.driveId });
       }
@@ -590,9 +674,10 @@ export function useBoard(options: UseBoardOptions = {}) {
     };
 
     return {
-      applyRoute, closeStream, cancelPageFetch,
+      applyRoute, closeStream, cancelPageFetch, cancelLinkedPage,
       actions: {
-        selectDrive, undoAnswer, postApproval, reloadApproval,
+        selectDrive, undoAnswer, postApproval, reloadApproval, openLinkedPage,
+        retryLinkedPage: () => { if (s.route.kind === "page") void loadLinkedPage(s.route.drive, s.route.pageId); },
         askCoordinator: (payload: AskPayload) => postScopedAct(payload),
         askQuestion: (payload: QuestionPayload) => postScopedAct(payload),
         stopWorker: (payload: StopPayload) => postScopedAct(payload),
@@ -601,6 +686,7 @@ export function useBoard(options: UseBoardOptions = {}) {
         reloadDrives: () => loadDrivesList({ selectIfEmpty: true }),
         refresh: async () => {
           if (s.inFlight) return;
+          if (s.route.kind === "page") { await loadLinkedPage(s.route.drive, s.route.pageId); return; }
           if (!s.selectedDriveId) { await loadDrivesList({ selectIfEmpty: true }); return; }
           connectStream(s.selectedDriveId);
           await refreshCurrentDrive(s.selectedDriveId, { preserveNotice: false });
@@ -634,6 +720,7 @@ export function useBoard(options: UseBoardOptions = {}) {
       window.removeEventListener("pagehide", ctrl.closeStream);
       rt.driveAbort?.abort();
       ctrl.cancelPageFetch();
+      ctrl.cancelLinkedPage();
       ctrl.closeStream();
     };
   }, [ctrl]);
@@ -654,12 +741,16 @@ export function useBoard(options: UseBoardOptions = {}) {
       selectedDriveId: snap.selectedDriveId,
       driveData: snap.driveData,
       busy: Boolean(snap.inFlight),
-      titleOverride: snap.route.kind === "approval" ? snap.approval?.data?.lane_title || "Approval" : null,
-      hideStatusBadges: snap.route.kind === "approval",
+      titleOverride: snap.route.kind === "approval"
+        ? snap.approval?.data?.lane_title || "Approval"
+        : snap.route.kind === "page" && snap.drives.length === 0
+          ? snap.linkedPage?.data?.title || snap.linkedPage?.driveId || "Page"
+          : null,
+      hideStatusBadges: snap.route.kind === "approval" || (snap.route.kind === "page" && snap.drives.length === 0),
       onSelectDrive: (id: string) => { void ctrl.actions.selectDrive(id); },
       onRefresh: () => { void ctrl.actions.refresh(); },
     }),
-    [ctrl.actions, snap.approval?.data?.lane_title, snap.driveData, snap.drives, snap.drivesLoading, snap.inFlight, snap.route.kind, snap.selectedDriveId],
+    [ctrl.actions, snap.approval?.data?.lane_title, snap.driveData, snap.drives, snap.drivesLoading, snap.inFlight, snap.linkedPage?.data?.title, snap.linkedPage?.driveId, snap.route.kind, snap.selectedDriveId],
   );
 
   return {

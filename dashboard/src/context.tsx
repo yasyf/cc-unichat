@@ -2,6 +2,7 @@ import * as React from "react";
 import { cn } from "cn";
 import { ActionStatusLine, CoordinatorAsk, StopWorkerControl, useDriveAsk, useDriveStop, type ActionResult, type AskPayload, type QuestionInput, type StopPayload } from "./actions";
 import { Activity, hasActivity, type ActivityMomentInput } from "./activity";
+import { ChangeDetailView, normalizeChangeDetail, type ChangeDetail } from "./blocks";
 import { FinishedWorkers, RunSteps, useScopedPages, type PageResult } from "./run-steps";
 import { Badge, badgeVariants, Button, Card, CardContent, CardHeader, CardTitle, ChevronIcon, Collapsible, CollapsibleContent, CollapsibleTrigger, ITEM_CLS, LIST_CLS, ROW_CLS, statusVariant, TimeNote } from "./ui";
 import { createRequestId, fetchJson, formatUsd, isDriveActive, isDrivePaused, isPositiveInt, isPositiveSec, isRecord, joinDistinct, nonEmptyText, normalizePastDecisions, type DriveData, type PastDecision } from "./types";
@@ -48,6 +49,7 @@ export interface DriveContextProps {
 export interface ApprovalDetail {
   drive_id?: OptStr; drive_title?: OptStr; drive_name?: OptStr; lane_id?: OptStr; lane_title?: OptStr;
   id: string; title: string; head: string; checks: string; approval?: OptStr; actions?: readonly string[] | null;
+  change_detail?: ChangeDetail | null;
 }
 export interface ApproveRequest { action: "approve"; head: string; request_id: string; }
 export interface ApproveResult { status: number; data?: { approved?: boolean; action?: string; request_id?: string; head?: string } | null; }
@@ -432,6 +434,14 @@ export function ApprovalView({ driveId, approval, loading = false, errorStatus =
             ))}
           </tbody></table>
         </div>
+        {approval.change_detail !== undefined && (
+          <ChangeDetailView
+            changeId={approval.id}
+            detail={normalizeChangeDetail(approval.change_detail)}
+            showChangeId={false}
+            outerTitle={approval.title}
+          />
+        )}
         {isAuthorized && phase !== "done" && <Button type="button" className="option-btn approval-approve min-h-12 w-full justify-center text-[0.9375rem] font-semibold" disabled={phase === "submitting"} onClick={() => void handleApprove()}>{phase === "retry" ? "Retry approval" : "Approve"}</Button>}
         <p className="muted-state m-0 text-sm text-muted-foreground" role={isAuthorized ? "status" : undefined}>{statusMsg ?? fallbackMsg}</p>
       </div>

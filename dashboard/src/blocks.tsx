@@ -5,8 +5,17 @@ import { Badge, Button, Card, ChevronIcon, Collapsible, CollapsibleContent, Coll
 
 export type LinkMap = Readonly<Record<string, string | null | undefined>>;
 export type Tone = "plain" | "info" | "good" | "warn" | "bad";
+export interface ChangeDetailSections { title?: string | null; description?: string | null; }
+export interface ChangeDetail {
+  title?: string | null; body?: string | null; sections?: ChangeDetailSections | null;
+  files?: readonly string[] | null; checks?: Readonly<Record<string, string>> | null;
+  base?: string | null; branch?: string | null; url?: string | null;
+  recommended?: string | null; reason?: string | null;
+}
+export interface ChangeRenderContext { title?: string | null; recommended?: string | null; reason?: string | null; }
 export interface PageBlock {
   kind: string; id?: string | null; title?: string | null; text?: string | null; group?: string | null; tab?: string | null; fold?: boolean | null; visual?: string | null;
+  change?: string | null; change_detail?: ChangeDetail | null;
   columns?: readonly unknown[] | null; rows?: readonly unknown[] | null; recommended?: string | null; reason?: string | null;
   options?: readonly { label?: string | null; detail?: string | null; cost?: string | null; [key: string]: unknown }[] | null;
   [key: string]: unknown;
@@ -15,15 +24,22 @@ export interface RichTextProps { text?: string | null; links?: LinkMap | null; }
 export interface BlocksProps {
   blocks?: readonly PageBlock[] | null;
   links?: LinkMap | null;
+  changeContext?: ChangeRenderContext | null;
   renderCustom?: (block: PageBlock) => React.ReactNode;
 }
 type Rec = Record<string, unknown>;
 type GraphNode = { id: string; label: string; sub?: string };
 type GraphEdge = { from: string; to: string; label: string; dashed: boolean };
 
+const PageOpenContext = React.createContext<((pageId: string) => void) | null>(null);
+export function PageLinkProvider({ onOpenPage, children }: { onOpenPage: ((pageId: string) => void) | null; children: React.ReactNode }) {
+  return <PageOpenContext.Provider value={onOpenPage}>{children}</PageOpenContext.Provider>;
+}
+
 const PALETTE = ["#266b5c", "#2a78d6", "#eb6834", "#d99200", "#6250d6", "#d94645", "#1baf7a", "#c85b8e"];
 const VALID_TONES = new Set<Tone>(["plain", "info", "good", "warn", "bad"]);
 const PAGE_ID_RE = /^page-dec-([0-9]+)$/;
+const LINKED_PAGE_ID_RE = /^page-[A-Za-z0-9._-]+$/;
 const RELATIVE_PATH_RE = /^\/[A-Za-z0-9][A-Za-z0-9._~/-]*$/;
 const SCHEME_PREFIX_RE = /^[a-zA-Z][a-zA-Z0-9+.-]*:/;
 const SAFE_DATA_IMAGE_RE = /^data:image\/(?:png|jpeg|jpg|gif|webp|avif)(?:;[a-z0-9.+-]+=[a-z0-9.+-]+)*(?:;base64)?,/i;
@@ -136,9 +152,32 @@ function tokenize(
   return out;
 }
 
-const SafeLink = ({ href, label }: { href: string; label: string }) => (
-  <a className={LINK_CLS} href={href} target="_blank" rel="noopener noreferrer">{label}</a>
-);
+export function parseLinkedPageId(href: unknown): string | null {
+  if (typeof href !== "string") return null;
+  const m = /^\/api\/pages\/([^/?#]+)$/.exec(href.trim());
+  if (!m) return null;
+  let decoded: string;
+  try { decoded = decodeURIComponent(m[1]); } catch { return null; }
+  return LINKED_PAGE_ID_RE.test(decoded) && !decoded.includes("..") ? decoded : null;
+}
+
+const SafeLink = ({ href, label }: { href: string; label: string }) => {
+  const onOpenPage = React.useContext(PageOpenContext);
+  const pageId = onOpenPage ? parseLinkedPageId(href) : null;
+  return (
+    <a
+      className={LINK_CLS}
+      href={href}
+      target="_blank"
+      rel="noopener noreferrer"
+      onClick={pageId ? (ev) => {
+        if (ev.defaultPrevented || ev.button !== 0 || ev.metaKey || ev.ctrlKey || ev.shiftKey || ev.altKey) return;
+        ev.preventDefault();
+        onOpenPage!(pageId);
+      } : undefined}
+    >{label}</a>
+  );
+};
 
 export function RichText({ text, links = null }: RichTextProps) {
   if (typeof text !== "string" || !text) return null;
@@ -601,9 +640,166 @@ function normalizeVisualBlock(block: PageBlock): PageBlock {
   return visual === "mermaid" || visual === "dot" ? { kind: "diagram", format: visual, source, caption } : { kind: "code", language: visual, source, caption };
 }
 
-function renderInnerNode(rawBlock: PageBlock, links: LinkMap | null, renderCustom?: BlocksProps["renderCustom"]): React.ReactNode | null {
+const normEq = (a: unknown, b: unknown) => {
+  const l = nonEmptyText(a).replace(/\s+/g, " ").toLowerCase(), r = nonEmptyText(b).replace(/\s+/g, " ").toLowerCase();
+  return Boolean(l && r && l === r);
+};
+
+function checkTone(state: string): Tone {
+  const s = state.toLowerCase();
+  if (/^(?:success|pass|passed|green|ok|skipped|neutral)$/.test(s)) return "good";
+  if (/^(?:failure|fail|failed|error|red|bad|timed_out|action_required|cancelled|canceled)$/.test(s)) return "bad";
+  return /^(?:pending|queued|in_progress|running|working|waiting|expected)$/.test(s) ? "warn" : "plain";
+}
+
+export function normalizeChangeDetail(raw: unknown): ChangeDetail | null {
+  if (!isRecord(raw)) return null;
+  const sec = isRecord(raw.sections) ? raw.sections : null;
+  const checks: Record<string, string> = {};
+  if (isRecord(raw.checks)) {
+    for (const [k, v] of Object.entries(raw.checks)) {
+      const name = nonEmptyText(k), st = typeof v === "string" ? v.trim() : "";
+      if (name && st) checks[name] = st;
+    }
+  }
+  const files = Array.isArray(raw.files) ? raw.files.map(nonEmptyText).filter(Boolean) : [];
+  return {
+    title: nonEmptyText(raw.title),
+    body: nonEmptyText(raw.body),
+    sections: sec ? { ...(nonEmptyText(sec.title) ? { title: nonEmptyText(sec.title) } : {}), ...(nonEmptyText(sec.description) ? { description: nonEmptyText(sec.description) } : {}) } : {},
+    files,
+    checks,
+    base: nonEmptyText(raw.base),
+    branch: nonEmptyText(raw.branch),
+    url: nonEmptyText(raw.url),
+    recommended: nonEmptyText(raw.recommended) || null,
+    reason: nonEmptyText(raw.reason) || null,
+  };
+}
+
+export function ChangeDetailView({
+  changeId, detail, showChangeId = true, outerTitle = null, outerRecommended = null, outerReason = null, links = null,
+}: {
+  changeId?: string | null; detail: ChangeDetail | null; showChangeId?: boolean;
+  outerTitle?: string | null; outerRecommended?: string | null; outerReason?: string | null; links?: LinkMap | null;
+}) {
+  const cid = nonEmptyText(changeId);
+  if (!detail) {
+    return (
+      <Card className="change-detail gap-2 p-3 shadow-none" data-change-id={cid || undefined} data-change-detail="unavailable">
+        {showChangeId && cid && (
+          <div className="change-detail-head flex flex-wrap items-center gap-2">
+            <code className="change-detail-id rounded-sm border border-border bg-secondary px-1.5 py-0.5 font-mono text-xs font-semibold text-foreground">{cid}</code>
+          </div>
+        )}
+        <p className="muted-state change-detail-unavailable m-0 text-sm text-muted-foreground">Change details unavailable.</p>
+      </Card>
+    );
+  }
+  const title = nonEmptyText(detail.sections?.title) || nonEmptyText(detail.title);
+  const showTitle = Boolean(title) && !normEq(title, outerTitle) && (!showChangeId || !normEq(title, cid));
+  const description = nonEmptyText(detail.sections?.description) || nonEmptyText(detail.body);
+  const branch = nonEmptyText(detail.branch), base = nonEmptyText(detail.base);
+  const safeUrl = resolveSafeHref(detail.url);
+  const checks = isRecord(detail.checks) ? Object.entries(detail.checks).filter(([k, v]) => nonEmptyText(k) && typeof v === "string" && v.trim()) : [];
+  const passedCount = checks.filter(([, v]) => checkTone(v) === "good").length;
+  const failedCount = checks.filter(([, v]) => checkTone(v) === "bad").length;
+  const files = Array.isArray(detail.files) ? detail.files.map(nonEmptyText).filter(Boolean) : [];
+  const rec = nonEmptyText(detail.recommended), reason = nonEmptyText(detail.reason);
+  const recMatches = !rec || normEq(rec, outerRecommended);
+  const reasonMatches = !reason || normEq(reason, outerReason);
+  const showRecBox = Boolean((rec || reason) && !(recMatches && reasonMatches));
+  const pv = (t: Tone) => (t === "good" ? "ok" : t === "warn" ? "waiting" : t === "bad" ? "destructive" : "secondary");
+  const fileList = (
+    <ul className="change-detail-file-list m-0 flex list-none flex-col gap-1 p-0">
+      {files.map((f, i) => <li key={i} className="change-detail-file font-mono text-xs text-foreground [overflow-wrap:anywhere]">{f}</li>)}
+    </ul>
+  );
+
+  const showHead = Boolean((showChangeId && cid) || showTitle);
+  const showMeta = Boolean(branch || base || safeUrl);
+  if (!showHead && !showMeta && !showRecBox && !description && !checks.length && !files.length) return null;
+
+  return (
+    <Card className="change-detail w-full min-w-0 gap-2.5 p-3 shadow-none" data-change-id={cid || undefined} data-change-detail="ready">
+      {showHead && (
+        <div className="change-detail-head flex min-w-0 flex-wrap items-baseline gap-2">
+          {showChangeId && cid && <code className="change-detail-id shrink-0 rounded-sm border border-border bg-secondary px-1.5 py-0.5 font-mono text-xs font-semibold text-foreground">{cid}</code>}
+          {showTitle && <p className="change-detail-title m-0 min-w-0 flex-1 text-sm font-semibold leading-snug text-foreground [overflow-wrap:anywhere]">{title}</p>}
+        </div>
+      )}
+      {showMeta && (
+        <div className="change-detail-meta flex min-w-0 flex-wrap items-center gap-x-2.5 gap-y-1 text-xs text-muted-foreground">
+          {(branch || base) && (
+            <span className="change-detail-refs inline-flex min-w-0 flex-wrap items-center gap-1 [overflow-wrap:anywhere]">
+              {branch && <code className="rounded-sm bg-secondary px-1.5 py-0.5 font-mono text-foreground [overflow-wrap:anywhere]">{branch}</code>}
+              {branch && base && <span aria-hidden="true">→</span>}
+              {base && <code className="rounded-sm bg-secondary px-1.5 py-0.5 font-mono text-foreground [overflow-wrap:anywhere]">{base}</code>}
+            </span>
+          )}
+          {safeUrl && <a className={`change-detail-url ${LINK_CLS} font-medium`} href={safeUrl} target="_blank" rel="noopener noreferrer">View pull request</a>}
+        </div>
+      )}
+      {showRecBox && (
+        <div className={`change-detail-recommendation flex flex-col gap-0.5 rounded-lg border px-2.5 py-1.5 ${TONE_BOX.info}`}>
+          <div className="flex flex-wrap items-center gap-2">
+            <Badge variant="outline" className="badge badge-recommended">Recommended</Badge>
+            {rec && <span className="text-sm font-semibold">{rec}</span>}
+          </div>
+          {reason && <p className="m-0 text-sm leading-snug [overflow-wrap:anywhere]"><InlineMultiline text={reason} links={links} /></p>}
+        </div>
+      )}
+      {description && <div className="change-detail-body min-w-0"><Prose text={description} links={links} /></div>}
+      {checks.length > 0 && (
+        <div className="change-detail-checks flex min-w-0 flex-col gap-1.5">
+          <span className={EYEBROW_CLS}>
+            {`Checks (${passedCount}/${checks.length} passed${failedCount > 0 ? `, ${failedCount} failed` : ""})`}
+          </span>
+          <ul className="change-detail-check-list m-0 flex list-none flex-wrap gap-1.5 p-0">
+            {checks.map(([name, st]) => {
+              const t = checkTone(st);
+              return (
+                <li key={name} className="change-detail-check inline-flex max-w-full items-center gap-1.5 rounded-md border border-border bg-secondary px-2 py-0.5 text-xs" data-check-name={name} data-tone={t}>
+                  <span className="font-medium text-foreground [overflow-wrap:anywhere]">{name}</span>
+                  <Badge variant={pv(t)} className="badge px-1.5 py-0 text-[0.6875rem]" data-tone={t}>{st}</Badge>
+                </li>
+              );
+            })}
+          </ul>
+        </div>
+      )}
+      {files.length > 0 && (
+        files.length > 8 ? (
+          <FoldBlock className="change-detail-files" title={`Files changed (${files.length})`}>{fileList}</FoldBlock>
+        ) : (
+          <div className="change-detail-files flex min-w-0 flex-col gap-1">
+            <span className={EYEBROW_CLS}>{`Files changed (${files.length})`}</span>
+            {fileList}
+          </div>
+        )
+      )}
+    </Card>
+  );
+}
+
+function renderInnerNode(rawBlock: PageBlock, links: LinkMap | null, renderCustom?: BlocksProps["renderCustom"], changeContext?: ChangeRenderContext | null): React.ReactNode | null {
   const block = rawBlock.kind === "visual" ? { ...rawBlock, ...normalizeVisualBlock(rawBlock) } : rawBlock;
   switch (block.kind) {
+    case "change": {
+      const cid = nonEmptyText(block.change), detail = normalizeChangeDetail(block.change_detail);
+      if (!cid && !detail) return null;
+      return (
+        <ChangeDetailView
+          changeId={cid}
+          detail={detail}
+          showChangeId
+          outerTitle={changeContext?.title}
+          outerRecommended={changeContext?.recommended}
+          outerReason={changeContext?.reason}
+          links={links}
+        />
+      );
+    }
     case "text": return nonEmptyText(block.text) ? <Prose text={block.text} links={links} /> : null;
     case "links": {
       const items = asRecs(Array.isArray(block.items) ? block.items : block.links).flatMap((it, i) => {
@@ -761,8 +957,8 @@ function renderInnerNode(rawBlock: PageBlock, links: LinkMap | null, renderCusto
   }
 }
 
-function renderBlockCard(block: PageBlock, index: number, bare: boolean, links: LinkMap | null, renderCustom?: BlocksProps["renderCustom"]): React.ReactNode | null {
-  const inner = renderInnerNode(block, links, renderCustom);
+function renderBlockCard(block: PageBlock, index: number, bare: boolean, links: LinkMap | null, renderCustom?: BlocksProps["renderCustom"], changeContext?: ChangeRenderContext | null): React.ReactNode | null {
+  const inner = renderInnerNode(block, links, renderCustom, changeContext);
   if (inner === null) return null;
   const Tag = bare ? "div" : "section", blockId = typeof block.id === "string" && block.id ? block.id : undefined;
   const cls = bare ? "pb-tab-inner flex min-w-0 flex-col gap-2" : block.kind === "custom" ? "pb-block flex min-w-0 flex-col gap-1" : "pb-block flex min-w-0 flex-col gap-2";
@@ -790,7 +986,7 @@ function GroupTabs({ name, members }: { name: string; members: Array<{ label: st
   );
 }
 
-export function Blocks({ blocks, links = null, renderCustom }: BlocksProps) {
+export function Blocks({ blocks, links = null, changeContext = null, renderCustom }: BlocksProps) {
   if (!Array.isArray(blocks) || !blocks.length) return null;
   const linkMap = hasLinkMap(links) ? links : null, seenGroups = new Set<string>(), out: React.ReactNode[] = [];
   for (let i = 0; i < blocks.length; i += 1) {
@@ -802,14 +998,14 @@ export function Blocks({ blocks, links = null, renderCustom }: BlocksProps) {
       seenGroups.add(groupName);
       const members = blocks.flatMap((m, mi) => {
         if (!m || typeof m !== "object" || nonEmptyText(m.group) !== groupName) return [];
-        const node = renderBlockCard(m, mi, true, linkMap, renderCustom);
+        const node = renderBlockCard(m, mi, true, linkMap, renderCustom, changeContext);
         return node ? [{ label: nonEmptyText(m.tab) || nonEmptyText(m.title) || m.kind.replace(/_/g, " "), node }] : [];
       });
       if (members.length) out.push(<GroupTabs key={`group-${groupName}`} name={groupName} members={members} />);
       continue;
     }
     if (block.fold === true) {
-      const inner = renderBlockCard(block, i, true, linkMap, renderCustom);
+      const inner = renderBlockCard(block, i, true, linkMap, renderCustom, changeContext);
       if (!inner) continue;
       const sub = nonEmptyText(block.text) && !["text", "callout", "risk", "status"].includes(block.kind) ? (block.text ?? "") : "";
       const id = typeof block.id === "string" && block.id ? block.id : undefined;
@@ -817,7 +1013,7 @@ export function Blocks({ blocks, links = null, renderCustom }: BlocksProps) {
       out.push(<FoldBlock key={id ?? `${i}-${block.kind}-${title}`} className="pb-block" blockKind={block.kind} blockId={id} title={title} sub={sub}>{inner}</FoldBlock>);
       continue;
     }
-    const card = renderBlockCard(block, i, false, linkMap, renderCustom);
+    const card = renderBlockCard(block, i, false, linkMap, renderCustom, changeContext);
     if (card) out.push(card);
   }
   return <>{out}</>;

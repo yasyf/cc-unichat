@@ -1,6 +1,7 @@
 import { expect, test } from "bun:test";
 import { renderToStaticMarkup } from "react-dom/server";
-import { Blocks, RichText, mergeLinkMaps, resolveLinkTarget, type PageBlock } from "./blocks";
+import { Blocks, RichText, mergeLinkMaps, parseLinkedPageId, resolveLinkTarget, type PageBlock } from "./blocks";
+import { DecisionPanel, LinkedPageView } from "./decision";
 
 test("RichText and split link maps enforce 4497c093 semantics and explicit {} deny-all", () => {
   expect(mergeLinkMaps(null, {})).toBeNull();
@@ -81,4 +82,124 @@ test("Blocks renders native evidence, pictures, folds, shared ./ui controls, and
   expect(withoutCustom).not.toContain('data-block-kind="custom"');
   expect(withoutCustom).not.toContain("<a ");
   expect(withoutCustom).toContain(">plain</p>");
+});
+
+test("Blocks renders kind:change detail without duplication, ignores staging, and handles null detail", () => {
+  const detail = {
+    title: "Raw PR title",
+    body: "Raw body superseded by description",
+    sections: { title: "Clean PR title", description: "Refactors {page-report-1|rollout spec} cleanly." },
+    files: ["src/flags.py", "tests/test_flags.py"],
+    checks: { unit: "pass", smoke: "fail", lint: "pending" },
+    base: "main",
+    branch: "feat/flags",
+    url: "https://github.com/acme/widgets/pull/7",
+    recommended: "Approve",
+    reason: "Checks cover all flag aliases.",
+    staging: "https://staging.example/should-not-render",
+  };
+  const html = renderToStaticMarkup(
+    <Blocks
+      blocks={[
+        { kind: "change", change: "acme/widgets#7", change_detail: detail },
+        { kind: "change", change: "acme/widgets#8", change_detail: null },
+      ]}
+      links={{ "page-report-1": "/api/pages/page-report-1" }}
+      changeContext={{ title: "Approve widget flag?", recommended: "Approve", reason: "Checks cover all flag aliases." }}
+    />,
+  );
+  expect(html).toContain('data-change-id="acme/widgets#7"');
+  expect(html).toContain("Clean PR title");
+  expect(html).not.toContain("Raw PR title");
+  expect(html).toContain('href="/api/pages/page-report-1"');
+  expect(html).not.toContain("Raw body superseded by description");
+  expect(html).not.toContain("staging.example");
+  expect(html).toContain("feat/flags");
+  expect(html).toContain("main");
+  expect(html).toContain('href="https://github.com/acme/widgets/pull/7"');
+  expect(html).toContain("Checks (1/3 passed, 1 failed)");
+  expect(html).toContain("src/flags.py");
+  expect(html).not.toContain("change-detail-recommendation");
+  expect(html).toContain('data-change-id="acme/widgets#8"');
+  expect(html).toContain('data-change-detail="unavailable"');
+  expect(html).toContain("Change details unavailable.");
+
+  const unsafeUrl = renderToStaticMarkup(
+    <Blocks blocks={[{ kind: "change", change: "acme/widgets#9", change_detail: { ...detail, url: "javascript:alert(1)" } }]} />,
+  );
+  expect(unsafeUrl).not.toContain("javascript:");
+  expect(unsafeUrl).toContain("change-detail-recommendation");
+
+  expect(parseLinkedPageId("/api/pages/page-report-1")).toBe("page-report-1");
+  expect(parseLinkedPageId("/api/pages/page%2Dreport%2D2")).toBe("page-report-2");
+  expect(parseLinkedPageId("/api/pages/bad-id")).toBeNull();
+  expect(parseLinkedPageId("/api/pages/page-a..b")).toBeNull();
+  expect(parseLinkedPageId("https://docs.example/api/pages/page-report-1")).toBeNull();
+});
+
+test("DecisionPanel keeps card change block with page_blocks and renders glance tone/changed; LinkedPageView renders full blocks and HTML fallback", () => {
+  const decHtml = renderToStaticMarkup(
+    <DecisionPanel
+      decision={{
+        id: "dec-pr-1",
+        title: "Merge widget rename?",
+        recommended: "Approve",
+        reason: "Flag alias preserved.",
+        options: [{ id: "o1", label: "Approve" }, { id: "o2", label: "Hold" }],
+        glance: { tone: "warn", status: "Ready for review", changed: "Added smoke check", next: "Pick option" },
+        card_blocks: [{ kind: "change", change: "acme/widgets#7", change_detail: { title: "Rename widget flag", body: "Updates CLI.", files: ["src/cli.py"], checks: { unit: "pass" }, base: "main", branch: "feat/rename", url: "https://github.com/acme/widgets/pull/7", recommended: "Approve", reason: "Flag alias preserved." } }],
+        page_blocks: [{ kind: "text", text: "Additional rollout context." }],
+      }}
+      onAnswer={() => {}}
+      onUndo={() => {}}
+      onRetry={() => {}}
+    />,
+  );
+  expect(decHtml).toContain('data-tone="warn"');
+  expect(decHtml).toContain("Added smoke check");
+  expect(decHtml).toContain('data-change-id="acme/widgets#7"');
+  expect(decHtml).toContain("Additional rollout context.");
+  expect(decHtml.match(/Flag alias preserved\./g)?.length).toBe(1);
+
+  const pageHtml = renderToStaticMarkup(
+    <LinkedPageView
+      driveId="drive:a"
+      driveName="Alpha drive"
+      pageId="page-report-1"
+      page={{
+        id: "page-report-1",
+        title: "Rich benchmark report",
+        story: "Summary referencing {page-report-2|Appendix} and {page-withdrawn|Withdrawn}.",
+        glance: { tone: "info", status: "Complete", changed: "Added visual", next: "Compare {page-report-2|Appendix}" },
+        page_blocks: [
+          { kind: "table", title: "Metrics", columns: ["Metric", "Value"], rows: [["P95", "12 ms"]] },
+          { kind: "links", items: [{ label: "Docs", target: "https://docs.example/run" }, { label: "Withdrawn", target: "page-withdrawn" }] },
+        ],
+        links: {
+          "page-report-2": "/api/pages/page-report-2",
+          "page-withdrawn": null,
+          "https://docs.example/run": "https://docs.example/run",
+        },
+      }}
+    />,
+  );
+  expect(pageHtml).toContain('href="#/drives/drive%3Aa"');
+  expect(pageHtml).toContain("Rich benchmark report");
+  expect(pageHtml).toContain('data-tone="info"');
+  expect(pageHtml).toContain("Added visual");
+  expect(pageHtml).toContain('href="/api/pages/page-report-2"');
+  expect(pageHtml).toContain("Withdrawn");
+  expect(pageHtml).not.toContain("page-withdrawn");
+  expect(pageHtml).toContain('href="/api/pages/page-report-1?drive=drive%3Aa"');
+  expect(pageHtml).not.toContain("format=json");
+
+  const emptyHtml = renderToStaticMarkup(
+    <LinkedPageView
+      driveId="drive:a"
+      pageId="page-report-2"
+      page={{ id: "page-report-2", title: "Appendix", story: null, glance: null, page_blocks: [], links: {} }}
+    />,
+  );
+  expect(emptyHtml).toContain("Appendix");
+  expect(emptyHtml).toContain("No additional details on this page.");
 });

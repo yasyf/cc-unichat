@@ -166,7 +166,7 @@ function deriveDecisionView(decision: DecisionItem) {
   let gChanged = nonEmptyText(rawG?.changed), gWhy = nonEmptyText(rawG?.why), gTone = nonEmptyText(rawG?.tone);
   let hoisted: PageBlock | null = null;
   if (!gStatus && !gNext && !gChanged) {
-    hoisted = [...page, ...card].find((b) => b?.kind === "status" && !Array.isArray(b.items) && (nonEmptyText(b.status) || nonEmptyText(b.next) || nonEmptyText(b.text))) ?? null;
+    hoisted = [...page, ...card].find((b) => b?.kind === "status" && !Array.isArray(b.items) && (nonEmptyText(b.status) || nonEmptyText(b.next) || nonEmptyText(b.changed) || nonEmptyText(b.text))) ?? null;
     if (hoisted) {
       gStatus = nonEmptyText(hoisted.status) || nonEmptyText(hoisted.text);
       gNext = nonEmptyText(hoisted.next); gChanged = nonEmptyText(hoisted.changed);
@@ -187,6 +187,7 @@ function deriveDecisionView(decision: DecisionItem) {
     (b.kind === "status" && Boolean(glanceBlock) && !Array.isArray(b.items) &&
       (!nonEmptyText(b.status) || normText(b.status) === statusNorm) &&
       (!nonEmptyText(b.next) || normText(b.next) === normText(gNext)) &&
+      (!nonEmptyText(b.changed) || normText(b.changed) === normText(gChanged)) &&
       (!nonEmptyText(b.text) || normText(b.text) === statusNorm || normText(b.text) === normText(gNext)));
 
   const tableIdx = card.findIndex((b) => b?.kind === "table" && Array.isArray(b.rows) && b.rows.length > 0);
@@ -226,6 +227,22 @@ function deriveDecisionView(decision: DecisionItem) {
       const foldable = k === "compare" || k === "table" || k === "links" || k === "code" || k.startsWith("code:");
       return tuck && b.fold !== false && b.fold !== true && !nonEmptyText(b.group) && foldable ? { ...b, fold: true, title: defaultFoldTitle(b) } : b;
     });
+    if (source === "page_blocks") {
+      const cardChanges = card.filter((b) => b?.kind === "change");
+      if (cardChanges.length) {
+        const byChange = new Map(cardChanges.map((b) => [nonEmptyText(b.change), b]));
+        const seenChanges = new Set<string>();
+        detailBlocks = detailBlocks.map((b) => {
+          if (b.kind !== "change") return b;
+          const cid = nonEmptyText(b.change);
+          seenChanges.add(cid);
+          const cc = byChange.get(cid);
+          return cc && b.change_detail == null && cc.change_detail != null ? { ...b, change_detail: cc.change_detail } : b;
+        });
+        const extraChanges = cardChanges.filter((b) => !seenChanges.has(nonEmptyText(b.change)));
+        if (extraChanges.length) detailBlocks = [...extraChanges, ...detailBlocks];
+      }
+    }
     detailsSource = source;
     break;
   }
@@ -291,12 +308,13 @@ export function DecisionPanel({
   const view = React.useMemo(() => (activeDecision ? deriveDecisionView(activeDecision) : null), [activeDecision]);
   const slots = React.useMemo(() => {
     if (!view) return null;
+    const changeCtx = { title: activeDecision?.title ?? null, recommended: view.recommended, reason: view.reason };
     const run = (blocks: readonly PageBlock[]) =>
-      blocks.length ? <Blocks blocks={blocks} links={view.links} renderCustom={renderCustomTrial} /> : null;
+      blocks.length ? <Blocks blocks={blocks} links={view.links} changeContext={changeCtx} renderCustom={renderCustomTrial} /> : null;
     const lead = run(view.leadBlocks), glance = view.glanceBlock ? run([view.glanceBlock]) : null;
     const trial = run(view.trialBlocks), comparison = run(view.comparisonBlocks), details = run(view.detailBlocks);
     return { lead, glance, trial, comparison, details, native: Boolean(lead || glance || trial || comparison || details) };
-  }, [view]);
+  }, [view, activeDecision?.title]);
 
   const stateCard = (kind: "error-state" | "empty-state", title: string, text: string, retry?: () => void) => (
     <div className={`${kind} flex flex-col items-start gap-2`}>
@@ -491,6 +509,83 @@ export function DecisionPanel({
         {cardBody}
       </Card>
     </section>
+  );
+}
+
+export interface LinkedPageData {
+  id: string;
+  title: string;
+  story: string | null;
+  glance: DecisionGlance | null;
+  page_blocks: readonly PageBlock[];
+  links: LinkMap | null;
+}
+export interface LinkedPageViewProps {
+  driveId: string;
+  driveName?: string | null;
+  pageId: string;
+  page: LinkedPageData | null;
+  loading?: boolean;
+  errorStatus?: number | null;
+  error?: string | null;
+  onRetry?: () => void;
+}
+
+export function LinkedPageView({
+  driveId, driveName = null, pageId, page, loading = false, errorStatus = null, error = null, onRetry,
+}: LinkedPageViewProps) {
+  const backLabel = nonEmptyText(driveName) ? `← Back to ${nonEmptyText(driveName)}` : "← Back to drive";
+  const backLink = (
+    <a className="linked-page-back-link inline-flex min-h-11 items-center gap-1.5 text-[0.9375rem] font-semibold text-primary underline underline-offset-4 hover:opacity-80 [overflow-wrap:anywhere]" href={`#/drives/${encodeURIComponent(driveId)}`}>
+      {backLabel}
+    </a>
+  );
+  const safeId = nonEmptyText(page?.id) || nonEmptyText(pageId);
+  const htmlHref = safeId && driveId ? `/api/pages/${encodeURIComponent(safeId)}?drive=${encodeURIComponent(driveId)}` : "";
+  const htmlLink = htmlHref ? (
+    <div className="decision-links flex flex-wrap items-center border-t border-border pt-1">
+      <a className={`${CLS.pageLink} linked-page-html-link`} href={htmlHref} target="_blank" rel="noopener noreferrer">Open read-only HTML page</a>
+    </div>
+  ) : null;
+
+  const view = React.useMemo(
+    () => (page ? deriveDecisionView({ id: page.id, title: page.title, story: page.story, glance: page.glance, page_blocks: page.page_blocks, links: page.links }) : null),
+    [page],
+  );
+  const slots = React.useMemo(() => {
+    if (!view || !page) return null;
+    const changeCtx = { title: page.title };
+    const run = (blocks: readonly PageBlock[]) =>
+      blocks.length ? <Blocks blocks={blocks} links={view.links} changeContext={changeCtx} renderCustom={renderCustomTrial} /> : null;
+    const lead = run(view.leadBlocks), glance = view.glanceBlock ? run([view.glanceBlock]) : null;
+    const trial = run(view.trialBlocks), details = run(view.detailBlocks);
+    return { lead, glance, trial, details, hasContent: Boolean(lead || glance || trial || details) };
+  }, [view, page]);
+
+  return (
+    <Card id="linked-page-content" className="decision-card linked-page-card min-w-0 gap-[0.55rem]! px-3 py-2.5! sm:gap-3! sm:px-5 sm:py-4! md:px-[1.375rem]" data-page-id={safeId || undefined} data-drive-id={driveId || undefined}>
+      {backLink}
+      {loading && !page ? (
+        <p className="muted-state m-0 text-sm text-muted-foreground">Loading page…</p>
+      ) : !page || !slots ? (
+        <div className="empty-state flex flex-col items-start gap-2">
+          <h2 className="state-title m-0 text-lg font-semibold">{errorStatus === 404 ? "Page not found" : "Could not load page"}</h2>
+          <p className="muted-state m-0 text-sm text-muted-foreground">{error || (errorStatus === 404 ? "This page is not available in this drive." : `HTTP ${errorStatus || "unreachable"}`)}</p>
+          {onRetry && errorStatus !== 404 && <Button type="button" onClick={onRetry}>Try again</Button>}
+          {errorStatus !== 404 && htmlLink}
+        </div>
+      ) : (
+        <>
+          <h2 className={`${CLS.title} linked-page-title`}>{nonEmptyText(page.title) || page.id}</h2>
+          {slots.lead && <div className="decision-lead linked-page-lead flex min-w-0 flex-col gap-[0.3rem] sm:gap-[0.45rem]">{slots.lead}</div>}
+          {slots.glance && <div className="decision-glance min-w-0">{slots.glance}</div>}
+          {slots.trial && <div className="decision-trial flex min-w-0 flex-col gap-1.5">{slots.trial}</div>}
+          {slots.details && <div className="decision-blocks linked-page-blocks flex min-w-0 flex-col gap-3">{slots.details}</div>}
+          {!slots.hasContent && <p className="muted-state m-0 text-sm text-muted-foreground">No additional details on this page.</p>}
+          {htmlLink}
+        </>
+      )}
+    </Card>
   );
 }
 

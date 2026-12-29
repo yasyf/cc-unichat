@@ -1,6 +1,7 @@
 import { expect, test } from "bun:test";
 import { renderToStaticMarkup } from "react-dom/server";
-import { DriveContext, driveSpendUrl, fetchDriveSpend, normalizeSpend } from "./context";
+import { ApprovalView, DriveContext, driveSpendUrl, fetchDriveSpend, normalizeSpend } from "./context";
+import { linkedPageJsonUrl, parseRoute } from "./use-board";
 
 test("DriveContext normalizes spend, renders $0.00/today collapsed with zero eager fetches, and fetches /spend on demand", async () => {
   expect(driveSpendUrl("drive:a")).toBe("/api/drives/drive%3Aa/spend");
@@ -71,4 +72,79 @@ test("DriveContext normalizes spend, renders $0.00/today collapsed with zero eag
   } finally {
     globalThis.fetch = origFetch;
   }
+});
+
+test("ApprovalView reuses ChangeDetailView with outer verdict checks, single Approve guard, and null detail fallback", () => {
+  const detail = {
+    title: "Rename the synthetic widget flag",
+    body: "Fallback body",
+    sections: { title: "Rename the synthetic widget flag", description: "Adds alias and tests." },
+    files: ["src/flags.py"],
+    checks: { unit: "pass", lint: "pass" },
+    base: "main",
+    branch: "feat/widget-flag",
+    url: "https://github.com/acme/widgets/pull/7",
+    recommended: "Approve",
+    reason: "All checks green.",
+  };
+  const authHtml = renderToStaticMarkup(
+    <ApprovalView
+      driveId="drive:a"
+      authorized
+      onApprove={async () => ({ status: 200 })}
+      approval={{
+        drive_id: "drive:a",
+        id: "acme/widgets#7",
+        title: "Rename the synthetic widget flag",
+        head: "0123456789abcdef",
+        checks: "green",
+        actions: ["approve"],
+        change_detail: detail,
+      }}
+    />,
+  );
+  expect(authHtml.match(/Rename the synthetic widget flag/g)?.length).toBe(1);
+  expect(authHtml).toContain("Adds alias and tests.");
+  expect(authHtml).not.toContain("Fallback body");
+  expect(authHtml).toContain("Checks (2/2 passed)");
+  expect(authHtml).toContain("src/flags.py");
+  expect(authHtml).toContain("All checks green.");
+  expect(authHtml.match(/approval-approve/g)?.length).toBe(1);
+
+  const nullHtml = renderToStaticMarkup(
+    <ApprovalView
+      driveId="drive:a"
+      authorized={false}
+      approval={{
+        drive_id: "drive:a",
+        id: "acme/widgets#7",
+        title: "Rename the synthetic widget flag",
+        head: "0123456789abcdef",
+        checks: "green",
+        actions: ["approve"],
+        change_detail: null,
+      }}
+    />,
+  );
+  expect(nullHtml).toContain('data-change-detail="unavailable"');
+  expect(nullHtml).toContain("Change details unavailable.");
+  expect(nullHtml).not.toContain("approval-approve");
+
+  const railHtml = renderToStaticMarkup(
+    <DriveContext
+      drive={{
+        id: "drive:a",
+        name: "Alpha",
+        active: true,
+        approvals: [{ id: "acme/widgets#7", title: "Rename flag", head: "0123456", checks: "green", approval: "acme/widgets#7@0123456", lane: "lane-a" }],
+      }}
+    />,
+  );
+  expect(railHtml).not.toContain("change-detail");
+  expect(parseRoute("#/drives/drive%3Aa/pages/page%2Dreport%2D1")).toEqual({
+    kind: "page",
+    drive: "drive%3Aa",
+    pageId: "page%2Dreport%2D1",
+  });
+  expect(linkedPageJsonUrl("drive:a", "page-report-1")).toBe("/api/pages/page-report-1?drive=drive%3Aa&format=json");
 });

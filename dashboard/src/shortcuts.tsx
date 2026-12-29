@@ -280,8 +280,8 @@ export function KeyboardShortcuts({ board, composer }: { board: UseBoardResult; 
         if (ev.key === "q" || ev.key === "n" || ev.key === "a" || ev.key === "h") {
           ev.preventDefault();
           setRefocusNote(null);
-          if (b.route.kind === "approval") {
-            const driveId = b.approval?.driveId || b.route.drive;
+          if (b.route.kind === "approval" || b.route.kind === "page") {
+            const driveId = b.route.kind === "approval" ? (b.approval?.driveId || b.route.drive) : (b.linkedPage?.driveId || b.route.drive);
             if (driveId) {
               pendingJumpRef.current = ev.key;
               location.hash = `#/drives/${encodeURIComponent(driveId)}`;
