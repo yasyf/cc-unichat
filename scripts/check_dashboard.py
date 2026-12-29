@@ -1049,6 +1049,24 @@ def _any_link_loc(parent):
     return parent.locator("a[href], button.cc-link[data-cc-open]")
 
 
+def _check_arch_story(page, host, story_id: str, expected: str) -> None:
+    host.locator(".smap svg.smap-svg").wait_for(state="visible", timeout=5000)
+    bar_chip = host.locator(f".smap-bar .smap-chip[data-s='{story_id}']")
+    if bar_chip.is_visible():
+        bar_chip.scroll_into_view_if_needed()
+        bar_chip.click()
+        assert expected in _deep_text(host.locator(".smap-readout").first)
+    else:
+        glimpse_chip = host.locator(f".smap-glimpse .smap-chip[data-s='{story_id}']")
+        glimpse_chip.wait_for(state="visible", timeout=5000)
+        glimpse_chip.scroll_into_view_if_needed()
+        glimpse_chip.click()
+        readout = page.locator("dialog[open] .smap-readout, .smap-sheet .smap-readout").first
+        readout.wait_for(state="visible", timeout=5000)
+        assert expected in _deep_text(readout)
+        page.keyboard.press("Escape")
+
+
 def _assert_layout_and_banner(page) -> None:
     banner = page.get_by_text("Private preview — answers stay here")
     banner.wait_for(state="visible", timeout=5000)
@@ -2174,13 +2192,9 @@ def _run_blocks_flow(browser, origin: str, store: SyntheticStore, shot_dir: Path
         assert blocks_wrap.locator("svg.pb-svg-chart rect, svg.cc-svg-chart rect").count() >= 2
         assert blocks_wrap.locator(".pb-compare-card, .cc-compare-card").count() == 2
         assert blocks_wrap.locator(".pb-compare-card[data-recommended='true'], .cc-compare-card.recommended").count() == 1
-        arch_tabs = blocks_wrap.locator(".pb-arch-stories button[role='tab'], .cc-arch-host .smap-bar .smap-chip")
-        arch_tabs.first.wait_for(state="visible", timeout=5000)
-        assert arch_tabs.count() == 2
-        arch_tabs.nth(1).scroll_into_view_if_needed()
-        page.evaluate("() => new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)))")
-        arch_tabs.nth(1).click()
-        assert "Odd shard isolates burst traffic" in _deep_text(blocks_wrap.locator(".pb-arch-steps, .cc-arch-host .smap-readout").first)
+        arch_host = blocks_wrap.locator(".cc-arch-host").first
+        arch_host.wait_for(state="visible", timeout=5000)
+        _check_arch_story(page, arch_host, "burst", "Odd shard isolates burst traffic")
         assert blocks_wrap.locator("svg.pb-svg-diagram, svg.cc-flow-svg, svg.smap-svg").count() >= 3
         flow_stage = blocks_wrap.locator(
             "section[data-block-kind='visual'] figure[data-visual='mermaid'] .pb-diagram-stage, "
@@ -5438,8 +5452,7 @@ def _run_diagram_parity_flow(browser, origin: str, store: SyntheticStore, screen
             arch_text = arch_svg.text_content() or ""
             for expected in ("Edge zone", "Worker host", "Compactor process", "PLANNED", "RETIRED", "Ruled", "? Open: trigger", "Retiring"):
                 assert expected in arch_text, f"{label}: missing {expected!r} in arch map: {arch_text}"
-            arch_host.locator(".smap-bar .smap-chip[data-s='shadow']").click()
-            assert "Checks old index parity" in arch_host.locator(".smap-readout").inner_text()
+            _check_arch_story(page, arch_host, "shadow", "Checks old index parity")
 
             # 2. 3-node LR Mermaid flowchart: visible horizontal scroll cue ONLY when overflowing (phone), hidden when fits (desktop), final node reachable by scrolling.
             lr_fig = page.locator("figure[data-visual='mermaid'], section[data-cc-block='diagram']:has(svg.cc-flow-svg)").nth(0)
