@@ -1230,10 +1230,11 @@ class Drives:
             while (row := self.store.db.execute("select repo, data from deliveries order by id limit 1").fetchone()) is not None:
                 data = json.loads(row[1])
                 fields, commit = {k: v for k, v in data.items() if k != "commit"}, data.get("commit")
+                queued = {dr for (dr,) in self.store.db.execute("select distinct drive from inbox")}
                 targets = [
                     dr
                     for dr, dm in self.daemons.items()
-                    if not dm.ready or self.store.paused(dr) or deliveries(dm.state, row[0], fields, commit, isolated=True)
+                    if not dm.ready or self.store.paused(dr) or dr in queued or deliveries(dm.state, row[0], fields, commit, isolated=True)
                 ]
                 if not self.store.fan_out_delivery(targets):
                     break
