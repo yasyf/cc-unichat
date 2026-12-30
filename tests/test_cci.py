@@ -60,8 +60,10 @@ def test_a_record_reaches_only_a_change_it_names_and_a_pull_record_moves_its_hea
 
 
 def test_a_cci_actions_check_record_extracts_run_id_and_closes_scoped_pending_job() -> None:
-    story = built(checks={"check / check": "in_progress"}, verdict="pending")
-    story.state = story.state.put(replace(story.state[PR], runs={"55": "check"}))
+    story = built(verdict="pending")
+    story.state = story.state.put(
+        replace(story.state[PR], checks={"check / check": "in_progress"}, runs={"55": "check"})
+    )
     rec = record("check", "success", {"check": "check", "id": "99", "repo": "o/r"})
     rec["fields"]["commit"] = H1
     rec["refs"]["url"] = "https://github.com/o/r/actions/runs/55/job/99"
