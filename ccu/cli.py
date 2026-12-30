@@ -823,7 +823,8 @@ def ruling(scope: str, words: str, **kw: Any) -> None:
 @click.argument("doc", type=lambda v: check_doc("page", v))
 @click.option("--page", help="A page that exists to revise in place, or page-<lane> for a lane's page.")
 @click.option("--no-applet", help="Nonblank reason why a decision page has no interactive applet.")
-def page(about: str, doc: Any, page: str | None, no_applet: str | None) -> None:
+@click.option("--no-visual", help="Nonblank reason why a decision card has no visual block.")
+def page(about: str, doc: Any, page: str | None, no_applet: str | None, no_visual: str | None) -> None:
     """Draw DOC {"title", "summary", "glance": {"tone": plain|info|good|warn|bad, "status", "next"}, "blocks"};
     write static blocks or a link to the drive list (self-filling live list blocks are refused).
 
@@ -831,7 +832,10 @@ def page(about: str, doc: Any, page: str | None, no_applet: str | None) -> None:
     static tasks/progress/path with inline items; "fold": true folds one. `ccu check page DOC` validates, unpublished.
     Custom blocks do not fold.
     """
-    send("page", about, **doc, **{k: v for k, v in {"page": page, "no_applet": no_applet}.items() if v})
+    opts = ({"page": page} if page else {}) | {
+        k: v for k, v in {"no_applet": no_applet, "no_visual": no_visual}.items() if v is not None
+    }
+    send("page", about, **doc, **opts)
 
 
 @main.command()
@@ -839,15 +843,19 @@ def page(about: str, doc: Any, page: str | None, no_applet: str | None) -> None:
 @click.argument("doc")
 @click.option("--page", help="Target page or decision id (e.g. page-dec-N) to validate decision-page rules offline.")
 @click.option("--no-applet", help="Nonblank reason why a decision page has no interactive applet.")
-def check(kind: str, doc: str, page: str | None, no_applet: str | None) -> None:
+@click.option("--no-visual", help="Nonblank reason why a decision card has no visual block.")
+def check(kind: str, doc: str, page: str | None, no_applet: str | None, no_visual: str | None) -> None:
     """Validate a page, say post or decision card offline without publishing; never use a throwaway page or post.
 
     Reuses the exact parser, schema and limit checks with no daemon, events, judges or Slack posts; pass `-` for stdin.
     """
     text = click.open_file("-").read() if doc == "-" else doc
-    raw = check_doc(kind, text, reasons=kind == "decide", page=page, no_applet=no_applet)
+    raw = check_doc(kind, text, reasons=kind == "decide", page=page, no_applet=no_applet, no_visual=no_visual)
     nums = _lazy("pages").decision_numbers(raw) if kind == "page" else None
-    click.echo(json.dumps({"ok": True, "kind": kind} | ({"numbers": nums} if nums is not None else {})))
+    extra: dict[str, Any] = {"numbers": nums} if nums is not None else {}
+    if kind == "page" and isinstance(page, str) and page.startswith(("page-dec-", "dec-")) and no_visual is None:
+        extra["unchecked"] = ["card visual (offline check has no card; verify with lint.py CARD PAGE or ccu page)"]
+    click.echo(json.dumps({"ok": True, "kind": kind} | extra))
 
 
 @main.group(name="drive")
