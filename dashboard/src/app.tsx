@@ -14,7 +14,7 @@ const APP_START_MS = typeof performance !== "undefined" ? performance.now() : 0;
 const WORKSPACE_CLS = "container workspace mx-auto grid w-full max-w-[70rem] grid-cols-1 items-start gap-2 px-2.5 pt-1.5 pb-5 sm:gap-3.5 sm:px-4 sm:pt-3 sm:pb-8 min-[860px]:grid-cols-[minmax(0,1fr)_19.5rem] min-[860px]:gap-5";
 
 export interface OfflinePreviewData {
-  drive: DriveContextData & { decisions: readonly DecisionItem[] };
+  drive: Omit<DriveContextData, "decisions"> & { decisions: readonly DecisionItem[] };
   drives: readonly DriveSummaryItem[];
 }
 
@@ -29,7 +29,7 @@ export function readOfflinePreview(
     const drives = Array.isArray(raw.drives) && raw.drives.length
       ? (raw.drives as DriveSummaryItem[])
       : [{ id: drv.id, name: nonEmptyText(drv.name) || drv.id, active: true, waiting: drv.decisions.length }];
-    return { found: true, data: { drive: drv as OfflinePreviewData["drive"], drives }, error: null };
+    return { found: true, data: { drive: drv as unknown as OfflinePreviewData["drive"], drives }, error: null };
   } catch {
     return { found: true, data: null, error: "Offline preview payload could not be parsed." };
   }

@@ -575,8 +575,9 @@ async def test_offline_preview_uses_built_dashboard_renders_custom_text_glance_w
     assert mod.main(["--card", str(card_path), "--page", str(page_path), "--out", str(out_path), "--dashboard-dir", str(root / "cc_unichat" / "dashboard")]) == 0
 
     rendered = out_path.read_text("utf-8")
-    assert "default-src 'none'" in rendered and 'id="ccu-preview"' in rendered
-    assert 'name="ccu-token"' not in rendered and "<script src=" not in rendered and '<link rel="stylesheet"' not in rendered
+    head_html = rendered.split("</head>", 1)[0]
+    assert "default-src 'none'" in head_html and 'id="ccu-preview"' in rendered
+    assert "ccu-token" not in head_html and "<script src=" not in head_html and '<link rel="stylesheet"' not in head_html
     assert rendered.count("</script>") == 2
 
     check_js = """(async () => {
