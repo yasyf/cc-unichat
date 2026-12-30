@@ -8,7 +8,6 @@ import shlex
 import tomllib
 import types
 from collections.abc import Mapping
-from contextlib import suppress
 from dataclasses import dataclass, field, replace
 from datetime import datetime
 from difflib import SequenceMatcher
@@ -713,9 +712,7 @@ def delivered(state: State, event: Event) -> Result:
 
 
 def iso_ts(v: Any) -> float | None:
-    with suppress(TypeError, ValueError):
-        return datetime.fromisoformat(v).timestamp() if v else None
-    return None
+    return datetime.fromisoformat(v).timestamp() if v else None
 
 
 def stale_check(change: Change, k: str, v: str, ts: float | None) -> bool:
@@ -772,15 +769,8 @@ def apply_read(
     if data["head"] != change.head:
         change, effects = moved(change, data["head"], event)
         change = replace(change, head_seq=event.seq if head_seq is None else head_seq)
-    ca, checks, check_at = data.get("check_at") or {}, {}, {}
-    for k, v in data["checks"].items():
-        ct = ca.get(k)
-        stale = stale_check(change, k, v, ct)
-        checks[k] = change.checks[k] if stale else v
-        if (t := change.check_at[k] if stale else ct) is not None:
-            check_at[k] = t
-    f = {k: data[k] for k in ("title", "body", "base", "branch")}
-    f |= {"checks": checks, "check_at": check_at, "runs": data.get("runs", {}), "read": data["head"]}
+    f = {k: data[k] for k in ("title", "body", "base", "branch")} | {"checks": data["checks"], "read": data["head"]}
+    f |= {"check_at": data.get("check_at") or {}, "runs": data.get("runs", {})}
     f |= {k: data[k] for k in ("node", "home") if k in data}
     f |= {"status": data["state"], "files": tuple(data["files"]), "comments": tuple(data["comments"]), "fresh": False}
     change = replace(change, **f)
@@ -1023,7 +1013,7 @@ PULL = (
     " comments(first: 100) { nodes { body } } files(first: 100) { totalCount nodes { path } } commits(last: 1) {"
     " nodes { commit { checkSuites(first: 100) { nodes { branch { name } workflowRun { databaseId"
     " workflow { name } } } } statusCheckRollup { contexts(first: 100) { nodes { ... on CheckRun { name conclusion"
-    " status completedAt startedAt detailsUrl checkSuite { updatedAt branch { name } workflowRun { databaseId"
+    " status completedAt startedAt detailsUrl checkSuite { updatedAt branch { name } workflowRun {"
     " workflow { name } } } } ... on StatusContext { context state createdAt } } } } } } } }"
 )
 
@@ -1065,7 +1055,7 @@ async def reading(id: str, effect: Effect, state: State) -> tuple[str, str, Mapp
     raw = [c for c in nodes if (c.get("checkSuite") or {}).get("branch") in own]
     runs = {
         str(wr["databaseId"]): wf
-        for s in (commit.get("checkSuites") or {}).get("nodes", [])
+        for s in commit["checkSuites"]["nodes"]
         if (wr := s.get("workflowRun")) and s.get("branch") in own and (wf := (wr.get("workflow") or {}).get("name"))
     }
     zero, checks, check_at, admin = set(), {}, {}, setting(change.repo, "admin_merge", False)
@@ -1077,10 +1067,7 @@ async def reading(id: str, effect: Effect, state: State) -> tuple[str, str, Mapp
         zero |= {j["id"] for j in jobs if isinstance(j.get("steps"), list) and not j["steps"]}
     for check in raw:
         name, suite = check.get("name") or check["context"], check.get("checkSuite") or {}
-        wr = suite.get("workflowRun") or {}
-        wf = (wr.get("workflow") or {}).get("name")
-        if wf and wr.get("databaseId") is not None:
-            runs[str(wr["databaseId"])] = wf
+        wf = ((suite.get("workflowRun") or {}).get("workflow") or {}).get("name")
         key = f"{wf} / {name}" if wf else name
         at = (check.get("conclusion") or check.get("status") or check["state"]).lower()
         at = "unrun" if (job := unrun(home, check)) and job[1] in zero else at

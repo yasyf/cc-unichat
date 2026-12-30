@@ -59,6 +59,26 @@ def test_a_record_reaches_only_a_change_it_names_and_a_pull_record_moves_its_hea
     assert story.state[PR].title == "fix: the flake"
 
 
+def test_a_cci_actions_check_record_extracts_run_id_and_closes_scoped_pending_job() -> None:
+    story = built(checks={"check / check": "in_progress"}, verdict="pending")
+    story.state = story.state.put(replace(story.state[PR], runs={"55": "check"}))
+    rec = record("check", "success", {"check": "check", "id": "99", "repo": "o/r"})
+    rec["fields"]["commit"] = H1
+    rec["refs"]["url"] = "https://github.com/o/r/actions/runs/55/job/99"
+    parsed = cci.github(rec)
+    assert parsed == (
+        "o/r",
+        {"guid": "github:check", "event": "check_run", "numbers": [7], "head": H1}
+        | {"check": {"check": "success"}, "run": "55"},
+    )
+    daemon = Recorder(story.state)
+    cci.take(daemon, rec)
+    kind, subject, data = daemon.submitted[0]
+    assert story(kind, subject, **data) == [Effect("change.grade", {"change": PR, "head": H1})]
+    assert story.state[PR].checks == {"check / check": "success"}
+    assert Repo("o/r", {}).gate(story.state[PR]) == "green"
+
+
 def test_a_trunk_ejection_of_a_queued_change_is_a_failed_landing_at_its_queued_head() -> None:
     state = built().state
     ejected = {"drive": "trunk", "refs": {"prs": [PR]}, "text": f"{PR} failed in Trunk's merge queue: CONFLICT"}
