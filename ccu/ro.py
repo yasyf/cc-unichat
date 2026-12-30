@@ -899,18 +899,9 @@ def read_log(
     if len(text) < 3:
         return {"refused": "a text search needs at least 3 characters"}
     ev_drive = "events.drive = ? and " if d else ""
-    wm = db.execute("select value from state where drive = ? and key = 'search.below'", d).fetchone() if d else None
-    below = json.loads(wm[0]) if wm else 0
     q = f"select seq, at, kind, subject, events.data from search cross join events on seq = search.rowid where search match ? and {ev_drive}search.rowid > ? and search.rowid < ? and ({where}) order by search.rowid desc limit ?"
     match = f'drive : "\x1f{dr.replace('"', '""')}\x1f" AND data : "{text.replace('"', '""')}"'
-    if below > 1:
-        hi_after = max(after, below - 1)
-        rows = db.execute(q, (match, *d, hi_after, before, *terms, limit)).fetchall() if hi_after + 1 < before else []
-        if (rem := limit - len(rows)) > 0 and after + 1 < (cut := min(before, below)):
-            tq = f"select seq, at, kind, subject, data from events where {on}seq > ? and seq < ? and ({where}) and instr(data, ?) > 0 order by seq desc limit ?"
-            rows += db.execute(tq, (*d, after, cut, *terms, text, rem)).fetchall()
-    else:
-        rows = db.execute(q, (match, *d, after, before, *terms, limit)).fetchall()
+    rows = db.execute(q, (match, *d, after, before, *terms, limit)).fetchall()
     return {"events": [{"seq": s, "at": a, "kind": k, "subject": sub, "data": json.loads(raw)} for s, a, k, sub, raw in reversed(rows)]}
 
 

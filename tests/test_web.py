@@ -3076,7 +3076,7 @@ def test_spend_aggregates_precision_windows_corrections_rollback_isolation_upgra
     from zoneinfo import ZoneInfo
 
     from ccu import ro
-    from cc_unichat.log import FENCE_TABLES, Log, carry, carry_back_preflight
+    from cc_unichat.log import FENCE_TABLES, carry_back_preflight
 
     db_path, drive, other_drive = tmp_path / "spend-min.db", "ask-1", "ask-2"
     la = ZoneInfo("America/Los_Angeles")
@@ -3277,33 +3277,28 @@ def test_spend_aggregates_precision_windows_corrections_rollback_isolation_upgra
             repaired.db.close()
         assert_parity(old_copy, d2_dst + 500, label="post-upgrade")
 
-        # Transfer (carry) + return preflight & OLD fence compatibility
-        leg_path, car_path = tmp_path / "legacy.db", tmp_path / "carried.db"
-        leg = Log(leg_path)
+        # Direct full-persist + return preflight & OLD fence compatibility
+        car_path = tmp_path / "carried.db"
+        car_st = replace(
+            State().put(
+                Lane(id="lane-1", wait=OWNER, channel="C1"),
+                Ask(id=drive, wait=OWNER, words="Carry drive", source="C1/1", lane="lane-1"),
+                Task(id="task-w", wait=None, ask=drive, lane="lane-1", brief="work", outcome="ok", needs={"node": "work"}),
+                Run(id="run-c1", wait=None, role="builder", about="task-w", lane="lane-1", outcome="ok", dollars=1.3, started=d2_dst, finished=d2_dst + 30),
+            ),
+            seq=5,
+        )
+        car = DriveLog(car_path)
         try:
-            leg_st = replace(
-                State().put(
-                    Lane(id="lane-1", wait=OWNER, channel="C1"),
-                    Ask(id=drive, wait=OWNER, words="Carry drive", source="C1/1", lane="lane-1"),
-                    Task(id="task-w", wait=None, ask=drive, lane="lane-1", brief="work", outcome="ok", needs={"node": "work"}),
-                    Run(id="run-c1", wait=None, role="builder", about="task-w", lane="lane-1", outcome="ok", dollars=1.3, started=d2_dst, finished=d2_dst + 30),
-                ),
-                seq=5,
-            )
-            with leg._tx():
-                leg.persist(State(), leg_st, {}, full=True)
-            car = DriveLog(car_path)
-            try:
-                carry(leg, car, {"lane-1": drive}, at=d2_dst + 60)
-                assert car.of(drive)._spend_agg() == Decimal("1.3")
-                assert car.of(drive).spend_total() == 1.3
-                assert_parity(car_path, d2_dst + 60, label="post-carry")
-                pre = carry_back_preflight(car_path)
-                assert not any("spend_" in msg for msg in (*pre.blockers, *pre.manual, *pre.unrepresentable)), pre
-            finally:
-                car.db.close()
+            with car._tx():
+                car.persist(drive, State(), car_st, {}, full=True)
+            assert car.of(drive)._spend_agg() == Decimal("1.3")
+            assert car.of(drive).spend_total() == 1.3
+            assert_parity(car_path, d2_dst + 60, label="post-persist")
+            pre = carry_back_preflight(car_path)
+            assert not any("spend_" in msg for msg in (*pre.blockers, *pre.manual, *pre.unrepresentable)), pre
         finally:
-            leg.db.close()
+            car.db.close()
         assert "spend_agg" in FENCE_TABLES and "spend_bucket" in FENCE_TABLES
     finally:
         store.db.close()

@@ -154,63 +154,73 @@ def scoped_store(src: Path, dest: Path) -> DriveLog:
     """Project a played simulation Log into an isolated per-drive DriveLog for scoped dashboard preview."""
     with closing((legacy := Log(src, readonly=True)).db):
         state = load_state(legacy.db)[0] or State()
-        ev_rows = legacy.db.execute("select seq, at, kind, subject, data from events order by seq").fetchall()
-
-    lane_drive = {
-        ln.id: asks[0].id if asks else ln.id
-        for ln in state.of(Lane)
-        for asks in (
-            sorted(
-                (a for a in state.of(Ask) if a.lane == ln.id and not a.deleted),
-                key=lambda a: (not a.open, a.parent is not None, hosts.seq(a.id), a.id),
-            ),
-        )
-    }
-    open_asks = sorted((a for a in state.of(Ask) if not a.deleted), key=lambda a: (hosts.seq(a.id), a.id))
-    drives = list(dict.fromkeys(lane_drive.values())) or [open_asks[0].id if open_asks else "sim"]
-    default = drives[0]
-
-    def owner(sid: str, seen: frozenset[str] = frozenset()) -> str | None:
-        if not sid or sid in seen:
-            return None
-        if sid in lane_drive or sid in drives:
-            return lane_drive.get(sid, sid)
-        if (s := state.subjects.get(sid)) is None or type(s).__name__ in SHARED_KINDS:
-            return None
-        if isinstance(ln := getattr(s, "lane", None), str) and ln in lane_drive:
-            return lane_drive[ln]
-        nxt = seen | {sid}
-        refs = (
-            *(getattr(s, a, None) for a in ("ask", "about", "change", "parent", "run")),
-            *(sid.removeprefix(p) for p in ("page-", "release-") if sid.startswith(p)),
-        )
-        return next((found for r in refs if isinstance(r, str) and (found := owner(r, nxt))), None)
-
-    by_drive: dict[str, list[Subject]] = {d: [] for d in drives}
-    shared: list[Subject] = []
-    for s in state.subjects.values():
-        (shared if type(s).__name__ in SHARED_KINDS else by_drive[owner(s.id) or default]).append(s)
-
-    store = DriveLog(dest)
-    store.db.execute("begin immediate")
-    with store.db:
-        for seq_n, ev_at, kind, subject, raw_data in ev_rows:
-            ed = json.loads(raw_data)
-            dr = owner(subject) or next(
-                (found for k in ("lane", "ask", "about", "run", "change", "decision") if isinstance(v := ed.get(k), str) and (found := owner(v))),
-                default,
+        lane_drive = {
+            ln.id: asks[0].id if asks else ln.id
+            for ln in state.of(Lane)
+            for asks in (
+                sorted(
+                    (a for a in state.of(Ask) if a.lane == ln.id and not a.deleted),
+                    key=lambda a: (not a.open, a.parent is not None, hosts.seq(a.id), a.id),
+                ),
             )
-            store.db.execute("insert into events values(?,?,?,?,?,?)", (seq_n, dr, ev_at, kind, subject, raw_data))
-            store.db.execute(INDEX, (seq_n, f"\x1f{dr}\x1f", raw_data))
-        for dr, subs in by_drive.items():
-            has_meta = any(isinstance(s, Lane) and s.id == hosts.META for s in subs)
-            extra = [
-                replace(s, scoped=True, **({} if has_meta else {"meta": 0.0, "meta_base": None}))
-                if type(s).__name__ == "Budget"
-                else s
-                for s in shared
-            ]
-            d_def = state.defects if dr == default else MappingProxyType({})
-            st_d = sync_lanes(State(), replace(State().put(*subs, *extra), seq=state.seq, defects=d_def))
-            store.persist(dr, State(), st_d, {}, full=True)
+        }
+        open_asks = sorted((a for a in state.of(Ask) if not a.deleted), key=lambda a: (hosts.seq(a.id), a.id))
+        drives = list(dict.fromkeys(lane_drive.values())) or [open_asks[0].id if open_asks else "sim"]
+        default = drives[0]
+        ch_drive = {ln.channel: lane_drive[ln.id] for ln in state.of(Lane) if ln.channel and ln.id in lane_drive}
+        owners: dict[str, str | None] = {}
+
+        def owner(sid: str, seen: frozenset[str] = frozenset()) -> str | None:
+            if not sid or sid in seen:
+                return None
+            if sid in owners:
+                return owners[sid]
+            if sid in lane_drive or sid in drives:
+                return owners.setdefault(sid, lane_drive.get(sid, sid))
+            if (s := state.subjects.get(sid)) is None or type(s).__name__ in SHARED_KINDS:
+                return None
+            if isinstance(ln := getattr(s, "lane", None), str) and ln in lane_drive:
+                return owners.setdefault(sid, lane_drive[ln])
+            nxt = seen | {sid}
+            refs = (
+                *(getattr(s, a, None) for a in ("ask", "about", "change", "decision", "parent", "run", "target", "record")),
+                *(sid.removeprefix(p) for p in ("page-", "release-", "undo-", "idle-") if sid.startswith(p)),
+            )
+            found = next((got for r in refs if isinstance(r, str) and (got := owner(r, nxt))), None)
+            return owners.setdefault(sid, found)
+
+        by_drive: dict[str, list[Subject]] = {d: [] for d in drives}
+        shared: list[Subject] = []
+        for s in state.subjects.values():
+            (shared if type(s).__name__ in SHARED_KINDS else by_drive[owner(s.id) or default]).append(s)
+
+        store = DriveLog(dest)
+        store.db.execute("begin immediate")
+        with store.db:
+            for seq_n, ev_at, kind, subject, raw_data in legacy.db.execute(
+                "select seq, at, kind, subject, data from events order by seq"
+            ):
+                if (dr := owner(subject)) is None:
+                    ed = json.loads(raw_data)
+                    dr = ch_drive.get(ed.get("channel") or "") or next(
+                        (
+                            got
+                            for k in ("lane", "ask", "about", "run", "change", "decision")
+                            if isinstance(v := ed.get(k), str) and (got := owner(v))
+                        ),
+                        default,
+                    )
+                store.db.execute("insert into events values(?,?,?,?,?,?)", (seq_n, dr, ev_at, kind, subject, raw_data))
+                store.db.execute(INDEX, (seq_n, f"\x1f{dr}\x1f", raw_data))
+            for dr, subs in by_drive.items():
+                has_meta = any(isinstance(s, Lane) and s.id == hosts.META for s in subs)
+                extra = [
+                    replace(s, scoped=True, **({} if has_meta else {"meta": 0.0, "meta_base": None}))
+                    if type(s).__name__ == "Budget"
+                    else s
+                    for s in shared
+                ]
+                d_def = state.defects if dr == default else MappingProxyType({})
+                st_d = sync_lanes(State(), replace(State().put(*subs, *extra), seq=state.seq, defects=d_def))
+                store.persist(dr, State(), st_d, {}, full=True)
     return store
