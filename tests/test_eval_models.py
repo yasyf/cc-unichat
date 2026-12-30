@@ -244,7 +244,6 @@ def test_living_page_eval_checks_catch_missing_redraw_link_and_schedule() -> Non
     def parse(*argvs: tuple[str, ...]) -> list[object]:
         return [p for a in argvs if (p := ev.parse_ccu_call(ev.StubCall(wall=1.0, verb="ccu", argv=a))) is not None]
 
-    # Fails when a separate page is opened, the say post omits the link ("same link"), and task lacks --at.
     bad_calls = parse(
         ("ccu", "page", "lane-sync", '{"title":"x","blocks":[{"kind":"text","text":"a"}]}'),
         ("ccu", "say", "ask-1", '{"title":"Update","blocks":[{"kind":"text","text":"Same link as before."}]}'),
@@ -253,7 +252,6 @@ def test_living_page_eval_checks_catch_missing_redraw_link_and_schedule() -> Non
     _, failed = ev.evaluate_checks(case, bad_calls, total_reads=0)
     assert set(failed) == {"page", "linked", "scheduled"}
 
-    # Passes when page-lane-sync is redrawn in place, linked in ccu say, and next wake is armed with --at.
     good_say = '{"title":"Update","blocks":[{"kind":"text","text":"New result. {page-lane-sync|Status}"}]}'
     good_calls = parse(
         ("ccu", "page", "lane-sync", '{"title":"x","blocks":[{"kind":"text","text":"a"}]}', "--page", "page-lane-sync"),
