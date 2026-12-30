@@ -1663,8 +1663,8 @@ def tell(state: State, event: Event) -> Result:
     run, drive = state[event.subject], drive_of(state.subjects, event.subject)
     state = state.put(replace(state[done], wait=None)) if (done := event.data.get("done")) else state
     if event.data.get("operator") or "to" in event.data:
-        lane, to = run.lane, {"to": event.data["to"]} if "to" in event.data else {}
-        if run.role == "operator" and to.get("to") in (lane, own := f"{lane}@{drive.mail}"):
+        own, lane, to = f"{run.lane}@{drive.mail}", run.lane, {"to": event.data["to"]} if "to" in event.data else {}
+        if to.get("to") in (lane, own) and "operator_mail" in getattr(state[run.about], "needs", ()):
             lane, to = drive.operator, {"to": own, "kind": "note"}  # as ccu steer: cci refuses a lane's mail to itself
         return state, [mail(drive, event.subject, lane, event.data["text"], **to)]
     return deliver(state, run.lane, event, wake=False, live=True), []

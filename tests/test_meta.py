@@ -213,7 +213,9 @@ def test_an_operator_runs_tell_to_its_own_lane_is_mailed_as_the_operator() -> No
         assert told == [Effect("operator.tell", line | {"operator": f"operator@{mail}"})]
     [told] = story("tell", run, run=run, text="hold", to="lane-a@ccu")
     assert (told.data["lane"], told.data["to"]) == ("lane-a", "lane-a@ccu")
-    [told] = story("tell", coordinator, run=coordinator, text="hold", to="lane-a")
+    story("task", "ask-1", run=coordinator, brief="check the Mac", role="operator")
+    [worker] = [r.id for r in story.state.live(Run) if r.role == "operator" and r.id != run]
+    [told] = story("tell", worker, run=worker, text="done", to="lane-a")
     assert told.data["lane"] == "lane-a"
 
 
