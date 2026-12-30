@@ -1877,7 +1877,7 @@ def test_pi_package_role_defaults_overrides_and_isolation(monkeypatch: pytest.Mo
 @pytest.mark.anyio
 async def test_remote_pi_builder_start_and_kept_session_resume(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     home, _, log_file, _ = setup_fake_env(tmp_path, monkeypatch)
-    (home / "config.toml").write_text('[remote]\ncommand = ["cc-remote"]\n')
+    (home / "config.toml").write_text(f'[remote]\ncommand = ["cc-remote"]\nccu = "{run.CCU}"\n')
     builder_pi = {**hosts.PROFILES["role"]["builder"], "model": "pi:anthropic/claude-opus-5-6", "host": "remote"}
     monkeypatch.setitem(hosts.PROFILES["role"], "builder", builder_pi)
     monkeypatch.setitem(
@@ -2096,7 +2096,7 @@ async def test_anthropic_api_key_reaches_pi_lanes_only_never_claude_code(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     home, _, _, _ = setup_fake_env(tmp_path, monkeypatch)
-    (home / "config.toml").write_text('[remote]\ncommand = ["cc-remote"]\n')
+    (home / "config.toml").write_text(f'[remote]\ncommand = ["cc-remote"]\nccu = "{run.CCU}"\n')
     monkeypatch.setitem(
         hosts.PROFILES,
         "secrets",
@@ -2221,7 +2221,7 @@ async def test_remote_pi_implement_start_model_overrides_and_drive_propagation(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     home, _, _, _ = setup_fake_env(tmp_path, monkeypatch)
-    (home / "config.toml").write_text('[remote]\ncommand = ["cc-remote"]\n')
+    (home / "config.toml").write_text(f'[remote]\ncommand = ["cc-remote"]\nccu = "{run.CCU}"\n')
     roles = hosts.PROFILES["role"]
     impl_prof = {**roles["implement"], "model": "pi:google/gemini-4-neon", "effort": "high", "host": "remote"}
     monkeypatch.setitem(roles, "implement", impl_prof)

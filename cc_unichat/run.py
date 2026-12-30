@@ -22,7 +22,7 @@ from contextvars import ContextVar
 from dataclasses import asdict
 from datetime import datetime
 from functools import partial
-from importlib.metadata import PackageNotFoundError, distribution
+from importlib.metadata import distribution
 from itertools import groupby
 from pathlib import Path
 from typing import Any, BinaryIO
@@ -545,15 +545,11 @@ def load_events(state: State, seqs: Sequence[int], *, drive: str | None = None) 
     if not seqs or not path.is_file():
         return []
     dr = drive if drive is not None else hosts.DRIVE.get()
-    if dr or is_drive_log(path):
-        if not dr:
-            return []
-        with closing((store := DriveLog(path, readonly=True)).db):
-            log = store.of(dr)
-            evs = log.events(list(seqs))
-            clean = [{k: v for k, v in e.data.items() if k not in DROP} if e.kind == "run.ended" else e.data for e in evs]
-            return [asdict(e) | {"data": d} | returned(state, e, log) for e, d in zip(evs, clean)]
-    with closing((log := Log(path, readonly=True)).db):
+    if not dr and is_drive_log(path):
+        return []
+    store = DriveLog(path, readonly=True) if dr else Log(path, readonly=True)
+    with closing(store.db):
+        log = store.of(dr) if isinstance(store, DriveLog) else store
         evs = log.events(list(seqs))
         clean = [{k: v for k, v in e.data.items() if k not in DROP} if e.kind == "run.ended" else e.data for e in evs]
         return [asdict(e) | {"data": d} | returned(state, e, log) for e, d in zip(evs, clean)]
@@ -820,20 +816,16 @@ def remote_config() -> dict[str, Any]:
 
 
 def remote_ccu() -> str:
-    if isinstance(spec := remote_config().get("ccu"), str) and (spec := spec.strip()):
+    if spec := remote_config().get("ccu"):
         return spec
-    with suppress(PackageNotFoundError, OSError, ValueError):
-        raw = distribution("cc-unichat").read_text("direct_url.json")
-        vcs = data.get("vcs_info") if raw and isinstance(data := json.loads(raw), dict) else None
-        sha = vcs.get("commit_id") if isinstance(vcs, dict) and vcs.get("vcs") == "git" else None
-        if isinstance(sha, str) and len(sha) == 40 and HEX_ID_RE.fullmatch(sha):
-            return f"{CCU}@{sha.lower()}"
-    return CCU
+    info = json.loads(distribution("cc-unichat").read_text("direct_url.json") or "{}")
+    if sha := info.get("vcs_info", {}).get("commit_id"):
+        return f"{CCU}@{sha}"
+    raise RuntimeError("no installed cc-unichat commit; set [remote].ccu")
 
 
 def remote(*verb: str) -> list[str]:
-    cc = remote_config()
-    return [*cc["command"], *verb, *cc.get("flags", [])]
+    return [*(cc := remote_config())["command"], *verb, *cc.get("flags", [])]
 
 
 async def sync_remote_config(root: Path, rel_cfg: Path, clone: Path, ref: str, now: float) -> None:
@@ -1459,9 +1451,9 @@ async def start(id: str, effect: Effect, state: State) -> Outcome:
                 tree, baked = box_tree(repo_name)
                 at = shell_path(tree) if tree else ""
                 if not head.get("kept"):
-                    spec = remote_ccu()
-                    await output(*remote("step", head["host"]), "--", "uv", "tool", "install", "-q", "-p", "3.13", spec)
-                    await output(*remote("step", head["host"]), "--", "sh", "-c", identities()[0])
+                    step_cmd = remote("step", head["host"])
+                    await output(*step_cmd, "--", "uv", "tool", "install", "-q", "-p", "3.13", remote_ccu())
+                    await output(*step_cmd, "--", "sh", "-c", identities()[0])
                     if not baked or (ref and at):
                         prep = box_script(None, ref, repo_name)
                         if not baked and ref:
@@ -1469,7 +1461,7 @@ async def start(id: str, effect: Effect, state: State) -> Outcome:
                             prep = f"if [ -d {at}/.git ]; then {got} && git checkout -q FETCH_HEAD; else {prep}; fi"
                         elif not baked:
                             prep = f"[ -d {at}/.git ] || ({prep})"
-                        await output(*remote("step", head["host"]), "--", "sh", "-c", prep)
+                        await output(*step_cmd, "--", "sh", "-c", prep)
                 if found and found["step"]:
                     guard_stopped(state, cur)
                     write_step(stream, str(found.get("pid") or ""), 0)
@@ -1974,6 +1966,21 @@ class StepWatcher:
         if not self.entries:
             self._retire(proc)
 
+    def _finish(
+        self, key: tuple[str, str], entry: WatchEntry, ev: Mapping[str, Any], exited: bool, code: int | None
+    ) -> None:
+        self.entries.pop(key, None)
+        self._verify.discard(key)
+        self._crashes = 0
+        if exited:
+            entry.pid = str(ev.get("pid") or entry.pid)
+            write_step(entry.stream, entry.pid, entry.offset)
+            append_exit(entry.stream, {"type": "ccu.exit", "code": code})
+        else:
+            detail = ev.get("error") or f"step {key[1]} on {key[0]} lost"
+            append_exit(entry.stream, {"type": "ccu.exit", "code": None, "why": f"lost: {detail}"})
+        entry.changed.set()
+
     def _handle(self, ev: Mapping[str, Any]) -> bool:
         kind, machine, step = ev.get("type"), ev.get("machine"), ev.get("step")
         if not (isinstance(machine, str) and isinstance(step, str)):
@@ -1998,17 +2005,7 @@ class StepWatcher:
             if type(ev_off := ev.get("offset")) is int and ev_off <= entry.offset:
                 self._verify.add(key)
             return False
-        self.entries.pop(key, None)
-        self._verify.discard(key)
-        self._crashes = 0
-        if kind == "exit":
-            entry.pid = str(ev.get("pid") or entry.pid)
-            write_step(entry.stream, entry.pid, entry.offset)
-            append_exit(entry.stream, {"type": "ccu.exit", "code": code})
-        else:
-            detail = ev.get("error") or f"step {step} on {machine} lost"
-            append_exit(entry.stream, {"type": "ccu.exit", "code": None, "why": f"lost: {detail}"})
-        entry.changed.set()
+        self._finish(key, entry, ev, kind == "exit", code)
         if not self.entries:
             self._retire(self._proc)
         return True
@@ -2026,18 +2023,9 @@ class StepWatcher:
                 continue
             state_val, st_off = st.get("state"), st.get("offset")
             if state_val == "exited" and (type(st_off) is not int or st_off <= entry.offset):
-                self.entries.pop(key, None)
-                self._crashes = 0
-                entry.pid = str(st.get("pid") or entry.pid)
-                write_step(entry.stream, entry.pid, entry.offset)
-                append_exit(entry.stream, {"type": "ccu.exit", "code": exit_code(st)})
-                entry.changed.set()
+                self._finish(key, entry, st, True, exit_code(st))
             elif state_val == "lost":
-                self.entries.pop(key, None)
-                self._crashes = 0
-                detail = st.get("error") or f"step {key[1]} on {key[0]} lost"
-                append_exit(entry.stream, {"type": "ccu.exit", "code": None, "why": f"lost: {detail}"})
-                entry.changed.set()
+                self._finish(key, entry, st, False, None)
 
     @staticmethod
     async def _kill(proc: asyncio.subprocess.Process) -> None:
