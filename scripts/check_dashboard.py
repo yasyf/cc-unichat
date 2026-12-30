@@ -4058,6 +4058,74 @@ def _run_trial_dark_controls_flow(browser, origin: str, store: SyntheticStore) -
     ctx.close()
 
 
+def _run_trial_compare_flow(browser, origin: str, store: SyntheticStore) -> None:
+    """Sandboxed trial mounts real cc-ui/compare in Shadow DOM without submitting answers; card tap still answers in one step."""
+    store.reset()
+    custom = {
+        "kind": "custom",
+        "title": "Compare synthetic cache policies",
+        "height": 260,
+        "html": '<div id="compare"></div><p id="cmp-status" aria-live="polite"></p>',
+        "code": (
+            "const spec = {"
+            " title: 'Synthetic cache eviction',"
+            " recommendedId: 'adaptive-lru',"
+            " differences: [{ id: 'workload', label: 'Traffic shape', values: [{ value: 'steady', label: 'Steady' }, { value: 'bursty', label: 'Bursty' }] }],"
+            " consequences: [{ id: 'latency', label: 'Read latency' }, { id: 'staleness', label: 'Stale reads' }],"
+            " options: ["
+            "  { id: 'adaptive-lru', label: 'Adaptive LRU', traits: { workload: ['steady', 'bursty'] }, consequences: { latency: '14 ms', staleness: 'Rare' } },"
+            "  { id: 'fixed-ttl', label: 'Fixed TTL', traits: { workload: 'steady' }, consequences: { latency: '11 ms', staleness: 'Up to 60 s' } },"
+            "  { id: 'write-through', label: 'Write-through', traits: { workload: 'bursty' }, consequences: { latency: '28 ms', staleness: 'None' } }"
+            " ]};"
+            "const out = document.getElementById('cmp-status');"
+            "window.kit.ui.compare.mount(document.getElementById('compare'), spec, {"
+            " onCompare: (r) => { out.textContent = r.pinned.label + ' vs ' + r.compared.label + ' (' + r.partCount + ' differ)'; }"
+            "});"
+        ),
+    }
+    with store.lock:
+        store.items = {
+            "trial-compare": {
+                "id": "trial-compare", "name": "Trial compare", "waiting": 1, "active": True,
+                "state": "active", "position": 1, "counts": {}, "running": [], "spend": None,
+                "decisions": [{
+                    "id": "d-trial-compare", "title": "Choose synthetic cache policy?",
+                    "explanation": "", "reason": "Balances p95 latency and freshness.", "tables": [], "consequences": {},
+                    "page_url": None, "since": 1700003200,
+                    "options": [_opt("opt-lru", "Adaptive LRU"), _opt("opt-ttl", "Fixed TTL"), _opt("opt-wt", "Write-through")],
+                    "recommended": "Adaptive LRU", "blocking": 1, "bundle": None,
+                    "revision": "rev-cmp-1", "page_blocks": [custom],
+                }],
+            }
+        }
+
+    ctx = browser.new_context(viewport={"width": 1280, "height": 800}, color_scheme="light", reduced_motion="reduce")
+    page = ctx.new_page()
+    bad_requests, page_errors = _attach_guards(page, origin)
+    page.goto(f"{origin}/", wait_until="load")
+    page.wait_for_function("() => document.querySelector('.decision-trial iframe.pb-custom-frame')?.dataset.kitState === 'ready'", timeout=5000)
+    frame_el = page.locator(".decision-trial iframe.pb-custom-frame")
+    assert frame_el.get_attribute("sandbox") == "allow-scripts"
+    frame = page.frame_locator(".decision-trial iframe.pb-custom-frame")
+    frame.locator("[data-compare-root]").wait_for(state="visible", timeout=5000)
+    assert frame.locator("#compare").evaluate("el => Boolean(el.shadowRoot && el.shadowRoot.querySelector('[data-compare-root]'))")
+    assert frame.locator("[data-compare-root]").get_attribute("data-pinned-id") == "adaptive-lru"
+    assert frame.locator("[data-compare-root]").get_attribute("data-compared-id") == "fixed-ttl"
+
+    # Interactive narrowing inside real cc-ui/compare switches compared alternative without submitting an answer
+    frame.locator('[data-diff-id="workload"][data-diff-val="bursty"]').click()
+    assert frame.locator("[data-compare-root]").get_attribute("data-compared-id") == "write-through"
+    assert "Write-through" in frame.locator("#cmp-status").inner_text()
+    assert len(store.calls) == 0, f"Compare trial interaction must never submit answers: {store.calls}"
+
+    # One-step real card answer outside the sandbox still submits cleanly
+    page.locator(".option-btn[data-option-id='opt-lru']").click()
+    page.locator("#status-banner[data-kind='saved']").wait_for(state="visible", timeout=5000)
+    assert len(store.calls) == 1 and store.calls[0]["id"] == "d-trial-compare" and store.calls[0]["option_id"] == "opt-lru"
+    assert not bad_requests and not page_errors, (bad_requests, page_errors)
+    ctx.close()
+
+
 MILESTONES = {
     "drive": "() => { const n = document.getElementById('drive-name')?.textContent; return n && n !== 'Loading drive…' && performance.now(); }",
     "decision": "() => { const b = document.querySelector('.option-btn:not([disabled])'); return b && b.getClientRects().length && performance.now(); }",
@@ -6739,6 +6807,7 @@ def main() -> int:
                 _run_stream_flow(browser, origin, store)
                 _run_trial_contrast_flow(browser, origin, store)
                 _run_trial_dark_controls_flow(browser, origin, store)
+                _run_trial_compare_flow(browser, origin, store)
                 _run_scoped_controls_flow(browser, origin, store, args.screenshots_dir)
                 _run_scoped_questions_flow(browser, origin, store, args.screenshots_dir)
                 _run_shortcuts_flow(browser, origin, store, args.screenshots_dir)
