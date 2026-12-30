@@ -2,12 +2,12 @@
   "title": "Send the upload receipt before the picture check finishes?",
   "blocks": [
     {"kind": "story", "happened": "Testers on slow phones sent pictures twice during the 4 s picture check, thinking the first upload had failed.", "matters": "The pick sets what a sender sees in those 4 s, and what a failed check costs them."},
-    {"kind": "visual", "visual": "mermaid", "source": "flowchart TD\n  send[Send photo] --> check[4 s check]\n  send -. 0.2 s .-> early[Early receipt]\n  check --> final[Pass or reject]", "caption": "Upload timeline across the 4 s check"},
-    {"kind": "table", "columns": ["Option", "Receipt shows", "If the check fails", "New code"], "rows": [
-      ["Update in place", "at 0.2 s, marked checking", "the same receipt turns red", "~40 lines"],
-      ["Progress bar", "a bar at 0.2 s, receipt at 4 s", "the bar ends in a rejection", "~25 lines"],
-      ["Two messages", "at 0.2 s", "a second ping retracts it", "~15 lines"],
-      ["Wait for the check", "at 4 s, final", "a rejection, no receipt", "none"]
+    {"kind": "visual", "visual": "mermaid", "source": "flowchart TD\n  send[\"Send photo\"] -->|0.2 s during 4 s check| during[\"Receipt, bar, or wait\"]\n  during -->|at 4 s| final[\"Pass or reject\"]", "caption": "Upload timeline across the 4 s check"},
+    {"kind": "table", "columns": ["Option", "Tradeoffs"], "rows": [
+      ["Update in place", "Receipt: at 0.2 s, marked checking · If check fails: same receipt turns red · New code: ~40 lines"],
+      ["Progress bar", "Receipt: bar at 0.2 s, receipt at 4 s · If check fails: bar ends in rejection · New code: ~25 lines"],
+      ["Two messages", "Receipt: at 0.2 s · If check fails: second ping retracts it · New code: ~15 lines"],
+      ["Wait for the check", "Receipt: at 4 s, final · If check fails: rejection, no receipt · New code: none"]
     ]},
     {"kind": "options", "options": [{"label": "Update in place"}, {"label": "Progress bar"}, {"label": "Two messages"}, {"label": "Wait for the check"}], "recommended": "Update in place", "reason": "Senders see the upload land at once, with no second ping."}
   ]
