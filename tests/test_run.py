@@ -3855,7 +3855,11 @@ async def test_coordinator_idle_fresh_threshold_across_drivers_workers_and_pause
     def payload_of(argv: list[str], raw: bytes) -> dict[str, Any]:
         return json.loads(raw if argv[0] == "codex" else raw[int(argv[len(PROFILES["session"]["prelude"])]) :])
 
-    for idx, (model_name, resume_flag) in enumerate((("opus", "--resume"), ("gpt-6.3-astra", "resume")), 1):
+    codex_owner = PROFILES["role"]["owner"] | {"model": "gpt-6.3-astra", "resume": True}
+    for idx, (owner_prof, model_name, resume_flag) in enumerate(
+        ((dict(CLAUDE_OWNER), "opus", "--resume"), (codex_owner, "gpt-6.3-astra", "resume")), 1
+    ):
+        monkeypatch.setitem(PROFILES["role"], "owner", owner_prof)
         lane_id = f"lane-{idx}"
         lane = Lane(
             id=lane_id,
