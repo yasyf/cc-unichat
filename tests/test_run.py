@@ -3175,6 +3175,32 @@ async def test_a_side_run_forks_the_live_coordinators_codex_session_ephemerally(
     assert run.header(Path(started["stream"]))[0]["base"] == base
 
 
+async def test_a_side_run_still_forks_a_live_codex_coordinator_with_codex_after_owner_switches_to_pi(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(run, "HOME", tmp_path)
+    seen: list[list[str]] = []
+    monkeypatch.setattr(run, "detach", lambda argv, *a, **kw: (seen.append(argv), 7)[1])
+    live = tmp_path / "live.jsonl"
+    live.write_text(json.dumps({"type": "thread.started", "thread_id": "t-live"}) + "\n")
+    story = routed()
+    story("run.started", "run-2", stream=str(live), pid=7)
+    monkeypatch.setitem(PROFILES["role"], "owner", PROFILES["role"]["owner"] | {"model": "pi:openai/gpt-6.3-astra"})
+    monkeypatch.setitem(PROFILES["role"], "side", PROFILES["role"]["side"] | {"model": "gpt-6.3-astra"})
+    story("owner.said", "C1/2.0", text="quick question", channel="C1")
+    routing = story("judge.answered", "ask-4", question="route", lane="lane-a", channel="C1")
+    side = next(e for e in routing if e.kind == "run.start")
+
+    kind, _, _ = await run.start("4.0", side, story.state)
+    assert kind == "run.started"
+    argv = seen[0]
+    assert argv[:2] == ["codex", "exec"] and argv[argv.index("-m") + 1] == "gpt-6.3-astra"
+    assert argv[-4:] == ["--ephemeral", "fork", "t-live", "-"]
+    assert rules_of((argv, b"")) == rules_of(command("owner", None, True))
+    assert any("cc_unichat.codex gate say show search tell" in item for item in codex_overrides(argv))
+    assert command("owner", None, True)[0][0] != "codex"
+
+
 def test_a_late_start_of_a_remote_run_whose_lease_already_lapsed_stops_it_and_releases_its_host() -> None:
     story = routed()
     story("task", "ask-1", brief="build it")
