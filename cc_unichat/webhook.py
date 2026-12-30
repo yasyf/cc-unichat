@@ -21,7 +21,7 @@ from urllib.parse import parse_qs, urlsplit
 import httpx
 
 from . import config
-from .changes import REPOS, Change, gh, iso_ts, named
+from .changes import REPOS, RUN_URL, Change, gh, iso_ts, named
 from .config import found
 from .context import _repo_lanes, check_failed
 from .daemon import Daemon, Drives
@@ -312,12 +312,18 @@ def facts(event: str, payload: Mapping[str, Any]) -> dict[str, Any] | None:
             found = {"login": review["user"]["login"], "state": review["state"].upper(), "head": review["commit_id"]}
             return {"numbers": [pr["number"]], "review": found}
         case "check_run", {"check_run": run}:
-            ts = iso_ts(run.get("completed_at") or run.get("started_at") or (run.get("check_suite") or {}).get("updated_at"))
-            out = {"numbers": [pr["number"] for pr in run["pull_requests"]], "head": run["head_sha"], "check": {run["name"]: run["conclusion"] or run["status"]}}
+            chk, suite = {run["name"]: run["conclusion"] or run["status"]}, run.get("check_suite") or {}
+            out = {"numbers": [pr["number"] for pr in run["pull_requests"]], "head": run["head_sha"], "check": chk}
+            if m := RUN_URL.match(run.get("details_url") or ""):
+                out["run"] = m[1]
+            if br := suite.get("head_branch"):
+                out["branch"] = br
+            ts = iso_ts(run.get("completed_at") or run.get("started_at") or suite.get("updated_at"))
             return out | ({"updated_at": ts} if ts is not None else {})
         case "status", {"sha": sha, "context": context, "state": state}:
             ts = iso_ts(payload.get("updated_at") or payload.get("created_at"))
-            return {"numbers": [], "head": sha, "check": {context: state}} | ({"updated_at": ts} if ts is not None else {})
+            out = {"numbers": [], "head": sha, "check": {context: state}}
+            return out | ({"updated_at": ts} if ts is not None else {})
         case "issue_comment", {"issue": {"number": number, "pull_request": _}, "comment": comment}:
             return {"numbers": [number], "comment": comment["body"]}
     return None
