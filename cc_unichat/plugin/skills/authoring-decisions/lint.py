@@ -300,8 +300,7 @@ def check(card: dict[str, Json], page: dict[str, Json], *, no_applet: str | None
 
 
 if __name__ == "__main__":
-    a = sys.argv[1:]
-    if len(a) not in (2, 4) or (len(a) == 4 and a[2] != "--no-applet"):
+    if len(a := sys.argv[1:]) not in (2, 4) or (len(a) == 4 and a[2] != "--no-applet"):
         sys.exit("usage: lint.py CARD PAGE [--no-applet REASON]")
-    why = a[3] if len(a) == 4 else None
-    sys.exit("\n".join(check(*(json.loads(Path(p).read_text()) for p in a[:2]), no_applet=why)) or None)
+    docs = (json.loads(Path(p).read_text()) for p in a[:2])
+    sys.exit("\n".join(check(*docs, no_applet=a[3] if len(a) == 4 else None)) or None)
