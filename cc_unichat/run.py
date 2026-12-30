@@ -353,8 +353,8 @@ def command(
     if not forked and pi.is_pi(role, profile, model, task_model=task_model):
         pi.resolve_packages(profile)
         prov, mod = pi.resolve_model(role, profile, model, task_model=task_model)
-        skills = pi_skills(role, profile, local=local)
-        return pi.pi_argv(prov, mod, effort, profile, resume=resume, skills=skills, local=local), rules.encode()
+        cmd = pi.pi_argv(prov, mod, effort, profile, resume=resume, skills=pi_skills(role), local=local)
+        return cmd, rules.encode()
     cands = (task_model, profile["model"], src["model"], model) if forked else ()
     picked = next((m for m in cands if m and codex.is_codex(m)), task_model or profile["model"])
     if forked or codex.is_codex(picked):
@@ -455,9 +455,8 @@ def hook_packs(profile: Mapping[str, Any], *, is_pi: bool, local: bool = True) -
     return os.pathsep.join((*PROFILES["session"]["pi_packs" if is_pi else "packs"], *more))
 
 
-def pi_skills(role: str, profile: Mapping[str, Any], *, local: bool = True) -> tuple[Path, ...]:
-    want = local and role != "owner" and profile.get("plugin") and "voice/rules.md" in profile.get("voice", ())
-    return (PLUGIN / "skills" / "authoring-decisions",) if want else ()
+def pi_skills(role: str) -> tuple[Path, ...]:
+    return (PLUGIN / "skills" / "authoring-decisions",) if role == "research" else ()
 
 
 async def environment(
@@ -1324,7 +1323,7 @@ async def start_local_pi(
                     cleanup = [p for p in (sys_file, run_file) if p is not None]
                     cmd = pi.pi_argv(
                         provider, model_id, effort, profile, session_dir=sess_dir, session_id=new_sid,
-                        resume=resume_arg, sys_file=sys_file, skills=pi_skills(role, profile),
+                        resume=resume_arg, sys_file=sys_file, skills=pi_skills(role),
                     )
                     guard_stopped(state, cur)
                     pgid = spawned_pgid = detach(
