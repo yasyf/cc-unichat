@@ -39,6 +39,12 @@ test("DriveHeader and DriveSwitcherMenu match dashboard DOM contract using share
   expect(headerHtml).toContain('data-slot="badge"');
   expect(headerHtml).toContain('id="refresh-btn"');
 
+  const emptyHeaderHtml = renderToStaticMarkup(
+    <DriveHeader drives={[]} drivesLoading={false} selectedDriveId={null} driveData={null} onSelectDrive={() => {}} onRefresh={() => {}} />,
+  );
+  expect(emptyHeaderHtml).toContain(">No drive</h1>");
+  expect(emptyHeaderHtml).not.toContain("Private preview");
+
   const collapsedOlderHtml = renderToStaticMarkup(
     <DriveSwitcherMenu
       drives={DRIVES}

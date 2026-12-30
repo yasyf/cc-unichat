@@ -6,6 +6,7 @@ import html
 import importlib.util
 import json
 import re
+import textwrap
 from pathlib import Path
 from types import ModuleType
 from typing import Any
@@ -102,6 +103,71 @@ def applet(page: dict[str, Any]) -> dict[str, Any]:
 
 def test_the_example_passes_and_its_page_carries_its_applet_sources() -> None:
     assert (lint.check(CARD, PAGE), pack.pack(EXAMPLE)) == ([], PAGE)
+
+
+def test_shipped_skill_compare_example_passes_lint_unchanged() -> None:
+    skill = (SKILL / "SKILL.md").read_text()
+    match = re.search(
+        r"Compare piece \(`kit\.ui\.compare`\):.*?```html\n(.*?)\n[ \t]*```\s*```js\n(.*?)\n[ \t]*```",
+        skill,
+        re.S,
+    )
+    assert match is not None, "Compare piece html/js example missing from SKILL.md"
+    html_src, js_src = (textwrap.dedent(part).strip() for part in match.groups())
+    card = {
+        "title": "Run checks before or during the synthetic build?",
+        "blocks": [
+            {
+                "kind": "story",
+                "happened": "Synthetic builds wait when every check runs before output starts.",
+                "matters": "The pick trades extra delay for safer output.",
+            },
+            {
+                "kind": "table",
+                "columns": ["Option", "Mode", "Latency"],
+                "rows": [
+                    ["Option A", "Safe", "20 ms"],
+                    ["Option B", "Fast", "8 ms"],
+                ],
+            },
+            {
+                "kind": "options",
+                "options": [{"label": "Option A"}, {"label": "Option B"}],
+                "recommended": "Option A",
+                "reason": "Keeps checks safe before writing output.",
+            },
+        ],
+    }
+    page = {
+        "title": card["title"],
+        "summary": "Compare both synthetic build modes side by side before picking on the card.",
+        "glance": {
+            "tone": "warn",
+            "status": "Waiting on your pick.",
+            "next": "Tap either option below to inspect latency.",
+        },
+        "blocks": [
+            {"kind": "custom", "title": "Compare synthetic modes", "html": html_src, "code": js_src},
+            {
+                "kind": "risk",
+                "tone": "warn",
+                "title": "What would change this",
+                "text": "If every build input is already verified upstream, Fast mode carries no extra risk.",
+            },
+            {
+                "kind": "table",
+                "fold": True,
+                "title": "Where the numbers come from",
+                "columns": ["Measure", "Value", "Source"],
+                "rows": [
+                    ["Option A latency", "20 ms", "Supplied synthetic benchmark"],
+                    ["Option B latency", "8 ms", "Supplied synthetic benchmark"],
+                ],
+            },
+        ],
+    }
+    assert lint.check(card, page) == []
+    pages.check(page)
 
 
 def test_a_fifth_option_passes_once_the_applet_holds_it_one_tap_away() -> None:

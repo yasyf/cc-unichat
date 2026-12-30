@@ -76,7 +76,7 @@ def _stub_remote(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> list[str]:
         ("claim_box", fake_claim),
         ("keyed", fake_noop),
         ("output", fake_output),
-        ("remote_config", lambda: {"command": ["cc-remote"]}),
+        ("remote_config", lambda: {"command": ["cc-remote"], "ccu": run.CCU}),
         ("remote", lambda *a: ["cc-remote", *a]),
         ("identities", lambda: ("true", {})),
         ("pi_secrets", fake_secrets),

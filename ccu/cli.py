@@ -668,13 +668,10 @@ def task(ask: str, brief: str, **kw: Any) -> None:
 @click.option("--ledger", metavar="LINE", help="Append one line to the lane's ledger.")
 def schedule(task: str, priority: int | None, after: tuple[str, ...], clear_after: bool, ledger: str | None) -> None:
     """Reprioritize or update dependencies of an open task without interrupting running work."""
-    if after and clear_after:
-        raise click.UsageError("--after and --clear-after cannot be combined")
-    data: dict[str, Any] = {"priority": priority} if priority is not None else {}
-    data |= {"after": [] if clear_after else list(after)} if after or clear_after else {}
-    if not data:
-        raise click.UsageError("pass --priority, --after, or --clear-after")
-    send("task.updated", task, **data, **({"ledger": ledger} if ledger is not None else {}))
+    data, err = ccu.schedule_data(priority, after, clear_after, ledger)
+    if err is not None:
+        raise click.UsageError(err)
+    send("task.updated", task, **(data or {}))
 
 
 @main.command()
@@ -829,6 +826,7 @@ def page(about: str, doc: Any, page: str | None) -> None:
 
     Blocks are compare, before_after, diagram, chart, risk, table, custom (sandboxed html, css and code), and
     static tasks/progress/path with inline items; "fold": true folds one. `ccu check page DOC` validates, unpublished.
+    Custom blocks do not fold.
     """
     send("page", about, **doc, **({"page": page} if page else {}))
 
@@ -990,13 +988,14 @@ def show(subject: str, listed: bool, raw: bool, full: bool) -> None:
 @main.command()
 @click.argument("text")
 @click.option("--operator", is_flag=True, help="Send it to your drive's operator instead.")
+@click.option("--blocker", is_flag=True, help="Wake operator as a blocker.")
 @click.option("--to", "lane", help="Send it to this cci lane instead, as LANE or LANE@DRIVE, from your drive's mail.")
 @click.option("--done", help="The ask this line finishes, closed with no post to the owner.")
-def tell(text: str, operator: bool, lane: str | None, done: str | None) -> None:
-    """Pass a note to your lane's live coordinator, which reads it at its next tool call, to the operator, or to any
-    other lane, such as a background session's, whose reply comes back to your lane."""
-    to = {"operator": True} if operator else {"to": lane} if lane else {}
-    send("tell", current_run() or os.environ["CCU_RUN"], text=text, **to, **({"done": done} if done else {}))
+def tell(text: str, operator: bool, blocker: bool, lane: str | None, done: str | None) -> None:
+    """Pass a note to your lane's live coordinator (read at its next tool call), the operator, or another lane whose reply returns to yours."""
+    to = {"operator": True} if operator or blocker else {"to": lane} if lane else {}
+    extra = ({"kind": "blocker"} if blocker else {}) | ({"done": done} if done else {})
+    send("tell", current_run() or os.environ["CCU_RUN"], text=text, **to, **extra)
 
 
 @main.command()

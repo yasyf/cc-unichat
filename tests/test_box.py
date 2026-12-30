@@ -31,6 +31,14 @@ UNRELATED = (
 MERGED = (
     f"{UNRELATED} && git -C work fetch -q origin && git -C work merge -q --allow-unrelated-histories -m m origin/main"
 )
+UPDATE = (
+    'git -C remote.git branch feat main~1 && git clone -q --depth 1 "file://$PWD/remote.git" work'
+    " && git -C work fetch -q origin feat && git -C work checkout -q -b feat FETCH_HEAD"
+)
+MIXED = (
+    f"{UPDATE} && git -C work checkout -q --orphan o && git -C work commit -q --allow-empty -m private"
+    " && git -C work checkout -q feat && git -C work merge -q --allow-unrelated-histories -m m o"
+)
 
 
 @pytest.mark.parametrize(
@@ -153,6 +161,8 @@ def test_a_box_clone_of_a_branch_merges_its_advanced_main_and_passes_the_push_gu
         pytest.param('git clone -q --depth 1 "file://$PWD/remote.git" work', False, id="a-branch-of-a-shallow-clone"),
         pytest.param(UNRELATED, True, id="history-its-main-never-held"),
         pytest.param(MERGED, True, id="that-history-with-its-main-merged-in"),
+        pytest.param(UPDATE, False, id="an-update-of-a-branch-older-than-a-shallow-clone"),
+        pytest.param(MIXED, True, id="that-update-with-unrelated-history-merged-in"),
     ],
 )
 def test_a_box_push_refuses_history_the_remotes_default_branch_never_held(
@@ -165,8 +175,8 @@ def test_a_box_push_refuses_history_the_remotes_default_branch_never_held(
     subprocess.run(["sh", "-c", script], cwd=tmp_path, env=env, check=True)
     push = ["git", "-C", "work", "push", "-q", "origin", "HEAD:feat"]
     pushed = subprocess.run(push, cwd=tmp_path, env=env, capture_output=True, text=True)
-    landed = ["git", "-C", "remote.git", "rev-parse", "-q", "--verify", "feat"]
-    held = subprocess.run(landed, cwd=tmp_path, env=env, capture_output=True).returncode == 0
+    landed = 'test "$(git -C remote.git rev-parse -q --verify feat)" = "$(git -C work rev-parse HEAD)"'
+    held = subprocess.run(["sh", "-c", landed], cwd=tmp_path, env=env).returncode == 0
     assert (pushed.returncode != 0, "ccu: refusing to push" in pushed.stderr, held) == (refused, refused, not refused)
 
 

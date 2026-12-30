@@ -165,7 +165,7 @@ export function DriveHeader({
     nonEmptyText(titleOverride) ||
     nonEmptyText(driveData?.name) ||
     nonEmptyText(activeSummary?.name) ||
-    (drivesLoading ? "Loading drive…" : "Private preview");
+    (drivesLoading ? "Loading drive…" : "No drive");
   const stateSource = driveData ?? activeSummary;
   const headerStateText = nonEmptyText(stateSource?.state);
   const waitingNum = Array.isArray(driveData?.decisions)

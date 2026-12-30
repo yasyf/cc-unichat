@@ -573,8 +573,15 @@ async def test_held_transcript_wait_follow_turn_partial_and_disconnect(
         ft_task = asyncio.create_task(unix_rpc(sock, {"drive": "drive-a", "kind": "transcript", "subject": t1, "after": t1_got["next"], "wait": True, "follow_turn": True}))
         await wait_until(lambda: len(channel._tx_waiters.get("drive-a", ())) == 1)
         assert active_watches[0] == 0
+        assert await unix_rpc(sock, {"drive": "drive-b", "kind": "transcript", "subject": "", "after": 0, "wait": True}) == {"unknown": ""}
+        pre_b = asyncio.create_task(
+            unix_rpc(sock, {"drive": "drive-b", "kind": "transcript", "subject": "", "after": 0, "wait": True, "follow_turn": True})
+        )
+        await wait_until(lambda: len(channel._tx_waiters.get("drive-b", ())) == 1)
         await unix_rpc(sock, {"drive": "drive-b", "kind": "steer", "subject": "lane-b", "data": {"text": "other drive", "request_id": "ht-b1"}})
         await settle_all()
+        tb1 = db.state["lane-b"].run
+        assert tb1 is not None and await asyncio.wait_for(pre_b, 2.0) == {"entries": [], "next": 0, "ended": True, "next_run": tb1}
         await asyncio.sleep(0.05)
         assert not ft_task.done()
         await unix_rpc(sock, {"drive": "drive-a", "kind": "steer", "subject": "lane-a", "data": {"text": "t2", "request_id": "ht-2"}})
@@ -606,6 +613,12 @@ async def test_held_transcript_wait_follow_turn_partial_and_disconnect(
         w_ft.close()
         await w_ft.wait_closed()
         await wait_until(lambda: not channel._tx_waiters)
+        with monkeypatch.context() as mp:
+            mp.setattr(web, "HOLD_WAIT", 0.08)
+            assert await asyncio.wait_for(
+                unix_rpc(sock, {"drive": "drive-a", "kind": "transcript", "subject": t2, "after": t2_got["next"], "wait": True, "follow_turn": True}),
+                2.0,
+            ) == {"entries": [], "next": t2_got["next"], "ended": True, "waiting": True}
         da.submit("lane.stopped", "lane-a", {"why": "done"})
         assert await unix_rpc(sock, {"drive": "drive-a", "kind": "transcript", "subject": t2, "after": t2_got["next"], "wait": True, "follow_turn": True}) == {"entries": [], "next": t2_got["next"], "ended": True}
     finally:
@@ -751,3 +764,167 @@ async def test_held_transcript_via_independent_dashboard_reader_and_bounds(
             for task in list(d.running):
                 task.cancel()
         store.db.close()
+
+
+@pytest.mark.anyio
+async def test_idle_follow_turn_reads_stay_constant_at_one_vs_hundred(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from cc_unichat.model import Lane
+
+    monkeypatch.setattr(web, "HOLD_WAIT", 5.0)
+    monkeypatch.setattr(web, "MAX_HELD_TRANSCRIPTS", 128)
+    if not hasattr(select, "kqueue"):
+        @contextmanager
+        def linux_watched(_spool: Any) -> Iterator[Any]:
+            async def never() -> None:
+                await asyncio.Future()
+
+            yield never
+
+        monkeypatch.setattr(run, "watched", linux_watched)
+
+    async def noop(_id: str, _effect: Effect, _state: State) -> None:
+        return None
+
+    async def measure(n: int) -> dict[str, int]:
+        async def start_run(_id: str, effect: Effect, _state: State) -> tuple[str, str, dict[str, Any]]:
+            rid = effect.data["run"]
+            p = tmp_path / f"scale-{n}-{rid}.jsonl"
+            p.write_text(json.dumps({"type": "ccu.start", "host": "local"}) + "\n")
+            return "run.started", rid, {"host": "local", "stream": str(p), "pid": 1}
+
+        executors = {k: noop for k in ("run.follow", "run.stop", "run.steer", "lane.stop", "publish", "react", "judge", "title", "cci.follow", "cci.reads", "operator.tell")} | {"run.start": start_run}
+        store = log.DriveLog(tmp_path / f"scale-{n}.db")
+        drives = Drives(store, executors, now=lambda: 100.0, slots=PhysicalSlots(local=4, boxes=2))
+        try:
+            da = drives.open("drive-a")
+            da.submit("lane.configured", "lane-a", {"channel": "C1"})
+            da.submit("drive.started", "lane-a", {"drive": {"deliverable": "Scale", "items": [{"id": "w1", "worker": "builder", "brief": "a1"}]}})
+            await drives.respond({"drive": "drive-a", "kind": "steer", "subject": "lane-a", "data": {"text": "init", "request_id": f"init-{n}"}})
+            while pending := [t for t in da.running if not t.done()]:
+                await asyncio.gather(*pending)
+            t1 = da.state["lane-a"].run
+            assert t1 is not None
+            da.submit("run.ended", t1, {"outcome": "ok"})
+            if n > 1:
+                extra = [
+                    Run(id=f"run-0.h{i:03d}", wait=None, role="owner", about="lane-a", lane="lane-a", outcome="ok", finished=100.0)
+                    for i in range(n - 1)
+                ] + [
+                    Lane(id=f"lane-extra-{i}", wait=None, channel=f"C{i + 10}")
+                    for i in range(n - 1)
+                ] + [
+                    Ask(id=f"ask-0.e{i:03d}", wait=None, lane=f"lane-extra-{i}", words=f"extra {i}", source=f"C1/{i}")
+                    for i in range(n - 1)
+                ]
+                before = da.state
+                after = before.put(*extra)
+                with store._tx():
+                    store.persist("drive-a", before, after, {}, full=True)
+                da.state = after
+            run_w = next(r.id for r in da.state.live(Run) if r.role == "builder")
+            t1_cur = (await drives.respond({"drive": "drive-a", "kind": "transcript", "subject": t1, "after": 0}))["next"]
+            w_cur = (await drives.respond({"drive": "drive-a", "kind": "transcript", "subject": run_w, "after": 0}))["next"]
+
+            channel = web.Web(drives)
+            await channel.listen(port=0)
+            assert channel._loop is not None
+            reader_loop = channel._loop
+            try:
+                async def on_reader(fn: Callable[[], Any]) -> Any:
+                    async def _run() -> Any:
+                        return fn()
+
+                    return await asyncio.wrap_future(asyncio.run_coroutine_threadsafe(_run(), reader_loop))
+
+                async def wait_waiters(want_coord: int, want_worker: int = 0) -> None:
+                    end = asyncio.get_running_loop().time() + 3.0
+                    while True:
+                        vals = await on_reader(lambda: list(channel._tx_waiters.get("drive-a", {}).values()))
+                        if vals.count("") == want_coord and len(vals) == want_coord + want_worker:
+                            return
+                        assert asyncio.get_running_loop().time() < end
+                        await asyncio.sleep(0.01)
+
+                followers = [
+                    asyncio.create_task(
+                        drives.respond({"drive": "drive-a", "kind": "transcript", "subject": t1, "after": t1_cur, "wait": True, "follow_turn": True})
+                    )
+                    for _ in range(n)
+                ]
+                w_waiter = asyncio.create_task(
+                    drives.respond({"drive": "drive-a", "kind": "transcript", "subject": run_w, "after": w_cur, "wait": True})
+                )
+                await wait_waiters(n, 1)
+
+                traced: list[str] = []
+                await on_reader(lambda: channel._ro_store.db.set_trace_callback(traced.append))  # type: ignore[union-attr]
+                try:
+                    traced.clear()
+                    da.submit("run.alive", run_w, {"progress": "working", "read": 1})
+                    await on_reader(lambda: None)
+                    await asyncio.sleep(0.02)
+                    alive_q = len(traced)
+                    assert all(not f.done() for f in followers) and not w_waiter.done()
+
+                    traced.clear()
+                    da.submit("run.ended", run_w, {"outcome": "ok"})
+                    while pending := [t for t in da.running if not t.done()]:
+                        await asyncio.gather(*pending)
+                    t2 = da.state["lane-a"].run
+                    assert t2 is not None and t2 != t1
+                    assert await asyncio.wait_for(w_waiter, 2.0) == {"entries": [], "next": w_cur, "ended": True}
+                    got2 = await asyncio.wait_for(asyncio.gather(*followers), 2.0)
+                    assert all(r == {"entries": [], "next": t1_cur, "ended": True, "next_run": t2} for r in got2)
+                    await on_reader(lambda: None)
+                    worker_and_turn_q = len(traced)
+
+                    da.submit("run.ended", t2, {"outcome": "ok"})
+                    t2_cur = (await drives.respond({"drive": "drive-a", "kind": "transcript", "subject": t2, "after": 0}))["next"]
+                    followers2 = [
+                        asyncio.create_task(
+                            drives.respond({"drive": "drive-a", "kind": "transcript", "subject": t2, "after": t2_cur, "wait": True, "follow_turn": True})
+                        )
+                        for _ in range(n)
+                    ]
+                    await wait_waiters(n)
+                    traced.clear()
+                    await drives.respond({"drive": "drive-a", "kind": "steer", "subject": "lane-a", "data": {"text": "go", "request_id": f"sc-{n}"}})
+                    while pending := [t for t in da.running if not t.done()]:
+                        await asyncio.gather(*pending)
+                    t3 = da.state["lane-a"].run
+                    assert t3 is not None and t3 != t2
+                    got3 = await asyncio.wait_for(asyncio.gather(*followers2), 2.0)
+                    assert all(r == {"entries": [], "next": t2_cur, "ended": True, "next_run": t3} for r in got3)
+                    steer_q = len(traced)
+
+                    da.submit("run.ended", t3, {"outcome": "ok"})
+                    t3_cur = (await drives.respond({"drive": "drive-a", "kind": "transcript", "subject": t3, "after": 0}))["next"]
+                    stop_followers = [
+                        asyncio.create_task(
+                            drives.respond({"drive": "drive-a", "kind": "transcript", "subject": t3, "after": t3_cur, "wait": True, "follow_turn": True})
+                        )
+                        for _ in range(n)
+                    ]
+                    await wait_waiters(n)
+                    traced.clear()
+                    da.submit("lane.stopped", "lane-a", {"why": "done"})
+                    stopped_got = await asyncio.wait_for(asyncio.gather(*stop_followers), 2.0)
+                    assert all(r == {"entries": [], "next": t3_cur, "ended": True} for r in stopped_got)
+                    stop_q = len(traced)
+                finally:
+                    await on_reader(lambda: channel._ro_store.db.set_trace_callback(None))  # type: ignore[union-attr]
+            finally:
+                await channel.close()
+            return {"alive": alive_q, "worker_and_turn": worker_and_turn_q, "steer": steer_q, "stop": stop_q}
+        finally:
+            for d in drives.daemons.values():
+                if d.timer is not None:
+                    d.timer.cancel()
+                for task in list(d.running):
+                    task.cancel()
+            store.db.close()
+
+    m1, m100 = await measure(1), await measure(100)
+    assert m1 == m100 and m1["worker_and_turn"] > 0 and m1["alive"] == m1["steer"] == m1["stop"] == 0

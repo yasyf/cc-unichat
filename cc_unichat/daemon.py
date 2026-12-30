@@ -6,6 +6,7 @@ import hashlib
 import json
 import re
 import socket
+import sqlite3
 import time
 from collections.abc import Awaitable, Callable, Collection, Mapping, Sequence
 from contextlib import nullcontext, suppress
@@ -45,7 +46,7 @@ def prepare(
     state: State, kind: str, subject: str, data: Mapping[str, Any], *, local: bool = False, base_seq: int | None = None
 ) -> str | Mapping[str, Any]:
     if kind not in TOOLS:
-        return kind
+        return kind or "unknown kind"
     subjects = state.subjects
     run, lane = (r := subjects.get(data.get("run"))), r.lane if isinstance(r, Run) else None
     if local and isinstance(run, Run) and hosts.host(run) == "remote":
@@ -479,7 +480,7 @@ async def _handle_socket(
 def drive_ask(state: State, drive: str = "") -> Ask | None:
     if isinstance(r := state.subjects.get(drive), Ask) and r.mail and isinstance(state.subjects.get(r.lane or ""), Lane):
         return r
-    found = (a for a in state.of(Ask) if a.mail and a.lane and isinstance(state.subjects.get(a.lane), Lane))
+    found = (a for a in ((state[i] for i in state.linked("ask_mail_any", "")) if isinstance(state, State) else state.of(Ask)) if isinstance(a, Ask) and a.mail and a.lane and isinstance(state.subjects.get(a.lane), Lane))
     return max(found, key=lambda a: (a.parent is None, a.open, hosts.seq(a.id)), default=None)
 
 
@@ -564,14 +565,8 @@ class Daemon:
         return self._commit(lambda before, at: self.log.append_batch(before, at, rows))
 
     def append(
-        self,
-        kind: str,
-        subject: str,
-        data: Mapping[str, Any],
-        done: str | None,
-        queued: int | None,
-        *,
-        build: Callable[[int], Mapping[str, Any]] | None = None,
+        self, kind: str, subject: str, data: Mapping[str, Any], done: str | None, queued: int | None,
+        *, build: Callable[[int], Mapping[str, Any]] | None = None,
     ) -> State:
         def write(before: State, at: float) -> tuple[State, list[tuple[str, Effect]], list[Event]]:
             ev_data = data
@@ -713,7 +708,11 @@ class Daemon:
             for var, tok in tokens:
                 var.reset(tok)
         try:
-            if self._is_paused():
+            paused = self._is_paused()
+            if paused and (
+                effect.kind in ("subscribe", "cci.follow")
+                or (isinstance(self.log, DriveSlice) and self.log.store.inert(self.drive))
+            ):
                 return
             if outcome is not None and outcome[0] == "run.ended" and not (run := self.state[outcome[1]]).open:
                 outcome = ("run.usage", run.id, paid) if (paid := spend.late_usage(run, outcome[2])) else None
@@ -730,7 +729,10 @@ class Daemon:
             elif kind == "titled" and effect.data.get("stale"):
                 queued = sorted({e.data["about"] for _, e in self.log.pending("title") if not e.data.get("stale")})
                 data = {**data, "stale": True} | ({"titling": queued} if queued else {})
-            self.submit(kind, subject, data, done=None if kind == "effect.failed" and effect.kind == "title" else id)
+            done = None if kind == "effect.failed" and (effect.kind == "title" or paused) else id
+            if paused and (done is None or not isinstance(self.log, DriveSlice) or not self.log._completing(done)):
+                return
+            self.submit(kind, subject, data, done=done)
         finally:
             if effect.kind == "run.start":
                 runner.unreserve(effect.data["run"])
@@ -971,7 +973,7 @@ class Daemon:
             return {"refused": ev_data}
         trial = Event(next_seq, self.now(), ev_kind, subject, json.loads(json.dumps(ev_data)))
         try:  # a call its handler cannot apply is refused to the caller, not logged and lost as a defect
-            reduce.applied(self.state, trial)
+            after, _ = reduce.applied(self.state, trial)
         except Exception as error:  # still tallied, so a handler bug earns its fix
             detail = f"{type(error).__name__}: {error}"
             if not check:
@@ -991,7 +993,14 @@ class Daemon:
             committed[0] = rebuilt
             return rebuilt
 
-        state = self.append(kind, subject, ev_data, None, None, build=_build_start if kind == "drive.started" else None)
+        build = _build_start if kind == "drive.started" else None
+        try:
+            state = self.append(kind, subject, ev_data, None, None, build=build)
+        except sqlite3.IntegrityError as error:
+            if self.drive and "belongs to another drive" in str(error):
+                hit = self.log.foreign_subject(self.state, after)
+                return {"refused": f"{hit or subject} belongs to another drive"}
+            raise
         if isinstance(op := state.subjects.get(f"ctx-op-{state.seq}"), context.Pending) and op.record:
             more = {"records": [{"id": i, "path": p} for i, p in op.records]} if len(op.records) > 1 else {}
             return {"seq": state.seq, "id": op.record, "path": op.path, **more}

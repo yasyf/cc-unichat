@@ -1069,10 +1069,12 @@ def _check_arch_story(page, host, story_id: str, expected: str) -> None:
 
 
 def _assert_layout_and_banner(page) -> None:
-    banner = page.get_by_text("Private preview — answers stay here")
-    banner.wait_for(state="visible", timeout=5000)
-    box = banner.bounding_box()
-    assert box is not None and box["y"] >= 0 and box["y"] + box["height"] <= 120, f"Banner out of top view: {box}"
+    body_text = page.locator("body").inner_text()
+    assert "Private preview" not in body_text and "answers stay here" not in body_text, (
+        f"Unexpected preview notice text on page: {body_text[:200]!r}"
+    )
+    assert "Private preview" not in page.title(), f"Unexpected preview title: {page.title()!r}"
+    assert page.locator(".preview-banner").count() == 0, "Preview banner element should not be rendered"
     overflow = page.evaluate("document.documentElement.scrollWidth > document.documentElement.clientWidth")
     assert not overflow, "Horizontal overflow detected"
 
@@ -1401,6 +1403,7 @@ def _run_phone_flow(browser, origin: str, store: SyntheticStore, shot_dir: Path 
     assert store.calls[0]["revision"] == "rev-o1"
     assert store.calls[0]["option_id"] == "opt-hold"
     saved_text = page.locator("#status-banner").inner_text()
+    assert "Saved for" in saved_text and "privately" not in saved_text.lower()
     assert "Pick staging region for synthetic rollout" in saved_text
     assert "Hold" in saved_text
     assert "receipt #1" in saved_text
@@ -1417,7 +1420,8 @@ def _run_phone_flow(browser, origin: str, store: SyntheticStore, shot_dir: Path 
     store.fail_next_post_status = 503
     page.locator(".option-btn[data-choice='Keep literal']").click()
     page.locator("#status-banner[data-kind='error']").wait_for(state="visible", timeout=5000)
-    assert "Saved privately" not in page.locator("#status-banner").inner_text()
+    err_text = page.locator("#status-banner").inner_text()
+    assert "Saved for" not in err_text and "private" not in err_text.lower()
     assert len(store.calls) == 2
     retry_req_id = store.calls[1]["request_id"]
 
@@ -4050,6 +4054,88 @@ def _run_trial_dark_controls_flow(browser, origin: str, store: SyntheticStore) -
     assert metrics["bodyAlpha"] == 255 and metrics["canvasLum"] < 0.05 and "dark" in metrics["colorScheme"], metrics
     assert metrics["outlineContrast"] >= 4.5 and metrics["rangeLabelContrast"] >= 4.5, metrics
     assert metrics["rangeMutedContrast"] >= 4.5 and metrics["summaryContrast"] >= 4.5, metrics
+    assert not bad_requests and not page_errors, (bad_requests, page_errors)
+    ctx.close()
+
+
+def _run_trial_compare_flow(browser, origin: str, store: SyntheticStore) -> None:
+    """Sandboxed trial mounts real cc-ui/compare in Shadow DOM without submitting answers; card tap still answers in one step."""
+    store.reset()
+    custom = {
+        "kind": "custom",
+        "title": "Compare synthetic cache policies",
+        "height": 260,
+        "html": '<div id="compare"></div><p id="cmp-status" aria-live="polite"></p>',
+        "code": (
+            "const spec = {"
+            " title: 'Synthetic cache eviction',"
+            " recommendedId: 'adaptive-lru',"
+            " differences: [{ id: 'workload', label: 'Traffic shape', values: [{ value: 'steady', label: 'Steady' }, { value: 'bursty', label: 'Bursty' }] }],"
+            " consequences: [{ id: 'latency', label: 'Read latency' }, { id: 'staleness', label: 'Stale reads' }],"
+            " options: ["
+            "  { id: 'adaptive-lru', label: 'Adaptive LRU', traits: { workload: ['steady', 'bursty'] }, consequences: { latency: '14 ms', staleness: 'Rare' } },"
+            "  { id: 'fixed-ttl', label: 'Fixed TTL', traits: { workload: 'steady' }, consequences: { latency: '11 ms', staleness: 'Up to 60 s' } },"
+            "  { id: 'write-through', label: 'Write-through', traits: { workload: 'bursty' }, consequences: { latency: '28 ms', staleness: 'None' } }"
+            " ]};"
+            "const out = document.getElementById('cmp-status');"
+            "window.kit.ui.compare.mount(document.getElementById('compare'), spec, {"
+            " onCompare: (r) => { out.textContent = r.pinned.label + ' vs ' + r.compared.label + ' (' + r.partCount + ' differ)'; }"
+            "});"
+        ),
+    }
+    with store.lock:
+        store.items = {
+            "trial-compare": {
+                "id": "trial-compare", "name": "Trial compare", "waiting": 1, "active": True,
+                "state": "active", "position": 1, "counts": {}, "running": [], "spend": None,
+                "decisions": [{
+                    "id": "d-trial-compare", "title": "Choose synthetic cache policy?",
+                    "explanation": "", "reason": "Balances p95 latency and freshness.", "tables": [], "consequences": {},
+                    "page_url": None, "since": 1700003200,
+                    "options": [_opt("opt-lru", "Adaptive LRU"), _opt("opt-ttl", "Fixed TTL"), _opt("opt-wt", "Write-through")],
+                    "recommended": "Adaptive LRU", "blocking": 1, "bundle": None,
+                    "revision": "rev-cmp-1", "page_blocks": [custom],
+                }],
+            }
+        }
+
+    ctx = browser.new_context(viewport={"width": 1280, "height": 800}, color_scheme="light", reduced_motion="reduce")
+    page = ctx.new_page()
+    bad_requests, page_errors = _attach_guards(page, origin)
+    page.goto(f"{origin}/", wait_until="load")
+    page.wait_for_function("() => document.querySelector('.decision-trial iframe.pb-custom-frame')?.dataset.kitState === 'ready'", timeout=5000)
+    frame_el = page.locator(".decision-trial iframe.pb-custom-frame")
+    assert frame_el.get_attribute("sandbox") == "allow-scripts"
+    frame = page.frame_locator(".decision-trial iframe.pb-custom-frame")
+    frame.locator("[data-compare-root]").wait_for(state="visible", timeout=5000)
+    assert frame.locator("#compare").evaluate("el => Boolean(el.shadowRoot && el.shadowRoot.querySelector('[data-compare-root]'))")
+    assert frame.locator("[data-compare-root]").get_attribute("data-pinned-id") == "adaptive-lru"
+    assert frame.locator("[data-compare-root]").get_attribute("data-compared-id") == "fixed-ttl"
+
+    # Interactive narrowing inside real cc-ui/compare switches compared alternative without submitting an answer
+    frame.locator('[data-diff-id="workload"][data-diff-val="bursty"]').click()
+    frame.locator("[data-compare-root][data-compared-id='write-through']").wait_for(state="visible", timeout=5000)
+    frame.locator("#cmp-status", has_text="Write-through").wait_for(state="visible", timeout=5000)
+    frame.locator("#compare").evaluate("() => new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)))")
+    want_h = frame.locator("#compare").evaluate(
+        "() => Math.max(260, Math.min(2400, Math.ceil(Math.max(document.body.scrollHeight, document.documentElement.getBoundingClientRect().height))))"
+    )
+    page.wait_for_function(
+        "(want) => Math.abs((document.querySelector('.decision-trial iframe.pb-custom-frame')?.getBoundingClientRect().height || 0) - want) <= 2",
+        arg=want_h,
+        timeout=5000,
+    )
+    page.evaluate("() => new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)))")
+    assert len(store.calls) == 0, f"Compare trial interaction must never submit answers: {store.calls}"
+    assert page.locator("#status-banner").is_hidden()
+
+    # One-step real card answer outside the sandbox still submits cleanly
+    opt_btn = page.locator(".option-btn[data-option-id='opt-lru']:not(:disabled)")
+    opt_btn.wait_for(state="visible", timeout=5000)
+    opt_btn.scroll_into_view_if_needed()
+    opt_btn.click()
+    page.locator("#status-banner[data-kind='saved']").wait_for(state="visible", timeout=5000)
+    assert len(store.calls) == 1 and store.calls[0]["id"] == "d-trial-compare" and store.calls[0]["option_id"] == "opt-lru"
     assert not bad_requests and not page_errors, (bad_requests, page_errors)
     ctx.close()
 
@@ -6735,6 +6821,7 @@ def main() -> int:
                 _run_stream_flow(browser, origin, store)
                 _run_trial_contrast_flow(browser, origin, store)
                 _run_trial_dark_controls_flow(browser, origin, store)
+                _run_trial_compare_flow(browser, origin, store)
                 _run_scoped_controls_flow(browser, origin, store, args.screenshots_dir)
                 _run_scoped_questions_flow(browser, origin, store, args.screenshots_dir)
                 _run_shortcuts_flow(browser, origin, store, args.screenshots_dir)

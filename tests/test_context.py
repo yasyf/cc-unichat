@@ -807,7 +807,7 @@ async def test_run_command_and_implement_start_apply_lane_model_and_project_rule
     git(clone, "commit", "-qm", "rules")
     git(clone, "update-ref", "refs/remotes/origin/HEAD", "HEAD")
     monkeypatch.setitem(REPOS, "o/docs", Repo("o/docs", {"context": "context"}, clone=clone))
-    (tmp_path / "config.toml").write_text('[remote]\ncommand = ["cc-remote"]\n')
+    (tmp_path / "config.toml").write_text(f'[remote]\ncommand = ["cc-remote"]\nccu = "{run.CCU}"\n')
     monkeypatch.setattr(run, "HOME", tmp_path)
 
     sent: dict[str, Any] = {}

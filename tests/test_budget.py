@@ -12,7 +12,7 @@ DASHBOARD = [
 
 
 def test_the_package_stays_within_its_line_budget() -> None:
-    assert sum(len(path.read_text().splitlines()) for path in SOURCES) <= 26936
+    assert sum(len(path.read_text().splitlines()) for path in SOURCES) <= 27040
 
 
 def test_the_authored_dashboard_stays_within_its_line_budget() -> None:

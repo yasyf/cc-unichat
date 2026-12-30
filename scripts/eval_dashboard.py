@@ -85,7 +85,7 @@ FALLBACK_TIMING_OBSERVER_JS = """
   const hasDriveName = () => {
     const n = document.getElementById("drive-name");
     const t = n?.textContent?.trim() || "";
-    return Boolean(t && t !== "Loading drive…" && t !== "Private preview" && visible(n));
+    return Boolean(t && t !== "Loading drive…" && t !== "No drive" && visible(n));
   };
   const checks = {
     drive_name: hasDriveName,
@@ -155,7 +155,7 @@ EVAL_OBSERVER_JS = """
     }
     return cur;
   };
-  const isPlaceholder = (text) => /^(?:loading|opening|private preview)\\b/i.test(text);
+  const isPlaceholder = (text) => /^(?:loading|opening|no drive)\\b/i.test(text);
   const toPlainRect = (r) => ({
     left: r.left,
     top: r.top,

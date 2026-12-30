@@ -1657,12 +1657,15 @@ HANDLERS["judge:checkback_note"] = lambda s, e: (advise(s, e) if s[e.subject].op
 
 @on("tell")
 def tell(state: State, event: Event) -> Result:
-    lane, drive = state[state[event.subject].lane], drive_of(state.subjects, event.subject)
+    run, drive = state[event.subject], drive_of(state.subjects, event.subject)
     state = state.put(replace(state[done], wait=None)) if (done := event.data.get("done")) else state
     if event.data.get("operator") or "to" in event.data:
-        to = {"to": event.data["to"]} if "to" in event.data else {}
-        return state, [mail(drive, event.subject, lane.id, event.data["text"], **to)]
-    return deliver(state, lane.id, event, wake=False, live=True), []
+        own, lane = f"{run.lane}@{drive.mail}", run.lane
+        extra = ({"to": event.data["to"]} if "to" in event.data else {}) | ({"kind": k} if (k := event.data.get("kind")) else {})
+        if extra.get("to") in (lane, own) and "operator_mail" in getattr(state[run.about], "needs", ()):
+            lane, extra = drive.operator, {"to": own, "kind": "note"}  # as ccu steer: cci refuses a lane's mail to itself
+        return state, [mail(drive, event.subject, lane, event.data["text"], **extra)]
+    return deliver(state, run.lane, event, wake=False, live=True), []
 
 
 def tell_refusal(subjects: model.Subjects, subject: str, data: Mapping[str, Any]) -> str | None:
@@ -1671,6 +1674,8 @@ def tell_refusal(subjects: model.Subjects, subject: str, data: Mapping[str, Any]
     ask = subjects.get(data.get("done", ""))
     if "done" in data and not (isinstance(ask, Ask) and ask.open and ask.lane == run.lane):
         return f"--done names an open ask of your lane, not {data['done']!r}"
+    if (k := data.get("kind")) is not None and (k not in ("ask", "blocker") or not data.get("operator")):
+        return f"--blocker requires --operator and kind ask or blocker, not {k!r}"
     if (to := data.get("to")) is not None and not (isinstance(to, str) and CCI_LANE.fullmatch(to)):
         return f"--to names one cci lane, as LANE or LANE@DRIVE, not {to!r}"
     if to is not None and to.partition("@")[0].lower() in ("owner", "all", "owner-relay"):
