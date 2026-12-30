@@ -77,12 +77,12 @@ PUBLIC_ENV = (
 Spool = tuple[Mapping[str, Any], int, Any, Any, str | None, dict[Any, tuple[float, dict[str, int]]], int]
 
 
-def warm_run(state: State, about: str, now: float, *, since: float = 0.0) -> Run | None:
-    ended = [r for r in state.of(Run) if r.about == about and r.finished]
-    r = max(ended, key=lambda run: run.finished, default=None)
-    window = codex.WARM if r and codex.is_codex(r.model or "") else WARM
-    ok = r and r.outcome == "ok" and r.session and now - r.finished < window and (r.started or 0.0) >= since
-    return r if ok else None
+def warm_run(state: State, about: str, now: float, *, since: float = 0.0, driver: str | None = None) -> Run | None:
+    r = max((x for x in state.of(Run) if x.about == about and x.finished), key=lambda x: x.finished, default=None)
+    if not (r and r.outcome == "ok" and r.session and (r.driver == pi.DRIVER) == (driver == pi.DRIVER)):
+        return None
+    window = codex.WARM if codex.is_codex(r.model or "") else WARM
+    return r if now - r.finished < window and (r.started or 0.0) >= since else None
 
 
 def live_runs(state: State) -> dict[str, Run]:
@@ -1212,8 +1212,9 @@ async def start_local_pi(
     events_only, prior_sent = False, None
     if is_res and bound is not None and lane_id is not None:
         finished = [r for r in state.of(Run) if r.about == data["about"] and r.finished is not None and r.id != run_id]
-        last = max(finished, key=lambda r: r.finished) if finished else None
-        curated_fresh = bound.curated > 0.0 and last is not None and (last.started or 0.0) < bound.curated
+        last = max(finished, key=lambda r: r.finished, default=None)
+        ran = max((r for r in finished if r.stream), key=lambda r: r.finished, default=None)
+        curated_fresh = bool(last and (last.started or 0.0) < bound.curated or ran and ran.driver != pi.DRIVER)
         meta = pi.read_meta(HOME, lane_id, drive_id)
         m_out, m_pgid = Path(p) if isinstance(p := meta.get("out"), str) and p else None, meta.get("pgid")
         if m_out and await ours(m_pgid, m_out):
@@ -1229,13 +1230,14 @@ async def start_local_pi(
                 if (st.get("pendingMessageCount") or 0) > 0:
                     await pi_rpc(m_out, "clear_queue", timeout=5.0, pgid=m_pgid)
                 live_meta = meta
-        sid_hint = head.get("session") or bound.session or (live_meta.get("session") if live_meta else None)
+        bound_sid = bound.session if bound.driver == pi.DRIVER else None
+        sid_hint = head.get("session") or bound_sid or (live_meta.get("session") if live_meta else None)
         resume_sid = None if curated_fresh else (str(sid_hint) if sid_hint else None)
         sent_run, prev = _sent().get(data["about"], (None, {}))
         events_only = last is not None and not curated_fresh and sent_run == last.id and bool(live_meta or resume_sid)
         prior_sent = prev if events_only else None
     else:
-        prior = warm_run(state, data["about"], time.time()) if resuming else None
+        prior = warm_run(state, data["about"], time.time(), driver=pi.DRIVER) if resuming else None
         resume_sid = prior.session if prior else None
 
     current, body = await prepare_prompt(

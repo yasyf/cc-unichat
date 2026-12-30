@@ -738,6 +738,104 @@ def test_defect_07_reducer_stop_during_first_startup() -> None:
 
 
 @pytest.mark.anyio
+async def test_resident_coordinator_pi_claude_pi_starts_fresh_and_pi_to_pi_resumes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    home, _, _, gate_dir = setup_fake_env(tmp_path, monkeypatch)
+    run.SENT.clear()
+    owner_pi = {**hosts.PROFILES["role"]["owner"], "model": "pi:claude-haiku-5-5", "host": "local"}
+    owner_cc = {**hosts.PROFILES["role"]["owner"], "model": "opus", "host": "local"}
+    monkeypatch.setitem(hosts.PROFILES["role"], "owner", owner_pi)
+
+    cc_seen: list[tuple[list[str], bytes]] = []
+    real_detach = run.detach
+    cc_ready, cc_go = gate_dir / "cc.ready", gate_dir / "cc.go"
+    cc_script = (
+        "import json, os, pathlib, time\n"
+        f"pathlib.Path({str(cc_ready)!r}).write_text(str(os.getpid()))\n"
+        f"while not pathlib.Path({str(cc_go)!r}).exists(): time.sleep(0.005)\n"
+        "print(json.dumps({'type': 'result', 'subtype': 'success', 'session_id': 's-cc', "
+        "'result': 'claude ok', 'usage': {}}), flush=True)\n"
+    )
+
+    def intercept_detach(argv: list[str], stream: Path, stdin: bytes, gate: Path, *args: Any, **kw: Any) -> int:
+        if kw.get("fifo"):
+            return real_detach(argv, stream, stdin, gate, *args, **kw)
+        cc_seen.append((list(argv), stdin))
+        return real_detach([sys.executable, "-c", cc_script], stream, b"", gate, *args, **kw)
+
+    monkeypatch.setattr(run, "detach", intercept_detach)
+
+    def user_prompt(r: Run) -> dict[str, Any]:
+        assert r.stream is not None
+        evs = pi.span_lines(Path(r.stream))[1]
+        for e in evs:
+            if e.get("type") == "message_end" and e["message"]["role"] == "user":
+                return json.loads(e["message"]["content"])
+        raise AssertionError("missing user prompt")
+
+    lane_id = "lane-pi"
+    d = make_test_daemon(home, lane_id)
+    try:
+        # 1. pi turn 1: starts resident pi process and stores session + driver.
+        d.submit("lane.asked", lane_id, {"text": "pi turn 1"})
+        r1 = await wait_until(lambda: next((x for x in d.state.of(Run) if x.lane == lane_id and not x.open), None))
+        assert r1.outcome == "ok" and r1.driver == pi.DRIVER and r1.pid and r1.session
+        pid1, sid1 = r1.pid, r1.session
+        assert run.living(pid1) and "projection" in user_prompt(r1)
+
+        # 2. pi -> pi: resumes same resident process and session.
+        d.submit("lane.asked", lane_id, {"text": "pi turn 2"})
+        r2 = await wait_until(
+            lambda: next((x for x in d.state.of(Run) if x.lane == lane_id and x.id != r1.id and not x.open), None)
+        )
+        assert r2.outcome == "ok" and r2.pid == pid1 and r2.session == sid1 and "hist=2" in (r2.result or "")
+        assert "projection" not in user_prompt(r2)
+
+        # 3. pi -> Claude (owner profile flip while pi process stays alive and ln.driver stays "pi"):
+        #    Claude starts fresh, is NOT steerable as pi, and never overwrites ln.session.
+        monkeypatch.setitem(hosts.PROFILES["role"], "owner", owner_cc)
+        d.submit("lane.asked", lane_id, {"text": "claude turn 3"})
+        await wait_until(lambda: cc_ready.is_file())
+        r3_live = await wait_until(
+            lambda: (r := next((x for x in d.state.live(Run) if x.lane == lane_id), None)) and r.stream and r
+        )
+        assert r3_live.driver is None and reduce.resident_lane(d.state[lane_id], r3_live) is False
+        assert reduce.can_steer(d.state, r3_live) is False
+        assert d.state[lane_id].driver == pi.DRIVER and d.state[lane_id].session == sid1
+        cc_argv, cc_body = cc_seen[-1]
+        assert "--resume" not in cc_argv and sid1 not in cc_argv
+        lead_len = int(cc_argv[len(hosts.PROFILES["session"]["prelude"])])
+        assert "projection" in json.loads(cc_body[lead_len:])
+        cc_go.write_text("go")
+        r3 = await wait_until(lambda: (r := d.state[r3_live.id]) and not r.open and r)
+        assert r3.outcome == "ok" and r3.session == "s-cc"
+        assert d.state[lane_id].session == sid1 and run.living(pid1)
+
+        # 4. Claude -> pi with first pi process still alive: ends old process, new session id, full prompt.
+        monkeypatch.setitem(hosts.PROFILES["role"], "owner", owner_pi)
+        d.submit("lane.asked", lane_id, {"text": "pi turn 4"})
+        seen_ids = {r1.id, r2.id, r3.id}
+        def next_done(exclude: set[str]) -> Run | None:
+            return next((x for x in d.state.of(Run) if x.lane == lane_id and x.id not in exclude and not x.open), None)
+
+        r4 = await wait_until(lambda: next_done(seen_ids))
+        assert r4.outcome == "ok" and r4.driver == pi.DRIVER and r4.pid and r4.session
+        assert r4.pid != pid1 and r4.session not in (sid1, "s-cc")
+        res4 = r4.result or ""
+        assert "projection" in user_prompt(r4) and "resumed=False" in res4 and "hist=1" in res4
+        await wait_until(lambda: not run.living(pid1))
+
+        # 5. pi -> pi after switch still resumes the new process and session.
+        d.submit("lane.asked", lane_id, {"text": "pi turn 5"})
+        seen_ids.add(r4.id)
+        r5 = await wait_until(lambda: next_done(seen_ids))
+        assert r5.outcome == "ok" and r5.pid == r4.pid and r5.session == r4.session and "hist=2" in (r5.result or "")
+    finally:
+        await cleanup_daemon(d, home, lane_id)
+
+
+@pytest.mark.anyio
 async def test_resident_six_scenarios_and_defect_09_crash_spend(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

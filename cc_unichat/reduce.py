@@ -712,14 +712,11 @@ def settle(state: State, lane_id: str, event: Event) -> Result:
 
 
 def resident_lane(lane: Lane, live: Run | None = None) -> bool:
-    owner = hosts.PROFILES["role"]["owner"]
-    if owner.get("host") != "local":
+    if (owner := hosts.PROFILES["role"]["owner"]).get("host") != "local":
         return False
-    if live is not None and live.driver is not None:
+    if live is not None and (live.driver is not None or live.stream is not None):
         return live.driver == pi.DRIVER
-    if lane.driver is not None:
-        return lane.driver == pi.DRIVER
-    return pi.is_resident("owner", owner, lane.model)
+    return lane.driver == pi.DRIVER if lane.driver is not None else pi.is_resident("owner", owner, lane.model)
 
 
 def advance_read(run: Run, consumed: Collection[int]) -> int:

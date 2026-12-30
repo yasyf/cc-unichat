@@ -3707,6 +3707,71 @@ def test_warm_returns_none_when_newest_run_failed() -> None:
     assert (r := warm_run(State().put(ok), "lane-a", 120.0)) and r.session == "s-1"
 
 
+async def test_warm_run_starts_fresh_on_claude_pi_switch_within_warm_window(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(run, "HOME", tmp_path)
+    res_prof = PROFILES["role"]["research"] | {"model": "opus", "checkout": False}
+    monkeypatch.setitem(PROFILES["role"], "research", res_prof)
+    sess_dir = tmp_path / "pi-sessions"
+    sess_dir.mkdir()
+
+    async def fake_env(*_a: Any, **_kw: Any) -> dict[str, str]:
+        return {"PI_CODING_AGENT_SESSION_DIR": str(sess_dir)}
+
+    async def no_verify(*_a: Any, **_kw: Any) -> None:
+        return None
+
+    async def fake_rpc(*_a: Any, **_kw: Any) -> dict[str, Any]:
+        return {"success": True, "data": {"sessionId": "pi-live"}}
+
+    seen: list[list[str]] = []
+    monkeypatch.setattr(run, "environment", fake_env)
+    monkeypatch.setattr(pi, "verify_packages", no_verify)
+    monkeypatch.setattr(run, "pi_rpc", fake_rpc)
+    monkeypatch.setattr(run, "detach", lambda argv, *_a, **_kw: (seen.append(list(argv)), 77)[1])
+
+    cc_old = Run(id="run-1", wait=None, role="research", about="task-1", outcome="ok", session="s-cc1", finished=100.0)
+    pi_new = Run(
+        id="run-2",
+        wait=None,
+        role="research",
+        about="task-1",
+        outcome="ok",
+        session="s-pi",
+        driver=pi.DRIVER,
+        finished=150.0,
+    )
+    cc_new = Run(id="run-3", wait=None, role="research", about="task-1", outcome="ok", session="s-cc2", finished=180.0)
+    now = 150.0 + run.WARM - 1
+    monkeypatch.setattr(run.time, "time", lambda: now)
+
+    budget = Budget(id=BUDGET, wait=None, ceilings={"0": 100.0, "1": 100.0, "2": 100.0}, meta=0.15, zone="UTC")
+    lane = Lane(id="lane-a", wait=until("run-99"), channel="C1")
+    ask = Ask(id="ask-1", wait=until("task-1"), words="check", source="C1/1", lane="lane-a")
+    base_task = Task(
+        id="task-1", wait=Wait(deadline=now + 60.0), ask="ask-1", lane="lane-a", role="research", brief="Check"
+    )
+    live = Run(id="run-10", wait=Wait(deadline=now + 60.0), role="research", about="task-1", lane="lane-a")
+    eff = Effect("run.start", {"run": "run-10", "role": "research", "about": "task-1", "lane": "lane-a"})
+
+    st_pi_last = State().put(cc_old, pi_new, budget, lane, ask, base_task, live)
+    assert (await run.start("20.1", eff, st_pi_last))[0] == "run.started"
+    assert "--resume" not in seen[-1] and "s-pi" not in seen[-1] and "s-cc1" not in seen[-1]
+
+    st_cc_last = State().put(pi_new, cc_new, budget, lane, ask, replace(base_task, model="pi:opus"), live)
+    assert (await run.start("20.2", eff, st_cc_last))[0] == "run.started"
+    assert "--session" not in seen[-1] and "s-cc2" not in seen[-1] and "s-pi" not in seen[-1]
+
+    st_pi_same = st_pi_last.put(replace(base_task, model="pi:opus"))
+    assert (await run.start("20.3", eff, st_pi_same))[0] == "run.started"
+    assert "--session" in seen[-1] and seen[-1][seen[-1].index("--session") + 1] == "s-pi"
+
+    st_cc_same = st_cc_last.put(base_task)
+    assert (await run.start("20.4", eff, st_cc_same))[0] == "run.started"
+    assert seen[-1][-2:] == ["--resume", "s-cc2"]
+
+
 async def test_curated_brief_fresh_restart_and_context_meter(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(run, "HOME", tmp_path)
     monkeypatch.setattr(run, "ALIVE", 0.05)
