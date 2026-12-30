@@ -1418,7 +1418,8 @@ async def test_cross_drive_addressed_record_delivers_once_with_reply_isolation_a
             assert d1.store.paused("ask-b")
             push_rec({"drive": "ccu-ask-a", "kind": "report", "lane": "lane-a", "text": "while paused", "to": ["lane-b@ccu-ask-b"]})
             await wait_for(lambda: dm_a.state["cci:ccu-ask-a"].cursor == 608)
-            assert len(dm_b.log.queued()) == 1 and len(started) == 3
+            assert d1.store.db.execute("select frame from inbox where drive = 'ask-b'").fetchall() == [("cci:ccu-ask-a:608",)]
+            assert len(started) == 3
         finally:
             await close_drives(s1, d1)
 
