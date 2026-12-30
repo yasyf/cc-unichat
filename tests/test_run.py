@@ -4993,7 +4993,7 @@ async def test_start_ignores_optional_github_app_but_refuses_missing_anthropic(
 ) -> None:
     monkeypatch.setenv("FAKE_STREAM", str(SPRITE))
     grant_cfg = (run.HOME / "config.toml").read_text()
-    plain_cfg = "\n".join(grant_cfg.splitlines()[:3]) + "\n"
+    plain_cfg = "\n".join(line for line in grant_cfg.splitlines() if not line.startswith("credential_")) + "\n"
     for cfg_idx, cfg in enumerate((grant_cfg, plain_cfg)):
         (run.HOME / "config.toml").write_text(cfg)
         monkeypatch.setenv("FAKE_KEYS", json.dumps({"machine": "m-1", "missing": {"github_app": "sec-app"}}))

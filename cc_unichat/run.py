@@ -22,7 +22,7 @@ from contextvars import ContextVar
 from dataclasses import asdict
 from datetime import datetime
 from functools import partial
-from importlib.metadata import PackageNotFoundError, distribution
+from importlib.metadata import distribution
 from itertools import groupby
 from pathlib import Path
 from typing import Any, BinaryIO
@@ -819,16 +819,14 @@ def remote_config() -> dict[str, Any]:
 def remote_ccu() -> str:
     if spec := remote_config().get("ccu"):
         return spec
-    with suppress(PackageNotFoundError):
-        info = json.loads(distribution("cc-unichat").read_text("direct_url.json") or "{}")
-        if sha := info.get("vcs_info", {}).get("commit_id"):
-            return f"{CCU}@{sha}"
+    info = json.loads(distribution("cc-unichat").read_text("direct_url.json") or "{}")
+    if sha := info.get("vcs_info", {}).get("commit_id"):
+        return f"{CCU}@{sha}"
     raise RuntimeError("no installed cc-unichat commit; set [remote].ccu")
 
 
 def remote(*verb: str) -> list[str]:
-    cc = remote_config()
-    return [*cc["command"], *verb, *cc.get("flags", [])]
+    return [*(cc := remote_config())["command"], *verb, *cc.get("flags", [])]
 
 
 async def sync_remote_config(root: Path, rel_cfg: Path, clone: Path, ref: str, now: float) -> None:
