@@ -3111,8 +3111,10 @@ async def test_a_held_pending_change_refreshes_checks_without_releasing_its_hold
                 pass
         await drain(d)
         want = [H1, {"test": "success"}, "green", True, *held]
-        assert seen == [("change.read", {"change": PR, "head": H1}), ("change.grade", {"change": PR, "head": H1})]
         assert [e.kind for e in d.log.events() if e.seq > mark] == [trigger, "change.read", "change.graded"]
+        wake = {"run": f"run-{mark + 3}", "role": "owner", "about": "lane-a", "lane": "lane-a", "events": [mark + 3]}
+        read, grade = ("change.read", {"change": PR, "head": H1}), ("change.grade", {"change": PR, "head": H1})
+        assert seen == [read, grade, ("run.start", wake)]
         assert [(after := await ccu(d, "show", PR, "--json"))[k] for k in keys] == want
         assert not d.state.defects and (mode != "hourly" or after["wait"]["deadline"] == clock[0] + IDLE)
     d.timer and d.timer.cancel()
