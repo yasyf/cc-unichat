@@ -774,6 +774,15 @@ async def test_idle_follow_turn_reads_stay_constant_at_one_vs_hundred(
 
     monkeypatch.setattr(web, "HOLD_WAIT", 5.0)
     monkeypatch.setattr(web, "MAX_HELD_TRANSCRIPTS", 128)
+    if not hasattr(select, "kqueue"):
+        @contextmanager
+        def linux_watched(_spool: Any) -> Iterator[Any]:
+            async def never() -> None:
+                await asyncio.Future()
+
+            yield never
+
+        monkeypatch.setattr(run, "watched", linux_watched)
 
     async def noop(_id: str, _effect: Effect, _state: State) -> None:
         return None
