@@ -25,7 +25,6 @@ from cc_unichat.model import Effect, Event, State
 from cc_unichat.reduce import reduce
 from cc_unichat.run import projection
 from cc_unichat.webhook import (
-    HOOK_EVENTS,
     Delivery,
     GitHubHooks,
     Hook,
@@ -37,7 +36,7 @@ from cc_unichat.webhook import (
     secret,
     take,
 )
-from tests.test_changes import H1, H2, built
+from tests.test_changes import H1, H2, PR, built, grade, pull, read
 from tests.test_config import fresh, git, layers, published
 
 _ = layers
@@ -654,22 +653,11 @@ class FakeHooks:
     def __init__(
         self, hooks: dict[str, list[Hook]], deliveries: dict[tuple[str, int], list[Delivery]] | None = None
     ) -> None:
-        self.hooks, self.deliveries, self.calls, self.next_id = hooks, deliveries or {}, [], 50
+        self.hooks, self.deliveries, self.calls = hooks, deliveries or {}, []
 
     async def list_hooks(self, repo: str) -> list[Hook]:
         self.calls.append(("list_hooks", repo))
         return list(self.hooks.get(repo, ()))
-
-    async def create_hook(self, repo: str, *, url: str, events: Sequence[str], secret: str) -> Hook:
-        self.next_id += 1
-        hook = Hook(self.next_id, "web", url)
-        self.hooks.setdefault(repo, []).append(hook)
-        self.calls.append(("create_hook", repo, url, tuple(events), secret))
-        return hook
-
-    async def update_hook(self, repo: str, hook_id: int, *, url: str, events: Sequence[str], secret: str) -> Hook:
-        self.calls.append(("update_hook", repo, hook_id, url, tuple(events), secret))
-        return Hook(hook_id, "web", url)
 
     async def list_deliveries(self, repo: str, hook_id: int, *, since: float | None = None) -> list[Delivery]:
         self.calls.append(("list_deliveries", repo, hook_id, since))
@@ -680,11 +668,13 @@ class FakeHooks:
 
 
 @pytest.mark.anyio
-async def test_scoped_reconciliation_on_startup_and_first_follow_preserves_unrelated_and_redelivers(
+async def test_recovery_discovers_only_matching_hooks_without_mutations_and_redelivers_failed(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     unrelated = Hook(1, "web", "https://ci.other.example/hook")
     sibling = Hook(2, "web", "https://hooks.example.test/other")
+    non_web = Hook(3, "email", TARGET_URL)
+    insecure = Hook(4, "web", "http://hooks.example.test/github")
     deliveries = {
         ("acme/drift", 10): [
             Delivery(106, "g-pr", "pull_request", 401, 1200.0),
@@ -699,49 +689,52 @@ async def test_scoped_reconciliation_on_startup_and_first_follow_preserves_unrel
     fake = FakeHooks(
         {
             "acme/drift": [unrelated, sibling, Hook(10, "web", TARGET_URL)],
-            "acme/missing": [unrelated],
+            "acme/missing": [unrelated, non_web, insecure],
+            "acme/empty": [],
             "acme/ambiguous": [Hook(20, "web", TARGET_URL), Hook(21, "web", TARGET_URL)],
             "acme/first": [sibling],
         },
         deliveries,
     )
-    monkeypatch.setattr(webhook, "REPOS", {n: Repo(n, {}) for n in ("acme/drift", "acme/missing", "acme/ambiguous")})
+    monkeypatch.setattr(
+        webhook, "REPOS", {n: Repo(n, {}) for n in ("acme/drift", "acme/missing", "acme/empty", "acme/ambiguous")}
+    )
     monkeypatch.setattr(webhook, "found", lambda: None)
 
     async def noop(*_: Any) -> None:
         return None
 
     daemon = Daemon(Log(tmp_path / "log.db"), {"context.read": noop})
-    reconciler = Reconciler(fake, TARGET_URL, b"established-secret")
+    reconciler = Reconciler(fake, TARGET_URL)
     await reconciler.attach(daemon, since=1000.0)
     assert daemon.timer is None
     assert fake.calls == [
         ("list_hooks", "acme/drift"),
-        ("update_hook", "acme/drift", 10, TARGET_URL, HOOK_EVENTS, "established-secret"),
         ("list_deliveries", "acme/drift", 10, 1000.0),
         ("redeliver", "acme/drift", 10, 105),
         ("redeliver", "acme/drift", 10, 106),
         ("list_hooks", "acme/missing"),
-        ("create_hook", "acme/missing", TARGET_URL, HOOK_EVENTS, "established-secret"),
+        ("list_hooks", "acme/empty"),
         ("list_hooks", "acme/ambiguous"),
     ]
     assert daemon.state.defects == {"effect.failed:webhook.reconcile": 1}
+    assert all(c[0] in ("list_hooks", "list_deliveries", "redeliver") for c in fake.calls)
     assert all(c[1] != "acme/ambiguous" or c[0] == "list_hooks" for c in fake.calls)
-    assert all(c[2] not in (1, 2) for c in fake.calls if c[0] == "update_hook")
     fake.calls.clear()
     daemon.submit("lane.configured", "lane-new", {"channel": "C1", "context": "acme/first:docs"})
-    daemon.submit("lane.configured", "lane-dup", {"channel": "C4", "context": "acme/first:docs"})
-    await asyncio.gather(*list(daemon.running))
-    assert fake.calls == [
-        ("list_hooks", "acme/first"),
-        ("create_hook", "acme/first", TARGET_URL, HOOK_EVENTS, "established-secret"),
-    ]
-    fake.calls.clear()
-    daemon.submit("lane.configured", "lane-again", {"channel": "C2", "context": "acme/first:docs"})
-    daemon.submit("lane.configured", "lane-drift", {"channel": "C3", "context": "acme/drift:docs"})
     await asyncio.gather(*list(daemon.running))
     assert fake.calls == [] and daemon.timer is None
-    assert daemon.state.defects == {"effect.failed:webhook.reconcile": 1}
+    await reconciler.recover(daemon, since=1000.0)
+    assert ("list_hooks", "acme/drift") in fake.calls and ("list_deliveries", "acme/drift", 10, 1000.0) in fake.calls
+    assert ("list_hooks", "acme/first") in fake.calls
+    assert all(c[0] in ("list_hooks", "list_deliveries", "redeliver") for c in fake.calls)
+    assert all(c[1] != "acme/first" or c[0] == "list_hooks" for c in fake.calls)
+    assert daemon.state.defects == {"effect.failed:webhook.reconcile": 2}
+    fake.hooks["acme/drift"] = [unrelated, Hook(10, "web", "https://hooks.example.test/other")]
+    fake.calls.clear()
+    await reconciler.recover(daemon, since=1000.0)
+    assert ("list_hooks", "acme/drift") in fake.calls
+    assert all(c[1] != "acme/drift" or c[0] == "list_hooks" for c in fake.calls)
     with pytest.raises(ValueError, match="must not be empty"):
         await listen(daemon, b"", port=0)
     daemon.log.db.close()
@@ -759,6 +752,8 @@ async def test_established_private_secret_carries_forward_without_silent_regener
     key_a, rec_a = await configure(state_a, cfg={"url": TARGET_URL}, user_dir=priv, service=fake)
     assert key_a == b"established-secret-hex" and rec_a is not None
     assert (priv / "webhook-secret").stat().st_mode & 0o777 == 0o600
+    assert (await configure(state_a, cfg={}, user_dir=priv))[1] is None
+    assert (await configure(state_a, cfg={"url": "  "}, user_dir=priv))[1] is None
     state_b.mkdir()
     key_b, _ = await configure(state_b, cfg={"url": TARGET_URL}, user_dir=priv, service=fake)
     assert key_b == b"established-secret-hex" and not (state_b / "webhook-secret").exists()
@@ -778,9 +773,12 @@ async def test_established_private_secret_carries_forward_without_silent_regener
 
 
 @pytest.mark.anyio
-async def test_github_hooks_client_uses_official_api_blocks_redirects_and_confines_secrets() -> None:
+async def test_github_hooks_client_uses_official_api_blocks_redirects_and_confines_secrets(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    assert not any(hasattr(GitHubHooks, m) for m in ("create_hook", "update_hook", "delete_hook", "_save"))
     seen: list[tuple[str, str, str, str, Any]] = []
-    secret_val, tok_val = "synth-hook-secret-123", "synth-api-token-456"
+    tok_val = "synth-api-token-456"
 
     def handler(request: httpx.Request) -> httpx.Response:
         seen.append((
@@ -795,9 +793,6 @@ async def test_github_hooks_client_uses_official_api_blocks_redirects_and_confin
                 return httpx.Response(
                     200, json=[{"id": 10, "name": "web", "config": {"url": TARGET_URL, "secret": "********"}}]
                 )
-            case "PATCH", "/repos/acme/app/hooks/10", _:
-                assert json.loads(request.content)["config"]["secret"] == secret_val
-                return httpx.Response(200, json={"id": 10, "name": "web", "config": {"url": TARGET_URL}})
             case "GET", "/repos/acme/app/hooks/10/deliveries", "per_page=100":
                 assert request.headers.get("accept") == "application/vnd.github+json"
                 assert request.headers.get("x-github-api-version") == "2022-11-28"
@@ -823,8 +818,8 @@ async def test_github_hooks_client_uses_official_api_blocks_redirects_and_confin
                 return httpx.Response(202)
             case "GET", "/repos/acme/redirect/hooks", _:
                 return httpx.Response(302, headers={"Location": "https://evil.invalid/leak"})
-            case "POST", "/repos/acme/err/hooks", _:
-                return httpx.Response(500, text=f"raw leak {tok_val} {secret_val}")
+            case "GET", "/repos/acme/err/hooks", _:
+                return httpx.Response(500, text=f"raw leak {tok_val}")
         raise AssertionError(f"unexpected request {request.method} {request.url}")
 
     async def token() -> str:
@@ -832,22 +827,48 @@ async def test_github_hooks_client_uses_official_api_blocks_redirects_and_confin
 
     client = GitHubHooks(token, transport=httpx.MockTransport(handler))
     assert await client.list_hooks("acme/app") == [Hook(10, "web", TARGET_URL)]
-    assert await client.update_hook("acme/app", 10, url=TARGET_URL, events=HOOK_EVENTS, secret=secret_val) == Hook(
-        10, "web", TARGET_URL
-    )
     deliveries = await client.list_deliveries("acme/app", 10, since=1766916000.0)
     assert [d.id for d in deliveries] == [502, 501]
     await client.redeliver("acme/app", 10, 502)
     assert all(host == "api.github.com" and auth == f"Bearer {tok_val}" for _, host, _, _, auth in seen)
+    assert all(m == "GET" or p.endswith("/attempts") for m, _, p, _, _ in seen)
     with pytest.raises(HookError, match="HTTP 302"):
         await client.list_hooks("acme/redirect")
     with pytest.raises(HookError, match="HTTP 500") as err:
-        await client.create_hook("acme/err", url=TARGET_URL, events=HOOK_EVENTS, secret=secret_val)
-    assert tok_val not in str(err.value) and secret_val not in str(err.value) and "raw leak" not in str(err.value)
+        await client.list_hooks("acme/err")
+    assert tok_val not in str(err.value) and "raw leak" not in str(err.value)
     with pytest.raises(ValueError):
         await client.list_hooks("acme/..")
     with pytest.raises(ValueError):
-        await client.create_hook("acme/app", url="http://hooks.example.test/github", events=HOOK_EVENTS, secret="s")
+        GitHubHooks(token, api_url="http://api.example.test")
+    with pytest.raises(ValueError):
+        Reconciler(client, "http://hooks.example.test/github")
+
+    gh_calls: list[tuple[str, ...]] = []
+
+    async def fake_gh(*argv: str) -> str:
+        gh_calls.append(argv)
+        return f"{tok_val}\n"
+
+    monkeypatch.setattr(webhook, "gh", fake_gh)
+    priv = tmp_path / "priv"
+    priv.mkdir()
+    (priv / "webhook-secret").write_bytes(b"established-secret-hex\n")
+    _, rec = await configure(tmp_path, cfg={"url": TARGET_URL}, user_dir=priv)
+    assert rec is not None and isinstance(rec.service, GitHubHooks)
+    rec.service._transport = httpx.MockTransport(handler)
+    assert await rec.service.list_hooks("acme/app") == [Hook(10, "web", TARGET_URL)]
+    assert gh_calls == [("auth", "token")]
+    assert await webhook.gh_token("https://ghe.example.test/api/v3") == tok_val
+    assert gh_calls[-1] == ("auth", "token", "--hostname", "ghe.example.test")
+
+    async def fail_gh(*_argv: str) -> str:
+        raise RuntimeError(f"gh auth token: stderr leak {tok_val}")
+
+    monkeypatch.setattr(webhook, "gh", fail_gh)
+    with pytest.raises(HookError, match="unavailable") as tok_err:
+        await rec.service.list_hooks("acme/app")
+    assert tok_val not in str(tok_err.value) and "stderr leak" not in str(tok_err.value)
 
 
 @pytest.mark.anyio
@@ -926,7 +947,7 @@ async def test_joined_drives_webhook_reconciles_once_acks_100_stalled_and_dedups
         asyncio.set_event_loop(loop)
         store = DriveLog(db_path)
         drives = Drives(store, {"change.grade": lambda *_: asyncio.sleep(0), "context.read": lambda *_: asyncio.sleep(0)}, now=lambda: 100.0)
-        reconciler = Reconciler(fake, TARGET_URL, key)
+        reconciler = Reconciler(fake, TARGET_URL)
 
         def blocking_fan(ds: Any) -> bool:
             stalled.set()
@@ -935,9 +956,10 @@ async def test_joined_drives_webhook_reconciles_once_acks_100_stalled_and_dedups
 
         async def setup() -> webhook.Server:
             await reconciler.attach(drives, since=50.0)
-            # Both drives follow the same new repo -> reconciled exactly once.
+            # Both drives follow the same new repo with no matching hook -> checked once, never mutated.
             drives.daemons["drive-a"].submit("lane.configured", "lane-a", {"channel": "C-drive-a", "context": "acme/follow:docs/a"})
             drives.daemons["drive-b"].submit("lane.configured", "lane-b", {"channel": "C-drive-b", "context": "acme/follow:docs/b"})
+            await reconciler.recover(drives, since=50.0)
             await asyncio.gather(*list(drives.tasks), *(t for d in drives.daemons.values() for t in d.running))
             store.fan_out_delivery = blocking_fan  # type: ignore[method-assign]
             return await listen(drives, key, port=0)
@@ -969,10 +991,10 @@ async def test_joined_drives_webhook_reconciles_once_acks_100_stalled_and_dedups
     port = ready_loop["port"]
     assert fake.calls == [
         ("list_hooks", "acme/app"),
-        ("update_hook", "acme/app", 10, TARGET_URL, HOOK_EVENTS, key.decode()),
+        ("list_deliveries", "acme/app", 10, 50.0),
+        ("list_hooks", "acme/app"),
         ("list_deliveries", "acme/app", 10, 50.0),
         ("list_hooks", "acme/follow"),
-        ("create_hook", "acme/follow", TARGET_URL, HOOK_EVENTS, key.decode()),
     ]
     # Trigger stall on daemon loop, then send 100 simultaneous signed HTTP deliveries (50 for drive-a, 50 for drive-b).
     trig = make_frame(port, "g-stall", 10, H1, "stall-trigger")
@@ -1434,3 +1456,280 @@ async def test_drives_close_stops_pending_inbox_callbacks_late_wakes_and_preserv
     finally:
         loop.set_exception_handler(prev_handler)
 
+
+@pytest.mark.anyio
+async def test_startup_and_hourly_recovery_redelivers_only_absent_events_without_reverting_newer_state(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Startup uses bounded lookback with GUID filtering (skipping logged, buffered, and unknown GUIDs), hourly
+    recovery uses last successful check, and neither out-of-order deliveries nor stale change.read revert newer
+    GitHub PR/check state while preserving dedup and per-drive routing."""
+    h3 = "3" * 40
+    db_path, key = tmp_path / "recover.db", secret(tmp_path)
+    monkeypatch.setattr(webhook, "REPOS", {"acme/app": Repo("acme/app", {"follow": ["github"]})})
+    monkeypatch.setattr(webhook, "found", lambda: None)
+
+    def seed(store: DriveLog, dr: str, lane: str, num: int, sha: str, updated_at: float | None = None) -> None:
+        st, _ = store.append(dr, State(), 98000.0, "lane.configured", lane, {"channel": f"C-{dr}"})
+        st, _ = store.append(dr, st, 98010.0, "owner.said", f"C-{dr}/1.0", {"text": dr, "channel": f"C-{dr}"})
+        ask_id = f"ask-{st.seq}"
+        st, _ = store.append(dr, st, 98020.0, "judge.answered", ask_id, {"question": "route", "lane": lane, "channel": f"C-{dr}"})
+        st, _ = store.append(dr, st, 98030.0, "task", ask_id, {"brief": "work", "role": "implement"})
+        pr_id = f"acme/app#{num}"
+        st, _ = store.append(dr, st, 98040.0, "change.reported", pr_id, {"run": f"run-{st.seq}", "head": sha, "ready": False})
+        read_data: dict[str, Any] = {"asked": sha, "head": sha, "title": dr, "body": "", "state": "open", "base": "main", "branch": dr, "files": ["a.py"], "comments": [], "checks": {}}
+        if updated_at is not None:
+            read_data["updated_at"] = updated_at
+        st, _ = store.append(dr, st, 98050.0, "change.read", pr_id, read_data)
+        st, _ = store.append(dr, st, 98060.0, "change.graded", pr_id, {"head": sha, "read": sha, "kind": None, "verdict": "pending"})
+        store.db.execute("delete from outbox where drive = ?", (dr,))
+        store.db.commit()
+
+    init = DriveLog(db_path)
+    seed(init, "drive-a", "lane-a", 10, H1, 1767029000.0)
+    seed(init, "drive-b", "lane-b", 20, h3)
+    init.db.close()
+
+    async def noop(*_: Any) -> None:
+        return None
+
+    execs: dict[str, Any] = dict.fromkeys((*EXECUTORS, "publish", "withdraw", "status", "react", "title", "judge", "run.start", "change.grade", "change.read", "context.read"), noop)
+
+    def pr_payload(num: int, sha: str, title: str, state: str, updated_at: str, action: str = "synchronize") -> dict[str, Any]:
+        return {
+            "action": action,
+            "pull_request": {
+                "number": num, "merged": False, "state": state, "title": title, "body": "",
+                "updated_at": updated_at, "head": {"sha": sha, "ref": f"pr-{num}"}, "base": {"ref": "main"},
+            },
+            "repository": {"full_name": "acme/app"},
+        }
+
+    def chk_payload(num: int, sha: str, name: str, status: str, conclusion: str | None, at: str) -> dict[str, Any]:
+        return {
+            "action": "completed" if conclusion else "in_progress",
+            "check_run": {
+                "name": name, "status": status, "conclusion": conclusion, "head_sha": sha,
+                "started_at": at, "completed_at": at if conclusion else None, "pull_requests": [{"number": num}],
+            },
+            "repository": {"full_name": "acme/app"},
+        }
+
+    def deliver_signed(target: Drives, event: str, guid: str, payload: Mapping[str, Any]) -> None:
+        raw = json.dumps(payload).encode()
+        assert take(target, key, headers(raw, event=event, key=key, guid=guid), raw) == 200
+
+    async def drain(dr: Drives, st: DriveLog) -> None:
+        deadline = time.monotonic() + 10.0
+        while time.monotonic() < deadline:
+            if (
+                st.db.execute("select count(*) from deliveries").fetchone()[0] == 0
+                and st.db.execute("select count(*) from inbox").fetchone()[0] == 0
+                and not any(not t.done() for t in (*dr.tasks, *(t for d in dr.daemons.values() for t in d.running)))
+            ):
+                return
+            await asyncio.sleep(0.01)
+        raise AssertionError("timed out draining deliveries")
+
+    clock = [100000.0]
+    store = DriveLog(db_path)
+    drives = Drives(store, execs, now=lambda: clock[0])
+    hourly_done = asyncio.Event()
+
+    class TrackedHooks(FakeHooks):
+        async def redeliver(self, repo: str, hook_id: int, delivery_id: int) -> None:
+            await super().redeliver(repo, hook_id, delivery_id)
+            if delivery_id == 205:
+                monkeypatch.setattr(webhook, "RECOVERY_INTERVAL", 3600.0)
+                hourly_done.set()
+
+    fake = TrackedHooks(
+        {"acme/app": [Hook(10, "web", TARGET_URL)]},
+        {
+            ("acme/app", 10): [
+                Delivery(206, "", "pull_request", 504, 50040.0),
+                Delivery(204, "g-missed-old", "pull_request", 504, 50030.0),
+                Delivery(203, "g-missed-close", "pull_request", 504, 50020.0),
+                Delivery(202, "g-buffered", "issue_comment", 504, 50010.0),
+                Delivery(201, "g-logged", "pull_request", 504, 50000.0),
+                Delivery(200, "g-heard", "issue_comment", 504, 49990.0),
+            ]
+        },
+    )
+    monkeypatch.setattr(webhook, "RECOVERY_INTERVAL", 0.05)
+    reconciler = Reconciler(fake, TARGET_URL, now=lambda: clock[0])
+    try:
+        # Newer #10 state (head=H2, title="newer", ci=success at 17:40Z) + unrelated later event at 99900 + buffered g-buffered.
+        clock[0] = 99900.0
+        deliver_signed(drives, "pull_request", "g-logged", pr_payload(10, H2, "newer", "open", "2025-12-29T17:40:00Z"))
+        deliver_signed(drives, "check_run", "g-chk-ok", chk_payload(10, H2, "ci", "completed", "success", "2025-12-29T17:40:00Z"))
+        drives.wake_inbox()
+        await drain(drives, store)
+        store.db.execute("insert into heard values ('drive-a', 'github:acme/app:g-heard')")
+        store.db.commit()
+        deliver_signed(drives, "issue_comment", "g-buffered", {"issue": {"number": 10, "pull_request": {}}, "comment": {"body": "queued"}, "repository": {"full_name": "acme/app"}})
+        clock[0] = 100000.0
+        drives.started()
+        await asyncio.gather(*(t for d in drives.daemons.values() for t in list(d.running)))
+
+        # First scan uses full bounded lookback (100000 - 86400 = 13600), skips logged/buffered/unknown GUIDs,
+        # and uses only indexed deliveries/heard lookups with zero events SQL or State.of history scans.
+        sql_log: list[str] = []
+        store.db.set_trace_callback(sql_log.append)
+        with monkeypatch.context() as mp:
+            mp.setattr(State, "of", lambda *_, **__: (_ for _ in ()).throw(AssertionError("scanned State.of during recovery")))
+            try:
+                await reconciler.attach(drives)
+                assert fake.calls == [
+                    ("list_hooks", "acme/app"),
+                    ("list_deliveries", "acme/app", 10, 13600.0),
+                    ("redeliver", "acme/app", 10, 203),
+                    ("redeliver", "acme/app", 10, 204),
+                ]
+
+                # Hourly recovery checks since last successful check (100000.0) without re-updating hooks and redelivers new 205.
+                fake.calls.clear()
+                clock[0] = 103600.0
+                fake.deliveries[("acme/app", 10)].insert(0, Delivery(205, "g-hourly-close", "pull_request", 504, 101000.0))
+                await asyncio.wait_for(hourly_done.wait(), 5.0)
+                await asyncio.gather(*[t for t in list(drives.tasks) if t.get_name() == "webhook.recover"])
+            finally:
+                store.db.set_trace_callback(None)
+        assert not any("from events" in q.lower() for q in sql_log), sql_log
+        guid_sql = [q for q in sql_log if "from deliveries" in q.lower() or "from heard" in q.lower()]
+        assert any("from deliveries" in q.lower() for q in guid_sql) and any("from heard" in q.lower() for q in guid_sql)
+        for q in guid_sql:
+            plan = " ".join(r[3] for r in store.db.execute("explain query plan " + q))
+            assert "SEARCH" in plan.upper() and "SCAN" not in plan.upper(), (q, plan)
+        assert fake.calls == [
+            ("list_hooks", "acme/app"),
+            ("list_deliveries", "acme/app", 10, 100000.0),
+            ("redeliver", "acme/app", 10, 205),
+        ]
+
+        # Out-of-order redeliveries: older #10 PR/check do not overwrite newer state; #20 closes once only in drive-b.
+        deliver_signed(drives, "pull_request", "g-missed-close", pr_payload(20, h3, "drive-b", "closed", "2025-12-29T17:35:00Z", "closed"))
+        deliver_signed(drives, "pull_request", "g-missed-close", pr_payload(20, h3, "drive-b", "closed", "2025-12-29T17:35:00Z", "closed"))
+        deliver_signed(drives, "pull_request", "g-missed-old", pr_payload(10, H1, "older", "open", "2025-12-29T17:30:00Z"))
+        deliver_signed(drives, "check_run", "g-old-chk", chk_payload(10, H2, "ci", "in_progress", None, "2025-12-29T17:30:00Z"))
+        drives.wake_inbox()
+        await drain(drives, store)
+
+        # Stale change.read (older updated_at or older per-check check_at) must not undo newer GitHub state or checks.
+        dm_a = drives.daemons["drive-a"]
+        base_read = {"asked": H2, "head": H2, "title": "older-read", "body": "", "state": "closed", "base": "main", "branch": "pr-10", "files": ["a.py"], "comments": [], "checks": {"ci": "in_progress"}}
+        dm_a.submit("change.read", "acme/app#10", base_read | {"updated_at": 1767029400.0})
+        dm_a.submit("change.read", "acme/app#10", base_read | {"title": "newer", "state": "open", "updated_at": 1767030000.0, "check_at": {"ci": 1767029400.0}})
+        await drain(drives, store)
+
+        ch10 = dm_a.state["acme/app#10"]
+        ch20 = drives.daemons["drive-b"].state["acme/app#20"]
+        assert (ch10.head, ch10.title, ch10.status, ch10.checks["ci"]) == (H2, "newer", "open", "success")
+        assert {"g-logged", "g-chk-ok", "g-missed-old", "g-old-chk"} <= ch10.heard
+        assert (ch20.status, ch20.wait) == ("closed", None)
+        assert [e.data["guid"] for e in store.events("drive-b") if e.kind == "github"] == ["g-missed-close"]
+        assert "g-missed-close" not in {e.data["guid"] for e in store.events("drive-a") if e.kind == "github"}
+
+        # Newer recovered close delivery closes #10 cleanly.
+        deliver_signed(drives, "pull_request", "g-hourly-close", pr_payload(10, H2, "newer", "closed", "2025-12-29T17:50:00Z", "closed"))
+        drives.wake_inbox()
+        await drain(drives, store)
+        assert (dm_a.state["acme/app#10"].status, dm_a.state["acme/app#10"].wait) == ("closed", None)
+    finally:
+        await drives.close()
+        store.db.close()
+
+
+def test_first_startup_replay_against_unwatermarked_change_preserves_head_and_checks_without_losing_close() -> None:
+    """First-startup replay onto an existing Change (gh_at=0, check_at={}) never regresses head or checks even
+    transiently, while still closing on a missed close delivery (directly or via change.read)."""
+    story = built()
+    story.at = 800.0
+    story("change.reported", PR, run="run-3", head=H2)
+    read(story, H2, title="newer", checks={"ci": "success"})
+    grade(story, H2, verdict="green")
+    assert (story.state[PR].gh_at, dict(story.state[PR].check_at)) == (0.0, {})
+
+    # Old synchronize and old in_progress check arrive even when active < updated_at: no transient rollback, trigger read.
+    fx_sync = story("github", "o/r", **(pull("g-old-sync", H1) | {"title": "older", "updated_at": 900.0}))
+    assert fx_sync == [Effect("change.read", {"change": PR, "head": H2})]
+    ch = story.state[PR]
+    assert (ch.head, ch.title, ch.checks["ci"], ch.verdict, ch.fresh) == (H2, "newer", "success", "green", True)
+
+    fx_chk = story("github", "o/r", guid="g-old-chk", event="check_run", numbers=[7], head=H2, check={"ci": "in_progress"}, updated_at=900.0)
+    assert fx_chk == [Effect("change.read", {"change": PR, "head": H2})]
+    ch = story.state[PR]
+    assert (ch.checks["ci"], ch.verdict, ch.fresh) == ("success", "green", True)
+    assert {"g-old-sync", "g-old-chk"} <= ch.heard
+
+    # Live read populates watermarks without losing current head/checks.
+    read(story, H2, title="newer", checks={"ci": "success"}, updated_at=1000.0, check_at={"ci": 1000.0})
+    assert (story.state[PR].gh_at, story.state[PR].check_at["ci"]) == (1000.0, 1000.0)
+
+    # Missed close (cc-ui #417 style) on unwatermarked Change closes directly when ts >= active, or via read when ts < active.
+    s_direct = built()
+    s_direct("github", "o/r", **(pull("g-close-1", H1, "closed", "closed") | {"updated_at": 950.0}))
+    assert (s_direct.state[PR].status, s_direct.state[PR].wait) == ("closed", None)
+
+    s_later = built()
+    s_later.at = 1000.0
+    s_later("change.reported", PR, run="run-3", head=H1)
+    fx_close = s_later("github", "o/r", **(pull("g-close-2", H1, "closed", "closed") | {"updated_at": 950.0}))
+    assert fx_close == [Effect("change.read", {"change": PR, "head": H1})]
+    read(s_later, H1, state="closed", updated_at=950.0)
+    assert (s_later.state[PR].status, s_later.state[PR].wait) == ("closed", None)
+
+    # Pre-upgrade PR with empty check_at: stale success (updated_at < orig.active) still verifies via read, while a
+    # fresh failure (orig.active < updated_at < event.at) on known in_progress applies and grades immediately.
+    s_fail = built()
+    s_fail.at = 800.0
+    s_fail("change.reported", PR, run="run-3", head=H2)
+    read(s_fail, H2, title="newer", checks={"ci": "in_progress"})
+    grade(s_fail, H2, verdict="pending")
+    ch = s_fail.state[PR]
+    assert (ch.active, ch.checks["ci"], dict(ch.check_at)) == (800.0, "in_progress", {})
+
+    s_fail.at = 950.0
+    chk = {"event": "check_run", "numbers": [7], "head": H2}
+    fx_stale = s_fail("github", "o/r", **chk, guid="g-stale-ok", check={"ci": "success"}, updated_at=700.0)
+    assert fx_stale == [Effect("change.read", {"change": PR, "head": H2})]
+    ch = s_fail.state[PR]
+    assert (ch.active, ch.checks["ci"], dict(ch.check_at)) == (800.0, "in_progress", {})
+
+    fx_fail = s_fail("github", "o/r", **chk, guid="g-fresh-fail", check={"ci": "failure"}, updated_at=900.0)
+    assert fx_fail == [Effect("change.grade", {"change": PR, "head": H2})]
+    ch = s_fail.state[PR]
+    assert (ch.checks["ci"], ch.check_at["ci"], ch.fresh, ch.active) == ("failure", 900.0, False, 950.0)
+
+
+def test_edited_webhook_overtaking_read_reissues_read_and_grades_without_overwriting_newer_data() -> None:
+    """When an edited webhook overtakes an in-flight change.read for a new head, the stale read preserves newer
+    metadata/checks and immediately re-requests change.read so the head grades promptly."""
+    story = built()
+    read(story, H1, updated_at=100.0)
+    grade(story, H1, verdict="green")
+
+    sync_fx = story("github", "o/r", **(pull("g-sync", H2) | {"updated_at": 200.0}))
+    assert Effect("change.read", {"change": PR, "head": H2}) in sync_fx
+    story("github", "o/r", **(pull("g-edit", H2, "edited") | {"title": "edited-title", "updated_at": 205.0}))
+    story("github", "o/r", guid="g-chk", event="check_run", numbers=[7], head=H2, check={"ci": "success"}, updated_at=210.0)
+
+    stale_fx = read(story, H2, title="old-title", checks={"ci": "in_progress"}, updated_at=200.0, check_at={"ci": 200.0})
+    assert stale_fx == [Effect("change.read", {"change": PR, "head": H2})]
+    assert read(story, H2, title="old-title", checks={"ci": "in_progress"}, updated_at=200.0, check_at={"ci": 200.0}) == []
+    ch = story.state[PR]
+    assert (ch.title, ch.checks["ci"], ch.read) == ("edited-title", "success", H1)
+
+    fresh_fx = read(story, H2, title="edited-title", checks={"ci": "in_progress"}, updated_at=205.0, check_at={"ci": 200.0})
+    assert Effect("change.grade", {"change": PR, "head": H2}) in fresh_fx
+    ch = story.state[PR]
+    assert (ch.read, ch.title, ch.checks["ci"], ch.gh_at) == (H2, "edited-title", "success", 205.0)
+
+    # Equal-timestamp authoritative change.read keeps ranked/unrun check state rather than losing to a webhook tie-breaker.
+    story("github", "o/r", guid="g-chk-fail", event="check_run", numbers=[7], head=H2, check={"ci": "failure"}, updated_at=220.0)
+    read(story, H2, title="edited-title", checks={"ci": "unrun"}, updated_at=220.0, check_at={"ci": 220.0})
+    assert story.state[PR].checks["ci"] == "unrun"
+
+    grade(story, H2, verdict="green")
+    assert read(story, H2, title="old-title", updated_at=200.0) == []
+    assert story.state[PR].title == "edited-title"

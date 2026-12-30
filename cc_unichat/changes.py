@@ -8,7 +8,9 @@ import shlex
 import tomllib
 import types
 from collections.abc import Mapping
+from contextlib import suppress
 from dataclasses import dataclass, field, replace
+from datetime import datetime
 from difflib import SequenceMatcher
 from fnmatch import fnmatchcase
 from pathlib import Path
@@ -123,6 +125,9 @@ class Change(Subject):
     home: str = ""
     head_seq: int = 0
     ready_seq: int = 0
+    gh_at: float = 0.0
+    reread: float = 0.0
+    check_at: Mapping[str, float] = field(default_factory=dict)
     prs: tuple[Mapping[str, Any], ...] = field(init=False)
 
     def __post_init__(self) -> None:
@@ -447,7 +452,7 @@ def binds(change: Change, data: Mapping[str, Any]) -> bool:
 
 def moved(change: Change, head: str, event: Event) -> tuple[Change, list[Effect]]:
     lead = {k: v for k, v in change.lead.items() if k in ("headline", "why")}
-    change = replace(change, head=head, checks={}, files=(), verdict=None, fresh=False, past=None, faithful=None)
+    change = replace(change, head=head, checks={}, check_at={}, reread=0.0, files=(), verdict=None, fresh=False, past=None, faithful=None)
     change = replace(change, lead=lead, tap=None if change.held else change.tap)
     return (change, []) if change.approved is None and not change.scope or change.judging else judge(change, event)
 
@@ -705,17 +710,29 @@ def delivered(state: State, event: Event) -> Result:
     return state, effects
 
 
+def iso_ts(v: Any) -> float | None:
+    with suppress(TypeError, ValueError):
+        return datetime.fromisoformat(v).timestamp() if v else None
+    return None
+
+
 def heard(state: State, event: Event, change: Change) -> Result:
     data, effects, tell = event.data, [], False
     if data["guid"] in change.heard:
         return state, []
-    change = replace(change, heard=change.heard | {data["guid"]}, active=event.at, idles=0)
+    orig, ts, seen_guids = change, data.get("updated_at"), change.heard | {data["guid"]}
+    if data["event"] == "pull_request" and ts is not None:
+        if ts < change.gh_at:
+            return state.put(replace(orig, heard=seen_guids)), []
+        if not change.gh_at and (ts < change.active or data["head"] != change.head):
+            return state.put(replace(orig, heard=seen_guids)), [read(orig)]
+    change = replace(change, heard=seen_guids, active=event.at, idles=0)
     match data["event"]:
         case "pull_request":
             fields = {k: data[k] for k in ("title", "body", "base", "branch") if k in data}
             if fields.get("base", change.base) != change.base:
                 change, effects = replace(change, faithful=None, verdict=None, fresh=False), [read(change)]
-            change, tell = replace(change, status=data["state"], **fields), data["action"] == "dequeued"
+            change, tell = replace(change, status=data["state"], gh_at=max(change.gh_at, ts or 0.0), **fields), data["action"] == "dequeued"
             if data["head"] != change.head:
                 change, effects = moved(change, data["head"], event)
                 change = replace(change, head_seq=event.seq)
@@ -724,12 +741,25 @@ def heard(state: State, event: Event, change: Change) -> Result:
             review = data["review"]
             change, tell = replace(change, reviewed=(*change.reviewed, review)), review["state"] == "CHANGES_REQUESTED"
         case "check_run" | "status" if data["head"] == change.head:
-            red = data["event"] == "check_run" and set(data["check"].values()) & RED
+            fresh_chk, verify = {}, False
+            for k, v in data["check"].items():
+                prev_v, prev_t = change.checks.get(k), change.check_at.get(k, 0.0)
+                regress = prev_v in (GREEN | RED) and v not in (GREEN | RED)
+                if ts is not None and prev_t and (ts < prev_t or ts == prev_t and regress):
+                    continue
+                if ts is not None and not prev_t and prev_v is not None and (ts < orig.active or regress):
+                    verify |= v != prev_v
+                else:
+                    fresh_chk[k] = v
+            if not fresh_chk:
+                return state.put(replace(orig, heard=seen_guids)), [read(orig)] if verify else []
+            red = data["event"] == "check_run" and set(fresh_chk.values()) & RED
             admin = red and setting(change.repo, "admin_merge", False)
-            seen = admin and change.read == change.head and all(change.checks.get(k) == "unrun" for k in data["check"])
+            seen = admin and change.read == change.head and all(change.checks.get(k) == "unrun" for k in fresh_chk)
             if not seen:
-                change = replace(change, checks={**change.checks, **data["check"]}, fresh=False)
-                effects = [(read if admin else grade)(change)] if change.read == change.head else []
+                chk_at = {**change.check_at, **{k: ts for k in fresh_chk}} if ts is not None else change.check_at
+                change = replace(change, checks={**change.checks, **fresh_chk}, check_at=chk_at, fresh=False)
+                effects = [(read if admin or verify else grade)(change)] if change.read == change.head else []
         case "issue_comment":
             change = replace(change, comments=(*change.comments, data["comment"]))
     return advance(state, event, change, effects, tell)
@@ -742,9 +772,18 @@ def apply_read(
     if data["head"] != change.head:
         change, effects = moved(change, data["head"], event)
         change = replace(change, head_seq=event.seq if head_seq is None else head_seq)
-    f = {k: data[k] for k in ("title", "body", "base", "branch")} | {"checks": data["checks"], "read": data["head"]}
+    u, ca, checks, check_at = data.get("updated_at"), data.get("check_at") or {}, {}, {}
+    for k, v in data["checks"].items():
+        ct = ca.get(k, u)
+        stale = ct is not None and ct < change.check_at.get(k, 0.0)
+        checks[k] = change.checks[k] if stale else v
+        if (t := change.check_at[k] if stale else ct) is not None:
+            check_at[k] = t
+    f = {k: data[k] for k in ("title", "body", "base", "branch")} | {"checks": checks, "check_at": check_at, "read": data["head"]}
     f |= {k: data[k] for k in ("node", "home") if k in data}
     f |= {"status": data["state"], "files": tuple(data["files"]), "comments": tuple(data["comments"]), "fresh": False}
+    if u is not None:
+        f["gh_at"] = max(change.gh_at, u)
     change = replace(change, **f)
     if change.port_of and change.matched != change.span:
         change = replace(change, matched=change.span, faithful=None, judged=event.at)
@@ -791,6 +830,10 @@ def was_read(state: State, event: Event) -> Result:
         return state, []
     if data.get("gone"):
         return advance(state, event, replace(change, status="closed"), [])
+    if (u := data.get("updated_at")) is not None and u < change.gh_at:
+        if (change.read != change.head or change.verdict is None) and change.reread != change.gh_at:
+            return state.put(replace(change, reread=change.gh_at)), [read(change)]
+        return state, []
     change, effects = apply_read(event, change, data)
     return advance(state, event, change, [*effects, grade(change)])
 
@@ -981,10 +1024,11 @@ def untapped(state: State, event: Event) -> Result:
 
 
 PULL = (
-    "... on PullRequest { id repository { nameWithOwner } title body state headRefOid baseRefName headRefName"
+    "... on PullRequest { id repository { nameWithOwner } title body state updatedAt headRefOid baseRefName headRefName"
     " comments(first: 100) { nodes { body } } files(first: 100) { totalCount nodes { path } } commits(last: 1) {"
     " nodes { commit { statusCheckRollup { contexts(first: 100) { nodes { ... on CheckRun { name conclusion status"
-    " detailsUrl checkSuite { updatedAt branch { name } } } ... on StatusContext { context state } } } } } } } }"
+    " completedAt startedAt detailsUrl checkSuite { updatedAt branch { name } } }"
+    " ... on StatusContext { context state createdAt } } } } } } } }"
 )
 
 
@@ -1029,11 +1073,19 @@ async def reading(id: str, effect: Effect, state: State) -> tuple[str, str, Mapp
         except (RuntimeError, ValueError):
             continue
         zero |= {j["id"] for j in jobs if isinstance(j.get("steps"), list) and not j["steps"]}
+    if (u := iso_ts(pr.get("updatedAt"))) is not None:
+        out["updated_at"] = u
+    check_at: dict[str, float] = {}
     for check in raw:
         name = check.get("name") or check["context"]
         at = (check.get("conclusion") or check.get("status") or check["state"]).lower()
         at = "unrun" if (job := unrun(home, check)) and job[1] in zero else at
-        checks[name] = max(rank(at, check.get("checkSuite", {})), checks.get(name, ()))
+        if (cand := rank(at, check.get("checkSuite", {}))) > checks.get(name, ()):
+            checks[name] = cand
+            if (ct := iso_ts(check.get("completedAt") or check.get("startedAt") or cand[1] or check.get("createdAt"))) is not None:
+                check_at[name] = ct
+    if check_at:
+        out["check_at"] = check_at
     return "change.read", change.id, out | {"checks": {n: r[-1] for n, r in checks.items()}} | extra
 
 
