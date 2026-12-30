@@ -435,8 +435,7 @@ def decision_page_error(
         pg = subjects.get(target) if isinstance(target, str) and target else None
         about = pg.about if isinstance(pg, Page) and subject == target else subject
         did = target.removeprefix("page-") if isinstance(target, str) and target.startswith("page-dec-") else about
-        cand = subjects.get(did) if isinstance(did, str) else None
-        dec = cand if isinstance(cand, Decision) and not isinstance(cand, Approval) else None
+        dec = cand if isinstance(cand := subjects.get(did), Decision) and not isinstance(cand, Approval) else None
     who = target or subject
     if dec is None and not (isinstance(who, str) and who.startswith(("page-dec-", "dec-"))):
         return None
