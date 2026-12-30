@@ -77,7 +77,7 @@ def _forward(drives: Drives, sender: Daemon, drive: str, seq_n: int, record: Map
         if dest == "ccu":
             continue
         for dr, dm in drives.daemons.items():
-            if (dm is sender and drive != "ccu") or dr in routed or drives.store.inert(dr):
+            if (dm is not sender if drive == "ccu" else dm is sender) or dr in routed or drives.store.inert(dr):
                 continue
             if (ask := active_drives(dm.state, paused=True).get(f"cci:{dest}")) is not None and ask.lane == lane:
                 if drive != "ccu" or not any(x in (lane, f"{lane}@ccu") for x in raw_to):

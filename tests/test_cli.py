@@ -432,64 +432,75 @@ async def test_cli_steer_from_other_cci_drive_delivers_once_as_operator_without_
     from cc_unichat import cci
     from cc_unichat.daemon import mail as mail_line
 
+    cci_envs = (
+        "CLAUDE_LONG_RUNNING_DRIVE",
+        "CCI_SESSION_ID",
+        "PI_SESSION_ID",
+        "GROK_SESSION_ID",
+        "CLAUDE_CODE_SESSION_ID",
+        "CODEX_THREAD_ID",
+        "CURSOR_CONVERSATION_ID",
+        "CURSOR_AGENT_SOCKET",
+        "CCI_DRIVE",
+    )
     calls: list[tuple[list[str], dict[str, str] | None]] = []
-    force_fail = [False]
+    force_fail, session_bound_drive = [False], ["other-drive"]
 
     def fake_run(argv: list[str], check: bool = False, env: dict[str, str] | None = None) -> None:
         calls.append((list(argv), env))
-        eff_env = os.environ if env is None else env
+        assert env is None, "ccu steer must preserve session environment"
         drv = argv[argv.index("--drive") + 1] if "--drive" in argv else ""
-        if force_fail[0] or (eff_env.get("CCI_DRIVE") and eff_env["CCI_DRIVE"] != drv) or eff_env.get("CCI_SESSION_ID"):
+        has_sess = any(os.environ.get(k) for k in cci_envs[1:-1])
+        env_drv = (os.environ.get("CLAUDE_LONG_RUNNING_DRIVE") or "").strip()
+        if force_fail[0] or (drv and ((has_sess and session_bound_drive[0] != drv) or (env_drv and env_drv != drv))):
             raise subprocess.CalledProcessError(1, argv)
 
-    monkeypatch.delenv("CCI_DRIVE", raising=False)
-    monkeypatch.delenv("CCI_SESSION_ID", raising=False)
-    monkeypatch.delenv("CCI_LANE", raising=False)
+    for k in cci_envs:
+        monkeypatch.delenv(k, raising=False)
     monkeypatch.setattr(cli, "rpc", lambda kind, subject, **data: {"id": subject, "mail": "ccu-ask-1", "operator": "operator"})
     monkeypatch.setattr(cli, "subprocess", type("Sub", (), {"run": staticmethod(fake_run)}))
     runner = CliRunner()
 
-    # Bound via CCI_DRIVE to another cci drive: strips CCI binding env and posts directly to target drive as operator.
+    # Unbound (and invented CCI_DRIVE alone) keeps --drive box behavior.
     monkeypatch.setenv("CCI_DRIVE", "other-drive")
-    assert runner.invoke(main, ["steer", "lane-a", "Focus on pause fix"]).exit_code == 0
-    assert runner.invoke(main, ["steer", "lane-a@ccu-ask-2", "Explicit target"]).exit_code == 0
-    assert [c[0] for c in calls] == [
-        ["cci", "post", "--drive", "ccu-ask-1", "--lane", "operator", "--kind", "note", "--to", "lane-a@ccu-ask-1", "Focus on pause fix"],
-        ["cci", "post", "--drive", "ccu-ask-2", "--lane", "operator", "--kind", "note", "--to", "lane-a@ccu-ask-2", "Explicit target"],
-    ]
-    assert all(c[1] is not None and not any(k in c[1] for k in ("CCI_DRIVE", "CCI_SESSION_ID", "CCI_LANE")) for c in calls)
-
-    # Bound to the same cci drive without CCI_SESSION_ID: preserves normal --drive steering directly.
-    calls.clear()
-    monkeypatch.setenv("CCI_DRIVE", "ccu-ask-1")
+    assert runner.invoke(main, ["steer", "lane-a", "Unbound steer"]).exit_code == 0
+    monkeypatch.delenv("CCI_DRIVE", raising=False)
+    monkeypatch.setenv("CLAUDE_LONG_RUNNING_DRIVE", "ccu-ask-1")
     assert runner.invoke(main, ["steer", "lane-a", "Same drive"]).exit_code == 0
     assert calls == [
+        (["cci", "post", "--drive", "ccu-ask-1", "--lane", "operator", "--kind", "note", "--to", "lane-a@ccu-ask-1", "Unbound steer"], None),
         (["cci", "post", "--drive", "ccu-ask-1", "--lane", "operator", "--kind", "note", "--to", "lane-a@ccu-ask-1", "Same drive"], None),
     ]
+    unbound_argv = calls[0][0]
 
-    # Session bound via CCI_SESSION_ID (no CCI_DRIVE): unbinds env cleanly; real cci errors are NEVER retried.
+    # Bound via real CLAUDE_LONG_RUNNING_DRIVE to another drive: omits --drive, preserves env, uses --to lane@target.
     calls.clear()
-    monkeypatch.delenv("CCI_DRIVE", raising=False)
-    monkeypatch.setenv("CCI_SESSION_ID", "sess-other")
-    assert runner.invoke(main, ["steer", "lane-a", "Session bound steer"]).exit_code == 0
-    assert len(calls) == 1 and calls[0][1] is not None and "CCI_SESSION_ID" not in calls[0][1]
-    posted = calls[0][0]
+    monkeypatch.setenv("CLAUDE_LONG_RUNNING_DRIVE", "other-drive")
+    assert runner.invoke(main, ["steer", "lane-a", "Focus on pause fix"]).exit_code == 0
+    assert runner.invoke(main, ["steer", "lane-a@ccu-ask-2", "Explicit target"]).exit_code == 0
+    assert calls == [
+        (["cci", "post", "--lane", "operator", "--kind", "note", "--to", "lane-a@ccu-ask-1", "Focus on pause fix"], None),
+        (["cci", "post", "--lane", "operator", "--kind", "note", "--to", "lane-a@ccu-ask-2", "Explicit target"], None),
+    ]
+
+    # Real cci session env vars (Claude/Codex/Cursor/Pi/Grok/CCI): omit --drive and preserve session identity; never retry.
+    monkeypatch.delenv("CLAUDE_LONG_RUNNING_DRIVE", raising=False)
+    for var in ("CLAUDE_CODE_SESSION_ID", "CODEX_THREAD_ID", "CCI_SESSION_ID", "PI_SESSION_ID", "CURSOR_CONVERSATION_ID"):
+        calls.clear()
+        monkeypatch.setenv(var, f"sess-{var}")
+        assert runner.invoke(main, ["steer", "lane-a", f"Via {var}"]).exit_code == 0
+        assert calls == [
+            (["cci", "post", "--lane", "operator", "--kind", "note", "--to", "lane-a@ccu-ask-1", f"Via {var}"], None)
+        ]
+        monkeypatch.delenv(var, raising=False)
+    cross_argv = calls[0][0]
 
     calls.clear()
     force_fail[0] = True
     assert runner.invoke(main, ["steer", "lane-a", "Bus down"]).exit_code != 0
     assert len(calls) == 1
 
-    # Feeding the actual posted record through cci.take reaches drive-a's lane-a ONCE as operator (never operator@other-drive),
-    # and never touches drive-b.
-    rec = {
-        "drive": posted[posted.index("--drive") + 1],
-        "seq": 10,
-        "kind": posted[posted.index("--kind") + 1],
-        "lane": posted[posted.index("--lane") + 1],
-        "to": [posted[posted.index("--to") + 1]],
-        "text": posted[-1],
-    }
+    # Supported addressing delivery: target-drive post arrives once as bare operator; shared-ccu cross-drive post stays qualified.
     async def noop(*_: Any) -> None:
         return None
 
@@ -509,12 +520,33 @@ async def test_cli_steer_from_other_cci_drive_delivers_once_as_operator_without_
         drives = Drives(store, dict.fromkeys(effects.EXECUTORS, noop), now=lambda: 100.0)
         dm_a, dm_b = drives.daemons["drive-a"], drives.daemons["drive-b"]
         dm_a.ready = dm_b.ready = True
-        cci.take(dm_a, rec, drives)
+        rec_own = {
+            "drive": unbound_argv[unbound_argv.index("--drive") + 1],
+            "seq": 10,
+            "kind": unbound_argv[unbound_argv.index("--kind") + 1],
+            "lane": unbound_argv[unbound_argv.index("--lane") + 1],
+            "to": [unbound_argv[unbound_argv.index("--to") + 1]],
+            "text": unbound_argv[-1],
+        }
+        cci.take(dm_a, rec_own, drives)
         evs_a = [e for e in dm_a.log.events() if e.kind == "cci.record"]
         assert len(evs_a) == 1 and evs_a[0].subject == "cci:ccu-ask-1" and evs_a[0].data["lane"] == "operator"
-        assert mail_line(evs_a[0]) == {"kind": "cci.record", "text": "operator (note): Session bound steer"}
+        assert mail_line(evs_a[0]) == {"kind": "cci.record", "text": "operator (note): Unbound steer"}
         assert dm_a.state["lane-a"].run is not None
         assert len(list(dm_a.state.of(Ask))) == 1 and not list(dm_a.state.of(Post))
+
+        rec_shared = {
+            "drive": "ccu",
+            "seq": 11,
+            "kind": cross_argv[cross_argv.index("--kind") + 1],
+            "lane": cross_argv[cross_argv.index("--lane") + 1],
+            "to": [cross_argv[cross_argv.index("--to") + 1]],
+            "text": cross_argv[-1],
+        }
+        cci.take(dm_a, rec_shared, drives)
+        evs_a = [e for e in dm_a.log.events() if e.kind == "cci.record" and e.subject == "cci:ccu-ask-1"]
+        assert len(evs_a) == 2 and evs_a[1].data["lane"] == "operator@ccu"
+        assert mail_line(evs_a[1]) == {"kind": "cci.record", "text": f"operator@ccu (note): {cross_argv[-1]}"}
         assert not [e for e in dm_b.log.events() if e.kind == "cci.record"] and dm_b.state["lane-b"].run is None
     finally:
         if drives is not None:
