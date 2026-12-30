@@ -20,10 +20,15 @@ CONNECT, LEASE, REDELIVERY, HEALTHY = 10.0, 30.0, 3 * 3600.0, 60.0
 OPERATOR_REOPEN = frozenset({"ask", "decide", "blocker", "owner"})
 
 
-def _operator_wakes(data: Mapping[str, Any], *, active: bool = True) -> bool:
+def _operator_wakes(data: Mapping[str, Any], *, active: bool = True, lane_op: str | None = None) -> bool:
     kind, text = str(data.get("kind") or "").strip().lower(), str(data.get("text") or "").lstrip()
-    auto = kind in ("problem", "fault", "stranded") or text.startswith(("[problem]", "[fault]", "Stranded drive "))
-    return kind in OPERATOR_REOPEN or (active and auto)
+    alert = kind in ("", "report") and text.startswith(("[problem]", "[fault]", "Stranded drive "))
+    auto = kind in ("problem", "fault", "stranded") or alert
+    if lane_op is None:
+        return kind in OPERATOR_REOPEN or (active and auto)
+    sender = str(data.get("lane") or "").strip()
+    op_report = kind == "report" and (text.startswith("[unclaimed]") or (bool(lane_op) and sender == lane_op))
+    return active or not (auto or op_report or kind == "unclaimed")
 
 Submit = Callable[[str, str, Mapping[str, Any]], Any]
 
@@ -342,8 +347,11 @@ def cci_record(state: State, event: Event) -> Result:
             state = nxt
         for target in targets:
             if isinstance(ln := state.subjects.get(target), Lane) and ln.stopped is None and ln.paused is None:
-                state, reopened = _reopen_drive(state, target)
-                state, more = settle(deliver(state, target, event, reopened.id if reopened else None, live=True), target, event)
+                nxt_s, reopened = _reopen_drive(state, target)
+                if reopened and not _operator_wakes(event.data, active=False, lane_op=reopened.operator or ""):
+                    continue
+                aid = reopened.id if reopened else None
+                state, more = settle(deliver(nxt_s, target, event, aid, live=True), target, event)
                 effects += more
         return state, effects
     if (drive := active_drives(state).get(event.subject)) is None:
@@ -358,32 +366,23 @@ def cci_record(state: State, event: Event) -> Result:
         state = state.put(stream, drive)
     for target in targets:
         if target == drive.lane:
-            reopened_id = drive.id if not drive.open else None
-            if not drive.open:
-                drive = replace(drive, front=None, wait=OWNER)
-                state = state.put(drive)
+            if not _operator_wakes(event.data, active=drive.open, lane_op=drive.operator or ""):
+                continue
+            reopened_id = None if drive.open else drive.id
+            if reopened_id:
+                state, drive = state.put(r := replace(drive, front=None, wait=OWNER)), r
             state, more = settle(deliver(state, drive.lane, event, reopened_id, live=True), drive.lane, event)
             effects += more
         elif drive.operator and target == drive.operator and not drive.operator_session:
             if not _operator_wakes(event.data, active=drive.open):
                 continue
             if not drive.open:
-                drive = replace(drive, front=None, wait=OWNER)
-                state = state.put(drive)
-            kind = f" ({event.data['kind']})" if event.data.get("kind") else ""
-            brief = (
-                f"Operator mail on {drive.mail} from {event.data.get('lane') or 'unknown'}{kind}: "
-                f"{event.data.get('text') or ''}"
-            )
+                state, drive = state.put(r := replace(drive, front=None, wait=OWNER)), r
+            kind, who = (f" ({k})" if (k := event.data.get("kind")) else ""), (event.data.get("lane") or "unknown")
+            brief = f"Operator mail on {drive.mail} from {who}{kind}: {event.data.get('text') or ''}"
             task = Task(
-                id=f"task-{event.seq}.operator",
-                wait=OWNER,
-                ask=drive.id,
-                lane=drive.lane,
-                brief=brief,
-                role="operator",
-                rank=state[drive.lane].rank,
-                needs={"operator_mail": rec_seq, "mail": drive.mail},
+                id=f"task-{event.seq}.operator", wait=OWNER, ask=drive.id, lane=drive.lane, brief=brief,
+                role="operator", rank=state[drive.lane].rank, needs={"operator_mail": rec_seq, "mail": drive.mail},
             )
             state, more = schedule(state.put(task), event)
             state, settled = settle(state, drive.lane, event)
