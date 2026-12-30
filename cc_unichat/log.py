@@ -1012,6 +1012,14 @@ class Log:
             rows.extend(_indexed(self.db, "subjects_ask_project", q2, (*d, lid)))
         return self.decode_rows(rows)
 
+    def mail_asks(self) -> dict[str, Subject]:
+        on, d = self._on
+        return self.decode_rows(self.db.execute(f"select id, kind, data from subjects where {on}kind = 'Ask' and json_valid(data) and json_extract(data, '$.mail') is not null", d))
+
+    def owner_run_ids(self, lane: str) -> list[str]:
+        on, d = self._on
+        return [rid for (rid,) in self.db.execute(f"select id from subjects where {on}json_valid(data) and json_extract(data, '$.about') is not null and json_extract(data, '$.about') = ? and kind = 'Run' and json_extract(data, '$.role') = 'owner' and json_extract(data, '$.held') is null", (*d, lane))]
+
     def events(self, seqs: Sequence[int] | None = None, *, after: int = 0) -> list[Event]:
         on, d = self._on
         cond = f"seq in ({', '.join('?' * len(seqs))})" if seqs is not None else "seq > ?" if after else "1"

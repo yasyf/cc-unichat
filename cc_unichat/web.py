@@ -7,6 +7,7 @@ import hashlib
 import html
 import json
 import math
+import os
 import re
 import secrets
 import ssl
@@ -1088,6 +1089,8 @@ class _LiteState:
             return {r.id for r in self.live(Run) if r.role != "judge" and r.about == key}
         if kind == "live_run":
             return {r.id for r in self.live(Run) if r.held is None}
+        if kind == "ask_mail_any":
+            return {a.id for a in self.of(Ask) if a.mail}
         raise ValueError(f"unsupported lite link kind: {kind!r}")
 
 
@@ -1574,7 +1577,9 @@ class Web:
         self._ro_store: DriveLog | None = None
         self._servers: list[asyncio.Server] = []
         self._tx_waiters: dict[str, dict[asyncio.Event, str]] = defaultdict(dict)
+        self._tx_w_waiters: set[asyncio.Event] = set()
         self._tx_coord: dict[str, tuple[int, str | None, bool, tuple[tuple[int, str], ...]]] = {}
+        self._tx_workers: dict[str, tuple[int, frozenset[str]]] = {}
         self._held_tx = 0
         daemon.reader = self
         daemon.watchers.append(lambda dr, b, a, e: self.changed(b, a, e, dr))
@@ -1664,25 +1669,31 @@ class Web:
         if any_wake and self.streams and self.timer is None:
             self.timer = asyncio.get_running_loop().call_later(COALESCE, self.flush)
 
-    def _wake_tx(self, drive: str, rids: set[str], snap: tuple[int, str | None, bool, tuple[tuple[int, str], ...]] | None) -> None:
-        prev, wake_c = self._tx_coord.get(drive), False
-        if snap is not None and snap[0] >= (prev[0] if prev else -1):
-            self._tx_coord[drive] = snap
-            wake_c = prev is None or prev[1:] != snap[1:]
+    def _wake_tx(self, drive: str, rids: set[str], snap: tuple[int, str | None, bool, tuple[tuple[int, str], ...]] | None, wsnap: tuple[int, frozenset[str]] | None) -> None:
+        def put(cache: dict[str, Any], val: tuple[Any, ...] | None) -> bool:
+            if val is None or ((prev := cache.get(drive)) is not None and val[0] < prev[0]):
+                return False
+            cache[drive] = val
+            return prev is None or prev[1:] != val[1:]
+
+        wake_c, wake_w = put(self._tx_coord, snap), put(self._tx_workers, wsnap)
         for ev, key in list(self._tx_waiters.get(drive, {}).items()):
-            if (wake_c and key == "") or (key and key in rids):
+            if (wake_c and key == "") or (key and key in rids) or (wake_w and ev in self._tx_w_waiters):
                 ev.set()
 
     def changed(self, before: State, after: State, event: Event, drive: str) -> None:
         loop = self._loop if self._loop is not None and self._loop.is_running() else None
-        if self._tx_waiters.get(drive) or drive in self._tx_coord:
+        if self._tx_waiters.get(drive) or drive in self._tx_coord or drive in self._tx_workers:
             diff = [(k, before.subjects.get(k), after.subjects.get(k)) for k in after.changed(before)]
             rids = {k for k, b, a in diff if ((b.open, b.stream) if isinstance(b, Run) else None) != ((a.open, a.stream) if isinstance(a, Run) else None)}
             ck = lambda s: (s.about,) if isinstance(s, Run) and s.role == "owner" and s.held is None else (s.stopped is not None,) if isinstance(s, Lane) else (s.mail, s.lane, s.parent is None, s.open) if isinstance(s, Ask) and s.mail else None
-            if (coord_ch := any(ck(b) != ck(a) for _, b, a in diff)) or rids:
+            wk = lambda s: s.open if isinstance(s, Run) and s.role not in ("judge", "owner") else None
+            coord_ch, w_ch = any(ck(b) != ck(a) for _, b, a in diff), any(wk(b) != wk(a) for _, b, a in diff)
+            if coord_ch or w_ch or rids:
                 lane = drv.lane if coord_ch and (drv := drive_ask(after, drive)) else None
-                snap = (event.seq, lane, bool(stopped_msg(after.subjects, lane)), tuple(dm._coord_turns(lane)) if lane and (dm := self.daemon.daemons.get(drive)) else ()) if coord_ch else None
-                loop.call_soon_threadsafe(self._wake_tx, drive, rids, snap) if loop else self._wake_tx(drive, rids, snap)
+                snap = (event.seq, lane, bool(stopped_msg(after.subjects, lane)), tuple(dm.coord_turns(lane)) if lane and (dm := self.daemon.daemons.get(drive)) else ()) if coord_ch else None
+                wsnap = (event.seq, frozenset(r.id for r in after.live(Run) if r.role not in ("judge", "owner"))) if w_ch else None
+                loop.call_soon_threadsafe(self._wake_tx, drive, rids, snap, wsnap) if loop else self._wake_tx(drive, rids, snap, wsnap)
         if not self.streams or drive not in self.drives.values():
             return
         m = moment(event, after, lane_names(after))
@@ -1695,7 +1706,7 @@ class Web:
             notify_dirty = event.kind != "reacted"
         loop.call_soon_threadsafe(self._record, said, drive, event.seq, notify_dirty) if loop else self._record(said, drive, event.seq, notify_dirty)
 
-    async def _wait_transcript(self, drive: str, subject: str, after: int, follow_turn: bool) -> dict[str, Any]:
+    async def _wait_transcript(self, drive: str, subject: str, after: int, follow_turn: bool, workers: frozenset[str] | None = None) -> dict[str, Any]:
         if self._held_tx >= MAX_HELD_TRANSCRIPTS:
             return {"refused": "too many held transcript followers"}
 
@@ -1704,22 +1715,25 @@ class Web:
                 cur = ro.by_ids((subject,)).get(subject) if isinstance(subject, str) and subject else None
             if not isinstance(cur, Run):
                 return None, {"unknown": subject}, None
-            if cur.stream and (p := Path(cur.stream)).is_file():
-                src = transcript_source(p)
-                return cur, transcript(p, pos), src if src.is_file() else None
+            if cur.stream:
+                t = transcript_source(p) if (has := (p := Path(cur.stream)).is_file()) else p
+                return cur, (transcript(p, pos) if has else {"entries": [], "next": pos}), next((c for c in (t, *t.parents) if c.exists()), None)
             return cur, {"entries": [], "next": pos}, None
+
+        def w_changed() -> bool:
+            if workers is not None and self._tx_workers.get(drive) is None:
+                with self._reader(drive) as ro, ro.snapshot() as seq_n:
+                    self._tx_workers[drive] = (seq_n, frozenset(r.id for r in ro.open_subjects(("Run",)).values() if isinstance(r, Run) and r.role not in ("judge", "owner")))
+            return workers is not None and self._tx_workers[drive][1] != workers
 
         def next_coord(run: Run | None) -> tuple[str | None, str | None, bool]:
             if run is not None and (run.role != "owner" or not run.about):
                 return None, None, False
             if (cached := self._tx_coord.get(drive)) is None:
                 with self._reader(drive) as ro, ro.snapshot() as seq_n:
-                    on, d = ro._on
-                    asks = ro.decode_rows(ro.db.execute(f"select id, kind, data from subjects where {on}kind = 'Ask' and json_valid(data) and json_extract(data, '$.mail') is not null", d))
-                    subs = asks | ro.by_ids(a.lane for a in asks.values() if isinstance(a, Ask) and a.lane)
+                    subs = (asks := ro.mail_asks()) | ro.by_ids(a.lane for a in asks.values() if isinstance(a, Ask) and a.lane)
                     coord_lane = drv.lane if (drv := drive_ask(_LiteState(subs, seq_n), drive)) else None  # type: ignore[arg-type]
-                    rows = ro.db.execute(f"select id from subjects where {on}json_valid(data) and json_extract(data, '$.about') is not null and json_extract(data, '$.about') = ? and kind = 'Run' and json_extract(data, '$.role') = 'owner' and json_extract(data, '$.held') is null", (*d, coord_lane)) if coord_lane else ()
-                    cached = self._tx_coord[drive] = (seq_n, coord_lane, bool(stopped_msg(subs, coord_lane)), tuple(sorted((seq(rid), rid) for (rid,) in rows)))
+                    cached = self._tx_coord[drive] = (seq_n, coord_lane, bool(stopped_msg(subs, coord_lane)), tuple(sorted((seq(rid), rid) for rid in (ro.owner_run_ids(coord_lane) if coord_lane else ()))))
             _, coord_lane, is_stop, turns = cached
             if not coord_lane or (run is not None and run.about != coord_lane):
                 return None, None, False
@@ -1728,11 +1742,13 @@ class Web:
 
         def reply(run: Run, out: dict[str, Any]) -> dict[str, Any]:
             nxt = next_coord(run)[1] if not run.open and not out["entries"] and follow_turn else None
-            return out | {"ended": not run.open} | ({"next_run": nxt} if nxt else {})
+            return out | {"ended": not run.open} | ({"next_run": nxt} if nxt else {}) | ({"workers_changed": True} if w_changed() else {})
 
         self._held_tx += 1
         moved = asyncio.Event()
         self._tx_waiters[drive][moved] = subject if subject != "" or not follow_turn else ""
+        if workers is not None:
+            self._tx_w_waiters.add(moved)
         try:
             pos, loop, r, src, deadline = after, (lp := asyncio.get_running_loop()), None, None, lp.time() + HOLD_WAIT
             if subject != "" or not follow_turn:
@@ -1740,19 +1756,25 @@ class Web:
                 if r is None:
                     return out
                 pos = out["next"]
-                if out["entries"]:
+                if out["entries"] or (r.open and w_changed()):
                     return reply(r, out)
             if r is not None and r.open:
                 while True:
                     with ExitStack() as stack:
-                        wake = stack.enter_context(runner.watched(stack.enter_context(open(src, "rb")))) if src else None
+                        wake = None
+                        if src:
+                            try:
+                                stack.callback(os.close, fd := os.open(src, os.O_RDONLY))
+                                wake = stack.enter_context(runner.watched(fd))
+                            except FileNotFoundError:
+                                src = None
                         while True:
                             moved.clear()
                             r, out, cur_src = probe(pos)
                             if r is None:
                                 return out
                             pos = out["next"]
-                            if out["entries"] or not r.open:
+                            if out["entries"] or not r.open or w_changed():
                                 return reply(r, out)
                             if cur_src != src:
                                 src = cur_src
@@ -1764,13 +1786,14 @@ class Web:
                             except TimeoutError:
                                 return {"entries": [], "next": pos, "ended": False}
             if not follow_turn:
-                return {"entries": [], "next": pos, "ended": True}
+                return {"entries": [], "next": pos, "ended": True} | ({"workers_changed": True} if w_changed() else {})
             self._tx_waiters[drive][moved] = ""
             while True:
                 moved.clear()
                 coord_lane, nxt, is_stopped = next_coord(r)
-                if not coord_lane or nxt is not None or is_stopped:
-                    return {"entries": [], "next": pos, "ended": True} | ({"next_run": nxt} if nxt else {})
+                wc = {"workers_changed": True} if w_changed() else {}
+                if (done := not coord_lane or nxt is not None or is_stopped) or wc:
+                    return {"entries": [], "next": pos, "ended": True} | ({"next_run": nxt} if nxt else {}) | ({} if done else {"waiting": True}) | wc
                 if (rem := deadline - loop.time()) <= 0:
                     return {"entries": [], "next": pos, "ended": True, "waiting": True}
                 try:
@@ -1778,20 +1801,21 @@ class Web:
                 except TimeoutError:
                     return {"entries": [], "next": pos, "ended": True, "waiting": True}
         finally:
+            self._tx_w_waiters.discard(moved)
             self._tx_waiters[drive].pop(moved, None)
             if not self._tx_waiters[drive]:
                 self._tx_waiters.pop(drive, None)
             self._held_tx -= 1
 
-    async def wait_transcript(self, drive: str, subject: str, after: int, follow_turn: bool) -> dict[str, Any]:
+    async def wait_transcript(self, drive: str, subject: str, after: int, follow_turn: bool, workers: frozenset[str] | None = None) -> dict[str, Any]:
         if (loop := self._loop) is not None and loop.is_running() and loop is not asyncio.get_running_loop():
-            fut = asyncio.run_coroutine_threadsafe(self._wait_transcript(drive, subject, after, follow_turn), loop)
+            fut = asyncio.run_coroutine_threadsafe(self._wait_transcript(drive, subject, after, follow_turn, workers), loop)
             try:
                 return await asyncio.wrap_future(fut)
             except asyncio.CancelledError:
                 fut.cancel()
                 raise
-        return await self._wait_transcript(drive, subject, after, follow_turn)
+        return await self._wait_transcript(drive, subject, after, follow_turn, workers)
 
     def flush(self) -> None:
         if (loop := self._loop) is not None and loop.is_running() and threading.current_thread() is not self._thread:
