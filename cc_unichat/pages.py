@@ -444,11 +444,7 @@ def decision_page_error(
         return err
     if dec is None or subjects is None:
         return lint.visual_error(False, no_visual) if no_visual is not None else None
-    card = reduce.active_card(subjects, dec)
-    try:
-        blocks = doc.Doc.of(card.doc if card and reduce.is_card(card, dec) else dec.doc).blocks
-    except doc.DocError:
-        blocks = ()
+    blocks = doc.Doc.of(dec.doc).blocks
     if any(isinstance(b, doc.Change) for b in blocks):
         return None
     has_vis = any(isinstance(b, doc.Visual) and b.source.strip() and b.caption.strip() for b in blocks)
