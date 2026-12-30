@@ -117,7 +117,7 @@ jobs:
     steps:
       - uses: actions/checkout@v7
 
-      - name: Check acceptance (every response and the search median <= 100 ms, no missing results or lost/duplicate effects)
+      - name: Check acceptance (reply median/p99 and search median <= 100 ms, max reported, no missing/lost/duplicate effects)
         env:
           SCALES: ${{ inputs.scales || '1' }}
           BUNDLE: ${{ needs.regression.outputs.bundle }}

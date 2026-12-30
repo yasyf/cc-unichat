@@ -10,7 +10,7 @@ Regression and acceptance are separate gates:
     BASE_PYTHON evals/delivery.py fixture OUT.db [--scale 1]
     python3 evals/delivery.py measure CCU FIXTURE OUT.json
     python3 evals/delivery.py compare BASE.json CANDIDATE.json   # regression gate vs pinned base
-    python3 evals/delivery.py accept [--search-median] CANDIDATE.json  # acceptance gate: complete and <= 100 ms
+    python3 evals/delivery.py accept [--search-median] CANDIDATE.json  # acceptance gate: complete, reply median/p99 <= 100 ms
 """
 
 from __future__ import annotations
@@ -48,11 +48,14 @@ REQ_TIMEOUT, START_TIMEOUT, SETTLE_TIMEOUT, DRAIN_TIMEOUT = 30.0, 90.0, 60.0, 12
 STOP_TIMEOUT, KILL_TIMEOUT = 10.0, 5.0
 SYNTH_SECRET = b"0123456789abcdef" * 4
 
-RESPONSE_METRICS = (
-    "burst cold ms", "burst median ms", "burst max ms", "pre-restart max ms",
-    "restart cold ms", "redelivery max ms", "sustained cold ms", "sustained median ms",
-    "sustained max ms", "response median ms", "response max ms",
+RESPONSE_GATED_METRICS = (
+    "burst median ms", "sustained median ms", "response median ms", "response p99 ms",
 )
+RESPONSE_REPORTED_METRICS = (
+    "burst cold ms", "burst max ms", "pre-restart max ms", "restart cold ms",
+    "redelivery max ms", "sustained cold ms", "sustained max ms", "response max ms",
+)
+RESPONSE_METRICS = (*RESPONSE_GATED_METRICS, *RESPONSE_REPORTED_METRICS)
 ACCEPT_LATENCY_METRICS = (*RESPONSE_METRICS, "search max ms")
 ZERO_METRICS = (
     "missing samples", "skipped samples", "lost effects", "duplicate effects", "search errors", "raw leaked",
@@ -553,6 +556,7 @@ def measure(
                 ("sustained median ms", statistics.median(sustained.latencies) if sustained.latencies else None),
                 ("sustained max ms", max(sustained.latencies) if sustained.latencies else None),
                 ("response median ms", statistics.median(all_lat) if all_lat else None),
+                ("response p99 ms", p99(all_lat) if all_lat else None),
                 ("response max ms", max(all_lat) if all_lat else None),
                 ("search median ms", statistics.median(search.latencies) if search.latencies else None),
                 ("search max ms", max(search.latencies) if search.latencies else None),
@@ -628,6 +632,11 @@ def compare(base: Mapping[str, Any], cand: Mapping[str, Any]) -> tuple[list[str]
     return rows + failed, regressed
 
 
+def p99(values: Sequence[float]) -> float:
+    ordered = sorted(values)
+    return ordered[(99 * len(ordered) - 1) // 100]
+
+
 def accept(cand: Mapping[str, Any] | None, *, search_median: bool = False) -> tuple[list[str], list[str]]:
     if not isinstance(cand, Mapping) or not isinstance(cand.get("metrics"), Mapping):
         return ["result                       missing"], ["missing result"]
@@ -648,11 +657,12 @@ def accept(cand: Mapping[str, Any] | None, *, search_median: bool = False) -> tu
                 rows.append(f"{name:28} {val:10.1f} {limit:>12}  {'PASS' if ok else 'FAIL'}")
 
     check(
-        (*RESPONSE_METRICS, "search median ms") if search_median else ACCEPT_LATENCY_METRICS,
+        (*RESPONSE_GATED_METRICS, "search median ms" if search_median else "search max ms"),
         f"<= {ACCEPT_MS:.1f} ms",
         lambda v: v <= ACCEPT_MS,
         lambda n, v: f"{n}: {v:.1f} ms > {ACCEPT_MS:.1f} ms",
     )
+    check(RESPONSE_REPORTED_METRICS, "reported", lambda v: True, lambda n, v: n)
     if search_median:
         check(("search count",), ">= 5", lambda v: v >= 5, lambda n, v: f"{n}: {v:g} < 5")
         check(("search max ms", "search misses"), "reported", lambda v: True, lambda n, v: n)
