@@ -896,10 +896,10 @@ def finish_task_run(state: State, event: Event, task: Task, run: Run, outcome: s
             ok, summary, fails = drive.evaluate_verdict(task, text)
             return complete_task(state, event, task, "ok") if ok else rework_or_fail(state, event, task, summary, fails)
     ce: list[Effect] = []
-    why = clean or f"{node or 'task'} {task.id} {outcome}"
+    why = event.data.get("why") or clean or f"{node or 'task'} {task.id} {outcome}"
     if outcome == "stopped" or unstarted or (node == "work" and outcome != "ok"):
         state, ce = close_children(state, event, task, outcome, why)
-    note = why if unstarted else text if outcome == "stopped" else None
+    note = why if unstarted else text if outcome == "stopped" else event.data.get("why")
     state, more = complete_task(state, event, task, outcome, why=note, wake=True if unstarted else None)
     return state, [*ce, *more]
 

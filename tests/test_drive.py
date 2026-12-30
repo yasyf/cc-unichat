@@ -7254,13 +7254,13 @@ async def test_box_worker_records_and_pushes_exit_commit_for_its_check(
     fake_remote.chmod(0o755)
     monkeypatch.setattr(run, "remote", lambda *verb: [str(fake_remote), *verb])
 
-    def set_box_home(name: str, *, clone_rel: str | None = None) -> Path:
+    def set_box_home(name: str, *, clone_rel: str | None = None, single_branch: bool = False) -> Path:
         bh = tmp_path / f"box-{name}"
         bh.mkdir()
         if clone_rel is not None:
             dest = bh / clone_rel
             dest.parent.mkdir(parents=True, exist_ok=True)
-            git("clone", "-q", str(bare), str(dest))
+            git("clone", "-q", *(["--single-branch"] if single_branch else []), str(bare), str(dest))
         box_home_file.write_text(str(bh))
         return bh
 
@@ -7426,8 +7426,12 @@ async def test_box_worker_records_and_pushes_exit_commit_for_its_check(
     set_box_home("nocommit", clone_rel="baked")
     monkeypatch.setitem(run.PROFILES, "hosts", baked_hosts)
     noop_py = "import json; print(json.dumps({'type':'result','subtype':'success','is_error':False,'result':'ok'}))"
-    _, _, _, _, nc_data = await run_box_work("bx-nocommit", noop_py)
+    st_nc, wid_nc, _, _, nc_data = await run_box_work("bx-nocommit", noop_py)
     assert nc_data["outcome"] == "failed" and "head" not in nc_data
+    assert nc_data["why"] == "pushed nothing" and "pushed nothing" in nc_data["result"] and "ok" in nc_data["result"]
+    nc_run = live_run(st_nc.state, wid_nc)
+    st_nc("run.ended", nc_run, **nc_data)
+    assert st_nc.state[nc_run].result == nc_data["result"] and st_nc.state[wid_nc].why == "pushed nothing"
     assert subprocess.run([real_git, "-C", str(bare), "rev-parse", "refs/heads/ccu/bx-nocommit"]).returncode != 0
 
     bh_pushed = set_box_home("pushed", clone_rel="baked")
@@ -7439,6 +7443,15 @@ async def test_box_worker_records_and_pushes_exit_commit_for_its_check(
     assert pushed_data["outcome"] == "ok" and pushed_data["head"] == pushed_sha
     assert git("-C", str(bare), "rev-parse", "refs/heads/already-pushed") == pushed_sha
     assert subprocess.run([real_git, "-C", str(bare), "rev-parse", "refs/heads/ccu/bx-pushed"]).returncode != 0
+
+    bh_sb = set_box_home("single", clone_rel="baked", single_branch=True)
+    _, _, _, _, sb_data = await run_box_work(
+        "bx-single",
+        commit_worker("baked", "single-branch-pushed\n", push_ref="refs/heads/feature-sb"),
+    )
+    sb_sha = git("-C", str(bh_sb / "baked"), "rev-parse", "HEAD")
+    assert sb_data["outcome"] == "ok" and sb_data["head"] == sb_sha
+    assert git("-C", str(bare), "rev-parse", "refs/heads/feature-sb") == sb_sha
 
     bh_own = set_box_home("own", clone_rel="baked")
     wt, sib = json.dumps(str(tmp_path / "own-wt")), json.dumps(str(tmp_path / "sib-wt"))
