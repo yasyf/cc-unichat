@@ -230,6 +230,18 @@ def test_red_ci_keeps_the_approval_and_wakes_the_lane() -> None:
     assert enqueues(grade(story, verdict="green")) == [{"change": PR, "head": H1}]
 
 
+def test_a_held_change_turning_green_wakes_the_lane_once() -> None:
+    story = reported()
+    story("change.reported", PR, run="run-3", ready=False, why="waiting on CI")
+    read(story)
+    story = quiet(story)
+    assert story.kinds(grade(story)) == []
+    assert story.kinds(grade(story, verdict="green")) == ["run.start"]
+    story = quiet(story)
+    assert story.kinds(grade(story, verdict="green")) == []
+    assert story.state[PR].ready is False and story.state[PR].approved is None
+
+
 def test_a_new_head_after_approval_reads_what_changed_then_asks_whether_it_is_compatible() -> None:
     story = approved()
     effects = story("github", "o/r", **pull("g1", H2))
