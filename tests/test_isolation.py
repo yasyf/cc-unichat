@@ -3210,7 +3210,12 @@ async def test_pre_transfer_legacy_worker_calls_without_drive_through_adoption(
         sock = carried_home / "ccu.sock"
         drives.started()
         unix_srv = await drives.listen(sock)
-        tailnet_srv = await asyncio.start_server(lambda r, w: channel.handle(r, w, False), "127.0.0.1", 0)
+        await channel.listen(port=0)
+        assert channel._loop is not None
+        # Tailnet requests arrive on the web thread, which may not touch the daemon's own database handle.
+        serving = asyncio.start_server(lambda r, w: channel.handle(r, w, False), "127.0.0.1", 0)
+        tailnet_srv = await asyncio.wrap_future(asyncio.run_coroutine_threadsafe(serving, channel._loop))
+        channel._servers.append(tailnet_srv)
         tport = tailnet_srv.sockets[0].getsockname()[1]
         try:
             da = drives.daemons[ask_a]
@@ -3283,7 +3288,7 @@ async def test_pre_transfer_legacy_worker_calls_without_drive_through_adoption(
             assert "closed" in json.loads(await asyncio.to_thread(ccu.wire, {"kind": "inbox", "subject": w1.id, "data": {"run": w1.id}}, carried_home)).get("refused", "")
         finally:
             unix_srv.close()
-            tailnet_srv.close()
+            await channel.close()
             for dm in drives.daemons.values():
                 if dm.timer:
                     dm.timer.cancel()
