@@ -21,17 +21,17 @@ from urllib.parse import parse_qs, urlsplit
 import httpx
 
 from . import config
-from .changes import REPOS, Change, named
+from .changes import REPOS, Change, gh, iso_ts, named
 from .config import found
 from .context import _repo_lanes, check_failed
 from .daemon import Daemon, Drives
 from .hosts import META
 from .log import DriveLog, Log, Row
-from .model import Event, Lane, State
+from .model import State
 
-PORT, DOWNTIME_LOOKBACK = 40990, 86400.0
+PORT, DOWNTIME_LOOKBACK, RECOVERY_INTERVAL = 40990, 86400.0, 3600.0
 HOOK_EVENTS = ("check_run", "issue_comment", "pull_request", "pull_request_review", "status")
-GITHUB_API, DEFAULT_TOKEN_SECRET = "https://api.github.com", "GITHUB_WEBHOOK_TOKEN"
+GITHUB_API = "https://api.github.com"
 API_HEADERS = {"Accept": "application/vnd.github+json", "X-GitHub-Api-Version": "2022-11-28"}
 REPO_NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*/(?!\.{1,2}$)[A-Za-z0-9._-]+$")
 NEXT_LINK = re.compile(r'<([^>]+)>\s*;\s*rel="next"')
@@ -79,12 +79,12 @@ def _missed(deliveries: Sequence[Delivery], since: float, events: frozenset[str]
     return sorted(failed.values(), key=lambda d: (d.delivered_at, d.id))
 
 
-def _repos(state: State | Sequence[State]) -> list[str]:
-    states = (state,) if isinstance(state, State) else state
+def _repos(target: State | Daemon | Drives) -> list[str]:
+    states = [d.state for dr, d in target.daemons.items() if not target.store.paused(dr)] if isinstance(target, Drives) else [target.state if isinstance(target, Daemon) else target]
     names = [*REPOS, *([at[0]] if isinstance(at := found(), tuple) else ())]
     for st in states:
         names += [c.home or c.repo for c in st.live(Change)]
-        names += [ln.context.partition(":")[0] for ln in st.live(Lane) if ln.context]
+        names += [ln.context.partition(":")[0] for i in sorted(st.linked("lane", ""), key=st.subjects.ordinal) if (ln := st[i]).context and ln.stopped is None and ln.paused is None]
     return list(dict.fromkeys(n for n in names if REPO_NAME.fullmatch(n)))
 
 
@@ -106,13 +106,23 @@ def secret(home: Path, name: str = "webhook-secret", *, private: Path | None = N
     return out_val
 
 
+async def gh_token(api_url: str = GITHUB_API) -> str | None:
+    host = _https(api_url)[1]
+    args = ("auth", "token", *(() if host in ("api.github.com", "github.com") else ("--hostname", host)))
+    try:
+        return (await asyncio.wait_for(gh(*args), config.SECRET_TIMEOUT)).strip() or None
+    except (RuntimeError, OSError, TimeoutError, UnicodeDecodeError):
+        return None
+
+
 class GitHubHooks:
     def __init__(
-        self, token: Callable[[], Awaitable[str | None]], *, api_url: str = GITHUB_API,
+        self, token: Callable[[], Awaitable[str | None]] | None = None, *, api_url: str = GITHUB_API,
         transport: httpx.AsyncBaseTransport | None = None,
     ) -> None:
         _https(api_url)
-        self._token, self._api_url, self._transport = token, api_url.rstrip("/") + "/", transport
+        self._token = token or partial(gh_token, api_url)
+        self._api_url, self._transport = api_url.rstrip("/") + "/", transport
 
     async def _req(self, method: str, path: str, **kw: Any) -> httpx.Response:
         if not (tok := (await self._token() or "").strip()):
@@ -141,14 +151,6 @@ class GitHubHooks:
         except ValueError as err:
             raise HookError(str(err)) from None
 
-    async def _save(self, method: str, path: str, url: str, events: Sequence[str], secret: str, name: str = "") -> Hook:
-        _https(url)
-        if not secret:
-            raise ValueError("webhook secret must not be empty")
-        cfg = {"url": url, "content_type": "json", "secret": secret, "insecure_ssl": "0"}
-        body = ({"name": name} if name else {}) | {"active": True, "events": sorted(set(events)), "config": cfg}
-        return self._hook(self._json(await self._req(method, path, json=body), path, Mapping))
-
     async def list_hooks(self, repo: str) -> list[Hook]:
         path, hooks = f"repos/{_repo(repo)}/hooks", []
         for page in range(1, 21):
@@ -157,12 +159,6 @@ class GitHubHooks:
             if len(raw) < 100:
                 break
         return hooks
-
-    async def create_hook(self, repo: str, *, url: str, events: Sequence[str], secret: str) -> Hook:
-        return await self._save("POST", f"repos/{_repo(repo)}/hooks", url, events, secret, "web")
-
-    async def update_hook(self, repo: str, hook_id: int, *, url: str, events: Sequence[str], secret: str) -> Hook:
-        return await self._save("PATCH", f"repos/{_repo(repo)}/hooks/{_id(hook_id, 'hook_id')}", url, events, secret)
 
     async def list_deliveries(self, repo: str, hook_id: int, *, since: float | None = None) -> list[Delivery]:
         path, out, cursor = f"repos/{_repo(repo)}/hooks/{_id(hook_id, 'hook_id')}/deliveries", [], None
@@ -192,35 +188,74 @@ class GitHubHooks:
         await self._req("POST", f"repos/{r}/hooks/{hid}/deliveries/{did}/attempts")
 
 
+def logged_guids(daemon: Daemon | Drives | None, repo: str, guids: Sequence[str]) -> set[str]:
+    if daemon is None or not (rem := tuple(dict.fromkeys(g for g in guids if g))):
+        return set()
+    multi = isinstance(daemon, Drives)
+    if (db := getattr(daemon.store if multi else getattr(daemon, "log", None), "db", None)) is None:
+        return set()
+    qs, frames, off = ",".join("?" * len(rem)), tuple(f"github:{repo}:{g}" for g in rem), len(f"github:{repo}:") + 1
+    if not multi:
+        return {g for (g,) in db.execute(f"select substr(frame, ?) from heard where frame in ({qs})", (off, *frames))}
+    present = {g for (g,) in db.execute(f"select guid from deliveries where repo = ? and guid in ({qs})", (repo, *rem))}
+    if drives := tuple(daemon.daemons):
+        dqs = ",".join("?" * len(drives))
+        present |= {g for (g,) in db.execute(f"select substr(frame, ?) from heard where drive in ({dqs}) and frame in ({qs})", (off, *drives, *frames))}
+    return present
+
+
+def report_error(daemon: Daemon | Drives, repo: str, err: HookError) -> None:
+    if isinstance(daemon, Drives):
+        active = [d for dr, d in daemon.daemons.items() if d.ready and not daemon.store.paused(dr)]
+        owner = next((d for d in active if repo in _repos(d.state)), active[0] if active else None)
+    else:
+        owner = daemon
+    if owner is not None:
+        owner.submit("effect.failed", f"webhook.reconcile:{repo}", {"kind": "webhook.reconcile", "error": repr(err)})
+
+
 class Reconciler:
     def __init__(
-        self, service: Any, target_url: str, key: bytes, *, events: Sequence[str] = HOOK_EVENTS,
+        self, service: Any, target_url: str, *, events: Sequence[str] = HOOK_EVENTS,
         now: Callable[[], float] = time.time, lookback: float = DOWNTIME_LOOKBACK,
     ) -> None:
         _https(target_url)
-        if not key:
-            raise ValueError("webhook secret must not be empty")
-        self.service, self.target_url, self._secret = service, target_url.strip(), key.decode()
+        self.service, self.target_url = service, target_url.strip()
         self.events, self._now, self._lookback = tuple(sorted(set(events))), now, lookback
-        self._reconciled, self._pending = set[str](), set[str]()
+        self._checked = dict[str, float]()
 
-    async def reconcile_repo(self, repo: str, *, since: float | None = None, redeliver: bool = False) -> None:
-        repo, owned = _repo(repo), [h for h in await self.service.list_hooks(repo) if owns(h, self.target_url)]
+    async def _owned(self, repo: str) -> Hook | None:
+        owned = [h for h in await self.service.list_hooks(repo) if owns(h, self.target_url)]
         if len(owned) > 1:
             raise HookError(f"{repo}: found {len(owned)} hooks matching configured target")
-        kw = {"url": self.target_url, "events": self.events, "secret": self._secret}
-        call = self.service.update_hook(repo, owned[0].id, **kw) if owned else self.service.create_hook(repo, **kw)
-        hook = await call
-        self._reconciled.add(repo)
-        if not (redeliver and owned):
+        return owned[0] if owned else None
+
+    async def recover_repo(
+        self, repo: str, *, daemon: Daemon | Drives | None = None, since: float | None = None
+    ) -> None:
+        repo = _repo(repo)
+        if (owned := await self._owned(repo)) is None:
             return
-        cut = self._now() - self._lookback if since is None else since
-        for d in _missed(await self.service.list_deliveries(repo, hook.id, since=cut), cut, frozenset(self.events)):
-            await self.service.redeliver(repo, hook.id, d.id)
+        started = self._now()
+        cut = self._checked.get(repo, started - self._lookback) if since is None else since
+        missed = _missed(await self.service.list_deliveries(repo, owned.id, since=cut), cut, frozenset(self.events))
+        seen = logged_guids(daemon, repo, [d.guid for d in missed if d.guid]) if missed else set()
+        for d in missed:
+            if d.guid and d.guid not in seen:
+                await self.service.redeliver(repo, owned.id, d.id)
+        self._checked[repo] = started
+
+    async def recover(self, daemon: Daemon | Drives, *, since: float | None = None) -> None:
+        for repo in _repos(daemon):
+            if getattr(daemon, "_closing", False):
+                break
+            try:
+                await self.recover_repo(repo, daemon=daemon, since=since)
+            except HookError as err:
+                report_error(daemon, repo, err)
 
     def attach(self, daemon: Daemon | Drives, *, since: float | None = None) -> asyncio.Task[None]:
-        multi = isinstance(daemon, Drives)
-        pool = daemon.tasks if multi else getattr(daemon, "running", None)
+        pool = daemon.tasks if isinstance(daemon, Drives) else getattr(daemon, "running", None)
 
         def run(coro: Coroutine[Any, Any, Any], name: str) -> asyncio.Task[None]:
             task = asyncio.create_task(coro, name=name)
@@ -229,49 +264,19 @@ class Reconciler:
                 task.add_done_callback(pool.discard)
             return task
 
-        def report_error(repo: str, err: HookError) -> None:
-            data = {"kind": "webhook.reconcile", "error": repr(err)}
-            if not multi:
-                daemon.submit("effect.failed", f"webhook.reconcile:{repo}", data)
-                return
-            active = [d for dr, d in daemon.daemons.items() if d.ready and not daemon.store.paused(dr)]
-            owner = next((d for d in active if repo in _repos(d.state)), active[0] if active else None)
-            if owner is not None:
-                owner.submit("effect.failed", f"webhook.reconcile:{repo}", data)
+        def arm() -> None:
+            if not getattr(daemon, "_closing", False) and RECOVERY_INTERVAL > 0:
+                asyncio.get_running_loop().call_later(
+                    RECOVERY_INTERVAL, lambda: getattr(daemon, "_closing", False) or run(step(None), "webhook.recover")
+                )
 
-        async def sync(repos: Sequence[str], cut: float | None, redeliver: bool) -> None:
+        async def step(cut: float | None) -> None:
             try:
-                for repo in repos:
-                    try:
-                        await self.reconcile_repo(repo, since=cut, redeliver=redeliver)
-                    except HookError as err:
-                        report_error(repo, err)
-                    finally:
-                        self._pending.discard(repo)
+                await self.recover(daemon, since=cut)
             finally:
-                self._pending.difference_update(repos)
+                arm()
 
-        def on_event(before: State, after: State, event: Event) -> None:
-            if getattr(daemon, "_closing", False):
-                return
-            sub = after.subjects.get(event.subject)
-            if event.kind in ("change.reported", "change.read") and isinstance(sub, Change):
-                repo = sub.home or sub.repo
-            elif event.kind == "lane.configured" and isinstance(sub, Lane) and sub.context:
-                repo = sub.context.partition(":")[0]
-            else:
-                return
-            if REPO_NAME.fullmatch(repo) and repo not in self._reconciled and repo not in self._pending:
-                self._pending.add(repo)
-                run(sync((repo,), None, False), f"webhook.follow:{repo}")
-
-        states = (
-            [d.state for dr, d in daemon.daemons.items() if not daemon.store.paused(dr)] if multi else [daemon.state]
-        )
-        self._pending.update(targets := _repos(states))
-        if hasattr(daemon, "watchers"):
-            daemon.watchers.append((lambda _dr, b, a, e: on_event(b, a, e)) if multi else on_event)
-        return run(sync(targets, since, True), "webhook.startup")
+        return run(step(since), "webhook.startup")
 
 
 async def configure(
@@ -281,6 +286,7 @@ async def configure(
     private = (user_dir or config.user_dir()) / "webhook-secret"
     if not isinstance(wh, Mapping):
         return (secret(private.parent, private.name, create=False) if private.is_file() else secret(home)), None
+    target = str(wh.get("url") or "").strip()
     if name := wh.get("secret_name"):
         if not (val := await config.secret(str(name))):
             raise HookError(f"established webhook secret [secrets] {name} is unavailable")
@@ -288,12 +294,11 @@ async def configure(
     elif path := wh.get("secret_file"):
         key = secret((p := Path(str(path)).expanduser()).parent, p.name, create=False)
     else:
-        key = secret(home, private=private, create=not wh.get("url"))
-    if not (target := wh.get("url")):
+        key = secret(home, private=private, create=not target)
+    if not target:
         return key, None
-    tok = partial(config.secret, str(wh.get("token_secret") or DEFAULT_TOKEN_SECRET))
-    svc = service or GitHubHooks(tok, api_url=str(wh.get("api_url") or GITHUB_API))
-    return key, Reconciler(svc, str(target), key)
+    svc = service or GitHubHooks(api_url=str(wh.get("api_url") or GITHUB_API))
+    return key, Reconciler(svc, target)
 
 
 def facts(event: str, payload: Mapping[str, Any]) -> dict[str, Any] | None:
@@ -301,15 +306,18 @@ def facts(event: str, payload: Mapping[str, Any]) -> dict[str, Any] | None:
         case "pull_request", {"action": action, "pull_request": pr}:
             found = {"numbers": [pr["number"]], "action": action, "head": pr["head"]["sha"], "title": pr["title"]}
             found |= {"body": pr["body"] or "", "state": "merged" if pr["merged"] else pr["state"]}
-            return found | {"base": pr["base"]["ref"], "branch": pr["head"]["ref"]}
+            found |= {"base": pr["base"]["ref"], "branch": pr["head"]["ref"]}
+            return found | ({"updated_at": ts} if (ts := iso_ts(pr.get("updated_at"))) is not None else {})
         case "pull_request_review", {"pull_request": pr, "review": review}:
             found = {"login": review["user"]["login"], "state": review["state"].upper(), "head": review["commit_id"]}
             return {"numbers": [pr["number"]], "review": found}
         case "check_run", {"check_run": run}:
-            chk = {run["name"]: run["conclusion"] or run["status"]}
-            return {"numbers": [pr["number"] for pr in run["pull_requests"]], "head": run["head_sha"], "check": chk}
+            ts = iso_ts(run.get("completed_at") or run.get("started_at") or (run.get("check_suite") or {}).get("updated_at"))
+            out = {"numbers": [pr["number"] for pr in run["pull_requests"]], "head": run["head_sha"], "check": {run["name"]: run["conclusion"] or run["status"]}}
+            return out | ({"updated_at": ts} if ts is not None else {})
         case "status", {"sha": sha, "context": context, "state": state}:
-            return {"numbers": [], "head": sha, "check": {context: state}}
+            ts = iso_ts(payload.get("updated_at") or payload.get("created_at"))
+            return {"numbers": [], "head": sha, "check": {context: state}} | ({"updated_at": ts} if ts is not None else {})
         case "issue_comment", {"issue": {"number": number, "pull_request": _}, "comment": comment}:
             return {"numbers": [number], "comment": comment["body"]}
     return None
