@@ -15,8 +15,8 @@ def mark(state: State, ask: Ask | None) -> str | None:
     if not ask.open:
         decided = isinstance(card := state.subjects.get(ask.about or ""), Decision) and card.answer is not None
         return "white_check_mark" if state.linked("reply", ask.id) or decided else None
-    on = [state.subjects.get(id) for id in ask.wait.until]
-    if any(isinstance(s, Task) and any(isinstance(state.subjects.get(r), Run) for r in s.wait.until) for s in on):
+    waits = (s.wait.until for id in ask.wait.until if isinstance(s := state.subjects.get(id), Task) and s.wait)
+    if any(isinstance(state.subjects.get(r), Run) for ids in waits for r in ids):
         return "construction"
     return "eyes"
 
