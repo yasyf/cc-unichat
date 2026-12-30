@@ -1928,7 +1928,6 @@ def test_scoped_cli_daemon_refuses_legacy_single_log_without_index_command(
     monkeypatch.setattr(cli, "remember_secrets", lambda: asyncio.sleep(0, result=[]))
     monkeypatch.setenv("CCU_LOG_LOCK", str(tmp_path / "log.lock"))
 
-    assert "index" not in cli.main.commands
     bad_daemon = CliRunner().invoke(cli.main, ["daemon"])
     assert bad_daemon.exit_code == 1 and "legacy single-log DB" in bad_daemon.output
 

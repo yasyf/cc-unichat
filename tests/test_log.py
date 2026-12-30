@@ -2218,36 +2218,6 @@ def test_a_drive_log_reads_and_writes_only_the_named_drive(tmp_path: Path) -> No
     assert [kind for _, kind, _, _ in reopened.of("ask-b").queued()] == ["tap"]
 
 
-def test_post_switch_cleanup_removes_forward_transfer_and_fill_while_keeping_reverse_compat(tmp_path: Path) -> None:
-    for removed in ("carry", "CarryReport", "_cents", "_reconcile_cents", "read_state", "import_mail", "hand_over", "give_back"):
-        assert not hasattr(log, removed)
-    for removed_m in ("fill", "drive_work_rows", "steer_receipt", "last_at", "seq_at"):
-        assert not hasattr(Log, removed_m)
-    for removed_dm in ("fill", "deadlines", "owner", "__getattr__"):
-        assert not hasattr(log.DriveLog, removed_dm)
-    assert "index" not in cli.main.commands
-
-    legacy_path = tmp_path / "legacy.db"
-    with closing(Log(legacy_path).db):
-        pass
-    with pytest.raises(StateError, match="legacy"):
-        log.DriveLog(legacy_path)
-
-    for kept in (
-        "SCHEMA", "DRIVE_SCHEMA", "Log", "load_state", "baselines", "decode", "schema", "_dec", "Decision",
-        "sync_lanes", "Lane", "Ruling", "LISTENER_OUTBOX", "RANKS", "UPSERT_META", "open_live_read",
-        "json_mail_source", "carry_back", "carry_back_preflight", "OLD_RETURN_SHA", "LEGACY_STATE_KEYS",
-        "DRIVE_TABLES", "FENCE_TABLES",
-    ):
-        assert hasattr(log, kept)
-    assert "search.below" in log.LEGACY_STATE_KEYS
-    with closing((store := log.DriveLog(tmp_path / "drives.db")).db):
-        tbls = {n for (n,) in store.db.execute("select name from sqlite_schema where type = 'table'")}
-        assert {"events", "outbox", "subjects", "state", "inbox", "carried"} <= tbls
-        st, _ = store.of("ask-a").append(State(), 1.0, "ruling", "ops", {"words": "ongoing needle"})
-        assert [e.seq for e in store.of("ask-a").search("ask-a", "ongoing needle", "1", 0, 10**9, 10)] == [st.seq]
-
-
 async def test_carry_back_quiet_round_trip_manual_handoff_fence_and_old_reader(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

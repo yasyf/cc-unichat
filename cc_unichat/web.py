@@ -1228,9 +1228,8 @@ def _load_drive_detail_at(
     at: float,
     *,
     inert: bool = False,
-    after: int = 0,
     include_history: bool = True,
-) -> tuple[dict[str, Any], dict[str, Any]]:
+) -> dict[str, Any]:
     subs: dict[str, Subject] = {}
     subs.update(ro.by_kind("Lane", "Budget", "Alert"))
     plan = subs.get(spend.BUDGET)
@@ -1283,11 +1282,11 @@ def _load_drive_detail_at(
     counts = ro.task_counts()
     progress = ro.drive_progress()
     if include_history:
-        hist = _load_page(ro, seq_n, after=after)
+        hist = _load_page(ro, seq_n)
     else:
         has_hist = seq_n > 0 and bool(ro.page(MOMENTS, 0, seq_n + 1, 1))
         hist = {"history": [], "more": seq_n + 1 if has_hist else None}
-    detail = drive_detail(
+    return drive_detail(
         drive_id,
         _LiteState(ro.order_subs(subs), seq_n),  # type: ignore[arg-type]
         at,
@@ -1302,14 +1301,13 @@ def _load_drive_detail_at(
         progress=progress,
         past_decs=past_decs,
     )
-    return detail, hist
 
 
 def _load_drive_detail(
     ro: Log, drive_id: str, at: float, *, inert: bool = False, include_history: bool = True
 ) -> dict[str, Any]:
     with ro.snapshot() as seq_n:
-        return _load_drive_detail_at(ro, seq_n, drive_id, at, inert=inert, include_history=include_history)[0]
+        return _load_drive_detail_at(ro, seq_n, drive_id, at, inert=inert, include_history=include_history)
 
 
 def _load_drive_runs(ro: Log, limit: int = RUNS_PAGE, before: tuple[float, str] | None = None) -> dict[str, Any]:
@@ -1549,10 +1547,6 @@ class Web:
         daemon.reader = self
         daemon.watchers.append(lambda dr, b, a, e: self.changed(b, a, e, dr))
 
-    @property
-    def notify_streams(self) -> set[asyncio.Event]:
-        return set(self.streams)
-
     def _is_inert(self, drive: str) -> bool:
         with self._ro_drives() as ro_store:
             return ro_store.inert(drive)
@@ -1600,9 +1594,8 @@ class Web:
             return await coro
         return await asyncio.wrap_future(asyncio.run_coroutine_threadsafe(coro, self._writer_loop))
 
-    def heard(self, action: str, value: str, head: str | None = None, daemon: Daemon | None = None) -> Outcome | None:
+    def heard(self, action: str, daemon: Daemon) -> Outcome:
         """Turn an undo on the dashboard into the event Slack would produce for it."""
-        assert daemon is not None
         verb, _, rest = action.partition(":")
         if verb == "undo" and isinstance(daemon.state.subjects.get(rest), Decision):
             return "decision.undone", rest, {"source": "web"}
@@ -2453,7 +2446,7 @@ class Web:
                 return out(409, {"error": res["refused"]})
             return out(200, res | {"task": task_id, "expected_run": expected_run} | ({"request_id": req_id} if req_id else {}))
         try:
-            outcome = self.heard(body["action"], body.get("value", ""), body.get("head"), dm)
+            outcome = self.heard(body["action"], dm)
         except WebError as error:
             return out(400, {"error": str(error)})
         dm.drain()
