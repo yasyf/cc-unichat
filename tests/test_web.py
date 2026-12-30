@@ -2510,8 +2510,11 @@ async def test_cold_drives_list_reports_waiting_counts_for_every_drive_row(tmp_p
 async def test_first_open_defer_notify_stream_and_run_alive_delivery_for_decisions_and_approvals(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    async def hang(*_: Any) -> None:
+        await asyncio.Event().wait()
+
     now_t = [1_700_010_000.0]
-    store, drives, da = make_drives(tmp_path, drive="drive-1", now=lambda: now_t[0])
+    store, drives, da = make_drives(tmp_path, defaultdict(lambda: hang), drive="drive-1", now=lambda: now_t[0])
     db = drives.open("drive-2")
     da.ready = db.ready = True
 
