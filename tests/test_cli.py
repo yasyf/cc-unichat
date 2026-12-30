@@ -425,6 +425,103 @@ def test_cli_steer_ledger_and_supersede_brief_preserve_provenance_and_order(monk
     assert "--supersede-brief" in cli.usage("lane")
 
 
+@pytest.mark.anyio
+async def test_cli_steer_from_other_cci_drive_delivers_once_as_operator_without_retry(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    from cc_unichat import cci
+    from cc_unichat.daemon import mail as mail_line
+
+    calls: list[tuple[list[str], dict[str, str] | None]] = []
+    force_fail = [False]
+
+    def fake_run(argv: list[str], check: bool = False, env: dict[str, str] | None = None) -> None:
+        calls.append((list(argv), env))
+        eff_env = os.environ if env is None else env
+        drv = argv[argv.index("--drive") + 1] if "--drive" in argv else ""
+        if force_fail[0] or (eff_env.get("CCI_DRIVE") and eff_env["CCI_DRIVE"] != drv) or eff_env.get("CCI_SESSION_ID"):
+            raise subprocess.CalledProcessError(1, argv)
+
+    monkeypatch.delenv("CCI_DRIVE", raising=False)
+    monkeypatch.delenv("CCI_SESSION_ID", raising=False)
+    monkeypatch.delenv("CCI_LANE", raising=False)
+    monkeypatch.setattr(cli, "rpc", lambda kind, subject, **data: {"id": subject, "mail": "ccu-ask-1", "operator": "operator"})
+    monkeypatch.setattr(cli, "subprocess", type("Sub", (), {"run": staticmethod(fake_run)}))
+    runner = CliRunner()
+
+    # Bound via CCI_DRIVE to another cci drive: strips CCI binding env and posts directly to target drive as operator.
+    monkeypatch.setenv("CCI_DRIVE", "other-drive")
+    assert runner.invoke(main, ["steer", "lane-a", "Focus on pause fix"]).exit_code == 0
+    assert runner.invoke(main, ["steer", "lane-a@ccu-ask-2", "Explicit target"]).exit_code == 0
+    assert [c[0] for c in calls] == [
+        ["cci", "post", "--drive", "ccu-ask-1", "--lane", "operator", "--kind", "note", "--to", "lane-a@ccu-ask-1", "Focus on pause fix"],
+        ["cci", "post", "--drive", "ccu-ask-2", "--lane", "operator", "--kind", "note", "--to", "lane-a@ccu-ask-2", "Explicit target"],
+    ]
+    assert all(c[1] is not None and not any(k in c[1] for k in ("CCI_DRIVE", "CCI_SESSION_ID", "CCI_LANE")) for c in calls)
+
+    # Bound to the same cci drive without CCI_SESSION_ID: preserves normal --drive steering directly.
+    calls.clear()
+    monkeypatch.setenv("CCI_DRIVE", "ccu-ask-1")
+    assert runner.invoke(main, ["steer", "lane-a", "Same drive"]).exit_code == 0
+    assert calls == [
+        (["cci", "post", "--drive", "ccu-ask-1", "--lane", "operator", "--kind", "note", "--to", "lane-a@ccu-ask-1", "Same drive"], None),
+    ]
+
+    # Session bound via CCI_SESSION_ID (no CCI_DRIVE): unbinds env cleanly; real cci errors are NEVER retried.
+    calls.clear()
+    monkeypatch.delenv("CCI_DRIVE", raising=False)
+    monkeypatch.setenv("CCI_SESSION_ID", "sess-other")
+    assert runner.invoke(main, ["steer", "lane-a", "Session bound steer"]).exit_code == 0
+    assert len(calls) == 1 and calls[0][1] is not None and "CCI_SESSION_ID" not in calls[0][1]
+    posted = calls[0][0]
+
+    calls.clear()
+    force_fail[0] = True
+    assert runner.invoke(main, ["steer", "lane-a", "Bus down"]).exit_code != 0
+    assert len(calls) == 1
+
+    # Feeding the actual posted record through cci.take reaches drive-a's lane-a ONCE as operator (never operator@other-drive),
+    # and never touches drive-b.
+    rec = {
+        "drive": posted[posted.index("--drive") + 1],
+        "seq": 10,
+        "kind": posted[posted.index("--kind") + 1],
+        "lane": posted[posted.index("--lane") + 1],
+        "to": [posted[posted.index("--to") + 1]],
+        "text": posted[-1],
+    }
+    async def noop(*_: Any) -> None:
+        return None
+
+    store = DriveLog(tmp_path / "steer-mail.db")
+    drives: Drives | None = None
+    try:
+        for dr, lane, ask, mail in (
+            ("drive-a", "lane-a", "ask-1", "ccu-ask-1"),
+            ("drive-b", "lane-b", "ask-2", "ccu-ask-2"),
+        ):
+            seed = State().put(
+                Lane(id=lane, wait=OWNER, channel=f"C-{dr}"),
+                Ask(id=ask, wait=OWNER, words=dr, source=f"C-{dr}/1.0", lane=lane, mail=mail, operator="operator"),
+            )
+            with store.db:
+                store.persist(dr, State(), seed, {}, full=True)
+        drives = Drives(store, dict.fromkeys(effects.EXECUTORS, noop), now=lambda: 100.0)
+        dm_a, dm_b = drives.daemons["drive-a"], drives.daemons["drive-b"]
+        dm_a.ready = dm_b.ready = True
+        cci.take(dm_a, rec, drives)
+        evs_a = [e for e in dm_a.log.events() if e.kind == "cci.record"]
+        assert len(evs_a) == 1 and evs_a[0].subject == "cci:ccu-ask-1" and evs_a[0].data["lane"] == "operator"
+        assert mail_line(evs_a[0]) == {"kind": "cci.record", "text": "operator (note): Session bound steer"}
+        assert dm_a.state["lane-a"].run is not None
+        assert len(list(dm_a.state.of(Ask))) == 1 and not list(dm_a.state.of(Post))
+        assert not [e for e in dm_b.log.events() if e.kind == "cci.record"] and dm_b.state["lane-b"].run is None
+    finally:
+        if drives is not None:
+            await drives.close()
+        store.db.close()
+
+
 def test_cli_change_normalizes_pr_urls_and_keeps_usage_unchanged(monkeypatch: pytest.MonkeyPatch) -> None:
     sent: list[tuple[str, str, dict[str, Any]]] = []
     monkeypatch.setattr(cli, "send", lambda kind, subject, **data: sent.append((kind, subject, data)))

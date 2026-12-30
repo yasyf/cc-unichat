@@ -713,7 +713,11 @@ class Daemon:
             for var, tok in tokens:
                 var.reset(tok)
         try:
-            if self._is_paused():
+            paused = self._is_paused()
+            if paused and (
+                effect.kind in ("subscribe", "cci.follow")
+                or (isinstance(self.log, DriveSlice) and self.log.store.inert(self.drive))
+            ):
                 return
             if outcome is not None and outcome[0] == "run.ended" and not (run := self.state[outcome[1]]).open:
                 outcome = ("run.usage", run.id, paid) if (paid := spend.late_usage(run, outcome[2])) else None
@@ -730,7 +734,10 @@ class Daemon:
             elif kind == "titled" and effect.data.get("stale"):
                 queued = sorted({e.data["about"] for _, e in self.log.pending("title") if not e.data.get("stale")})
                 data = {**data, "stale": True} | ({"titling": queued} if queued else {})
-            self.submit(kind, subject, data, done=None if kind == "effect.failed" and effect.kind == "title" else id)
+            done = None if kind == "effect.failed" and (effect.kind == "title" or paused) else id
+            if paused and (done is None or not isinstance(self.log, DriveSlice) or not self.log._completing(done)):
+                return
+            self.submit(kind, subject, data, done=done)
         finally:
             if effect.kind == "run.start":
                 runner.unreserve(effect.data["run"])
