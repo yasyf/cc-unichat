@@ -516,6 +516,10 @@
       "default": true,
       "type": "str | None"
     },
+    "runs": {
+      "default": true,
+      "type": "Mapping[str, str]"
+    },
     "scope": {
       "default": true,
       "type": "str"
