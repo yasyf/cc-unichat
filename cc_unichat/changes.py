@@ -852,9 +852,10 @@ def graded(state: State, event: Event) -> Result:
     change, data = state[event.subject], event.data
     if not change.open or data["head"] != change.head or data["read"] != change.head:
         return state, []
-    red = data["verdict"] == "red" != change.verdict
-    change = replace(change, graded=change.head, kind=data.get("kind"), verdict=data["verdict"], fresh=True)
-    return advance(state, event, change, [], tell=red)
+    verdict = data["verdict"]
+    turned = verdict != change.verdict and (verdict == "red" or verdict == "green" and not change.ready)
+    change = replace(change, graded=change.head, kind=data.get("kind"), verdict=verdict, fresh=True)
+    return advance(state, event, change, [], tell=turned)
 
 
 @on("change.landing")

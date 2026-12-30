@@ -606,10 +606,13 @@ async def test_history_is_a_bounded_page_older_pages_come_by_cursor_and_a_reconn
     for n in range(4):
         daemon.submit("owner.said", f"C1/{n}.0", {"text": f"ask {n}", "channel": "C1"})
         daemon.submit("reacted", f"C1/{n}.0", {"emoji": "eyes"})
+    while pending := [t for t in daemon.running if not t.done()]:
+        await asyncio.gather(*pending)
+    connected = daemon.state.seq
     server, reader, writer = await opened(channel, "drive-a")
     try:
         first = await frames(reader)
-        assert first == {"seq": daemon.state.seq, "changed": False}
+        assert first == {"seq": connected, "changed": False}
         page0 = channel.page(drive="drive-a")
         assert [m["seq"] for m in page0["history"]] == [5, 7] and page0["more"] == 5 and page0["since"] == 0
         assert [m["seq"] for m in channel.page(before=page0["more"], drive="drive-a")["history"]] == [1, 3]
