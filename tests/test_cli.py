@@ -468,7 +468,7 @@ async def test_budget_released_remote_run_gets_ccu_url_at_startup(
     store.db.execute("delete from outbox where kind != 'run.start' or json_extract(data, '$.run') != ?", (run_id,))
     store.db.close()
 
-    (tmp_path / "config.toml").write_text('owner = "U1"\n[remote]\ncommand = ["cc-remote"]\n')
+    (tmp_path / "config.toml").write_text(f'owner = "U1"\n[remote]\ncommand = ["cc-remote"]\nccu = "{run.CCU}"\n')
 
     seen: list[list[str]] = []
     launched = asyncio.Event()
