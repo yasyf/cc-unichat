@@ -1366,28 +1366,30 @@ async def test_cross_drive_addressed_record_delivers_once_with_reply_isolation_a
             assert dm_c.state["cci:ccu-ask-c"].cursor == 600
             assert not [e for e in dm_c.log.events() if e.kind == "cci.record"]
 
-            # 3. Scoped operator routing & isolation: cross-drive operator@B and lane-b@C wake nothing.
+            # 3. Scoped operator routing, ambiguous @ccu non-fanout & isolation: none of these wake B or C.
             push_rec({"drive": "ccu-ask-a", "kind": "report", "lane": "lane-a", "text": "bad op", "to": ["operator@ccu-ask-b"]})
             push_rec({"drive": "ccu-ask-a", "kind": "report", "lane": "lane-a", "text": "bad drive", "to": ["lane-b@ccu-ask-c"]})
-            await wait_for(lambda: dm_a.state["cci:ccu-ask-a"].cursor == 604)
+            push_rec({"drive": "ccu-ask-a", "kind": "report", "lane": "lane-a", "text": "ambig ccu", "to": ["lane-b@ccu"]})
+            await wait_for(lambda: dm_a.state["cci:ccu-ask-a"].cursor == 605)
             await asyncio.sleep(0.03)
             assert len(started) == 2 and not any(t.role == "operator" for t in dm_b.state.of(Task))
+            assert dm_b.answer({"kind": "inbox", "subject": run_b, "data": {}}) == {"items": []}
 
-            # Same-drive operator@B still wakes B's operator once; ccu record to lane-b@ccu-ask-b reaches B only.
+            # Same-drive operator@B still wakes B's operator once; shared ccu explicit lane-b@ccu-ask-b reaches B only.
             push_rec({"drive": "ccu-ask-b", "kind": "report", "lane": "lane-b", "text": "own op", "to": ["operator@ccu-ask-b"]})
             push_rec({"drive": "ccu", "kind": "note", "lane": "peer", "text": "via shared ccu", "to": ["lane-b@ccu-ask-b"]})
             await wait_for(
-                lambda: dm_b.state["cci:ccu-ask-b"].cursor == 605
-                and dm_b.state["cci:ccu"].cursor == 606
-                and dm_a.state["cci:ccu"].cursor == 606
-                and dm_c.state["cci:ccu"].cursor == 606
+                lambda: dm_b.state["cci:ccu-ask-b"].cursor == 606
+                and dm_b.state["cci:ccu"].cursor == 607
+                and dm_a.state["cci:ccu"].cursor == 607
+                and dm_c.state["cci:ccu"].cursor == 607
                 and len(started) == 3
             )
             assert started[-1][:3] == ("ask-b", "operator", "lane-b")
             assert dm_b.answer({"kind": "inbox", "subject": run_b, "data": {}}) == {
-                "items": [{"kind": "cci.record", "text": "peer (note): via shared ccu"}]
+                "items": [{"kind": "cci.record", "text": "peer@ccu (note): via shared ccu"}]
             }
-            assert dm_b.state["cci:ccu-ask-b"].cursor == 605
+            assert dm_b.state["cci:ccu-ask-b"].cursor == 606
             assert not any(dr == "ask-c" for dr, _, _, _ in started)
 
             # 4. Reconnect + duplicate replay guard: drop all streams, advance clock to reconnect, replay -> ZERO dupes.
@@ -1404,22 +1406,43 @@ async def test_cross_drive_addressed_record_delivers_once_with_reply_isolation_a
             clock[0] += 5.0
             for dm in d1.daemons.values():
                 dm.wake()
-            await wait_for(lambda: ("ccu-ask-a", "604") in reqs and ("ccu-ask-b", "605") in reqs and all_up(d1))
+            await wait_for(lambda: ("ccu-ask-a", "605") in reqs and ("ccu-ask-b", "606") in reqs and all_up(d1))
             cci.take(dm_a, records[0], d1)
             dm_b.submit("cci.record", "cci:ccu-ask-b", evs_b[0]["data"])
             await asyncio.sleep(0.03)
             assert len(started) == 3 and dm_b.answer({"kind": "inbox", "subject": run_b, "data": {}}) == {"items": []}
+
+            # 5. Paused recipient: queues durably before source cursor advances, starts ZERO work while paused.
+            dm_b.submit("run.ended", run_b, {"outcome": "ok"})
+            assert "seq" in d1.answer({"drive": "ask-b", "kind": "drive.paused", "subject": "ask-b", "data": {"why": "hold"}})
+            assert d1.store.paused("ask-b")
+            push_rec({"drive": "ccu-ask-a", "kind": "report", "lane": "lane-a", "text": "while paused", "to": ["lane-b@ccu-ask-b"]})
+            await wait_for(lambda: dm_a.state["cci:ccu-ask-a"].cursor == 608)
+            assert len(dm_b.log.queued()) == 1 and len(started) == 3
         finally:
             await close_drives(s1, d1)
 
-        # 5. Restart from SQLite: cursors & Heard markers persist, zero duplicates on A, B, or C.
+        # 6. Restart from SQLite: cursors & Heard markers persist, paused B stays silent, resume delivers queued once.
         reqs.clear()
         s2, d2 = await open_drives()
         try:
-            await wait_for(lambda: all_up(d2))
+            await wait_for(
+                lambda: all(
+                    (f := d2.daemons[did].state.subjects.get(sid)) is not None and f.up is not None
+                    for did in ("ask-a", "ask-c")
+                    for sid in ("cci:ccu", f"cci:ccu-{did}")
+                )
+            )
             await asyncio.sleep(0.05)
-            assert {("ccu-ask-a", "604"), ("ccu-ask-b", "605"), ("ccu-ask-c", "600"), ("ccu", "606")} <= set(reqs)
-            assert len(started) == 3
+            assert {("ccu-ask-a", "608"), ("ccu-ask-c", "600"), ("ccu", "607")} <= set(reqs)
+            assert len(started) == 3 and d2.store.paused("ask-b")
+            assert "seq" in d2.answer({"drive": "ask-b", "kind": "drive.resumed", "subject": "ask-b", "data": {}})
+            await wait_for(lambda: len(started) == 4 and all_up(d2))
+            dr_res, role_res, lane_res, evs_res = started[-1]
+            assert (dr_res, role_res, lane_res) == ("ask-b", "owner", "lane-b")
+            assert len(evs_res) == 1 and evs_res[0]["data"]["text"] == "while paused"
+            assert evs_res[0]["data"]["lane"] == "lane-a@ccu-ask-a"
+            assert d2.daemons["ask-b"].state["cci:ccu-ask-b"].cursor == 606
             assert not any(dr == "ask-c" for dr, _, _, _ in started)
         finally:
             await close_drives(s2, d2)

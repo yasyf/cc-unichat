@@ -944,11 +944,10 @@ class Daemon:
         ev_kind = "drive.started" if check else kind
         if not check and self._is_paused() and ev_kind != "drive.resumed":
             return {"refused": f"drive {self.drive} is paused"}
-        if not check:
+        if not check and not self._is_paused():
             self.flush(skip="github.delivery")
             self.drain()
-            if not self._is_paused():
-                self.wake()
+            self.wake()
         if kind == "task" and (data.get("needs") or {}).get("fyi"):
             subject = found.id if (found := reduce.owning(self.state, subject)) else subject
         if kind == "task" and data.get("role") == hosts.JOB:

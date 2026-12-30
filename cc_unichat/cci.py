@@ -11,7 +11,7 @@ from . import hosts
 from .changes import REPOS, named, spawned
 from .daemon import Daemon, Drives
 from .effects import Executor, Outcome, executor
-from .intake import CCU, CONNECT, Follower, addressed_lanes, addressed_target
+from .intake import CCU, CONNECT, Follower, active_drives
 from .model import Effect, Lane, State
 from .reduce import HANDLERS
 from .webhook import deliveries
@@ -70,24 +70,34 @@ def _emit(
     daemon.submit_batch(rows)
 
 
-def _forward(drives: Drives, sender: Daemon, drive: str, seq_n: int, data: Mapping[str, Any]) -> None:
-    box, routed = f"@{drive}", dict[str, tuple[Daemon, str, str]]()
-    for t in (x for x in data.get("to") or () if isinstance(x, str) and "@" in x and not x.endswith(box)):
+def _forward(drives: Drives, sender: Daemon, drive: str, seq_n: int, record: Mapping[str, Any]) -> None:
+    box, raw_to, routed = f"@{drive}", record.get("to") or (), dict[str, tuple[Daemon, str, str]]()
+    for t in (x for x in raw_to if isinstance(x, str) and "@" in x and not x.endswith(box)):
+        lane, _, dest = t.partition("@")
+        if dest == "ccu":
+            continue
         for dr, dm in drives.daemons.items():
-            if dm is not sender and dr not in routed and not drives.store.paused(dr):
-                if hit := addressed_target(dm.state, t):
-                    routed[dr] = (dm, hit[1], hit[2])
-                    break
+            if (dm is sender and drive != "ccu") or dr in routed:
+                continue
+            if (ask := active_drives(dm.state, paused=True).get(f"cci:{dest}")) is not None and ask.lane == lane:
+                if drive != "ccu" or not any(x in (lane, f"{lane}@ccu") for x in raw_to):
+                    routed[dr] = (dm, f"cci:{dest}", f"{lane}@{dest}")
+                break
     if not routed:
         return
     frame = f"cci:{drive}:{seq_n}"
-    base = {k: v for k, v in data.items() if k != "seq"} | {"frame": frame}
+    base = {k: record[k] for k in CCU_FIELDS if k in record and k != "seq"} | {"frame": frame}
+    if path := (record.get("refs") or {}).get("path"):
+        base["text"] = Path(path).read_text()
     if isinstance(raw := base.get("lane"), str) and raw and "@" not in raw:
         base["lane"] = f"{raw}@{drive}"
-    for dm, sub, addr in routed.values():
+    for dr, (dm, sub, addr) in routed.items():
         if f"heard:{frame}" not in dm.state.subjects:
             payload = base | {"to": [addr]}
-            dm.submit("cci.record", sub, payload) if dm.ready else dm.log.enqueue("cci.record", sub, payload)
+            if dm.ready and not drives.store.paused(dr):
+                dm.submit("cci.record", sub, payload)
+            else:
+                dm.log.enqueue("cci.record", sub, payload)
 
 
 def take(daemon: Daemon, record: Mapping[str, Any], drives: Drives | None = None) -> None:
@@ -100,19 +110,21 @@ def take(daemon: Daemon, record: Mapping[str, Any], drives: Drives | None = None
         if drive == "ccu" and daemon.drive:
             if _seen(daemon.state, CCU, seq_n):
                 return
+            if drives is not None:
+                _forward(drives, daemon, drive, seq_n, record)
             box = f"@{drive}"
             if not any(
                 isinstance(daemon.state.subjects.get(t.removesuffix(box)), Lane)
                 for t in (to or ())
                 if isinstance(t, str) and ("@" not in t or t.endswith(box))
-            ) and not addressed_lanes(daemon.state, box, to):
+            ):
                 daemon.submit("cci.record", CCU, {"seq": seq_n})
                 return
         data = {k: record[k] for k in CCU_FIELDS if k in record} | {"seq": seq_n}
         if path := (record.get("refs") or {}).get("path"):
             data["text"] = Path(path).read_text()
         if drives is not None and drive != "ccu" and not _seen(daemon.state, f"cci:{drive}", seq_n):
-            _forward(drives, daemon, drive, seq_n, data)
+            _forward(drives, daemon, drive, seq_n, record)
         daemon.submit("cci.record", f"cci:{drive}", data)
     elif record.get("drive") == "context" or record.get("kind") in ("context", "ccu.context"):
         body, path = record["body"], (record.get("refs") or {}).get("path") or ""
