@@ -69,6 +69,8 @@ def rpc(kind: str, subject: str, **data: Any) -> Any:
         return shown(subject, data)
     if kind == "log":
         return {"events": []}
+    if kind == "drive.check":
+        return {"text": f"ok: {len(data['drive'].get('items', ()))} items"}
     n = next_seq()
     if kind in REPLIES:
         key, prefix = REPLIES[kind]
