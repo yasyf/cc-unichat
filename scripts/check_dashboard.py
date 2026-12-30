@@ -4061,7 +4061,7 @@ def _run_trial_dark_controls_flow(browser, origin: str, store: SyntheticStore) -
     assert metrics["parentLum"] > 0.85, metrics
     assert not metrics["hasDarkClass"] and metrics["canvasLum"] > 0.85 and "dark" not in metrics["colorScheme"], metrics
     assert metrics["outlineContrast"] >= 4.5 and metrics["rangeLabelContrast"] >= 4.5, metrics
-    assert metrics["rangeMutedContrast"] >= 4.2 and metrics["summaryContrast"] >= 4.5, metrics
+    assert metrics["rangeMutedContrast"] >= 4.5 and metrics["summaryContrast"] >= 4.5, metrics
     warn_metrics = page.locator(".decision-blockers").evaluate(
         """el => {
             const composite = (...layers) => {

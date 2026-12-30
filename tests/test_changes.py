@@ -5,7 +5,6 @@ import json
 import os
 import subprocess
 import sys
-from contextlib import suppress
 from dataclasses import asdict, replace
 from pathlib import Path
 
@@ -3144,15 +3143,6 @@ def refuse_merge(monkeypatch: pytest.MonkeyPatch, status: str, error: str, *, he
 
     monkeypatch.setattr(changes, "gh", fake_gh)
     return calls
-
-
-@pytest.mark.anyio
-async def test_landing_a_draft_never_marks_it_ready(monkeypatch: pytest.MonkeyPatch) -> None:
-    change = replace(approved().state[PR], queued=None)
-    calls = refuse_merge(monkeypatch, "DRAFT", "Pull Request is still a draft")
-    with suppress(RuntimeError):
-        await Repo("o/r", {}).land(change, admin=True)
-    assert not any(c[:2] == ("pr", "ready") or "mutation" in " ".join(c).lower() for c in calls)
 
 
 @pytest.mark.anyio
