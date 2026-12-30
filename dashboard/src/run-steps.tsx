@@ -154,9 +154,9 @@ function StepRow({ step }: { step: RunStepItem }) {
   return (
     <li className="run-step-item flex min-w-0 flex-col gap-1 rounded-sm border border-border/80 bg-card px-2 py-1.5 text-xs">
       <div className="flex min-w-0 flex-wrap items-center gap-1.5">
-        {step.ok === false && <Badge variant="destructive" className="px-1.5 py-0 text-[0.6875rem]">Error</Badge>}
-        {step.ok == null && isTool && <Badge variant="waiting" className="px-1.5 py-0 text-[0.6875rem]">Running</Badge>}
-        {isTool && <Badge variant="secondary" className="px-1.5 py-0 font-mono text-[0.6875rem]">{step.tool}</Badge>}
+        {step.ok === false && <Badge variant="destructive" size="compact" nowrap>Error</Badge>}
+        {step.ok == null && isTool && <Badge variant="waiting" size="compact" nowrap>Running</Badge>}
+        {isTool && <Badge variant="secondary" size="compact" className="font-mono">{step.tool}</Badge>}
         <span className="run-step-title min-w-0 flex-1 font-medium text-foreground [overflow-wrap:anywhere]">{headline}</span>
       </div>
       {(step.input || step.output) && (
@@ -228,7 +228,7 @@ export function FinishedWorkers({ driveId }: { driveId: string }) {
             <li key={r.id} className={`finished-worker-item ${ITEM_CLS} gap-1 text-sm leading-snug [overflow-wrap:anywhere]`} data-run-id={r.id} data-outcome={r.outcome || undefined}>
               <div className={ROW_CLS}>
                 <span className="finished-worker-title min-w-0 flex-1 text-[0.8125rem] font-semibold text-foreground [overflow-wrap:anywhere]">{r.title}</span>
-                {r.outcome && <Badge variant={statusVariant(r.outcome)} className="px-1.5 py-0 text-[0.6875rem]">{r.outcome}</Badge>}
+                {r.outcome && <Badge variant={statusVariant(r.outcome)} size="compact" nowrap>{r.outcome}</Badge>}
               </div>
               {(r.who || isPositiveSec(r.finished)) && (
                 <div className="flex flex-wrap items-baseline gap-x-2 gap-y-0.5 text-xs text-muted-foreground">

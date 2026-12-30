@@ -1,10 +1,9 @@
 import * as React from "react";
-import { cn } from "cn";
 import { ActionStatusLine, CoordinatorAsk, StopWorkerControl, useDriveAsk, useDriveStop, type ActionResult, type AskPayload, type QuestionItem, type QuestionTarget, type StopPayload } from "./actions";
 import { Activity, hasActivity, type ActivityMomentInput } from "./activity";
 import { CcPageView, toCcPageDoc, type ChangeDetail, type LinkMap } from "./cc-page";
 import { FinishedWorkers, RunSteps, useScopedPages } from "./run-steps";
-import { Badge, badgeVariants, Button, Card, CardContent, CardHeader, CardTitle, ChevronIcon, Collapsible, CollapsibleContent, CollapsibleTrigger, ITEM_CLS, LIST_CLS, ROW_CLS, statusVariant, TimeNote } from "./ui";
+import { Badge, Button, Card, CardContent, CardHeader, CardTitle, ChevronIcon, Collapsible, CollapsibleContent, CollapsibleTrigger, ITEM_CLS, LIST_CLS, ROW_CLS, statusVariant, TimeNote } from "./ui";
 import { createRequestId, fetchJson, formatStepElapsed, formatTimestampSec, formatUsd, isDriveActive, isDrivePaused, isPositiveInt, isPositiveSec, isRecord, joinDistinct, nonEmptyText, normalizePastDecisions, type DriveData, type PastDecision } from "./types";
 
 type OptStr = string | null | undefined;
@@ -71,7 +70,6 @@ export interface ApprovalViewProps {
 const STALE_NOTICE = "This pull request changed before your approval. Review the new head, then approve again.";
 const STALE_HOLD_NOTICE = "This pull request changed before your hold. Review the new head, then decide again.";
 const WORKER_ROW_CLS = "flex flex-wrap items-baseline justify-between gap-x-2 gap-y-0.5 rounded-sm bg-secondary px-2.5 py-1.5 text-sm leading-snug [overflow-wrap:anywhere]";
-const ROW_ASK_CLS = cn(badgeVariants({ variant: "outline" }), "question-trigger min-h-6 min-w-6 bg-card text-foreground hover:bg-accent focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring");
 const BACK_CLS = "approval-back-link inline-flex min-h-11 items-center gap-1.5 text-[0.9375rem] font-semibold text-primary underline underline-offset-4 hover:opacity-80 [overflow-wrap:anywhere]";
 const shortHead = (h: string): string => (/^[0-9a-fA-F]{12,40}$/.test(h) ? h.slice(0, 7) : h);
 const approvalRouteHref = (driveId: string, laneId: string, approvalId: string): string =>
@@ -238,9 +236,11 @@ function SpendDisclosure({ driveId, spend }: { driveId: string; spend: Normalize
 function RowAskLink({ about, title, onAskItem }: { about: string; title: string; onAskItem?: (target: QuestionTarget) => void }) {
   if (!onAskItem || !about) return null;
   return (
-    <a href="#questions-card" className={ROW_ASK_CLS} data-question-trigger={about} aria-label={`Ask about ${title}`} onClick={(ev) => { ev.preventDefault(); onAskItem({ about, title }); }}>
-      Ask
-    </a>
+    <Badge asChild variant="outline" nowrap className="question-trigger min-h-6 min-w-6 bg-card">
+      <a href="#questions-card" data-question-trigger={about} aria-label={`Ask about ${title}`} onClick={(ev) => { ev.preventDefault(); onAskItem({ about, title }); }}>
+        Ask
+      </a>
+    </Badge>
   );
 }
 
@@ -291,7 +291,7 @@ export function DriveContext({ drive, loading = false, error = null, highlighted
                   <li key={al.id} className="alert-item flex flex-col gap-1 rounded-md border border-[var(--warn-border)] bg-[var(--warn-bg)] px-2.5 py-2 text-[0.8125rem] leading-snug text-[var(--warn-fg)]" data-alert-id={al.id} data-alert-category={al.category || undefined}>
                     <div className={`alert-head ${ROW_CLS}`}>
                       <span className="alert-summary min-w-0 flex-1 font-semibold [overflow-wrap:anywhere]">{al.summary}</span>
-                      <Badge variant="outline" className="alert-undelivered border-[var(--warn-border)] text-[var(--warn-fg)]">Undelivered</Badge>
+                      <Badge variant="outline" nowrap className="alert-undelivered border-[var(--warn-border)] bg-transparent text-[var(--warn-fg)]">Undelivered</Badge>
                     </div>
                     {al.refs.length > 0 && <span className="alert-refs text-xs opacity-90 [overflow-wrap:anywhere]">{al.refs.join(" · ")}</span>}
                     <TimeNote sec={al.at} prefix="Refused" className="alert-at text-xs opacity-80 tabular-nums" />
@@ -348,7 +348,7 @@ export function DriveContext({ drive, loading = false, error = null, highlighted
                   return (
                   <li key={item.task} className={`queued-item ${WORKER_ROW_CLS}${isHi ? " ring-2 ring-primary/60" : ""}`} data-task-id={item.task} data-highlighted={isHi ? "true" : undefined}>
                     <span className="queued-title min-w-0 flex-1 [overflow-wrap:anywhere]">{item.title}</span>
-                    <Badge variant="waiting" className="queued-badge">Queued</Badge>
+                    <Badge variant="waiting" nowrap className="queued-badge">Queued</Badge>
                     <RowAskLink about={item.task} title={item.title} onAskItem={onAskItem} />
                     {item.waitReason && <span className="queued-wait-reason w-full text-xs text-muted-foreground [overflow-wrap:anywhere]">{item.waitReason}</span>}
                     {item.stoppable && <StopWorkerControl driveId={drive.id} taskId={item.task} runId={null} title={item.title} onSubmitStop={stop.submit} />}
@@ -389,8 +389,8 @@ export function DriveContext({ drive, loading = false, error = null, highlighted
                         {pr.head && <code className="approval-head whitespace-nowrap rounded-sm border border-border bg-card px-1.5 py-0.5 font-mono text-xs text-muted-foreground" data-head={pr.head} title={pr.head}>{shortHead(pr.head)}</code>}
                       </div>
                       {(pr.checks || href || onAskItem) && <div className="approval-badges flex flex-wrap gap-1.5">
-                        {pr.checks && <Badge variant={statusVariant(pr.checks)} data-field="checks">Checks: {pr.checks}</Badge>}
-                        {href && <a className={cn(badgeVariants({ variant: "secondary" }), "approval-open bg-card text-foreground hover:bg-accent")} href={href}>Open approval</a>}
+                        {pr.checks && <Badge variant={statusVariant(pr.checks)} nowrap data-field="checks">Checks: {pr.checks}</Badge>}
+                        {href && <Badge asChild variant="outline" nowrap className="approval-open bg-card"><a href={href}>Open approval</a></Badge>}
                         <RowAskLink about={pr.id} title={pr.title || pr.id} onAskItem={onAskItem} />
                       </div>}
                     </li>
@@ -406,7 +406,7 @@ export function DriveContext({ drive, loading = false, error = null, highlighted
                   <li key={item.id || `${item.title}-${i}`} className={`past-decision-item ${ITEM_CLS}`} data-decision-id={item.id || undefined} data-answer-seq={item.answer_seq !== null ? String(item.answer_seq) : undefined} data-undo-until={item.undo_until !== null ? String(item.undo_until) : undefined}>
                     <div className={`past-decision-head ${ROW_CLS}`}>
                       <span className="past-decision-title min-w-0 flex-1 text-[0.8125rem] font-semibold text-foreground [overflow-wrap:anywhere]">{item.title}</span>
-                      {item.answer && <Badge variant="ok" className="past-decision-answer max-w-full whitespace-normal [overflow-wrap:anywhere]">{item.answer}</Badge>}
+                      {item.answer && <Badge variant="ok" className="past-decision-answer">{item.answer}</Badge>}
                       <RowAskLink about={item.id} title={item.title} onAskItem={onAskItem} />
                     </div>
                     <TimeNote sec={item.undo_until !== null && item.undo_until > now ? item.undo_until : null} prefix="Reversible until" className="past-decision-window text-xs text-muted-foreground tabular-nums" />
@@ -430,7 +430,7 @@ export function DecisionBlockers({ decision }: { decision: { blocking?: unknown;
     <section className="decision-blockers flex min-w-0 flex-col gap-2 rounded-lg border border-[var(--warn-border)] bg-[var(--warn-bg)] px-3.5 py-3" aria-label="Waiting for this decision">
       <div className="blockers-header flex items-center justify-between gap-2">
         <span className="blockers-title text-[0.8125rem] font-semibold text-[var(--warn-fg)]">Waiting for this decision</span>
-        <Badge variant="waiting">{count}</Badge>
+        <Badge variant="waiting" nowrap>{count}</Badge>
       </div>
       <ul className={`blockers-list ${LIST_CLS} gap-1.5`}>
         {blockers.map((item, i) => (

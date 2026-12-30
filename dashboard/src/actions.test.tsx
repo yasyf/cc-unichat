@@ -1,7 +1,9 @@
 import { expect, test } from "bun:test";
+import { badgeVariants as shadcnBadgeVariants, Input as ShadcnInput, Textarea as ShadcnTextarea } from "cc-ui/shadcn";
 import { renderToStaticMarkup } from "react-dom/server";
 import { ItemQuestionsSection, QuestionsCard, useScopedQuestions, type QuestionItem } from "./actions";
 import { DriveContext } from "./context";
+import { Badge, badgeVariants, Input, Textarea } from "./ui";
 
 const noopAction = async () => ({ status: 200, ok: true, data: { seq: 1 } });
 
@@ -176,4 +178,66 @@ test("Scoped questions separate active item replies from drive card, preserve re
   const pausedHtml = renderToStaticMarkup(<Harness paused />);
   expect(pausedHtml).toContain("22:00 UTC");
   expect(pausedHtml).toContain("Yes &lt;img src=x&gt;");
+});
+
+test("Dashboard Badge, Input, and Textarea reuse real cc-ui/shadcn controls with status hooks, wrapping, and focus/invalid classes", () => {
+  expect(Input).toBe(ShadcnInput);
+  expect(Textarea).toBe(ShadcnTextarea);
+  expect(badgeVariants).toBe(shadcnBadgeVariants);
+
+  const wrapHtml = renderToStaticMarkup(<Badge variant="ok">Long answer label that should wrap cleanly</Badge>);
+  expect(wrapHtml).toContain('data-slot="badge"');
+  expect(wrapHtml).toContain('data-variant="ok"');
+  expect(wrapHtml).toContain('data-size="default"');
+  expect(wrapHtml).toContain("badge-ok");
+  expect(wrapHtml).toContain("whitespace-normal");
+  expect(wrapHtml).toContain("[overflow-wrap:anywhere]");
+  expect(wrapHtml).not.toContain("whitespace-nowrap");
+
+  const pillHtml = renderToStaticMarkup(<Badge variant="waiting" nowrap>2 waiting</Badge>);
+  expect(pillHtml).toContain('data-slot="badge"');
+  expect(pillHtml).toContain('data-variant="waiting"');
+  expect(pillHtml).toContain("badge-warn");
+  expect(pillHtml).toContain("shrink-0 whitespace-nowrap leading-tight");
+  expect(pillHtml).not.toContain("whitespace-normal");
+
+  const failHtml = renderToStaticMarkup(<Badge variant="fail" size="compact" nowrap>failed</Badge>);
+  expect(failHtml).toContain('data-variant="fail"');
+  expect(failHtml).toContain('data-size="compact"');
+  expect(failHtml).toContain("badge-fail");
+
+  const askHtml = renderToStaticMarkup(
+    <DriveContext
+      drive={{
+        id: "orbiter",
+        name: "Orbiter",
+        state: "working",
+        active: true,
+        coordinator: "lane-orbiter",
+        approvals: [{ id: "acme/demo#1", title: "PR 1", checks: "red", approval: "acme/demo#1@abc", lane: "lane-a" }],
+        past_decisions: [{ id: "d-1", title: "Region", answer: "Very long chosen answer text" }],
+      }}
+      onAsk={noopAction}
+      onAskItem={() => {}}
+    />,
+  );
+  expect(askHtml).toMatch(/<textarea[^>]*data-slot="textarea"[^>]*id="ask-input"/);
+  expect(askHtml).toContain("aria-invalid:border-destructive");
+  expect(askHtml).toContain("forced-colors:focus-visible:[outline:2px_solid_Highlight]");
+  expect(askHtml).toContain("text-base");
+  expect(askHtml).toMatch(/<a[^>]*data-slot="badge"[^>]*approval-open/);
+  expect(askHtml).toMatch(/<a[^>]*data-slot="badge"[^>]*question-trigger/);
+  expect(askHtml).toContain("badge-fail");
+
+  const invalidFieldHtml = renderToStaticMarkup(
+    <>
+      <Input aria-invalid="true" className="stop-reason-input bg-background px-2.5 md:h-8 md:text-xs" />
+      <Textarea aria-invalid="true" className="ask-input min-h-14 min-w-0 resize-y bg-background px-2.5 py-1.5" />
+    </>,
+  );
+  expect(invalidFieldHtml).toContain('data-slot="input"');
+  expect(invalidFieldHtml).toContain('data-slot="textarea"');
+  expect(invalidFieldHtml).toContain('aria-invalid="true"');
+  expect(invalidFieldHtml).toContain("aria-invalid:border-destructive");
+  expect(invalidFieldHtml).toContain("text-base");
 });

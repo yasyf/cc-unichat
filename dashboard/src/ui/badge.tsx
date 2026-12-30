@@ -1,5 +1,5 @@
 import * as React from "react";
-import { cva, type VariantProps } from "class-variance-authority";
+import { Badge as ShadcnBadge, type BadgeVariant } from "cc-ui/shadcn";
 import { cn } from "cn";
 import { formatTimestampSec } from "../types";
 
@@ -7,25 +7,15 @@ export const ITEM_CLS = "flex min-w-0 flex-col gap-1.5 rounded-md border border-
 export const ROW_CLS = "flex min-w-0 flex-wrap items-baseline justify-between gap-x-2 gap-y-1";
 export const LIST_CLS = "m-0 flex list-none flex-col p-0";
 
-export const badgeVariants = cva(
-  "inline-flex shrink-0 items-center justify-center rounded-full border px-2.5 py-0.5 text-xs font-semibold leading-tight whitespace-nowrap transition-colors",
-  {
-    variants: {
-      variant: {
-        default: "border-transparent bg-primary text-primary-foreground",
-        secondary: "badge badge-secondary border-border bg-secondary text-secondary-foreground",
-        destructive: "border-transparent bg-destructive text-destructive-foreground",
-        outline: "border-border text-foreground",
-        ok: "badge badge-ok border-emerald-300 bg-emerald-50 text-emerald-800 dark:border-emerald-800 dark:bg-emerald-950/60 dark:text-emerald-200",
-        fail: "badge badge-fail border-destructive/40 bg-destructive/10 text-destructive",
-        waiting: "badge badge-warn border-[var(--warn-border)] bg-[var(--warn-bg)] text-[var(--warn-fg)]",
-      },
-    },
-    defaultVariants: {
-      variant: "default",
-    },
-  },
-);
+export type StatusBadgeVariant = BadgeVariant | "ok" | "fail" | "waiting";
+
+const SHORT_PILL_CLS = "shrink-0 whitespace-nowrap leading-tight";
+const STATUS_CLS: Partial<Record<StatusBadgeVariant, string>> = {
+  secondary: "badge badge-secondary",
+  ok: "badge badge-ok border-emerald-300 bg-emerald-50 text-emerald-800 dark:border-emerald-800 dark:bg-emerald-950/60 dark:text-emerald-200",
+  fail: "badge badge-fail border-destructive/40 bg-destructive/10 text-destructive",
+  waiting: "badge badge-warn border-[var(--warn-border)] bg-[var(--warn-bg)] text-[var(--warn-fg)]",
+};
 
 const OK_RE = /^(green|pass|passing|passed|success|approved|ready|ok|done|merged)$/i;
 const FAIL_RE = /^(red|fail|failing|failed|error|rejected|blocked|changes[ _]requested|lost|unstarted)$/i;
@@ -51,13 +41,18 @@ export function ChevronIcon({ expanded, className = "size-4 text-muted-foregroun
 export function Badge({
   className,
   variant = "default",
+  nowrap = false,
   ...props
-}: React.ComponentProps<"span"> & VariantProps<typeof badgeVariants>) {
+}: Omit<React.ComponentProps<typeof ShadcnBadge>, "variant"> & {
+  variant?: StatusBadgeVariant;
+  nowrap?: boolean;
+}) {
+  const baseVariant: BadgeVariant = variant === "ok" || variant === "fail" || variant === "waiting" ? "muted" : variant;
   return (
-    <span
-      data-slot="badge"
+    <ShadcnBadge
+      variant={baseVariant}
       data-variant={variant}
-      className={cn(badgeVariants({ variant }), className)}
+      className={cn(STATUS_CLS[variant], nowrap && SHORT_PILL_CLS, className)}
       {...props}
     />
   );
