@@ -330,19 +330,32 @@ def unread(state: State, event: Event) -> Result:
     return state.defect(event.kind), []
 
 
+def addressed_target(state: State, addr: str) -> tuple[str, str, str] | None:
+    lane, _, dest = addr.partition("@")
+    if dest == "ccu" and isinstance(ln := state.subjects.get(lane), Lane) and (ln.stopped, ln.paused) == (None, None):
+        return lane, CCU, f"{lane}@ccu"
+    ask = active_drives(state).get(f"cci:{dest}")
+    return (lane, f"cci:{dest}", f"{lane}@{dest}") if ask is not None and ask.lane == lane else None
+
+
+def addressed_lanes(state: State, box: str, to: Any) -> list[str]:
+    found = (addressed_target(state, t) for t in to or () if isinstance(t, str) and "@" in t and not t.endswith(box))
+    return list(dict.fromkeys(hit[0] for hit in found if hit is not None))
+
+
 @on("cci.record")
 def cci_record(state: State, event: Event) -> Result:
-    box = f"@{event.subject.removeprefix('cci:')}"
+    box, raw_to = f"@{event.subject.removeprefix('cci:')}", event.data.get("to") or ()
     rec_seq = int(event.data["seq"]) if "seq" in event.data else None
-    to = (t for t in event.data.get("to") or () if isinstance(t, str) and ("@" not in t or t.endswith(box)))
-    targets = list(dict.fromkeys(t.removesuffix(box) for t in to))
+    to = (t for t in raw_to if isinstance(t, str) and ("@" not in t or t.endswith(box)))
+    targets, cross = list(dict.fromkeys(t.removesuffix(box) for t in to)), addressed_lanes(state, box, raw_to)
     fl, effects = state.subjects.get(event.subject), list[Effect]()
     if event.subject == CCU:
         if rec_seq is not None:
             if (nxt := advance_follower(state, CCU, rec_seq)) is None:
                 return state, []
             state = nxt
-        for target in targets:
+        for target in dict.fromkeys((*targets, *cross)):
             if isinstance(ln := state.subjects.get(target), Lane) and ln.stopped is None and ln.paused is None:
                 state, reopened = _reopen_drive(state, target)
                 state, more = settle(deliver(state, target, event, reopened.id if reopened else None, live=True), target, event)
@@ -358,6 +371,7 @@ def cci_record(state: State, event: Event) -> Result:
         stream = replace(fl, cursor=rec_seq, anchored=True) if isinstance(fl, Follower) else Follower(id=event.subject, wait=None, cursor=rec_seq, anchored=True)
         drive = replace(drive, mail_cursor=rec_seq)
         state = state.put(stream, drive)
+    delivered: set[str] = set()
     for target in targets:
         if target == drive.lane:
             reopened_id = drive.id if not drive.open else None
@@ -366,6 +380,7 @@ def cci_record(state: State, event: Event) -> Result:
                 state = state.put(drive)
             state, more = settle(deliver(state, drive.lane, event, reopened_id, live=True), drive.lane, event)
             effects += more
+            delivered.add(drive.lane)
         elif drive.operator and target == drive.operator and not drive.operator_session:
             if not drive.open:
                 drive = replace(drive, front=None, wait=OWNER)
@@ -388,6 +403,11 @@ def cci_record(state: State, event: Event) -> Result:
             state, more = schedule(state.put(task), event)
             state, settled = settle(state, drive.lane, event)
             effects += [*more, *settled]
+    for lane in cross:
+        if lane not in delivered:
+            state, reopened = _reopen_drive(state, lane)
+            state, more = settle(deliver(state, lane, event, reopened.id if reopened else None, live=True), lane, event)
+            effects += more
     return state, effects
 
 

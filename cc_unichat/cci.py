@@ -11,7 +11,7 @@ from . import hosts
 from .changes import REPOS, named, spawned
 from .daemon import Daemon, Drives
 from .effects import Executor, Outcome, executor
-from .intake import CCU, CONNECT, Follower
+from .intake import CCU, CONNECT, Follower, addressed_lanes, addressed_target
 from .model import Effect, Lane, State
 from .reduce import HANDLERS
 from .webhook import deliveries
@@ -70,7 +70,27 @@ def _emit(
     daemon.submit_batch(rows)
 
 
-def take(daemon: Daemon, record: Mapping[str, Any]) -> None:
+def _forward(drives: Drives, sender: Daemon, drive: str, seq_n: int, data: Mapping[str, Any]) -> None:
+    box, routed = f"@{drive}", dict[str, tuple[Daemon, str, str]]()
+    for t in (x for x in data.get("to") or () if isinstance(x, str) and "@" in x and not x.endswith(box)):
+        for dr, dm in drives.daemons.items():
+            if dm is not sender and dr not in routed and not drives.store.paused(dr):
+                if hit := addressed_target(dm.state, t):
+                    routed[dr] = (dm, hit[1], hit[2])
+                    break
+    if not routed:
+        return
+    frame = f"cci:{drive}:{seq_n}"
+    base = {k: v for k, v in data.items() if k != "seq"} | {"frame": frame}
+    if isinstance(raw := base.get("lane"), str) and raw and "@" not in raw:
+        base["lane"] = f"{raw}@{drive}"
+    for dm, sub, addr in routed.values():
+        if f"heard:{frame}" not in dm.state.subjects:
+            payload = base | {"to": [addr]}
+            dm.submit("cci.record", sub, payload) if dm.ready else dm.log.enqueue("cci.record", sub, payload)
+
+
+def take(daemon: Daemon, record: Mapping[str, Any], drives: Drives | None = None) -> None:
     if isinstance(drive := record.get("drive"), str) and (drive == "ccu" or drive.startswith("ccu-")):
         if isinstance(raw_seq := record["seq"], bool):
             raise TypeError("ccu record seq must be an int")
@@ -85,12 +105,14 @@ def take(daemon: Daemon, record: Mapping[str, Any]) -> None:
                 isinstance(daemon.state.subjects.get(t.removesuffix(box)), Lane)
                 for t in (to or ())
                 if isinstance(t, str) and ("@" not in t or t.endswith(box))
-            ):
+            ) and not addressed_lanes(daemon.state, box, to):
                 daemon.submit("cci.record", CCU, {"seq": seq_n})
                 return
         data = {k: record[k] for k in CCU_FIELDS if k in record} | {"seq": seq_n}
         if path := (record.get("refs") or {}).get("path"):
             data["text"] = Path(path).read_text()
+        if drives is not None and drive != "ccu" and not _seen(daemon.state, f"cci:{drive}", seq_n):
+            _forward(drives, daemon, drive, seq_n, data)
         daemon.submit("cci.record", f"cci:{drive}", data)
     elif record.get("drive") == "context" or record.get("kind") in ("context", "ccu.context"):
         body, path = record["body"], (record.get("refs") or {}).get("path") or ""
@@ -172,7 +194,7 @@ def follower(daemon: Daemon | Drives) -> Executor:
                 if not line.startswith(b"data: "):
                     continue
                 try:
-                    take(target, json.loads(line[6:]))
+                    take(target, json.loads(line[6:]), daemon if isinstance(daemon, Drives) else None)
                 except (ValueError, LookupError, TypeError, AttributeError) as error:
                     target.submit("cci.unread", subject, {"error": repr(error)})
             return "cci.lost", subject, {**attempt, "error": "the stream ended"}

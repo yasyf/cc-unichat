@@ -1156,3 +1156,274 @@ async def test_closed_drive_reopens_on_addressed_mail_and_owned_slack_reply_pres
             ev.set()
         srv.close()
         await srv.wait_closed()
+
+
+@pytest.mark.anyio
+async def test_cross_drive_addressed_record_delivers_once_with_reply_isolation_and_restart_idempotence(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from urllib.parse import parse_qs, urlsplit
+
+    from cc_unichat import hosts, log
+    from cc_unichat.daemon import Drives
+    from cc_unichat.intake import Follower
+    from cc_unichat.model import OWNER, Lane, Run, Task
+
+    records: list[dict[str, Any]] = []
+    head_ref, waiters, stop_srv = [600], set[asyncio.Event](), asyncio.Event()
+    reqs: list[tuple[str, str | None]] = []
+    drop_conns: list[asyncio.Event] = []
+
+    def push_rec(rec: dict[str, Any]) -> int:
+        head_ref[0] += 1
+        seq_n = int(rec.get("seq") or head_ref[0])
+        head_ref[0] = max(head_ref[0], seq_n)
+        records.append(rec | {"seq": seq_n})
+        for ev in list(waiters):
+            ev.set()
+        return seq_n
+
+    async def handle_cci(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        ev, drop = asyncio.Event(), asyncio.Event()
+        waiters.add(ev)
+        drop_conns.append(drop)
+        try:
+            req_line = (await reader.readline()).decode().strip()
+            while (line := await reader.readline()) and line != b"\r\n":
+                pass
+            qs = parse_qs(urlsplit(req_line.split(" ", 2)[1]).query)
+            drv = qs.get("drive", [""])[0]
+            since = int(qs["since"][0]) if "since" in qs else None
+            reqs.append((drv, qs["since"][0] if "since" in qs else None))
+            head = head_ref[0]
+            writer.write(f"HTTP/1.0 200 OK\r\nContent-Type: text/event-stream\r\nX-CCI-Head: {head}\r\n\r\n".encode())
+            await writer.drain()
+            sent = since if since is not None else head
+            while not stop_srv.is_set() and not drop.is_set():
+                for rec in list(records):
+                    if rec["drive"] == drv and int(rec["seq"]) > sent:
+                        writer.write(f"data: {json.dumps(rec)}\n\n".encode())
+                        await writer.drain()
+                        sent = int(rec["seq"])
+                ev.clear()
+                done, pend = await asyncio.wait(
+                    [asyncio.create_task(ev.wait()), asyncio.create_task(drop.wait()), asyncio.create_task(stop_srv.wait())],
+                    return_when=asyncio.FIRST_COMPLETED,
+                )
+                for p in pend:
+                    p.cancel()
+                for t in done:
+                    t.result()
+        except (ConnectionError, asyncio.CancelledError):
+            pass
+        finally:
+            waiters.discard(ev)
+            if drop in drop_conns:
+                drop_conns.remove(drop)
+            writer.close()
+
+    srv = await asyncio.start_server(handle_cci, "127.0.0.1", 0)
+    monkeypatch.setattr(cci, "ADDRESS", ("127.0.0.1", srv.sockets[0].getsockname()[1]))
+    monkeypatch.setattr(cci, "drives", lambda: {"ccu"})
+
+    db_path, clock = tmp_path / "cross.db", [1_700_060_000.0]
+    st0 = log.DriveLog(db_path)
+    try:
+        for did, lane, ch in (("ask-a", "lane-a", "C1"), ("ask-b", "lane-b", "C2"), ("ask-c", "lane-c", "C3")):
+            mail = f"ccu-{did}"
+            base = State().put(
+                Lane(id=lane, wait=OWNER, channel=ch),
+                Ask(
+                    id=did,
+                    wait=OWNER,
+                    words=f"Drive {lane}",
+                    source=f"{ch}/1",
+                    lane=lane,
+                    mail=mail,
+                    operator="operator",
+                    mail_cursor=600,
+                ),
+                Follower(id="cci:ccu", wait=None, attempt=1, up=clock[0] - 10.0, cursor=600, anchored=True),
+                Follower(id=f"cci:{mail}", wait=None, attempt=1, up=clock[0] - 10.0, cursor=600, anchored=True),
+            )
+            if did == "ask-a":
+                base = base.put(Run(id="run-a1", wait=OWNER, about="lane-a", role="owner", lane="lane-a"))
+            st0.of(did).persist(State(), base, {}, full=True)
+            st0.of(did).append(st0.load(did), clock[0], "budget.configured", BUDGET, DEFAULT | {"scoped": True})
+            for drv_name in ("ccu", mail):
+                st0.db.execute(
+                    "insert into outbox values(?, ?, 'cci.follow', ?)",
+                    (did, f"init:{did}:{drv_name}", json.dumps({"drive": drv_name, "attempt": 1})),
+                )
+    finally:
+        st0.db.close()
+
+    started: list[tuple[str, str, str, list[dict[str, Any]]]] = []
+
+    async def fake_start(_oid: str, effect: Effect, _state: State) -> tuple[str, str, dict[str, Any]]:
+        dr = hosts.DRIVE.get()
+        evs = [
+            {"subject": e.subject, "kind": e.kind, "data": dict(e.data)}
+            for e in active_dr[0].store.of(dr).events(list(effect.data.get("events") or ()))
+        ]
+        started.append((dr, effect.data["role"], effect.data["lane"], evs))
+        return "run.started", effect.data["run"], {"host": "local"}
+
+    async def fake_tell(_oid: str, effect: Effect, _state: State) -> tuple[str, str, dict[str, Any]]:
+        d = effect.data
+        push_rec(
+            {
+                "drive": d["mail"],
+                "kind": d.get("kind", "report"),
+                "lane": d["lane"],
+                "text": d["text"],
+                "to": [d.get("to") or d["operator"]],
+            }
+        )
+        return "operator.told", d["about"], {}
+
+    async def fake_noop(*_: Any) -> None:
+        return None
+
+    active_dr: list[Drives] = []
+
+    async def wait_for(pred: Any, timeout: float = 5.0) -> None:
+        end = asyncio.get_running_loop().time() + timeout
+        while not pred():
+            assert asyncio.get_running_loop().time() < end
+            await asyncio.sleep(0.01)
+
+    async def open_drives() -> tuple[log.DriveLog, Drives]:
+        st = log.DriveLog(db_path)
+        execs: dict[str, Any] = {
+            "run.start": fake_start,
+            "operator.tell": fake_tell,
+            "cci.reads": fake_noop,
+            "publish": fake_noop,
+            "react": fake_noop,
+        }
+        dr = Drives(st, execs, now=lambda: clock[0])
+        execs["cci.follow"] = cci.follower(dr)
+        for dm in dr.daemons.values():
+            dm.ready = True
+        active_dr[:] = [dr]
+        dr.started()
+        dr.resume()
+        return st, dr
+
+    async def close_drives(st: log.DriveLog, dr: Drives) -> None:
+        for dm in dr.daemons.values():
+            if dm.timer is not None:
+                dm.timer.cancel()
+            for t in list(dm.running):
+                t.cancel()
+            if dm.running:
+                await asyncio.gather(*dm.running, return_exceptions=True)
+        for t in list(dr.tasks):
+            t.cancel()
+        st.db.close()
+
+    def all_up(dr: Drives) -> bool:
+        return all(
+            (f := dr.daemons[did].state.subjects.get(sid)) is not None and f.up is not None
+            for did in ("ask-a", "ask-b", "ask-c")
+            for sid in ("cci:ccu", f"cci:ccu-{did}")
+        )
+
+    try:
+        s1, d1 = await open_drives()
+        try:
+            await wait_for(lambda: all_up(d1))
+
+            # 1. A -> B via ccu tell --to lane-b@ccu-ask-b: posted on sender drive ccu-ask-a, delivered to B once.
+            dm_a, dm_b, dm_c = d1.daemons["ask-a"], d1.daemons["ask-b"], d1.daemons["ask-c"]
+            tell_ab = {"run": "run-a1", "text": "ping from A", "to": "lane-b@ccu-ask-b"}
+            assert "seq" in dm_a.answer({"kind": "tell", "subject": "run-a1", "data": tell_ab})
+            await wait_for(lambda: dm_a.state["cci:ccu-ask-a"].cursor == 601 and len(started) == 1)
+            assert records[-1]["drive"] == "ccu-ask-a" and records[-1]["to"] == ["lane-b@ccu-ask-b"]
+            dr_b, role_b, lane_b, evs_b = started[-1]
+            assert (dr_b, role_b, lane_b) == ("ask-b", "owner", "lane-b")
+            assert len(evs_b) == 1 and evs_b[0]["subject"] == "cci:ccu-ask-b"
+            assert evs_b[0]["data"]["lane"] == "lane-a@ccu-ask-a" and evs_b[0]["data"]["text"] == "ping from A"
+            assert dm_a.state["ask-a"].mail_cursor == 601 and dm_b.state["ask-b"].mail_cursor == 600
+            assert dm_b.state["cci:ccu-ask-b"].cursor == 600 and dm_c.state["cci:ccu-ask-c"].cursor == 600
+            assert not [e for e in dm_c.log.events() if e.kind == "cci.record"]
+
+            # 2. B -> A reply by same route: delivered to A once, B's cursor advances, A's untouched, C untouched.
+            run_b = dm_b.state["lane-b"].run
+            assert run_b is not None
+            tell_ba = {"run": run_b, "text": "reply from B", "to": "lane-a@ccu-ask-a"}
+            assert "seq" in dm_b.answer({"kind": "tell", "subject": run_b, "data": tell_ba})
+            await wait_for(lambda: dm_b.state["cci:ccu-ask-b"].cursor == 602 and len(started) == 2)
+            assert records[-1]["drive"] == "ccu-ask-b" and records[-1]["to"] == ["lane-a@ccu-ask-a"]
+            dr_a, role_a, lane_a, evs_a = started[-1]
+            assert (dr_a, role_a, lane_a) == ("ask-a", "owner", "lane-a")
+            assert len(evs_a) == 1 and evs_a[0]["subject"] == "cci:ccu-ask-a"
+            assert evs_a[0]["data"]["lane"] == "lane-b@ccu-ask-b" and evs_a[0]["data"]["text"] == "reply from B"
+            assert dm_b.state["ask-b"].mail_cursor == 602 and dm_a.state["ask-a"].mail_cursor == 601
+            assert dm_c.state["cci:ccu-ask-c"].cursor == 600
+            assert not [e for e in dm_c.log.events() if e.kind == "cci.record"]
+
+            # 3. Scoped operator routing & isolation: cross-drive operator@B and lane-b@C wake nothing.
+            push_rec({"drive": "ccu-ask-a", "kind": "report", "lane": "lane-a", "text": "bad op", "to": ["operator@ccu-ask-b"]})
+            push_rec({"drive": "ccu-ask-a", "kind": "report", "lane": "lane-a", "text": "bad drive", "to": ["lane-b@ccu-ask-c"]})
+            await wait_for(lambda: dm_a.state["cci:ccu-ask-a"].cursor == 604)
+            await asyncio.sleep(0.03)
+            assert len(started) == 2 and not any(t.role == "operator" for t in dm_b.state.of(Task))
+
+            # Same-drive operator@B still wakes B's operator once; ccu record to lane-b@ccu-ask-b reaches B only.
+            push_rec({"drive": "ccu-ask-b", "kind": "report", "lane": "lane-b", "text": "own op", "to": ["operator@ccu-ask-b"]})
+            push_rec({"drive": "ccu", "kind": "note", "lane": "peer", "text": "via shared ccu", "to": ["lane-b@ccu-ask-b"]})
+            await wait_for(
+                lambda: dm_b.state["cci:ccu-ask-b"].cursor == 605
+                and dm_b.state["cci:ccu"].cursor == 606
+                and dm_a.state["cci:ccu"].cursor == 606
+                and dm_c.state["cci:ccu"].cursor == 606
+                and len(started) == 3
+            )
+            assert started[-1][:3] == ("ask-b", "operator", "lane-b")
+            assert dm_b.answer({"kind": "inbox", "subject": run_b, "data": {}}) == {
+                "items": [{"kind": "cci.record", "text": "peer (note): via shared ccu"}]
+            }
+            assert dm_b.state["cci:ccu-ask-b"].cursor == 605
+            assert not any(dr == "ask-c" for dr, _, _, _ in started)
+
+            # 4. Reconnect + duplicate replay guard: drop all streams, advance clock to reconnect, replay -> ZERO dupes.
+            reqs.clear()
+            for drop in list(drop_conns):
+                drop.set()
+            await wait_for(
+                lambda: all(
+                    d1.daemons[did].state[sid].up is None
+                    for did in ("ask-a", "ask-b", "ask-c")
+                    for sid in ("cci:ccu", f"cci:ccu-{did}")
+                )
+            )
+            clock[0] += 5.0
+            for dm in d1.daemons.values():
+                dm.wake()
+            await wait_for(lambda: ("ccu-ask-a", "604") in reqs and ("ccu-ask-b", "605") in reqs and all_up(d1))
+            cci.take(dm_a, records[0], d1)
+            dm_b.submit("cci.record", "cci:ccu-ask-b", evs_b[0]["data"])
+            await asyncio.sleep(0.03)
+            assert len(started) == 3 and dm_b.answer({"kind": "inbox", "subject": run_b, "data": {}}) == {"items": []}
+        finally:
+            await close_drives(s1, d1)
+
+        # 5. Restart from SQLite: cursors & Heard markers persist, zero duplicates on A, B, or C.
+        reqs.clear()
+        s2, d2 = await open_drives()
+        try:
+            await wait_for(lambda: all_up(d2))
+            await asyncio.sleep(0.05)
+            assert {("ccu-ask-a", "604"), ("ccu-ask-b", "605"), ("ccu-ask-c", "600"), ("ccu", "606")} <= set(reqs)
+            assert len(started) == 3
+            assert not any(dr == "ask-c" for dr, _, _, _ in started)
+        finally:
+            await close_drives(s2, d2)
+    finally:
+        stop_srv.set()
+        for ev in list(waiters):
+            ev.set()
+        srv.close()
+        await srv.wait_closed()
