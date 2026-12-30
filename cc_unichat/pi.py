@@ -127,7 +127,7 @@ def validate_package(entry: object) -> str | dict[str, Any]:
 
 def resolve_packages(profile: Mapping[str, Any]) -> tuple[str | dict[str, Any], ...]:
     cfg, raw, host = PROFILES.get("pi") or {}, profile.get("pi_packages"), profile.get("host")
-    extra = ("local_packages", *(f"local_{k}_packages" for k in ("plugin", "web") if profile.get(k)))
+    extra = ("local_packages", *(("local_web_packages",) if profile.get("web") else ()))
     more = extra if host == "local" else ("remote_packages",) if host == "remote" and not cfg.get("packages") else ()
     seqs = [raw] if raw is not None else [cfg.get(k, ()) for k in ("packages", *more)]
     if any(isinstance(seq, str | bytes) or not isinstance(seq, Sequence) for seq in seqs):
@@ -237,22 +237,15 @@ def session_arg(sess_dir: Path, session_id: str) -> str:
 
 
 def pi_argv(
-    provider: str | None,
-    model: str,
-    effort: str,
-    profile: Mapping[str, Any],
-    *,
-    session_dir: Path | None = None,
-    session_id: str | None = None,
-    resume: str | None = None,
-    sys_file: Path | None = None,
-    local: bool = True,
+    provider: str | None, model: str, effort: str, profile: Mapping[str, Any], *,
+    session_dir: Path | None = None, session_id: str | None = None, resume: str | None = None,
+    sys_file: Path | None = None, skills: Sequence[str | Path] = (), local: bool = True,
 ) -> list[str]:
     base_flags, mcp = resolve_args(profile), mcp_flags(profile, local=local)[0]
     cmd = [resolve_binary(local=local), "--mode", "rpc", *base_flags, *(["--provider", provider] if provider else [])]
     cmd += ["--model", model, "--thinking", effort, *(("--no-mcp",) if not mcp else ())]
     pairs = (("--append-system-prompt", sys_file), ("--session-dir", session_dir), ("--session-id", session_id))
-    extra = profile.get("args", ())
+    extra = (*(a for p in skills for a in ("--skill", str(p))), *profile.get("args", ()))
     return [*cmd, *(a for flag, val in (*pairs, ("--session", resume)) if val for a in (flag, str(val))), *extra]
 
 
