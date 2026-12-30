@@ -347,22 +347,22 @@ def command(
     task_model: str | None = None,
     repo: str | None = None,
 ) -> tuple[list[str], bytes]:
-    if fork is not None:
-        base = command("owner", None, local, model, project_rules, root=root, effort=effort)[0][:-1]
-        return [*base, "-c", codex.gate(PROFILES["role"][role]["verbs"]), "--ephemeral", "fork", fork, "-"], b""
-    session, profile = PROFILES["session"], PROFILES["role"][role]
-    rules = role_rules(role, project_rules, repo=repo)
-    effort = effort or profile["effort"]
-    if pi.is_pi(role, profile, model, task_model=task_model):
+    base, forked = ("owner" if fork is not None else role), fork is not None
+    session, profile, src = PROFILES["session"], PROFILES["role"][base], PROFILES["role"][role]
+    rules, effort = role_rules(base, project_rules, repo=None if forked else repo), effort or profile["effort"]
+    if not forked and pi.is_pi(role, profile, model, task_model=task_model):
         pi.resolve_packages(profile)
         prov, mod = pi.resolve_model(role, profile, model, task_model=task_model)
         return pi.pi_argv(prov, mod, effort, profile, resume=resume, local=local), rules.encode()
-    if codex.is_codex(picked := task_model or profile["model"]):
+    cands = (task_model, profile["model"], src["model"], model) if forked else ()
+    picked = next((m for m in cands if m and codex.is_codex(m)), task_model or profile["model"])
+    if forked or codex.is_codex(picked):
         raw = profile.get("instructions")
         inst = (p if (p := Path(raw)).is_absolute() else codex.PACKAGE / p) if raw else None
         mcp = [f"mcp_servers.{n}={codex.mcp_server(s)}" for n, s in profile.get("mcp", {}).items()]
-        cfg = [*profile.get("codex_config", ()), *mcp]
-        return codex.argv(picked, effort, rules, resume=resume, instructions=inst, config=cfg), b""
+        cfg = [*profile.get("codex_config", ()), *mcp, *([codex.gate(src["verbs"])] if forked else ())]
+        tail, res = (("--ephemeral", "fork", fork) if fork is not None else ()), (None if forked else resume)
+        return codex.argv(picked, effort, rules, resume=res, instructions=inst, config=cfg, tail=tail), b""
     excluded = [str(Path.home() / ".claude" / "CLAUDE.md"), str(HOME / "checkouts/**")]
     extra = {"claudeMdExcludes": excluded} if local else {}
     denied = [a for n in (session["disallowed"], session["denied"]) if n for a in ("--disallowedTools", ",".join(n))]
