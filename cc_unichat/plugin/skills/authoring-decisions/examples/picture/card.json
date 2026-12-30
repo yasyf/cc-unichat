@@ -1,0 +1,33 @@
+{
+  "title": "How should the shop finish the synthetic print run by 12:00?",
+  "blocks": [
+    {
+      "kind": "story",
+      "happened": "The shop press misses the 12:00 cutoff, so tomorrow's synthetic run needs another path.",
+      "matters": "Your pick trades rental spend and unconfirmed lead time against relying on an unconfirmed helper."
+    },
+    {
+      "kind": "visual",
+      "visual": "mermaid",
+      "source": "flowchart TD\n  run[\"Print run\"] --> rent[\"Rent press\"]\n  run --> split[\"Split shift\"]\n  rent --> lead{\"Lead time?\"}\n  lead -->|Confirmed| ok[\"Before cutoff\"]\n  lead -->|Late| risk1[\"Timing unconfirmed\"]\n  split --> help{\"Helper?\"}\n  help -->|Arrives| ok\n  help -->|Missing| miss[\"Blocked, no finish\"]",
+      "caption": "How each option reaches the 12:00 cutoff or stalls on its unconfirmed dependency."
+    },
+    {
+      "kind": "table",
+      "columns": ["Option", "Finish", "Cost", "Unknown"],
+      "rows": [
+        ["Rent press", "11:30", "$80", "Lead time"],
+        ["Split shift", "11:50", "$25", "Helper"]
+      ]
+    },
+    {
+      "kind": "options",
+      "options": [
+        {"label": "Rent press"},
+        {"label": "Split shift"}
+      ],
+      "recommended": "Rent press",
+      "reason": "Leaves more margin before 12:00 without needing a helper, assuming rental delivery arrives in time."
+    }
+  ]
+}
