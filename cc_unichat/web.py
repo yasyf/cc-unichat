@@ -1690,9 +1690,7 @@ class Web:
         else:
             self._record(said, drive, event.seq, notify_dirty)
 
-    async def _wait_transcript(
-        self, drive: str, subject: str, after: int, follow_turn: bool
-    ) -> dict[str, Any]:
+    async def _wait_transcript(self, drive: str, subject: str, after: int, follow_turn: bool) -> dict[str, Any]:
         if self._held_tx >= MAX_HELD_TRANSCRIPTS:
             return {"refused": "too many held transcript followers"}
 
@@ -1706,23 +1704,20 @@ class Web:
                 return cur, transcript(p, pos), src if src.is_file() else None
             return cur, {"entries": [], "next": pos}, None
 
-        def next_coord(run: Run) -> tuple[str | None, str | None, bool]:
-            if run.role != "owner" or not run.about:
+        def next_coord(run: Run | None) -> tuple[str | None, str | None, bool]:
+            if run is not None and (run.role != "owner" or not run.about):
                 return None, None, False
             with self._reader(drive) as ro, ro.snapshot() as seq_n:
                 subs = ro.by_kind("Ask", "Lane")
                 drv = drive_ask(ro.state(subs, seq_n), drive)
                 coord_lane = drv.lane if drv else None
-                if not coord_lane or run.about != coord_lane:
+                if not coord_lane or (run is not None and run.about != coord_lane):
                     return None, None, False
                 subs.update(ro.by_field("about", (coord_lane,), ("Run",)))
                 st = ro.state(subs, seq_n)
-                turns = sorted(
-                    (seq(x.id), x.id)
-                    for x in st.of(Run)
-                    if x.role == "owner" and x.held is None and x.about == coord_lane
-                )
-                i = bisect.bisect_right(turns, (seq(run.id), run.id))
+                runs = (x for x in st.of(Run) if x.role == "owner" and x.held is None and x.about == coord_lane)
+                turns = sorted((seq(x.id), x.id) for x in runs)
+                i = bisect.bisect_right(turns, (seq(run.id), run.id)) if run is not None else 0
                 nxt = turns[i][1] if i < len(turns) else None
                 return coord_lane, nxt, bool(stopped_msg(st.subjects, coord_lane))
 
@@ -1734,15 +1729,16 @@ class Web:
         moved = asyncio.Event()
         self._tx_waiters[drive].add(moved)
         try:
-            pos, loop = after, asyncio.get_running_loop()
+            pos, loop, r, src = after, asyncio.get_running_loop(), None, None
             deadline = loop.time() + HOLD_WAIT
-            r, out, src = probe(pos)
-            if r is None:
-                return out
-            pos = out["next"]
-            if out["entries"]:
-                return reply(r, out)
-            if r.open:
+            if subject != "" or not follow_turn:
+                r, out, src = probe(pos)
+                if r is None:
+                    return out
+                pos = out["next"]
+                if out["entries"]:
+                    return reply(r, out)
+            if r is not None and r.open:
                 while True:
                     with ExitStack() as stack:
                         wake = stack.enter_context(runner.watched(stack.enter_context(open(src, "rb")))) if src else None
@@ -1771,11 +1767,11 @@ class Web:
                 if not coord_lane or nxt is not None or is_stopped:
                     return {"entries": [], "next": pos, "ended": True} | ({"next_run": nxt} if nxt else {})
                 if (rem := deadline - loop.time()) <= 0:
-                    return {"entries": [], "next": pos, "ended": True}
+                    return {"entries": [], "next": pos, "ended": True, "waiting": True}
                 try:
                     await asyncio.wait_for(moved.wait(), rem)
                 except TimeoutError:
-                    return {"entries": [], "next": pos, "ended": True}
+                    return {"entries": [], "next": pos, "ended": True, "waiting": True}
         finally:
             self._tx_waiters[drive].discard(moved)
             if not self._tx_waiters[drive]:
