@@ -3855,11 +3855,10 @@ async def test_coordinator_idle_fresh_threshold_across_drivers_workers_and_pause
     def payload_of(argv: list[str], raw: bytes) -> dict[str, Any]:
         return json.loads(raw if argv[0] == "codex" else raw[int(argv[len(PROFILES["session"]["prelude"])]) :])
 
-    codex_owner = PROFILES["role"]["owner"] | {"model": "gpt-6.3-astra", "resume": True}
-    for idx, (owner_prof, model_name, resume_flag) in enumerate(
-        ((dict(CLAUDE_OWNER), "opus", "--resume"), (codex_owner, "gpt-6.3-astra", "resume")), 1
+    for idx, (model_name, resume_flag, binary) in enumerate(
+        (("opus", "--resume", "claude"), ("gpt-6.3-astra", "resume", "codex")), 1
     ):
-        monkeypatch.setitem(PROFILES["role"], "owner", owner_prof)
+        monkeypatch.setitem(PROFILES["role"]["owner"], "model", model_name)
         lane_id = f"lane-{idx}"
         lane = Lane(
             id=lane_id,
@@ -3892,6 +3891,7 @@ async def test_coordinator_idle_fresh_threshold_across_drivers_workers_and_pause
             eff = Effect("run.start", {"run": live.id, "role": "owner", "about": lane_id, "lane": lane_id})
             assert (await run.start(f"{idx}.{step_i}", eff, st))[0] == "run.started"
             argv, raw = seen[-1]
+            assert binary in argv
             body = payload_of(argv, raw)
             if expect_fresh:
                 assert resume_flag not in argv and "s-prev" not in argv and "session" not in body

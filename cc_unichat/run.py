@@ -1224,14 +1224,14 @@ async def start_local_pi(
     sys_rules = role_rules(role, rules, repo=repo_name)
     pi_cfg = (pi.mcp_flags(profile), pi.resolve_packages(profile), pi.resolve_args(profile), profile.get("args", ()))
     cfg = pi.config_fingerprint(provider, model_id, effort, sys_rules, *pi_cfg, PROFILES["pi"].get("env", {}))
-    live_meta, events_only, prior_sent = None, False, None
+    live_meta: dict[str, Any] | None = None
+    events_only, prior_sent = False, None
     if is_res and bound is not None and lane_id is not None:
         finished = [r for r in state.of(Run) if r.about == data["about"] and r.finished is not None and r.id != run_id]
         last = max(finished, key=lambda r: r.finished, default=None)
         ran = max((r for r in finished if r.stream), key=lambda r: r.finished, default=None)
-        cur_ctx = last.context if last and (last.stream or last.context) else (ran.context if ran else 0)
         curated_fresh = bool(last and (last.started or 0.0) < bound.curated or ran and ran.driver != pi.DRIVER)
-        curated_fresh |= cur_ctx >= FRESH_CONTEXT
+        curated_fresh |= bool(last and last.context >= FRESH_CONTEXT)
         meta = pi.read_meta(HOME, lane_id, drive_id)
         m_out, m_pgid = Path(p) if isinstance(p := meta.get("out"), str) and p else None, meta.get("pgid")
         if m_out and await ours(m_pgid, m_out):
@@ -1249,8 +1249,9 @@ async def start_local_pi(
                 live_meta = meta
         sid_hint = head.get("session") or bound.session or (live_meta.get("session") if live_meta else None)
         resume_sid = None if curated_fresh else (str(sid_hint) if sid_hint else None)
-        if last and (live_meta or resume_sid) and (s := _sent().get(data["about"])) and s[0] == last.id:
-            events_only, prior_sent = True, s[1]
+        sent_run, prev = _sent().get(data["about"], (None, {}))
+        events_only = last is not None and not curated_fresh and sent_run == last.id and bool(live_meta or resume_sid)
+        prior_sent = prev if events_only else None
     else:
         resume_sid = p.session if resuming and (p := warm_run(state, data["about"], time.time(), driver=pi.DRIVER)) else None
     current, body = await prepare_prompt(
@@ -1412,7 +1413,8 @@ async def start(id: str, effect: Effect, state: State) -> Outcome:
         local = {} if sprite else await environment(data["run"], role, **env_kw)
         since = bound.curated if owner and bound else 0.0
         prior = warm_run(state, data["about"], time.time(), since=since) if resuming and not sprite else None
-        resume, events_only, sent, drive_id = prior.session if prior else None, False, None, hosts.DRIVE.get()
+        resume, events_only, sent = prior.session if prior else None, False, None
+        drive_id = hosts.DRIVE.get()
         if owner and prior is not None:
             sent_run, prior_sent = _sent().get(data["about"], (None, {}))
             keep = sent_run == prior.id and prior.context < FRESH_CONTEXT
