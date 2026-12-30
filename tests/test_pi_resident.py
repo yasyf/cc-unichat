@@ -710,7 +710,7 @@ def test_defect_12_pi_lane_model_only_overrides_owner(monkeypatch: pytest.Monkey
     assert pi.resolve_model("owner", prof, "pi:acme/model-1") == ("acme", "model-1")
     assert pi.resolve_model("owner", prof, "pi:claude-sonnet-5-6") == ("anthropic", "claude-sonnet-5-6")
 
-    for role in ("find", "operator", "research", "review", "side"):
+    for role in ("find", "operator", "research", "design", "review", "side"):
         assert pi.is_pi(role, prof, "pi:fast") is False
         assert pi.is_resident(role, prof, "pi:fast") is False
 
@@ -1847,6 +1847,7 @@ def test_pi_package_role_defaults_overrides_and_isolation(monkeypatch: pytest.Mo
         "owner": (*local, *plugin),
         "operator": (*local, *plugin),
         "research": (*local, *plugin, *web),
+        "design": (*local, *plugin, *web),
         "find": local,
         "review": local,
         "side": local,

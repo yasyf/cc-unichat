@@ -5,7 +5,7 @@ description: Designs and starts a ccu drive, an agent task graph held to accepta
 
 # Starting a drive
 
-Use when opening multi-unit work on a ccu lane (research, decisions, migration), writing or revising a drive definition or coordinator brief, running `ccu drive check`, `start`, `revise` or `stop`, scheduling recurring updates with `ccu task ... --at`, or when a drive works serially, idles behind an open card or needs hand review.
+Use when opening multi-unit work on a ccu lane (design, research, decisions, migration), writing or revising a drive definition or coordinator brief, running `ccu drive check`, `start`, `revise` or `stop`, scheduling recurring updates with `ccu task ... --at`, or when a drive works serially, idles behind an open card or needs hand review.
 
 A drive is a definition ccu runs, with three parties. Code starts every ready item up to the worker limit, runs each finished item's checks, starts its verifier, and returns failures to the worker. The coordinator, the lane's LLM, owns the definition once started: it adds and drops items, reprioritizes, amends a kind's `work` or criteria when results show a gap or conflict, and decides what reaches the human. You, the session starting the drive, design the definition, write the coordinator's brief and start it, then pass the human's words on and leave it alone.
 
