@@ -76,7 +76,6 @@ jobs:
           spec.loader.exec_module(perf)
 
           assert perf.is_drive_db(Path(scoped_db)), "scoped fixture is not a DriveLog"
-          assert not perf.needs_index(Path(scoped_db)), "scoped fixture left unindexed search.below"
           assert not perf.is_drive_db(Path(legacy_db)), "legacy fixture unexpectedly has drive column"
           lanes = perf.read_lanes(Path(scoped_db))
           assert len(lanes) >= 3, f"expected >= 3 drives in scoped fixture, got {len(lanes)}"

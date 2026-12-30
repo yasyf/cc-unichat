@@ -94,29 +94,13 @@ CARRY_SCRIPT = (
     "    raise SystemExit(3)\n"
     "import cc_unichat.cli\n"
     "src, dst, lane = Path(sys.argv[1]), Path(sys.argv[2]), sys.argv[3]\n"
-    "if hasattr(log, 'carry'):\n"
-    "    from cc_unichat import model\n"
-    "    legacy, store = log.Log(src), log.DriveLog(dst)\n"
-    "    try:\n"
-    "        state = log.read_state(legacy)\n"
-    "        by_lane = {}\n"
-    "        for a in state.of(model.Ask):\n"
-    "            if a.lane:\n"
-    "                by_lane.setdefault(a.lane, []).append(a)\n"
-    "        lanes = {ln: min(asks, key=lambda a: (not a.open, a.id)).id for ln, asks in sorted(by_lane.items())}\n"
-    "        log.carry(legacy, store, lanes)\n"
-    "        store.db.execute('pragma wal_checkpoint(truncate)')\n"
-    "    finally:\n"
-    "        legacy.db.close()\n"
-    "        store.db.close()\n"
-    "else:\n"
-    "    from cc_unichat.sim import scoped_store\n"
-    "    store = scoped_store(src, dst)\n"
-    "    try:\n"
-    "        lanes = {lid: dr for dr, lid in store.db.execute(\"select drive, id from subjects where kind = 'Lane'\")}\n"
-    "        store.db.execute('pragma wal_checkpoint(truncate)')\n"
-    "    finally:\n"
-    "        store.db.close()\n"
+    "from cc_unichat.sim import scoped_store\n"
+    "store = scoped_store(src, dst)\n"
+    "try:\n"
+    "    lanes = {lid: dr for dr, lid in store.db.execute(\"select drive, id from subjects where kind = 'Lane'\")}\n"
+    "    store.db.execute('pragma wal_checkpoint(truncate)')\n"
+    "finally:\n"
+    "    store.db.close()\n"
     "print(json.dumps(lanes[lane]))\n"
 )
 
@@ -495,13 +479,6 @@ def measure(
             scoped_drive = prepare_db(ccu, fix, db_path, root, env)
         except (RuntimeError, OSError, subprocess.SubprocessError, ValueError) as err:
             errors["carry"] = str(err)
-
-        if "carry" not in errors and subprocess.run(
-            [ccu, "index", "--help"], env=env, capture_output=True, timeout=30
-        ).returncode == 0:
-            idx = subprocess.run([ccu, "index", str(db_path)], env=env, capture_output=True, text=True, timeout=180)
-            if idx.returncode != 0:
-                errors["index"] = idx.stderr.strip()[-200:]
 
         def start_daemon() -> tuple[subprocess.Popen[bytes], float]:
             t0 = time.perf_counter()

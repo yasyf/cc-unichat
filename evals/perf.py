@@ -78,7 +78,7 @@ WEB = {
     "web drive unknown": "/api/drives/drive-none",
     "web history drive": "/history?drive={drive}",
     "web history unknown": "/history?drive=drive-none",
-    "web stream drive": "/stream?drive={drive}",
+    "web stream drive": "/stream?drive={drive}&mode=notify",
 }
 WRITE_SAMPLES = 3
 ACK_OPERATIONS: tuple[tuple[str, str, int], ...] = (
@@ -124,29 +124,13 @@ CARRY_SCRIPT = (
     "    raise SystemExit(3)\n"
     "import cc_unichat.cli\n"
     "src, dst = Path(sys.argv[1]), Path(sys.argv[2])\n"
-    "if hasattr(log, 'carry'):\n"
-    "    from cc_unichat import model\n"
-    "    legacy, store = log.Log(src), log.DriveLog(dst)\n"
-    "    try:\n"
-    "        state = log.read_state(legacy)\n"
-    "        by_lane = {}\n"
-    "        for a in state.of(model.Ask):\n"
-    "            if a.lane:\n"
-    "                by_lane.setdefault(a.lane, []).append(a)\n"
-    "        lanes = {ln: min(asks, key=lambda a: (not a.open, a.id)).id for ln, asks in sorted(by_lane.items())}\n"
-    "        log.carry(legacy, store, lanes)\n"
-    "        store.db.execute('pragma wal_checkpoint(truncate)')\n"
-    "    finally:\n"
-    "        legacy.db.close()\n"
-    "        store.db.close()\n"
-    "else:\n"
-    "    from cc_unichat.sim import scoped_store\n"
-    "    store = scoped_store(src, dst)\n"
-    "    try:\n"
-    "        lanes = {lid: dr for dr, lid in store.db.execute(\"select drive, id from subjects where kind = 'Lane'\")}\n"
-    "        store.db.execute('pragma wal_checkpoint(truncate)')\n"
-    "    finally:\n"
-    "        store.db.close()\n"
+    "from cc_unichat.sim import scoped_store\n"
+    "store = scoped_store(src, dst)\n"
+    "try:\n"
+    "    lanes = {lid: dr for dr, lid in store.db.execute(\"select drive, id from subjects where kind = 'Lane'\")}\n"
+    "    store.db.execute('pragma wal_checkpoint(truncate)')\n"
+    "finally:\n"
+    "    store.db.close()\n"
     "print(json.dumps(lanes))\n"
 )
 
@@ -282,13 +266,6 @@ def read_lanes(path: Path) -> dict[str, str]:
     return {lid: dr for dr, lid in rows}
 
 
-def needs_index(path: Path) -> bool:
-    with closing(sqlite3.connect(f"file:{path}?mode=ro", uri=True)) as db:
-        if db.execute("select 1 from sqlite_master where type = 'table' and name = 'state'").fetchone() is None:
-            return False
-        return db.execute("select 1 from state where key = 'search.below' limit 1").fetchone() is not None
-
-
 def prepare_db(ccu: Path, fix: Path, db_path: Path, root: Path, env: Mapping[str, str]) -> dict[str, str] | None:
     if is_drive_db(fix):
         shutil.copy(fix, db_path)
@@ -361,30 +338,13 @@ def fixture(path: Path, scale: float, *, legacy: bool = False) -> None:
 
                 for ext in ("", "-wal", "-shm"):
                     Path(f"{path}{ext}").unlink(missing_ok=True)
-                if hasattr(log_mod, "carry"):
-                    from cc_unichat import model
+                from cc_unichat.sim import scoped_store
 
-                    state = log_mod.read_state(log)
-                    by_lane: dict[str, list[Any]] = {}
-                    for ask in state.of(model.Ask):
-                        if ask.lane:
-                            by_lane.setdefault(ask.lane, []).append(ask)
-                    lanes = {ln: min(asks, key=lambda a: (not a.open, a.id)).id for ln, asks in sorted(by_lane.items())}
-                    store = log_mod.DriveLog(path)
-                    try:
-                        log_mod.carry(log, store, lanes)
-                        store.fill()
-                        store.db.execute("pragma wal_checkpoint(truncate)")
-                    finally:
-                        store.db.close()
-                else:
-                    from cc_unichat.sim import scoped_store
-
-                    store = scoped_store(legacy_path, path)
-                    try:
-                        store.db.execute("pragma wal_checkpoint(truncate)")
-                    finally:
-                        store.db.close()
+                store = scoped_store(legacy_path, path)
+                try:
+                    store.db.execute("pragma wal_checkpoint(truncate)")
+                finally:
+                    store.db.close()
         finally:
             log.db.close()
     finally:
@@ -504,11 +464,8 @@ def check_web(name: str, res: tuple[int, bytes, str], ids: Mapping[str, str]) ->
         got = json.loads(lines[0])
         if not isinstance(got, dict) or "error" in got:
             raise RuntimeError(f"stream error payload: {lines[0][:120]!r}")
-        notify_ok = isinstance(got.get("seq"), int) and isinstance(got.get("changed"), bool)
-        view = got.get("view")
-        legacy_ok = isinstance(view, dict) and view.get("id") == ids["drive"] and bool(got.get("history"))
-        if not (notify_ok or legacy_ok):
-            raise RuntimeError(f"invalid stream frame for {ids['drive']}: {lines[0][:120]!r}")
+        if not (isinstance(got.get("seq"), int) and isinstance(got.get("changed"), bool)):
+            raise RuntimeError(f"invalid notify frame for {ids['drive']}: {lines[0][:120]!r}")
         return
     got = json.loads(body)
     if not isinstance(got, dict):
@@ -653,12 +610,6 @@ def measure(ccu: Path, fix: Path, out: Path) -> None:
         except (RuntimeError, OSError, subprocess.SubprocessError, ValueError) as err:
             errors["carry"] = str(err)
 
-        if "carry" not in errors and lanes is not None and needs_index(db_path):
-            if subprocess.run([ccu, "index", "--help"], env=env, capture_output=True, timeout=30).returncode == 0:
-                idx = subprocess.run([ccu, "index", str(db_path)], env=env, capture_output=True, text=True, timeout=180)
-                if idx.returncode != 0:
-                    errors["index"] = idx.stderr.strip()[-200:] or f"exit {idx.returncode}"
-
         lane_names = sorted(
             lanes or {},
             key=lambda s: (0, int(s.removeprefix("lane-d"))) if s.removeprefix("lane-d").isdigit() else (1, s),
@@ -689,8 +640,6 @@ def measure(ccu: Path, fix: Path, out: Path) -> None:
         try:
             if "carry" in errors:
                 raise RuntimeError(errors["carry"])
-            if "index" in errors:
-                raise RuntimeError(errors["index"])
             if not lanes or drive0 is None or drive1 is None or drive2 is None:
                 raise RuntimeError("scoped perf benchmark requires a multi-drive DriveLog")
             settle((proc := start()).pid)
