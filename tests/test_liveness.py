@@ -998,6 +998,7 @@ async def test_local_exit_watch_rearms_guards_pid_reuse_preserves_output_and_han
             (0.0, "budget.configured", BUDGET, DEFAULT),
             (1.0, "owner.said", "C1/1.0", {"text": "work", "channel": "C1"}),
             (2.0, "judge.answered", "ask-2", {"question": "route", "lane": "lane-a", "channel": "C1"}),
+            (2.5, "run.started", "run-3", {"host": "local", "stream": "/s/0.jsonl", "read": 1}),
             (3.0, "run.ended", "run-3", {"outcome": "ok"}),
             (4.0, "task", "ask-2", {"brief": "silent worker", "role": "operator"}),
         ):
@@ -1007,7 +1008,10 @@ async def test_local_exit_watch_rearms_guards_pid_reuse_preserves_output_and_han
         lg.db.execute("delete from outbox where kind != 'run.follow'")
         lg.db.close()
 
+        started_runs: list[str] = []
+
         async def stub_start(_id: str, effect: Effect, _st: State) -> Outcome:
+            started_runs.append(effect.data["run"])
             return "run.ended", effect.data["run"], {"outcome": "ok"}
 
         execs = {
@@ -1035,12 +1039,13 @@ async def test_local_exit_watch_rearms_guards_pid_reuse_preserves_output_and_han
         d2.resume()
         d2.started()
         await until_true(lambda: len(armed) >= 2 and not d2.log.pending("run.check"))
-        assert d2.state[r1].open
+        assert d2.state[r1].open and started_runs == []
         live_pids.discard(4101)
         os.write(armed[-1][3], b"x")
         await until_true(lambda: not d2.state[r1].open)
+        await settle(d2)
         assert d2.state[r1].outcome == "lost" and d2.state[r1].result == "partial final output"
-        assert freed_hits
+        assert started_runs and slots.count("local") == 0 and freed_hits
         ended_rows = d2.log.db.execute(
             "select count(*) from events where kind = 'run.ended' and subject = ?", (r1,)
         ).fetchone()[0]
