@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test";
 import { renderToStaticMarkup } from "react-dom/server";
-import { toCcPageDoc } from "./cc-page";
+import { mergeCardAndPageBlocks, toCcPageDoc } from "./cc-page";
 import { DecisionPanel, deriveDecisionView } from "./decision";
 
 test("DecisionPanel keeps distinct card tables alongside compare/same-first-col page tables, dedups truly equivalent tables while preserving option facts, and keeps card caption on matching captionless page visual", () => {
@@ -87,4 +87,38 @@ test("DecisionPanel keeps distinct card tables alongside compare/same-first-col 
   const afterTbl = toCcPageDoc({ page_blocks: diffView.detailBlocks }).blocks.find((b) => b.kind === "table");
   expect(afterTbl?.title).toBe("After cutover");
   expect(afterTbl?.text).toBe("Post-cutover window.");
+});
+
+test("folded diagrams stay folded once in place even when card arch JSON keys differ, while distinct unfolded card visuals remain featured", () => {
+  const cardArch = { edges: [{ to: "db", from: "gw" }], nodes: [{ name: "Gateway", id: "gw" }, { name: "Store", id: "db" }] };
+  const pageArch = { nodes: [{ id: "gw", name: "Gateway" }, { id: "db", name: "Store" }], edges: [{ from: "gw", to: "db" }] };
+  const decision = {
+    id: "dec-folded-diag",
+    title: "Pick synthetic queue layout?",
+    options: [{ id: "opt-a", label: "Alpha" }],
+    card_blocks: [
+      { kind: "visual", visual: "arch", source: JSON.stringify(cardArch), caption: "Queue map" },
+      { kind: "visual", visual: "mermaid", source: "flowchart TD\n  In --> Out", caption: "Card summary flow" },
+    ],
+    page_blocks: [
+      { kind: "risk", text: "Burst spikes can still stall workers." },
+      { kind: "diagram", fold: true, title: "Detailed architecture map", arch: pageArch },
+    ],
+  };
+
+  const blocks = toCcPageDoc({ page_blocks: deriveDecisionView(decision).detailBlocks }).blocks;
+  expect(blocks.map((b) => [b.kind, Boolean(b.fold)])).toEqual([
+    ["diagram", false],
+    ["risk", false],
+    ["diagram", true],
+  ]);
+  expect(blocks[0]?.kind === "diagram" ? blocks[0].caption : "").toBe("Card summary flow");
+  expect(blocks[2]?.kind === "diagram" ? blocks[2].caption : "").toBe("Queue map");
+
+  const merged = toCcPageDoc({ page_blocks: mergeCardAndPageBlocks(decision.card_blocks, decision.page_blocks) }).blocks;
+  expect(merged.map((b) => [b.kind, Boolean(b.fold)])).toEqual([
+    ["diagram", false],
+    ["risk", false],
+    ["diagram", true],
+  ]);
 });

@@ -413,6 +413,12 @@ function convertBlock(
   }
 }
 
+export function stableJson(v: unknown): string {
+  if (Array.isArray(v)) return `[${v.map((x) => (x === undefined ? "null" : stableJson(x))).join(",")}]`;
+  if (isRecord(v)) return `{${Object.keys(v).sort().flatMap((k) => (v[k] === undefined ? [] : [`${JSON.stringify(k)}:${stableJson(v[k])}`])).join(",")}}`;
+  return JSON.stringify(v);
+}
+
 function blockDedupKey(raw: PageBlock): string | null {
   const b = normalizeVisualBlock(raw), norm = (v: unknown) => nonEmptyText(v).replace(/\s+/g, " ").toLowerCase();
   switch (b.kind) {
@@ -438,11 +444,11 @@ function blockDedupKey(raw: PageBlock): string | null {
       return rows.length ? `table:${norm(b.title)}:${JSON.stringify([cols, rows])}` : null;
     }
     case "diagram":
-      return isRecord(b.arch) ? `arch:${JSON.stringify(b.arch)}` : `diagram:${b.format === "dot" ? "dot" : "mermaid"}:${norm(b.source)}`;
+      return isRecord(b.arch) ? `arch:${stableJson(b.arch)}` : `diagram:${b.format === "dot" ? "dot" : "mermaid"}:${norm(b.source)}`;
     case "chart":
-      return `chart:${JSON.stringify(b.data ?? b.spec ?? "")}`;
+      return `chart:${stableJson(b.data ?? b.spec ?? "")}`;
     case "compare":
-      return `compare:${JSON.stringify(b.options ?? [])}`;
+      return `compare:${stableJson(b.options ?? [])}`;
     case "code":
       return `code:${norm(b.language)}:${norm(b.source)}`;
     case "change":
@@ -462,12 +468,15 @@ export function mergeCardAndPageBlocks(
   if (!card.length) return page;
   const seen = new Set<string>(), storyNorm = nonEmptyText(story).replace(/\s+/g, " ").toLowerCase();
   if (storyNorm) seen.add(`text:${storyNorm}`);
+  const foldedPageKeys = new Set(page.filter((b) => b.fold === true).map(blockDedupKey).filter((k): k is string => k !== null));
   const out: PageBlock[] = [];
-  for (const b of [...card, ...page]) {
-    const key = blockDedupKey(b);
-    if (key && seen.has(key)) continue;
-    if (key) seen.add(key);
-    out.push(b);
+  for (const [isCard, list] of [[true, card], [false, page]] as const) {
+    for (const b of list) {
+      const key = blockDedupKey(b);
+      if (key && (seen.has(key) || (isCard && foldedPageKeys.has(key)))) continue;
+      if (key) seen.add(key);
+      out.push(b);
+    }
   }
   return out;
 }
@@ -518,7 +527,7 @@ export function scheduleAfterPaint(task: () => void): () => void {
 
 export function archBlockKey(raw: PageBlock): string | null {
   const b = normalizeVisualBlock(raw);
-  return b.kind === "diagram" && isRecord(b.arch) ? JSON.stringify(b.arch) : null;
+  return b.kind === "diagram" && isRecord(b.arch) ? stableJson(b.arch) : null;
 }
 
 function patchCcPageShadow(host: HTMLElement): (() => void) | null {
@@ -530,6 +539,10 @@ function patchCcPageShadow(host: HTMLElement): (() => void) | null {
       st.setAttribute("data-ccu-flow-fix", "1");
       st.textContent =
         ".cc-visual-stage svg.cc-flow-svg{width:auto!important;max-width:none!important}" +
+        ".cc-fold>summary{display:grid;grid-template-columns:auto minmax(0,1fr);column-gap:8px;row-gap:4px;align-items:baseline}" +
+        ".cc-fold>summary::before{margin-right:0}" +
+        ".cc-fold>summary>strong{min-width:0;overflow-wrap:anywhere}" +
+        ".cc-fold>summary>span{grid-column:2;min-width:0;overflow-wrap:anywhere}" +
         ":host([headless]) .cc-page-head:not(:has(*)),:host([headless]) .cc-blocks:not(:has(*)){display:none}" +
         ":host([headless]) .cc-page,:host([headless]) .cc-blocks{gap:8px}" +
         ":host([headless]) .cc-block{padding:8px 12px;box-shadow:none}" +
