@@ -962,10 +962,15 @@ def head_hooks(tree: str, ref: str, *, base: bool = True, pushes: bool = False) 
     push = (
         f'ccu_n=$(git -C {t} rev-list --count "$ccu_h" --not {nb}--remotes=origin 2>/dev/null); '
         f'[ "${{ccu_n:-0}}" -gt 0 ] && {{ git -C {t} push -q origin "$ccu_h":{shlex.quote(ref)} >&2 || ccu_f=1; }}; '
-        f"ccu_p=$(git -C {t} log -g --remotes --grep-reflog='update by push' --format=%H 2>/dev/null | "
+        f"ccu_p=$({{ git -C {t} log -g --remotes --grep-reflog='update by push' --format=%H; "
+        f"""[ -s "$ccu_r" ] && git -C {t} ls-remote origin $(awk '{{print $3}}' "$ccu_r"); }} 2>/dev/null | """
         """awk 'NR == FNR {s[$1]; next} $2 in s {h = $2} END {print h}' - "$ccu_r"); rm -f "$ccu_r"; """
     )
-    no_push = '[ "$rc" = 0 ] && { [ "$ccu_b" ] && [ -z "$ccu_p" ] || [ "$ccu_f" ]; } && rc=1; ' * pushes
+    wf = shlex.quote(json.dumps(f"exit push to {ref.removeprefix('refs/heads/')} failed"))
+    no_push = (
+        f'[ "$rc" = 0 ] && {{ [ "$ccu_f" ] && ccu_w={wf} || {{ [ "$ccu_b" ] && [ -z "$ccu_p" ] && '
+        """ccu_w='"pushed nothing"'; }; } && { printf '{"type":"ccu.head","why":%s}\\n' "$ccu_w"; rc=1; }; """
+    ) * pushes
     return (f'ccu_r=$(mktemp); export GIT_CONFIG_PARAMETERS="{hook} $GIT_CONFIG_PARAMETERS"; ' if ref else "") + pre, (
         f"ccu_h=$(git -C {t} rev-parse HEAD 2>/dev/null); {push if ref else 'ccu_p=$ccu_h; '}"
         f"""[ -n "$ccu_p" ] && printf '{{"type":"ccu.head","head":"%s"}}\\n' "$ccu_p"; {no_push}"""
@@ -1772,8 +1777,9 @@ def ending(
     out |= {"model": max(usage, key=lambda m: usage[m].get("costUSD", 0.0), default=None)}
     last = codex.token_usage(HOME / "codex", sid, kind="last") if (sid := result.get("session_id")) else {}
     out |= ({"context": last["input_tokens"]} if last else {}) | ({"scoped": True} if result.get("scoped") else {})
-    text = result.get("result") or (why if code is None else None)
-    return out | {"session": sid, "result": text, "offset": offset}
+    body, note = result.get("result"), why if why and not ok and code is not None else None
+    text = f"{note}\n\n{body}" if note and body else note or body or (why if code is None else None)
+    return out | {"session": sid, "result": text, "offset": offset} | ({"why": note} if note else {})
 
 
 def review_verdict(stream: Path, end: int) -> str | None:
@@ -2451,7 +2457,7 @@ async def appended(
     loop, tr, paid = asyncio.get_running_loop(), pi.Translator() if is_pi else codex.Translator(), {}
     emit, reported, since, start = PROGRESS.get(), run.progress, loop.time(), max(offset, start_at)
     pos, held, resident = start_at, b"", is_pi and isinstance(h.get("resident"), str)
-    result = at = exited = progress = None
+    meta, result, exited, progress = dict[str, Any](), None, None, None
     settled_sent, consumed, sent_consumed = False, set(), set(run.inbox[: run.read])
     if head:
         tr.translate(head)
@@ -2473,7 +2479,7 @@ async def appended(
                         exited = {"type": "ccu.exit", "code": 1 if event.get("is_error") else 0}
                         break
                 case "ccu.head":
-                    at = event.get("head")
+                    meta |= {k: v for k in ("head", "why") if (v := event.get(k))}
                 case "ccu.exit":
                     exited = event
                     if resident:
@@ -2488,9 +2494,7 @@ async def appended(
             if tail and tail[-1].get("type") == "ccu.exit":
                 exited = tail[-1]
         if exited:
-            ex = dict({"head": at} | exited if at else exited)
-            if consumed:
-                ex["consumed"] = sorted(consumed)
+            ex = meta | exited | ({"consumed": sorted(consumed)} if consumed else {})
             if done := ended_from(run, (h, 0, result, ex, None, paid, pos), stream or Path(spool.name)):
                 return done
         fresh_consumed = consumed - sent_consumed
@@ -2537,23 +2541,17 @@ def inspect_stream(stream: Path) -> Spool:
     head, raw_events, size = pi.span_lines(stream)
     skip, is_pi = header(stream)[1], head.get("driver") == pi.DRIVER
     resident = is_pi and isinstance(head.get("resident"), str)
-    tr, consumed = pi.Translator() if is_pi else codex.Translator(), set()
-    events = []
-    for ev in raw_events:
-        if is_pi:
-            consumed.update(pi.consumed_seqs(ev))
-        events.append(tr.translate(ev))
+    tr = pi.Translator() if is_pi else codex.Translator()
+    consumed = {s for ev in raw_events for s in pi.consumed_seqs(ev)} if is_pi else set()
+    events = [tr.translate(ev) for ev in raw_events]
     rev = list(reversed(events))
     result = next((e for e in rev if e.get("type") == "result"), None)
     exited = next((e for e in rev if e.get("type") == "ccu.exit"), None)
     if exited is None and resident and result is not None:
         exited = {"type": "ccu.exit", "code": 1 if result.get("is_error") else 0}
     if exited is not None:
-        exited = dict(exited)
-        if at := next((e.get("head") for e in rev if e.get("type") == "ccu.head"), None):
-            exited = {"head": at} | exited
-        if consumed:
-            exited["consumed"] = sorted(consumed)
+        meta = {k: v for e in events if e.get("type") == "ccu.head" for k in ("head", "why") if (v := e.get(k))}
+        exited = meta | exited | ({"consumed": sorted(consumed)} if consumed else {})
     progress = next((s for s in map(summary, rev) if s), None)
     paid = {m.get("id"): cost(m) for e in events if e.get("type") == "assistant" and (m := e["message"]).get("usage")}
     return head, skip, result, exited, progress, paid, size
