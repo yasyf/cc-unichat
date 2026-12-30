@@ -25,6 +25,9 @@ concurrency:
   group: perf-eval-${{ github.ref }}
   cancel-in-progress: true
 
+env:
+  BASE: 82566dbd864624202f6b251a137abba9e3ae3eaf
+
 jobs:
   smoke:
     runs-on: ubuntu-latest
@@ -33,52 +36,49 @@ jobs:
       bundle: ${{ steps.measure.outputs.bundle }}
     steps:
       - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
 
       - name: Install uv
         uses: astral-sh/setup-uv@v8.2.0
         with:
           python-version: "3.14"
 
-      - name: Install candidate in isolated venv
+      - name: Install the pinned base and this candidate, each in its own environment
         run: |
-          uv venv "$RUNNER_TEMP/candidate-env"
+          git worktree add "$RUNNER_TEMP/base" "$BASE"
+          for build in base candidate; do uv venv "$RUNNER_TEMP/$build-env"; done
+          uv pip install --python "$RUNNER_TEMP/base-env/bin/python" "$RUNNER_TEMP/base"
           uv pip install --python "$RUNNER_TEMP/candidate-env/bin/python" .
 
-      - name: Measure scoped and legacy fixtures and verify completeness
+      - name: Measure pinned base and candidate on copies of one fixture and verify completeness
         id: measure
         env:
           SCALES: ${{ inputs.scales || '0.15' }}
         run: |
           for scale in $SCALES; do
-            scoped_db="$RUNNER_TEMP/perf-scoped-$scale.db"
-            legacy_db="$RUNNER_TEMP/perf-legacy-$scale.db"
-            scoped_json="$RUNNER_TEMP/perf-scoped-$scale.json"
-            legacy_json="$RUNNER_TEMP/perf-legacy-$scale.json"
+            fix="$RUNNER_TEMP/perf-$scale.db"
+            echo "[$(date -u +%T)] scale=$scale: building fixture with the pinned base"
+            "$RUNNER_TEMP/base-env/bin/python" evals/perf.py fixture "$fix" --scale "$scale"
+            for build in base candidate; do
+              echo "[$(date -u +%T)] scale=$scale: measuring $build"
+              python3 evals/perf.py measure "$RUNNER_TEMP/$build-env/bin/ccu" "$fix" "$RUNNER_TEMP/perf-$build-$scale.json"
+            done
 
-            echo "[$(date -u +%T)] scale=$scale: building scoped fixture"
-            "$RUNNER_TEMP/candidate-env/bin/python" evals/perf.py fixture "$scoped_db" --scale "$scale"
-            echo "[$(date -u +%T)] scale=$scale: measuring scoped fixture"
-            python3 evals/perf.py measure "$RUNNER_TEMP/candidate-env/bin/ccu" "$scoped_db" "$scoped_json"
-
-            echo "[$(date -u +%T)] scale=$scale: building legacy fixture"
-            "$RUNNER_TEMP/candidate-env/bin/python" evals/perf.py fixture "$legacy_db" --scale "$scale" --legacy
-            echo "[$(date -u +%T)] scale=$scale: measuring legacy fixture via carry"
-            python3 evals/perf.py measure "$RUNNER_TEMP/candidate-env/bin/ccu" "$legacy_db" "$legacy_json"
-
-            python3 - "$scale" "$scoped_db" "$legacy_db" "$scoped_json" "$legacy_json" <<'PY'
+            python3 - "$scale" "$fix" "$RUNNER_TEMP" <<'PY'
           import importlib.util, json, sys
           from pathlib import Path
 
-          scale, scoped_db, legacy_db, scoped_p, legacy_p = sys.argv[1:6]
+          scale, fix, tmp = sys.argv[1], Path(sys.argv[2]), Path(sys.argv[3])
           spec = importlib.util.spec_from_file_location("perf_eval", Path("evals/perf.py"))
           assert spec and spec.loader
           perf = importlib.util.module_from_spec(spec)
           spec.loader.exec_module(perf)
 
-          assert perf.is_drive_db(Path(scoped_db)), "scoped fixture is not a DriveLog"
-          assert not perf.is_drive_db(Path(legacy_db)), "legacy fixture unexpectedly has drive column"
-          lanes = perf.read_lanes(Path(scoped_db))
-          assert len(lanes) >= 3, f"expected >= 3 drives in scoped fixture, got {len(lanes)}"
+          assert perf.is_drive_db(fix), "fixture is not a DriveLog"
+          assert (missing := perf.unindexed(fix)) == 0, f"fixture has {missing} events outside the search index"
+          lanes = perf.read_lanes(fix)
+          assert len(lanes) >= 3, f"expected >= 3 drives in fixture, got {len(lanes)}"
 
           expected_metrics = {
               "startup ms", "memory idle MB", "memory peak MB",
@@ -87,15 +87,17 @@ jobs:
               *(f"{n} {t} ms" for n in (*perf.CLI, *perf.WEB) for t in ("cold", "warm")),
           }
           expected_ops = {name: min_n for name, _, min_n in (*perf.ACK_OPERATIONS, *perf.OTHER_OPERATIONS)}
+          trees = {"base": tmp / "base" / "cc_unichat", "candidate": Path("cc_unichat")}
 
-          for label, p in (("scoped-fixture", scoped_p), ("legacy-carried", legacy_p)):
-              data = json.loads(Path(p).read_text())
+          for label, tree in trees.items():
+              data = json.loads((tmp / f"perf-{label}-{scale}.json").read_text())
               metrics, ops, errs = data.get("metrics") or {}, data.get("operations") or {}, data.get("errors") or {}
               rows, _ = perf.accept(data)
-              print(f"=== {label} (scale={scale}, events={data.get('events')}, drives={len(lanes)}, build={data.get('build')}) ===")
+              print(f"=== {label} (scale={scale}, events={data.get('events')}, drives={len(lanes)}, build={data.get('build')}, package={data.get('package')}) ===")
               print(f"memory idle MB: {metrics.get('memory idle MB')}  memory peak MB: {metrics.get('memory peak MB')}")
               print("\n".join(rows))
               print(f"errors: {errs or 'none'}\n")
+              assert data.get("build") == perf.digest(tree), f"{label}: loaded {data.get('package')}, not the package built from {tree}"
               assert data.get("events", 0) > 0, f"{label}: non-positive event count"
               assert not errs, f"{label}: errors={errs}"
               missing_m = sorted(expected_metrics - set(metrics))
@@ -106,8 +108,9 @@ jobs:
                   if (ops.get(name) or {}).get("count", 0) < min_n
               ]
               assert not short_ops, f"{label}: incomplete operations {short_ops}"
+          assert perf.digest(trees["base"]) != perf.digest(trees["candidate"]), "base and candidate are the same package"
           PY
-            rm -f "$scoped_db" "$legacy_db"
+            rm -f "$fix"
           done
           bundle=$(python3 -c '
           import base64, json, os
@@ -115,25 +118,23 @@ jobs:
           tmp = Path(os.environ["RUNNER_TEMP"])
           out = {}
           for scale in os.environ["SCALES"].split():
-              out[scale] = {
-                  label: json.loads(p.read_text()) if (p := tmp / f"perf-{label}-{scale}.json").is_file() else None
-                  for label in ("scoped", "legacy")
-              }
+              p = tmp / f"perf-candidate-{scale}.json"
+              out[scale] = json.loads(p.read_text()) if p.is_file() else None
           print(base64.b64encode(json.dumps(out).encode()).decode())
           ')
           echo "bundle=$bundle" >> "$GITHUB_OUTPUT"
 
-      - name: Check relative comparison (scoped vs legacy-carried)
+      - name: Check regression against pinned base
         env:
           SCALES: ${{ inputs.scales || '0.15' }}
         run: |
           failed=0
           for scale in $SCALES; do
             out="$RUNNER_TEMP/compare-$scale.txt"
-            python3 evals/perf.py compare "$RUNNER_TEMP/perf-scoped-$scale.json" "$RUNNER_TEMP/perf-legacy-$scale.json" \
+            python3 evals/perf.py compare "$RUNNER_TEMP/perf-base-$scale.json" "$RUNNER_TEMP/perf-candidate-$scale.json" \
               > "$out" 2>&1 || failed=1
             cat "$out"
-            printf '### Relative comparison (%sx)\n```\n%s\n```\n' "$scale" "$(cat "$out")" >> "$GITHUB_STEP_SUMMARY"
+            printf '### Regression (%sx)\n```\n%s\n```\n' "$scale" "$(cat "$out")" >> "$GITHUB_STEP_SUMMARY"
           done
           exit "$failed"
 
@@ -157,18 +158,15 @@ jobs:
           tmp = Path(os.environ["RUNNER_TEMP"])
           raw = os.environ.get("BUNDLE", "").strip()
           data = json.loads(base64.b64decode(raw)) if raw else {}
-          for scale, pair in data.items():
-              for label, item in (pair or {}).items():
-                  if item is not None:
-                      (tmp / f"perf-{label}-{scale}.json").write_text(json.dumps(item))
+          for scale in os.environ["SCALES"].split():
+              if (item := data.get(scale)) is not None:
+                  (tmp / f"perf-candidate-{scale}.json").write_text(json.dumps(item))
           '
           failed=0
           for scale in $SCALES; do
-            for label in scoped legacy; do
-              out="$RUNNER_TEMP/accept-$label-$scale.txt"
-              python3 evals/perf.py accept "$RUNNER_TEMP/perf-$label-$scale.json" > "$out" 2>&1 || failed=1
-              cat "$out"
-              printf '### Acceptance (%s, %sx)\n```\n%s\n```\n' "$label" "$scale" "$(cat "$out")" >> "$GITHUB_STEP_SUMMARY"
-            done
+            out="$RUNNER_TEMP/accept-$scale.txt"
+            python3 evals/perf.py accept "$RUNNER_TEMP/perf-candidate-$scale.json" > "$out" 2>&1 || failed=1
+            cat "$out"
+            printf '### Acceptance (%sx)\n```\n%s\n```\n' "$scale" "$(cat "$out")" >> "$GITHUB_STEP_SUMMARY"
           done
           exit "$failed"
