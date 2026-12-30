@@ -155,6 +155,7 @@ create table if not exists spend_bucket (drive text not null check (drive != '')
     total text not null, primary key (drive, bucket)) without rowid;
 create virtual table if not exists search using fts5(drive, data, content='', tokenize='trigram case_sensitive 1');
 """
+SHARED_KINDS = frozenset(("Budget", "Ruling", "Heard", "Hold", "Follower", "Transport"))
 DRIVE_SUB = (
     "insert into subjects values(?,?,?,?) on conflict(drive, id) do update set kind=excluded.kind, data=excluded.data"
 )
@@ -1252,13 +1253,20 @@ class Log:
                 (after.seq, "0" if tot == 0 else str(tot), drive),
             )
 
+    def foreign_subject(self, before: State, after: State) -> str | None:
+        if not (d := self._on[1]) or after.subjects is before.subjects:
+            return None
+        asub = after.subjects
+        ids = [i for i in after.changed(before) if (s := asub.get(i)) and type(s).__name__ not in SHARED_KINDS]
+        for off in range(0, len(ids), 400):
+            chunk = ids[off : off + 400]
+            q = f"select id from subjects where drive != ? and id in ({','.join('?' * len(chunk))}) limit 1"
+            if (hit := self.db.execute(q, (d[0], *chunk)).fetchone()) is not None:
+                return str(hit[0])
+        return None
+
     def persist(
-        self,
-        before: State,
-        after: State,
-        sent: Sent,
-        *,
-        full: bool = False,
+        self, before: State, after: State, sent: Sent, *, full: bool = False,
         refresh: Mapping[str, Mapping[str, str]] | None = None,
     ) -> None:
         on, d = self._on
@@ -1363,14 +1371,8 @@ class Log:
         return max(seq, int(self.db.execute("select coalesce(max(seq), 0) from events").fetchone()[0])) + 1
 
     def _append_rows(
-        self,
-        state: State,
-        at: float,
-        rows: Sequence[Row],
-        *,
-        done: str | None = None,
-        queued: int | None = None,
-        build: Callable[[int], Mapping[str, Any]] | None = None,
+        self, state: State, at: float, rows: Sequence[Row], *, done: str | None = None,
+        queued: int | None = None, build: Callable[[int], Mapping[str, Any]] | None = None,
     ) -> tuple[State, Outbox, list[Event]]:
         if not rows:
             return state, [], []
@@ -1429,16 +1431,8 @@ class Log:
         return cur, box, evs
 
     def append(
-        self,
-        state: State,
-        at: float,
-        kind: str,
-        subject: str,
-        data: Mapping[str, Any],
-        done: str | None = None,
-        queued: int | None = None,
-        *,
-        build: Callable[[int], Mapping[str, Any]] | None = None,
+        self, state: State, at: float, kind: str, subject: str, data: Mapping[str, Any],
+        done: str | None = None, queued: int | None = None, *, build: Callable[[int], Mapping[str, Any]] | None = None,
     ) -> tuple[State, Outbox]:
         after, box, _ = self._append_rows(state, at, ((kind, subject, data),), done=done, queued=queued, build=build)
         return after, box

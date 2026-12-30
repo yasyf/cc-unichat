@@ -94,8 +94,8 @@ def wire(request: Mapping[str, Any], home: Path = HOME, url: str | None = None) 
 def reply(line: str) -> tuple[dict[str, Any] | None, str | None]:
     if not line:
         return None, "daemon dropped the request"
-    if why := (data := json.loads(line)).get("refused") or data.get("failed"):
-        return None, str(why)
+    if "refused" in (data := json.loads(line)) or data.get("failed"):
+        return None, str(data.get("refused") or data.get("failed") or "request refused")
     return data, None
 
 
