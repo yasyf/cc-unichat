@@ -28,7 +28,7 @@ from . import run as runner
 from .changes import APPROVE, HOLD, PR_ID, Approval, Change, PastQueue, change_id, resolve_change, spawned
 from .daemon import STARTING, Daemon, Drives, _first, drive_ask
 from .doc import REF, DocError
-from .effects import EXECUTORS, Outcome, Refused, executor
+from .effects import EXECUTORS, Outcome, executor
 from .hosts import META, seq
 from .log import DriveLog, Log
 from .model import WEB, Ask, Decision, Effect, Event, Lane, Post, Record, Ruling, Run, State, Subject, Task, Wait
@@ -2534,29 +2534,6 @@ class Web:
             if "refused" in res:
                 return out(409, {"error": res["refused"]})
             return out(200, res | {"task": task_id, "expected_run": expected_run} | ({"request_id": req_id} if req_id else {}))
-        if isinstance(action, str) and action.startswith("steer:"):
-            run_id, text = action[6:], body.get("value")
-            if not isinstance(text, str) or not text.strip():
-                return out(400, {"error": "steer text is required"})
-            dm.flush(skip="github.delivery")
-            dm.drain()
-            r = dm.state.subjects.get(run_id)
-            if not (isinstance(r, Run) and _stop_eligible(dm.state, r, writable=True)):
-                return out(409, {"error": f"{run_id} is not an active worker run"})
-            steer_fn = dm.executors.get("run.steer")
-            if steer_fn is None:
-                return out(409, {"error": "run.steer executor is unavailable"})
-            drive_id = dm.drive or (d if isinstance(d := body.get("drive"), str) and d else "") or (drv.id if (drv := drive_of(dm.state.subjects, run_id)) else "")
-            tok = hosts.DRIVE.set(dm.drive)
-            lp_tok = runner.LOG_PATH.set(dm.log.path)
-            try:
-                await steer_fn(f"steer:{run_id}", Effect("run.steer", {"drive": drive_id, "run": run_id, "text": text}), dm.state)
-            except Refused as err:
-                return out(409, {"error": str(err)})
-            finally:
-                runner.LOG_PATH.reset(lp_tok)
-                hosts.DRIVE.reset(tok)
-            return out(200, {"seq": dm.state.seq, "run": run_id, "status": "queued"})
         try:
             outcome = self.heard(body["action"], body.get("value", ""), body.get("head"), dm)
         except WebError as error:

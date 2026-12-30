@@ -858,17 +858,26 @@ def idle_scope(before: State, after: State, actual: Sequence[str]) -> tuple[set[
     return asks, idles
 
 
-def _lane_coordinator_busy(state: State, lane_id: str | None) -> bool:
+def _lane_work_busy(state: State, lane_id: str | None) -> bool:
     if not isinstance(ln := state.subjects.get(lane_id or ""), Lane):
         return False
     return (
         bool(ln.pending)
         or (isinstance(r := state.subjects.get(ln.run or ""), Run) and r.open)
-        or any(
-            isinstance(r := state.subjects.get(rid), Run) and r.open and r.role == "owner"
-            for rid in state.linked("run_about", ln.id)
-        )
+        or any(r.lane == ln.id and r.role not in ("judge", "operator") for r in state.live(Run))
+        or any(t.lane == ln.id and t.wait.deadline is None and t.role not in ("parent", "operator") and any(task_waits(state, t)[:2]) for t in state.live(Task))
     )
+
+
+def _deferred_by_work(state: State, lane_id: str, target: str, last_work: float | None) -> bool:
+    if last_work is None:
+        return False
+    own = (
+        r.finished for rid in state.linked("run_of", lane_id)
+        if isinstance(r := state.subjects.get(rid), Run) and not r.open and r.role == "owner"
+        and r.outcome == "ok" and r.finished is not None and (not r.asks or target in r.asks)
+    )
+    return (last_own := max(own, default=None)) is not None and last_work >= last_own
 
 
 def stranded_notices(
@@ -876,31 +885,42 @@ def stranded_notices(
 ) -> tuple[list[Idle], list[Effect]]:
     was, now = before.subjects.get(event.subject), after.subjects.get(event.subject)
     if not (
-        event.kind == "run.ended"
-        and isinstance(was, Run)
-        and was.open
-        and isinstance(now, Run)
-        and not now.open
-        and now.role == "owner"
-        and now.outcome == "ok"
-    ) or _lane_coordinator_busy(after, now.lane):
+        event.kind == "run.ended" and isinstance(was, Run) and was.open
+        and isinstance(now, Run) and not now.open and now.role == "owner" and now.outcome == "ok"
+    ) or _lane_work_busy(after, now.lane):
         return [], []
-    idles, notices = [], []
-    for i, (a, st, failed, _) in by_id.items():
+    extra = [
+        c.target for i in after.linked("lane_idle", now.lane)
+        if i not in by_id and i not in drops and isinstance(c := after.subjects.get(i), Idle) and not c.open and c.reported and not c.notified
+    ]
+    pool = dict(by_id) | (stranded_for(after, extra) if extra else {})
+    need_work = now.asks and any(
+        isinstance(s := after.subjects.get(i), Idle) and not s.open and s.reported and not s.notified and s.target not in now.asks for i in pool
+    )
+    last_work = max(
+        (r.finished for r in after.of(Run) if not r.open and r.lane == now.lane and r.role not in ("owner", "judge", "operator") and r.finished is not None),
+        default=None,
+    ) if need_work else None
+    by_drive: dict[str, tuple[Ask, list[tuple[Idle, Ask, list[str]]]]] = {}
+    for i, (a, st, failed, _) in pool.items():
         if st != "stranded" or i in drops or not isinstance(cur := after.subjects.get(i), Idle):
             continue
         if cur.open or not cur.reported or cur.notified or cur.lane != now.lane:
             continue
-        if now.asks and cur.target not in now.asks:
+        if now.asks and cur.target not in now.asks and not _deferred_by_work(after, now.lane, cur.target, last_work):
             continue
         drive = reduce.drive_of(after.subjects, a.id)
         if not (drive and drive.open and drive.mail and drive.operator and not reduce.lane_inactive(after, drive.lane)):
             continue
-        goal = f", {g}" if (g := context.deliverable_of(a)) else ""
-        why = "; ".join(failed) or "no active, queued, or waited work"
-        text = f"Stranded drive {cur.lane} ({a.id}{goal}): coordinator finished without progress ({why})."
-        idles.append(replace(cur, notified=True))
-        notices.append(reduce.mail(drive, a.id, cur.lane, text))
+        by_drive.setdefault(drive.id, (drive, []))[1].append((cur, a, failed))
+    idles, notices = [], []
+    for drive, items in by_drive.values():
+        idles.extend(replace(cur, notified=True) for cur, _, _ in items)
+        cur, a, _ = items[0]
+        ids = ", ".join(x.id for _, x, _ in items)
+        goal = f", {g}" if len(items) == 1 and (g := context.deliverable_of(a)) else ""
+        why = "; ".join(dict.fromkeys(r for _, _, f in items for r in f)) or "no active, queued, or waited work"
+        notices.append(reduce.mail(drive, a.id, cur.lane, f"Stranded drive {cur.lane} ({ids}{goal}): coordinator finished without progress ({why})."))
     return idles, notices
 
 
