@@ -2720,6 +2720,7 @@ async def test_scoped_drive_loaders_parity_ordering_closed_ancestors_and_plans(t
                 sl.task_counts()
                 sl.past_decisions(web.PAGE)
                 sl.lane_name_asks(("lane-1",))
+                assert sl._drive_progress_scan() == got_detail["progress"]
                 prog_start = len(traced)
                 sl.drive_progress()
                 prog_sql = traced[prog_start:]
