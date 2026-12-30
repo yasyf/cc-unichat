@@ -221,9 +221,20 @@ def affected_lanes(state: State, repo_name: str, lane_id: str | None) -> list[st
 
 
 def index_rows(state: State, ctx: str) -> list[str]:
-    kept = (state[rid] for rid in state.linked("ctx_rec", f"{project_of(ctx)}/"))
-    out = (f"{r.id} [{r.kind} {r.status}] {r.title}" + (f" cites:{','.join(r.cites)}" if r.cites else "") for r in kept)
-    return sorted(row if len(row) <= 120 else f"{row[:119]}…" for row in out)
+    groups: dict[tuple[str, str], list[Record]] = {}
+    for r in sorted((state[rid] for rid in state.linked("ctx_rec", f"{project_of(ctx)}/")), key=lambda r: r.id):
+        groups.setdefault((r.kind, r.status), []).append(r)
+    rows: list[str] = []
+    for (kind, status), recs in groups.items():
+        p = os.path.commonprefix([r.id[:-1] for r in recs]) if len(recs) > 1 else ""
+        p = p[: cut + 1] if (cut := max(p.rfind("/"), p.rfind("-"))) >= 0 else ""
+        if len(recs) > 1:
+            rows.append(f"[{kind} {status}] {p}<id>:")
+        for r in recs:
+            head = f" {r.id[len(p) :]}" if len(recs) > 1 else f"{r.id} [{kind} {status}]"
+            row = f"{head} {r.title}" + (f" cites:{','.join(r.cites)}" if r.cites else "")
+            rows.append(row if len(row) <= 120 else f"{row[:119]}…")
+    return rows
 
 
 async def owner_words(ctx: str) -> dict[str, str]:

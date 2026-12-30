@@ -3798,3 +3798,102 @@ def test_deviations_and_filed_bound_to_relevant_changes_without_history_walks(
     file_effs = [e for e in eff_filed if e.kind == "context.file"]
     assert len(file_effs) == 1 and file_effs[0].data["run"] == "run-100"
     assert s_filed.subjects.links == Subjects(dict(s_filed.subjects)).links
+
+
+def test_index_rows_compacts_repeated_labels_and_prefixes_losslessly() -> None:
+    def rec(rid: str, kind: str, status: str, title: str, cites: tuple[str, ...] = (), commit: str = "c1") -> Record:
+        return Record(
+            id=rid, wait=None, kind=kind, path=f"ctx/{rid}.md", title=title, status=status, cites=cites, commit=commit
+        )
+
+    def decode(lines: list[str]) -> list[tuple[str, str, str, str]]:
+        out: list[tuple[str, str, str, str]] = []
+        cur: tuple[str, str, str] | None = None
+        for line in lines:
+            if line.startswith("["):
+                head, _, rest = line[1:].partition("] ")
+                kind, _, status = head.partition(" ")
+                cur = (kind, status, rest.removesuffix("<id>:"))
+            elif line.startswith(" "):
+                assert cur is not None
+                suffix, _, body = line[1:].partition(" ")
+                out.append((cur[2] + suffix, cur[0], cur[1], body))
+            else:
+                rid, _, rest = line.partition(" [")
+                head, _, body = rest.partition("] ")
+                kind, _, status = head.partition(" ")
+                out.append((rid, kind, status, body))
+        return out
+
+    long_title = "Long title preserved past old 120-char budget once repeated labels are factored out (2026-12-08)"
+    records = [
+        rec("store-v2/RS-plan", "research", "open", "Storage plan"),
+        rec("store-v2/RS-audit-v2", "research", "open", long_title),
+        rec("store-v2/RS-audit", "research", "open", "2026-12-07 audit [checked]"),
+        rec("store-v2/CH02", "chunk", "open", "Parser core"),
+        rec("store-v2/CH01", "chunk", "open", "Lexer core", ("RQ001", "RL001")),
+        rec("store-v2/CH03", "chunk", "done", "Codegen"),
+        rec("store-v2/DV-lane-a-02", "deviation", "open", "Spill buffer", ("CH01:AC1",)),
+        rec("store-v2/DV-lane-a-01", "deviation", "open", "Copy tokens"),
+        rec("store-v2/RL001", "ruling", "ruled", "Excluded ruling"),
+        rec("store-v2/CH99", "chunk", "pending", "Unindexed", commit=""),
+        rec("other/CH01", "chunk", "open", "Other project"),
+    ]
+    lane = Lane(id="lane-a", wait=OWNER, channel="C1", context="o/docs:context/store-v2")
+    state = State().put(lane, *records)
+    rows = run.projection(state, "lane-a")["context"]
+    assert rows == [
+        "[chunk open] store-v2/<id>:",
+        " CH01 Lexer core cites:RQ001,RL001",
+        " CH02 Parser core",
+        "store-v2/CH03 [chunk done] Codegen",
+        "[deviation open] store-v2/DV-lane-a-<id>:",
+        " 01 Copy tokens",
+        " 02 Spill buffer cites:CH01:AC1",
+        "[research open] store-v2/RS-<id>:",
+        " audit 2026-12-07 audit [checked]",
+        f" audit-v2 {long_title}",
+        " plan Storage plan",
+    ]
+    assert all(len(line) <= 120 for line in rows)
+    assert decode(rows) == [
+        ("store-v2/CH01", "chunk", "open", "Lexer core cites:RQ001,RL001"),
+        ("store-v2/CH02", "chunk", "open", "Parser core"),
+        ("store-v2/CH03", "chunk", "done", "Codegen"),
+        ("store-v2/DV-lane-a-01", "deviation", "open", "Copy tokens"),
+        ("store-v2/DV-lane-a-02", "deviation", "open", "Spill buffer cites:CH01:AC1"),
+        ("store-v2/RS-audit", "research", "open", "2026-12-07 audit [checked]"),
+        ("store-v2/RS-audit-v2", "research", "open", long_title),
+        ("store-v2/RS-plan", "research", "open", "Storage plan"),
+    ]
+    assert rows == context.index_rows(State().put(lane, *reversed(records)), lane.context or "")
+
+    # Mixed RS- and non-RS- research IDs fall back to project/ prefix rather than forcing RS-.
+    mixed = State().put(
+        lane,
+        rec("store-v2/RS-alpha", "research", "open", "Alpha report"),
+        rec("store-v2/custom-note", "research", "open", "Custom note"),
+    )
+    mixed_rows = context.index_rows(mixed, lane.context or "")
+    assert mixed_rows == [
+        "[research open] store-v2/<id>:",
+        " RS-alpha Alpha report",
+        " custom-note Custom note",
+    ]
+    assert decode(mixed_rows) == [
+        ("store-v2/RS-alpha", "research", "open", "Alpha report"),
+        ("store-v2/custom-note", "research", "open", "Custom note"),
+    ]
+
+    # Over-120-char entry still caps at 120 chars; projection_diff stays quiet when unchanged and flags changes.
+    huge = State().put(
+        lane,
+        rec("store-v2/RS-a", "research", "open", "x" * 130),
+        rec("store-v2/RS-b", "research", "open", "ok"),
+    )
+    huge_rows = context.index_rows(huge, lane.context or "")
+    assert len(huge_rows[1]) == 120 and huge_rows[1].endswith("…")
+    before = run.projection(state, "lane-a")
+    assert run.projection_diff(before, run.projection(state, "lane-a")) == {}
+    changed = state.put(rec("store-v2/CH02", "chunk", "done", "Parser core"))
+    assert run.projection_diff(before, run.projection(changed, "lane-a")) == {"context": "changed"}
