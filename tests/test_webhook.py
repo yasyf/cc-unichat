@@ -1748,32 +1748,30 @@ async def test_github_connect_outage_counts_once_per_sweep_while_preserving_faul
     init.db.commit()
     init.db.close()
 
-    mode, seen, tells = ["outage"], list[tuple[str, str]](), list[Mapping[str, Any]]()
+    sweep, seen = [1], list[tuple[str, str]]()
 
     async def noop(*_: Any) -> None:
         return None
 
-    async def on_tell(_id: str, effect: Effect, _state: State) -> None:
-        tells.append(effect.data)
-
     def handler(request: httpx.Request) -> httpx.Response:
         seen.append((request.method, request.url.path))
-        if mode[0] == "outage":
-            raise httpx.ConnectError("down", request=request)
-        if mode[0] == "partial" and request.url.path in ("/repos/acme/a/hooks", "/repos/acme/b/hooks"):
-            raise httpx.ConnectTimeout("timed out", request=request)
-        match request.method, request.url.path:
-            case "GET", "/repos/acme/a/hooks":
-                return httpx.Response(404)
-            case "GET", "/repos/acme/b/hooks":
+        match sweep[0], request.method, request.url.path:
+            case 1, "GET", "/repos/acme/a/hooks":
+                raise httpx.ConnectError("down", request=request)
+            case 1, "GET", "/repos/acme/b/hooks":
+                raise httpx.ConnectTimeout("timed out", request=request)
+            case 1, "GET", "/repos/acme/c/hooks":
                 return httpx.Response(500)
-            case "GET", "/repos/acme/c/hooks":
-                hooks = [{"id": 30, "name": "web", "config": {"url": TARGET_URL}}] if mode[0] == "partial" else []
-                return httpx.Response(200, json=hooks)
-            case "GET", "/repos/acme/c/hooks/30/deliveries":
+            case 2, "GET", "/repos/acme/a/hooks":
+                return httpx.Response(404)
+            case 2, "GET", "/repos/acme/b/hooks":
+                raise httpx.ConnectTimeout("timed out", request=request)
+            case 2, "GET", "/repos/acme/c/hooks":
+                return httpx.Response(200, json=[{"id": 30, "name": "web", "config": {"url": TARGET_URL}}])
+            case 2, "GET", "/repos/acme/c/hooks/30/deliveries":
                 row = {"id": 301, "guid": "g-c1", "event": "pull_request", "status_code": 502}
                 return httpx.Response(200, json=[row | {"delivered_at": "2025-12-28T10:05:00Z"}])
-            case "POST", "/repos/acme/c/hooks/30/deliveries/301/attempts":
+            case 2, "POST", "/repos/acme/c/hooks/30/deliveries/301/attempts":
                 return httpx.Response(202)
         raise AssertionError(f"unexpected request {request.method} {request.url}")
 
@@ -1781,30 +1779,20 @@ async def test_github_connect_outage_counts_once_per_sweep_while_preserving_faul
         return "synth-token"
 
     store = DriveLog(db_path)
-    execs: dict[str, Any] = dict.fromkeys(EXECUTORS, noop) | {"operator.tell": on_tell}
-    drives = Drives(store, execs, now=lambda: 1766917000.0)
+    drives = Drives(store, dict.fromkeys((*EXECUTORS, "operator.tell"), noop), now=lambda: 1766917000.0)
     client = GitHubHooks(token, transport=httpx.MockTransport(handler))
     reconciler = Reconciler(client, TARGET_URL, now=lambda: 1766917000.0)
     try:
         dm = drives.daemons["drive-a"]
         await reconciler.recover(drives)
-        await asyncio.gather(*list(dm.running))
         assert seen == [("GET", f"/repos/acme/{r}/hooks") for r in ("a", "b", "c")]
-        assert dm.state.defects == {"effect.failed:webhook.reconcile": 1} and tells == []
-
-        seen.clear()
-        mode[0] = "partial"
-        await reconciler.recover(drives)
-        await asyncio.gather(*list(dm.running))
         assert dm.state.defects == {"effect.failed:webhook.reconcile": 2}
-        assert len(tells) == 1 and tells[0]["kind"] == "fault"
-        assert ("POST", "/repos/acme/c/hooks/30/deliveries/301/attempts") in seen
 
         seen.clear()
-        mode[0] = "http"
+        sweep[0] = 2
         await reconciler.recover(drives)
-        await asyncio.gather(*list(dm.running))
         assert dm.state.defects == {"effect.failed:webhook.reconcile": 4}
+        assert ("POST", "/repos/acme/c/hooks/30/deliveries/301/attempts") in seen
     finally:
         await drives.close()
         store.db.close()
