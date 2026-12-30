@@ -808,6 +808,63 @@ async def test_a_replayed_remote_start_with_a_claim_but_no_step_launches_that_st
     assert calls[3].startswith("step --detach --ttl 24h --id ccu-6-0 --stdin m-1")
 
 
+async def test_remote_ccu_defaults_to_installed_commit_for_workers_and_box_jobs_and_honors_override(
+    fakes: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setitem(PROFILES["role"], "builder", {"model": "opus", "effort": "high", "host": "remote"})
+    monkeypatch.setenv("FAKE_STREAM", str(SPRITE))
+    sha = "a1b2c3d4e5f60718293a4b5c6d7e8f9012345678"
+    direct = json.dumps(
+        {
+            "url": "file:///local/checkout",
+            "vcs_info": {"vcs": "git", "requested_revision": "main", "commit_id": sha.upper()},
+        }
+    )
+
+    class FakeDist:
+        def __init__(self, payload: str | None) -> None:
+            self.payload = payload
+
+        def read_text(self, name: str) -> str | None:
+            return self.payload if name == "direct_url.json" else None
+
+    monkeypatch.setattr(run, "distribution", lambda _name: FakeDist(direct))
+
+    state = Story()
+    state("owner.said", "C1/1.0", text="ship it", channel="C1")
+    state("judge.answered", "ask-1", question="route", lane="lane-a")
+    state("task", "ask-1", brief="build it", role="builder")
+    state("task", "ask-1", brief="check it", role=run.JOB, needs={"command": "echo ok", "host": run.BOX})
+
+    worker = Effect("run.start", {"run": "run-3", "role": "builder", "about": "task-3", "lane": "lane-a"})
+    job = Effect("run.start", {"run": "run-4", "role": run.JOB, "about": "task-4", "lane": "lane-a"})
+    assert (await run.start("10.0", worker, state.state))[0] == "run.started"
+    assert (await run.start("11.0", job, state.state))[0] == "run.started"
+    pinned = f"tool install -q -p 3.13 {run.CCU}@{sha}"
+    assert (fakes / "uv").read_text().splitlines() == [pinned, pinned]
+
+    override = "git+https://github.com/example/cc-unichat.git@override"
+    cfg = run.HOME / "config.toml"
+    base_cfg = cfg.read_text()
+    cfg.write_text(base_cfg + f'ccu = "{override}"\n')
+    assert (await run.start("12.0", worker, state.state))[0] == "run.started"
+    assert (await run.start("13.0", job, state.state))[0] == "run.started"
+    custom = f"tool install -q -p 3.13 {override}"
+    assert (fakes / "uv").read_text().splitlines()[2:] == [custom, custom]
+
+    cfg.write_text(base_cfg)
+    for payload in (
+        None,
+        json.dumps({"url": "file:///repo", "dir_info": {"editable": True}}),
+        json.dumps({"vcs_info": {"vcs": "git", "commit_id": "main"}}),
+        "{not-json",
+    ):
+        monkeypatch.setattr(run, "distribution", lambda _name, p=payload: FakeDist(p))
+        assert run.remote_ccu() == run.CCU
+    monkeypatch.setattr(run, "distribution", lambda name: (_ for _ in ()).throw(run.PackageNotFoundError(name)))
+    assert run.remote_ccu() == run.CCU
+
+
 async def test_a_refused_claim_ends_the_run_at_once_requeues_its_task_once_then_tells_the_lane_owner(
     fakes: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
