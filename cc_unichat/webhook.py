@@ -44,6 +44,9 @@ Delivery = NamedTuple(
 class HookError(RuntimeError): ...
 
 
+class HookConnectError(HookError): ...
+
+
 def _repo(repo: str) -> str:
     if not REPO_NAME.fullmatch(repo):
         raise ValueError(f"invalid repository name: {repo!r}")
@@ -133,7 +136,7 @@ class GitHubHooks:
             ) as client:
                 r = await client.request(method, path, headers=API_HEADERS | {"Authorization": f"Bearer {tok}"}, **kw)
         except httpx.HTTPError as err:
-            raise HookError(f"GitHub hooks API {method} /{path} failed: {type(err).__name__}") from None
+            raise HookConnectError(f"GitHub hooks API {method} /{path} failed: {type(err).__name__}") from None
         if not (200 <= r.status_code < 300):
             raise HookError(f"GitHub hooks API {method} /{path} failed with HTTP {r.status_code}")
         return r
@@ -246,13 +249,16 @@ class Reconciler:
         self._checked[repo] = started
 
     async def recover(self, daemon: Daemon | Drives, *, since: float | None = None) -> None:
+        outage = False
         for repo in _repos(daemon):
             if getattr(daemon, "_closing", False):
                 break
             try:
                 await self.recover_repo(repo, daemon=daemon, since=since)
             except HookError as err:
-                report_error(daemon, repo, err)
+                if not (outage and isinstance(err, HookConnectError)):
+                    report_error(daemon, repo, err)
+                outage |= isinstance(err, HookConnectError)
 
     def attach(self, daemon: Daemon | Drives, *, since: float | None = None) -> asyncio.Task[None]:
         pool = daemon.tasks if isinstance(daemon, Drives) else getattr(daemon, "running", None)
