@@ -67,6 +67,8 @@ test("trialDocument bundles local cc-ui/shadcn controls and CSS into opaque sand
   expect(srcdoc).not.toContain("--ui-muted-foreground");
   expect(srcdoc).toContain("--muted:#71717a");
   expect(srcdoc).toContain("--accent:#266b5c");
+  expect(srcdoc).not.toMatch(/@media\s*\(\s*prefers-color-scheme:\s*dark\s*\)/);
+  expect(srcdoc).not.toContain("color-scheme:dark");
   expect(srcdoc).not.toMatch(/<link\b|<script\s+src=/i);
   expect(srcdoc).not.toMatch(/https?:\/\/(cdn\.|unpkg\.com|esm\.sh|cdn\.jsdelivr\.net)/);
 
@@ -90,9 +92,11 @@ test("trialDocument bundles local cc-ui/shadcn controls and CSS into opaque sand
   // Execute the actual built sandbox runtime scripts and verify real controls + strict isolation
   const posted: unknown[] = [];
   const listeners = new Map<string, Array<(e: unknown) => void>>();
+  let darkToggles = 0;
+  let matchMediaCalls = 0;
   const docEl = {
     dataset: {} as Record<string, string>,
-    classList: { toggle: () => false },
+    classList: { toggle: () => { darkToggles += 1; return true; } },
     scrollWidth: 320,
     getBoundingClientRect: () => ({ height: 180 }),
   };
@@ -112,10 +116,12 @@ test("trialDocument bundles local cc-ui/shadcn controls and CSS into opaque sand
     fakeWin,
     fakeDoc,
     { error: () => {} },
-    undefined,
+    () => { matchMediaCalls += 1; return { matches: true, addEventListener: () => {} }; },
     undefined,
   );
 
+  expect(matchMediaCalls).toBe(0);
+  expect(darkToggles).toBe(0);
   expect(fakeWin.__ccuFrameId).toBeUndefined();
   const kit = fakeWin.kit as Record<string, unknown> & {
     esc: (s: string) => string;
