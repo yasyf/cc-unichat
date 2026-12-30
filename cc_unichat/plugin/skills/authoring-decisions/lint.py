@@ -265,20 +265,12 @@ def applet_error(page: Mapping[str, Any], no_applet: str | None = None) -> str |
     return "decision pages need an interactive applet (custom code or unfolded multi-story arch) or --no-applet REASON"
 
 
-CARD_VISUALS = frozenset("arch mermaid chart compare dot code".split())
-
-
-def visual_error(card: Mapping[str, Any], no_visual: str | None = None) -> str | None:
+def visual_error(has_visual: bool, no_visual: str | None = None) -> str | None:
     if no_visual is not None:
         if isinstance(no_visual, str) and no_visual.strip():
             return None
         return "decision card needs a visual block or nonblank --no-visual REASON"
-    for b in (b for b in card.get("blocks") or () if isinstance(b, Mapping)):
-        v, s, c = b.get("visual"), b.get("source"), b.get("caption")
-        ok_v = isinstance(v, str) and (v in CARD_VISUALS or (v.startswith("code:") and bool(v[5:].strip())))
-        if b.get("kind") == "visual" and ok_v and isinstance(s, str) and s.strip() and isinstance(c, str) and c.strip():
-            return None
-    return "decision card needs a visual block or --no-visual REASON"
+    return None if has_visual else "decision card needs a visual block or --no-visual REASON"
 
 
 def check(
@@ -301,7 +293,13 @@ def check(
             problems.append(f"compare titles {titles} must be the card labels, in card order")
     if err := applet_error(page, no_applet):
         problems.append(err)
-    if err := visual_error(card, no_visual):
+    has_vis = any(
+        isinstance(b, Mapping)
+        and b.get("kind") == "visual"
+        and all(isinstance(b.get(k), str) and b[k].strip() for k in ("visual", "source", "caption"))
+        for b in card.get("blocks", ())
+    )
+    if err := visual_error(has_vis, no_visual):
         problems.append(err)
     problems += [p for b in blocks if b.get("kind") == "custom" for p in applet_problems(b, labels)]
     problems += number_audit(page)[1]

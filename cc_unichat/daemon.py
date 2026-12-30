@@ -140,7 +140,7 @@ def prepare(
         return {k: v for k, v in data.items() if k in ("run", "ledger") and v is not None} | {"plan": plan}
     if (rule := reduce.RULES.get(kind)) and (why := rule(subjects, subject, data)) is not None:
         return why
-    return (kind == "page" and pages.decision_page_error(subjects, subject, data)) or data
+    return (kind == "page" and pages.decision_page_error(data, subjects=subjects, subject=subject)) or data
 
 
 async def draw_visuals(raw: Mapping[str, Any]) -> list[str]:
