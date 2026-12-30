@@ -727,7 +727,7 @@ async def durable_answers_for(brief: str, repo_name: str | None, drive_id: str) 
 
 
 JOB_PY = (
-    "import contextlib, json, os, signal, subprocess, sys, tempfile\n"
+    "import contextlib, json, os, re, signal, subprocess, sys, tempfile\n"
     "p, launching, stopped = None, False, []\n"
     "kw = dict(stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors='replace')\n"
     "def emit(c, **d): sys.exit(print(json.dumps({'type': 'result', 'exit': c, **d}), flush=True) or c)\n"
@@ -753,7 +753,7 @@ JOB_PY = (
     "        if stopped: sys.exit(143)\n"
     "        out = ''\n"
     "        for line in p.stdout or ():\n"
-    "            out = (out + line)[-32000:]\n"
+    "            out = (out + re.sub('[A-Za-z0-9+/=]{200,}', '[encoded data]', line))[-32000:]\n"
     "            print(json.dumps({'type': 'job.out', 'text': line.rstrip('\\r\\n')}), flush=True)\n"
     "        code = p.wait()\n"
     "    emit(code, subtype='success' if code == 0 else 'error', is_error=code != 0, result=out or f'exit {code}')\n"

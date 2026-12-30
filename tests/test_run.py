@@ -8345,6 +8345,15 @@ def test_a_job_ends_everything_its_command_started_when_it_exits_or_is_stopped(s
     assert not run.living(child)
 
 
+def test_a_jobs_result_leaves_encoded_data_to_its_stream() -> None:
+    blob = "Ab9/" * 1000
+    command = f"echo IMG 1 {blob}; echo verdict: pass"
+    done = subprocess.run([sys.executable, "-c", run.JOB_PY, command], capture_output=True, text=True, timeout=5)
+    *lines, result = map(json.loads, done.stdout.splitlines())
+    assert [e["text"] for e in lines] == [f"IMG 1 {blob}", "verdict: pass"]
+    assert result["result"] == "IMG 1 [encoded data]\nverdict: pass\n"
+
+
 def test_a_job_stopped_while_it_launches_ends_its_quiet_command(tmp_path: Path) -> None:
     pid = tmp_path / "pid"
     stop_inside_popen = (
