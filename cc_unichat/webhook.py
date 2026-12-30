@@ -101,8 +101,9 @@ def secret(home: Path, name: str = "webhook-secret", *, private: Path | None = N
             raise ValueError(f"secret file is empty: {legacy}")
         target.parent.mkdir(parents=True, exist_ok=True)
         flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
-        with suppress(FileExistsError), os.fdopen(os.open(target, flags, 0o600), "wb") as out:
-            out.write(val)
+        with suppress(FileExistsError):
+            with os.fdopen(os.open(target, flags, 0o600), "wb") as out:
+                out.write(val)
     if not (out_val := target.read_bytes().strip()):
         raise ValueError(f"secret file is empty: {target}")
     return out_val
@@ -174,7 +175,8 @@ class GitHubHooks:
             nxt = parse_qs(urlsplit(m.group(1)).query).get("cursor", [None])[0] if m else None
             if not batch or (since is not None and batch[-1].delivered_at < since) or not nxt or nxt in seen:
                 break
-            seen.add(cursor := nxt)
+            seen.add(nxt)
+            cursor = nxt
         return out
 
     def _delivery(self, x: Mapping[str, Any]) -> Delivery:
@@ -222,8 +224,9 @@ class Reconciler:
         now: Callable[[], float] = time.time, lookback: float = DOWNTIME_LOOKBACK,
     ) -> None:
         _https(target_url)
-        self.service, self.target_url, self._checked = service, target_url.strip(), dict[str, float]()
+        self.service, self.target_url = service, target_url.strip()
         self.events, self._now, self._lookback = tuple(sorted(set(events))), now, lookback
+        self._checked = dict[str, float]()
 
     async def _owned(self, repo: str) -> Hook | None:
         owned = [h for h in await self.service.list_hooks(repo) if owns(h, self.target_url)]
@@ -234,26 +237,31 @@ class Reconciler:
     async def recover_repo(
         self, repo: str, *, daemon: Daemon | Drives | None = None, since: float | None = None
     ) -> None:
-        if (owned := await self._owned(repo := _repo(repo))) is None:
+        repo = _repo(repo)
+        if (owned := await self._owned(repo)) is None:
             return
         started = self._now()
         cut = self._checked.get(repo, started - self._lookback) if since is None else since
         missed = _missed(await self.service.list_deliveries(repo, owned.id, since=cut), cut, frozenset(self.events))
         seen = logged_guids(daemon, repo, [d.guid for d in missed if d.guid]) if missed else set()
-        for d in (d for d in missed if d.guid and d.guid not in seen):
-            await self.service.redeliver(repo, owned.id, d.id)
+        for d in missed:
+            if d.guid and d.guid not in seen:
+                await self.service.redeliver(repo, owned.id, d.id)
         self._checked[repo] = started
 
     async def recover(self, daemon: Daemon | Drives, *, since: float | None = None) -> None:
+        connect_reported = False
         for repo in _repos(daemon):
             if getattr(daemon, "_closing", False):
                 break
             try:
                 await self.recover_repo(repo, daemon=daemon, since=since)
             except HookError as err:
-                report_error(daemon, repo, err)
                 if isinstance(err, HookConnectError):
-                    break
+                    if connect_reported:
+                        continue
+                    connect_reported = True
+                report_error(daemon, repo, err)
 
     def attach(self, daemon: Daemon | Drives, *, since: float | None = None) -> asyncio.Task[None]:
         pool = daemon.tasks if isinstance(daemon, Drives) else getattr(daemon, "running", None)
@@ -298,7 +306,8 @@ async def configure(
         key = secret(home, private=private, create=not target)
     if not target:
         return key, None
-    return key, Reconciler(service or GitHubHooks(api_url=str(wh.get("api_url") or GITHUB_API)), target)
+    svc = service or GitHubHooks(api_url=str(wh.get("api_url") or GITHUB_API))
+    return key, Reconciler(svc, target)
 
 
 def facts(event: str, payload: Mapping[str, Any]) -> dict[str, Any] | None:

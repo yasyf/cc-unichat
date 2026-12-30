@@ -1748,7 +1748,7 @@ async def test_github_connect_outage_counts_once_per_sweep_while_preserving_faul
     init.db.commit()
     init.db.close()
 
-    mode, seen, tells = ["connect"], list[tuple[str, str]](), list[Mapping[str, Any]]()
+    mode, seen, tells = ["outage"], list[tuple[str, str]](), list[Mapping[str, Any]]()
 
     async def noop(*_: Any) -> None:
         return None
@@ -1758,9 +1758,9 @@ async def test_github_connect_outage_counts_once_per_sweep_while_preserving_faul
 
     def handler(request: httpx.Request) -> httpx.Response:
         seen.append((request.method, request.url.path))
-        if mode[0] == "connect":
+        if mode[0] == "outage":
             raise httpx.ConnectError("down", request=request)
-        if mode[0] == "timeout":
+        if mode[0] == "partial" and request.url.path in ("/repos/acme/a/hooks", "/repos/acme/b/hooks"):
             raise httpx.ConnectTimeout("timed out", request=request)
         match request.method, request.url.path:
             case "GET", "/repos/acme/a/hooks":
@@ -1768,16 +1768,11 @@ async def test_github_connect_outage_counts_once_per_sweep_while_preserving_faul
             case "GET", "/repos/acme/b/hooks":
                 return httpx.Response(500)
             case "GET", "/repos/acme/c/hooks":
-                return httpx.Response(200, json=[{"id": 30, "name": "web", "config": {"url": TARGET_URL}}])
+                hooks = [{"id": 30, "name": "web", "config": {"url": TARGET_URL}}] if mode[0] == "partial" else []
+                return httpx.Response(200, json=hooks)
             case "GET", "/repos/acme/c/hooks/30/deliveries":
-                row = {
-                    "id": 301,
-                    "guid": "g-c1",
-                    "event": "pull_request",
-                    "status_code": 502,
-                    "delivered_at": "2025-12-28T10:05:00Z",
-                }
-                return httpx.Response(200, json=[row])
+                row = {"id": 301, "guid": "g-c1", "event": "pull_request", "status_code": 502}
+                return httpx.Response(200, json=[row | {"delivered_at": "2025-12-28T10:05:00Z"}])
             case "POST", "/repos/acme/c/hooks/30/deliveries/301/attempts":
                 return httpx.Response(202)
         raise AssertionError(f"unexpected request {request.method} {request.url}")
@@ -1794,23 +1789,22 @@ async def test_github_connect_outage_counts_once_per_sweep_while_preserving_faul
         dm = drives.daemons["drive-a"]
         await reconciler.recover(drives)
         await asyncio.gather(*list(dm.running))
-        assert seen == [("GET", "/repos/acme/a/hooks")]
+        assert seen == [("GET", f"/repos/acme/{r}/hooks") for r in ("a", "b", "c")]
         assert dm.state.defects == {"effect.failed:webhook.reconcile": 1} and tells == []
 
         seen.clear()
-        mode[0] = "timeout"
+        mode[0] = "partial"
         await reconciler.recover(drives)
         await asyncio.gather(*list(dm.running))
-        assert seen == [("GET", "/repos/acme/a/hooks")]
         assert dm.state.defects == {"effect.failed:webhook.reconcile": 2}
         assert len(tells) == 1 and tells[0]["kind"] == "fault"
+        assert ("POST", "/repos/acme/c/hooks/30/deliveries/301/attempts") in seen
 
         seen.clear()
-        mode[0] = "mixed"
+        mode[0] = "http"
         await reconciler.recover(drives)
         await asyncio.gather(*list(dm.running))
         assert dm.state.defects == {"effect.failed:webhook.reconcile": 4}
-        assert ("POST", "/repos/acme/c/hooks/30/deliveries/301/attempts") in seen
     finally:
         await drives.close()
         store.db.close()
