@@ -3198,10 +3198,11 @@ async def test_pre_transfer_legacy_worker_calls_without_drive_through_adoption(
             # Conflicting explicit drive on remote HTTP /box is refused 403.
             assert (await http_post_full(tport, "/box", {"drive": ask_a, "command": "echo no"}, None, origin=""))[0] == 403
             # Paused owning drive refuses remote HTTP /box 403.
-            carried_store.pause(ask_b)
+            pause_req = {"drive": ask_b, "kind": "drive.paused", "subject": ask_b, "data": {"why": "paused"}}
+            assert "seq" in drives.answer(pause_req)
             c_pbox, _, b_pbox = await http_post_full(tport, "/box", {"command": "echo paused"}, None, origin="")
             assert c_pbox == 403 and b"paused" in b_pbox
-            carried_store.resume(ask_b)
+            assert "seq" in drives.answer({"drive": ask_b, "kind": "drive.resumed", "subject": ask_b, "data": {}})
 
             # 4. Strict refusals: missing drive without run, conflicting explicit drive, ambiguity, closed run.
             assert ccu.local_read({"kind": "show", "subject": "lane-a", "data": {}}, carried_home)[1] == "drive id is required"
@@ -3246,6 +3247,118 @@ async def test_pre_transfer_legacy_worker_calls_without_drive_through_adoption(
         await pi.terminate_residents(home)
         for p in (home / "runs").glob("*.pid"):
             await pi.terminate_group(_run.read_pid(p))
+
+
+@pytest.mark.anyio
+async def test_paused_drive_keeps_remote_box_403_across_inflight_owner_completions(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    start_entered, allow_start = asyncio.Event(), asyncio.Event()
+    follow_entered, allow_follow = asyncio.Event(), asyncio.Event()
+    owner_started, owner_ended = asyncio.Event(), asyncio.Event()
+    owner_stream = tmp_path / "owner-b.jsonl"
+    owner_stream.write_text('{"type":"ccu.start","host":"local","driver":"pi"}\n')
+
+    async def start_run(_eid: str, effect: Effect, _state: State) -> Any:
+        role, rid = effect.data.get("role"), effect.data["run"]
+        if role == "owner" and effect.data.get("lane") == "lane-b":
+            start_entered.set()
+            await allow_start.wait()
+            info = {"host": "local", "driver": "pi", "session": "sid-b", "stream": str(owner_stream), "pid": 1}
+            return "run.started", rid, info
+        if role == "job":
+            p = tmp_path / f"{rid}.jsonl"
+            p.write_text(
+                '{"type":"ccu.start","host":"local"}\n'
+                '{"type":"job.out","text":"remote-box-ok"}\n'
+                '{"type":"ccu.exit","code":0}\n'
+            )
+            return "run.started", rid, {"host": "local", "stream": str(p)}
+        return None
+
+    async def follow_run(_eid: str, effect: Effect, state: State) -> Any:
+        rid = effect.data["run"]
+        if state[rid].role == "owner" and state[rid].lane == "lane-b":
+            follow_entered.set()
+            await allow_follow.wait()
+            return "run.ended", rid, {"outcome": "ok"}
+        if state[rid].role == "job":
+            return "run.ended", rid, {"outcome": "ok", "result": "0"}
+        return None
+
+    async def noop(*_: Any) -> None:
+        return None
+
+    execs = {
+        "run.start": start_run,
+        "run.follow": follow_run,
+        **{k: noop for k in ("publish", "react", "judge", "title", "cci.follow", "cci.reads", "operator.tell")},
+    }
+    store = log.DriveLog(tmp_path / "drives.db")
+    drives = Drives(store, execs, slots=PhysicalSlots(local=4, jobs=2))
+    channel = web.Web(drives, owner="owner@example.test")
+
+    async def fake_whois(*_a: str) -> str:
+        peer = {"Node": {"Name": "ws-beta.example.invalid."}, "UserProfile": {"LoginName": "tagged-devices"}}
+        return json.dumps(peer)
+
+    monkeypatch.setattr(web, "run", fake_whois)
+    da, db = drives.open("ask-a"), drives.open("ask-b")
+    da.submit("lane.configured", "lane-a", {"channel": "C1"})
+    da.submit("lane.asked", "lane-a", {"text": "alpha"})
+    db.submit("lane.configured", "lane-b", {"channel": "C2"})
+    db.submit("lane.asked", "lane-b", {"text": "beta"})
+    ask_b = next(a.id for a in db.state.of(Ask))
+    owner_b = next(r.id for r in db.state.live(Run) if r.role == "owner")
+    db.submit("task", ask_b, {"brief": "remote work", "role": "builder"})
+    rem_run = next(r.id for r in db.state.live(Run) if r.role == "builder")
+    rem_start = next(eid for eid, e in db.log.pending("run.start") if e.data["run"] == rem_run)
+    rem_info = {"host": "bx-rem", "workspace": "ws-beta", "stream": str(tmp_path / "rem.jsonl"), "pid": 2}
+    db.submit("run.started", rem_run, rem_info, done=rem_start)
+    db.watchers.append(
+        lambda _b, _a, ev: (
+            owner_started.set() if ev.kind == "run.started" and ev.subject == owner_b else None,
+            owner_ended.set() if ev.kind == "run.ended" and ev.subject == owner_b else None,
+        )
+    )
+    await channel.listen(port=0)
+    assert channel._loop is not None
+    serving = asyncio.start_server(lambda r, w: channel.handle(r, w, False), "127.0.0.1", 0)
+    tailnet_srv = await asyncio.wrap_future(asyncio.run_coroutine_threadsafe(serving, channel._loop))
+    channel._servers.append(tailnet_srv)
+    tport = tailnet_srv.sockets[0].getsockname()[1]
+    pause_b = {"drive": "ask-b", "kind": "drive.paused", "subject": ask_b, "data": {"why": "paused"}}
+    resume_b = {"drive": "ask-b", "kind": "drive.resumed", "subject": ask_b, "data": {}}
+    try:
+        await asyncio.wait_for(start_entered.wait(), 5.0)
+        # Pause via authoritative drive.paused while lane-b owner run.start is in flight.
+        assert "seq" in drives.answer(pause_b)
+        allow_start.set()
+        await asyncio.wait_for(owner_started.wait(), 5.0)
+        assert db.state["lane-b"].paused == "paused" and store.paused("ask-b")
+        c_p1, _, b_p1 = await http_post_full(tport, "/box", {"command": "echo paused-1"}, None, origin="")
+        assert c_p1 == 403 and b"paused" in b_p1
+
+        # Resume to enter run.follow, then pause again before run.ended commits via _completing(done).
+        assert "seq" in drives.answer(resume_b)
+        await asyncio.wait_for(follow_entered.wait(), 5.0)
+        assert "seq" in drives.answer(pause_b)
+        allow_follow.set()
+        await asyncio.wait_for(owner_ended.wait(), 5.0)
+        assert db.state["lane-b"].paused == "paused" and store.paused("ask-b")
+        c_p2, _, b_p2 = await http_post_full(tport, "/box", {"command": "echo paused-2"}, None, origin="")
+        assert c_p2 == 403 and b"paused" in b_p2
+        wrong = {"drive": "ask-a", "command": "echo wrong"}
+        assert (await http_post_full(tport, "/box", wrong, None, origin=""))[0] == 403
+
+        # Resuming restores valid pre-transfer adoption POST /box without explicit drive.
+        assert "seq" in drives.answer(resume_b)
+        c_ok, _, b_ok = await http_post_full(tport, "/box", {"command": "echo remote-box-ok"}, None, origin="")
+        assert c_ok == 200 and b"ccu box: following task-" in b_ok and b"remote-box-ok\nexit 0\n" in b_ok
+    finally:
+        await channel.close()
+        await drives.close()
+        store.db.close()
 
 
 @pytest.mark.anyio
