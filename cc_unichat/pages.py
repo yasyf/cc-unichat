@@ -61,18 +61,16 @@ def live_list_block(block: Mapping[str, Any]) -> bool:
     if kind in LIVE_LISTS:
         return True
     if kind in STATIC_LISTS:
-        if block.get("scope") or block.get("items"):
-            return True
         vals = block.get(STATIC_LISTS[kind])
-        if not (isinstance(vals, list | tuple) and vals):
-            return True
-        return kind in ("progress", "path") and any(isinstance(s, Mapping) and (s.get("items") or s.get("orders")) for s in vals)
-    if kind == "run":
-        has_inline = any(block.get(k) is not None for k in ("result", "status")) or any(
-            isinstance(block.get(k), list | tuple) and block[k] for k in ("steps", "produced")
+        return bool(block.get("scope") or block.get("items")) or not (isinstance(vals, list | tuple) and vals) or (
+            kind in ("progress", "path") and any(isinstance(s, Mapping) and (s.get("items") or s.get("orders")) for s in vals)
         )
-        return bool(block.get("scope")) or not has_inline
-    return False
+    if kind != "run":
+        return False
+    has_inline = any(block.get(k) is not None for k in ("result", "status")) or any(
+        isinstance(block.get(k), list | tuple) and block[k] for k in ("steps", "produced")
+    )
+    return bool(block.get("scope")) or not has_inline
 
 
 def live_list_error(raw: Mapping[str, Any]) -> str | None:
@@ -439,28 +437,18 @@ def interactive_block(block: Mapping[str, Any]) -> bool:
     )
 
 
-def is_decision_target(*, about: str | None = None, page: str | None = None, subjects: Mapping[str, Subject] | None = None) -> bool:
-    key = page or about
-    if not key:
-        return False
-    if key.startswith(("page-dec-", "dec-")):
-        return True
-    if subjects is None:
-        return False
-    sub = subjects.get(key)
-    return (
-        (not page and type(sub) is Decision)
-        or (isinstance(sub, Page) and (sub.id.startswith("page-dec-") or type(subjects.get(sub.about)) is Decision))
-        or (bool(page) and type(subjects.get(key.removeprefix("page-"))) is Decision)
-    )
-
-
 def decision_applet_error(raw: Mapping[str, Any], *, about: str | None = None, page: str | None = None, no_applet: Any = None, subjects: Mapping[str, Subject] | None = None) -> str | None:
-    if no_applet is not None and not (isinstance(no_applet, str) and no_applet.strip()):
+    reason = no_applet.strip() if isinstance(no_applet, str) else ""
+    if no_applet is not None and not reason:
         return "--no-applet requires a nonblank reason explaining why this decision page has no interactive applet"
-    if not is_decision_target(about=about, page=page, subjects=subjects) or (isinstance(no_applet, str) and no_applet.strip()):
-        return None
-    if any(isinstance(b, Mapping) and interactive_block(b) for b in raw.get("blocks") or ()):
+    key, sub = (page or about), (subjects.get(page or about) if subjects is not None and (page or about) else None)
+    is_dec = bool(key) and (
+        key.startswith(("page-dec-", "dec-"))
+        or (not page and type(sub) is Decision)
+        or (isinstance(sub, Page) and (sub.id.startswith("page-dec-") or type(subjects.get(sub.about)) is Decision))
+        or (bool(page) and subjects is not None and type(subjects.get(key.removeprefix("page-"))) is Decision)
+    )
+    if not is_dec or reason or any(isinstance(b, Mapping) and interactive_block(b) for b in raw.get("blocks") or ()):
         return None
     return (
         "decision pages require an interactive applet (a custom block with nonblank code, or an unfolded arch "
@@ -491,11 +479,9 @@ def check(raw: Mapping[str, Any], *, allow_live: bool = False, about: str | None
     ids = [b["id"] for b in raw["blocks"] if "id" in b]
     if dup := next((id for i, id in enumerate(ids) if id in ids[:i]), None):
         raise doc.DocError(f"duplicate block id {dup!r}")
-    if not allow_live and (why := live_list_error(raw)):
+    if why := (None if allow_live else live_list_error(raw)) or decision_applet_error(raw, about=about, page=page, no_applet=no_applet):
         raise doc.DocError(why)
     decision_numbers(raw)
-    if why := decision_applet_error(raw, about=about, page=page, no_applet=no_applet):
-        raise doc.DocError(why)
 
 
 def url(id: str, drive: str | None = None) -> str:

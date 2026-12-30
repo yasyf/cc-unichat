@@ -117,8 +117,8 @@ Nothing is sent. The owner had already picked staging first, with no rush to shi
 <example label="before: a decision page that held all the evidence">
 Under the card, ten blocks: the question restated, three lines of the owner's own message pasted whole, an eight-row table of every measure, a second table of where the time went, a paragraph on which code was timed, a six-row table of open items and links to the raw results.
 </example>
-<example label="after: lead with the choice and interactive trial, fold supporting evidence">
-Under the card: lead with the choice and an interactive trial applet (or multi-story `arch` diagram) where tapping each option immediately shows its own picture and outcome; what could overturn the pick (`risk`); and supporting comparisons, measurements and quotes folded (`fold: true`) with one link to the raw results.
+<example label="after: choice first, trial applet, folded evidence">
+Under the card: lead with the choice and an interactive applet (or multi-story `arch`) where each option shows its own picture and outcome at once, `risk` for what overturns the pick, and folded (`fold: true`) evidence with one results link.
 </example>
 </examples>
 
@@ -148,7 +148,7 @@ A decision card: the question as its title, one line on what changed, a picture 
 ```
 </example>
 
-The decision page behind that card. The card with its buttons draws at the top; below it, `glance`, an interactive multi-story `arch` diagram of today against the pick (use a `custom` trial applet whenever options have distinct UI, timing or parameter outcomes to try), `risk` for what could overturn it, and supporting comparison, binding quote and measurements folded (`fold: true`) so evidence never buries the choice:
+The decision page behind that card: card buttons at top, `glance`, an interactive multi-story `arch` diagram (or `custom` trial applet for interactive options), `risk`, and folded supporting comparison, quote and measurements:
 
 <example label="decision page">
 ```json
