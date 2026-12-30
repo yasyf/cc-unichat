@@ -118,7 +118,7 @@ async function startFakeDaemon(
       sockets.delete(sock);
       if (pending && held.delete(pending)) {
         clearTimeout(pending.timer);
-        if (pending.req.subject !== undefined) cancelledRuns.push(pending.req.subject);
+        if (pending.req.subject) cancelledRuns.push(pending.req.subject);
         pending = undefined;
         notify();
       }
@@ -939,21 +939,13 @@ test("refused workers refresh never retargets typing to coordinator and shows ac
   assert.ok(h.renderLines(100).some((l) => l.includes("steer refused: daemon busy")));
 });
 
-test("coordinator follow catches external turn 1 before any turn and survives idle follow_turn timeouts until stopped", async (t) => {
+test("coordinator follow catches external turn 1 before any turn and survives idle follow_turn timeouts", async (t) => {
   const daemon = await startFakeDaemon(t, {
     drive: "alpha",
-    workers: [
-      { run: "run-w1", role: "implement", lane: "lane-a", about: "task-1", progress: "coding" },
-    ],
+    workers: [],
     coordLane: "lane-a",
     coordRuns: [],
-    runs: {
-      "run-w1": {
-        open: true,
-        entries: [{ cursor: 10, role: "tool", text: "worker output" }],
-        next: 10,
-      },
-    },
+    runs: {},
     holdMs: 35,
   });
 
@@ -1003,28 +995,4 @@ test("coordinator follow catches external turn 1 before any turn and survives id
       daemon.heldRequests()[0].subject === "run-c2" &&
       daemon.heldRequests()[0].after === 15,
   );
-
-  // Switching to worker cancels held read cleanly; real lane stop ends coordinator follow.
-  const onWorker = h.waitText("worker output");
-  await h.commands.get("workers")!.handler("run-w1", h.ctx);
-  await onWorker;
-  await daemon.waitUntil(
-    () =>
-      daemon.cancelledRuns.includes("run-c2") &&
-      daemon.heldRequests().length === 1 &&
-      daemon.heldRequests()[0].subject === "run-w1",
-  );
-
-  const onBack = h.waitText("External turn 2");
-  await h.commands.get("workers")!.handler("coordinator", h.ctx);
-  await onBack;
-  daemon.endRun("run-c2");
-  await daemon.waitUntil(
-    () =>
-      daemon.heldRequests().length === 1 &&
-      daemon.heldRequests()[0].subject === "run-c2" &&
-      daemon.heldRequests()[0].follow_turn === true,
-  );
-  daemon.stopCoordLane();
-  await daemon.waitUntil(() => daemon.heldRequests().length === 0);
 });

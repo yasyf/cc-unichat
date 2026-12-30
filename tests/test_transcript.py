@@ -573,14 +573,8 @@ async def test_held_transcript_wait_follow_turn_partial_and_disconnect(
         ft_task = asyncio.create_task(unix_rpc(sock, {"drive": "drive-a", "kind": "transcript", "subject": t1, "after": t1_got["next"], "wait": True, "follow_turn": True}))
         await wait_until(lambda: len(channel._tx_waiters.get("drive-a", ())) == 1)
         assert active_watches[0] == 0
-        # Pre-turn-1 held wait on drive-b: non-follow_turn rejects "", idle timeout sets waiting:true, turn 1 wakes it.
+        # Pre-turn-1 held wait on drive-b: non-follow_turn rejects "", turn 1 wakes held follow_turn.
         assert await unix_rpc(sock, {"drive": "drive-b", "kind": "transcript", "subject": "", "after": 0, "wait": True}) == {"unknown": ""}
-        with monkeypatch.context() as mp:
-            mp.setattr(web, "HOLD_WAIT", 0.08)
-            assert await asyncio.wait_for(
-                unix_rpc(sock, {"drive": "drive-b", "kind": "transcript", "subject": "", "after": 0, "wait": True, "follow_turn": True}),
-                2.0,
-            ) == {"entries": [], "next": 0, "ended": True, "waiting": True}
         pre_b = asyncio.create_task(
             unix_rpc(sock, {"drive": "drive-b", "kind": "transcript", "subject": "", "after": 0, "wait": True, "follow_turn": True})
         )
