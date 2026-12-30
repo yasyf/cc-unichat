@@ -45,18 +45,6 @@ export function DashboardApp() {
 
   return (
     <>
-      <div className="preview-banner border-b border-[var(--warn-border)] bg-[var(--warn-bg)] text-[var(--warn-fg)]" role="region" aria-label="Preview notice">
-        <div className="container preview-banner-inner mx-auto flex min-h-[1.625rem] w-full max-w-[70rem] items-center gap-2 px-2.5 py-0.5 sm:min-h-[1.875rem] sm:px-4 sm:py-1">
-          <svg className="preview-icon size-4 shrink-0" aria-hidden="true" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round">
-            <rect x="3.25" y="7.25" width="9.5" height="6.5" rx="1.5" />
-            <path d="M5.5 7.25V5.25a2.5 2.5 0 0 1 5 0v2" />
-          </svg>
-          <p className="preview-banner-text m-0 text-[0.78125rem] font-semibold tracking-tight sm:text-[0.8125rem]">
-            Private preview — answers stay here
-          </p>
-        </div>
-      </div>
-
       <DriveHeader {...board.headerProps} />
       <KeyboardShortcuts board={board} />
 

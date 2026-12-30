@@ -392,7 +392,7 @@ export function DecisionPanel({
   let cardBody: React.ReactNode;
   if (drivesError) cardBody = stateCard("error-state", "Unable to load drives", drivesError, onRetryLoad);
   else if (loading) cardBody = <p className="muted-state m-0 text-sm text-muted-foreground">Loading drive…</p>;
-  else if (!hasDrives) cardBody = stateCard("empty-state", "No drives available", "No drives are reported by this preview server yet.");
+  else if (!hasDrives) cardBody = stateCard("empty-state", "No drives available", "No drives are reported by this dashboard yet.");
   else if (driveError) cardBody = stateCard("error-state", "Could not load drive", driveError, onRetryLoad);
   else if (!activeDecision || !view || !slots) {
     cardBody = stateCard(

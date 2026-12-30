@@ -516,13 +516,13 @@ export function useBoard() {
         }
       } catch (err) {
         if (isAbort(err) || !rt.mounted || seq !== rt.driveFetchSeq || driveId !== s.selectedDriveId || (fromStream && s.driveData)) return;
-        patch({ driveLoading: false, driveError: "Could not load this drive. Check the preview server and try again.", ...(preserveNotice ? {} : { pendingRetry: null, notice: null }) });
+        patch({ driveLoading: false, driveError: "Could not load this drive. Check the dashboard server and try again.", ...(preserveNotice ? {} : { pendingRetry: null, notice: null }) });
         return;
       }
       if (!rt.mounted || seq !== rt.driveFetchSeq || driveId !== s.selectedDriveId) return;
       if (!result.ok || !isRecord(result.data)) {
         if (fromStream && s.driveData) return;
-        const msg = result.status === 404 ? "This drive was not found in the preview." : `Could not load this drive (HTTP ${result.status}).`;
+        const msg = result.status === 404 ? "This drive was not found." : `Could not load this drive (HTTP ${result.status}).`;
         patch({ driveLoading: false, driveError: msg, ...(preserveNotice ? {} : { pendingRetry: null, notice: null }) });
         return;
       }
@@ -607,7 +607,7 @@ export function useBoard() {
           next.selectedDecisionId = recent.id;
           if (retrySaved) {
             next.pendingRetry = null;
-            next.notice = { kind: "saved", text: `Saved privately for “${recent.title || recent.id}” — “${recent.answer}” (receipt #${recent.answer_seq})`, receipt: recent.answer_seq };
+            next.notice = { kind: "saved", text: `Saved for “${recent.title || recent.id}” — “${recent.answer}” (receipt #${recent.answer_seq})`, receipt: recent.answer_seq };
           }
         } else if (nextId) {
           next.selectedDecisionId = nextId;
@@ -707,12 +707,12 @@ export function useBoard() {
       const source = decision ?? s.driveData?.decisions.find((d) => d.id === payload.id) ?? null;
       const question = nonEmptyText(source?.title) || payload.id;
       const flight: InFlightAction = { kind: "answer", payload };
-      patch({ inFlight: flight, pendingRetry: null, notice: { kind: "pending", text: `Saving “${label}” privately…` } });
+      patch({ inFlight: flight, pendingRetry: null, notice: { kind: "pending", text: `Saving “${label}”…` } });
 
       const result = await postJson("/api/answers", payload);
       if (!rt.mounted || s.selectedDriveId !== payload.drive) { finishSubmit(flight); return; }
       if (!result) {
-        patch({ pendingRetry: { payload, label }, notice: { kind: "error", text: `Could not confirm private save for “${label}”. Retry uses the same request ID so it will not double-save.` } });
+        patch({ pendingRetry: { payload, label }, notice: { kind: "error", text: `Could not confirm save for “${label}”. Retry uses the same request ID so it will not double-save.` } });
       } else if (result.status === 200) {
         const d = result.data;
         const serverLabel = nonEmptyText(d?.label);
@@ -724,14 +724,14 @@ export function useBoard() {
               drive: payload.drive, id: payload.id, decision: source ? { ...source } : { id: payload.id, title: question },
               title: question, label: serverLabel, option_id: payload.option_id, answer_seq: d.receipt, undo_until: undefined, delivered_at: null,
             },
-            notice: { kind: "saved", text: `Saved privately for “${question}” — “${serverLabel}” (receipt #${d.receipt})`, receipt: d.receipt },
+            notice: { kind: "saved", text: `Saved for “${question}” — “${serverLabel}” (receipt #${d.receipt})`, receipt: d.receipt },
           });
           await refreshCurrentDrive(payload.drive, { preserveNotice: true, keepDecisionId: payload.id });
           if (rt.mounted && s.selectedDriveId === payload.drive && getRetained()?.id === payload.id) s.scrollReceiptSeq += 1;
           finishSubmit(flight);
           return;
         }
-        patch({ pendingRetry: { payload, label }, notice: { kind: "error", text: `Private save acknowledgement was missing or mismatched for “${label}”. Retry uses the same request ID.` } });
+        patch({ pendingRetry: { payload, label }, notice: { kind: "error", text: `Save acknowledgement was missing or mismatched for “${label}”. Retry uses the same request ID.` } });
       } else if (result.status === 409) {
         rt.streamPendingDriveId = null;
         const text = result.data?.error === "conflict"
@@ -746,7 +746,7 @@ export function useBoard() {
       } else if (result.status >= 400 && result.status < 500) {
         patch({ pendingRetry: null, notice: { kind: "error", text: `Answer was rejected (HTTP ${result.status}). Refresh and try again.` } });
       } else {
-        patch({ pendingRetry: { payload, label }, notice: { kind: "error", text: `Server returned HTTP ${result.status} — private save not confirmed for “${label}”. Retry uses the same request ID.` } });
+        patch({ pendingRetry: { payload, label }, notice: { kind: "error", text: `Server returned HTTP ${result.status} — save not confirmed for “${label}”. Retry uses the same request ID.` } });
       }
       finishSubmit(flight);
     };
@@ -893,7 +893,7 @@ export function useBoard() {
       try { result = await fetchJson<Record<string, unknown>>(linkedPageJsonUrl(drive !== null ? driveId : null, id), { signal: ac?.signal }); }
       catch (err) {
         if (isAbort(err) || !rt.mounted || seq !== rt.linkedPageSeq || s.route.kind !== "page") return;
-        patch({ linkedPage: { driveId, pageId: id, loading: false, status: 0, data: null, error: "Could not load this page. Check the preview server and try again." } });
+        patch({ linkedPage: { driveId, pageId: id, loading: false, status: 0, data: null, error: "Could not load this page. Check the dashboard server and try again." } });
         return;
       }
       const curDrive = s.route.kind === "page" && s.route.drive !== null ? safeDecode(s.route.drive) : null;
