@@ -338,8 +338,8 @@ def slotless(state: State, task: Task, *, occ: Mapping[str | None, list[tuple[st
     return [state[id] for id in held] if ids == set(held) else []
 
 
-def installed() -> bool:
-    pinned = json.loads((SITE / "package.json").read_text())["dependencies"]["cc-ui"].rpartition("#v")[2]
+def installed(site: Path | None = None) -> bool:
+    pinned = json.loads(((site or SITE) / "package.json").read_text())["dependencies"]["cc-ui"].rpartition("#v")[2]
     return (got := MODULES / "cc-ui/package.json").is_file() and json.loads(got.read_text())["version"] == pinned
 
 
