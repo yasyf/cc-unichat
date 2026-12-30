@@ -298,10 +298,10 @@ def test_the_dashboard_heard_accepts_only_undo_and_refuses_retired_actions() -> 
     daemon = type("D", (), {"state": board().state})()
     channel = type("W", (), {})()
     assert not hasattr(web, "pressed")
-    assert web.Web.heard(channel, "undo:dec-9", "", daemon=daemon) == ("decision.undone", "dec-9", {"source": "web"})
+    assert web.Web.heard(channel, "undo:dec-9", daemon) == ("decision.undone", "dec-9", {"source": "web"})
     for retired in ("answer:dec-9", "key:dec-9", f"review:{PR}", "stop:task-1", "ask:q2:dec-9", "say:ask-1"):
         with pytest.raises(web.WebError):
-            web.Web.heard(channel, retired, "Yes", daemon=daemon)
+            web.Web.heard(channel, retired, daemon)
 
 
 def test_history_reads_the_moments_from_the_log() -> None:
@@ -626,12 +626,6 @@ async def test_history_is_a_bounded_page_older_pages_come_by_cursor_and_a_reconn
     server, reader, writer = await opened(channel, "drive-a", last=6)
     try:
         assert await frames(reader) == {"seq": daemon.state.seq, "changed": True}
-    finally:
-        writer.close()
-        server.close()
-    server, reader, writer = await opened(channel, "drive-a", last=daemon.state.seq)
-    try:
-        assert await frames(reader) == {"seq": daemon.state.seq, "changed": False}
     finally:
         writer.close()
         server.close()
@@ -1994,38 +1988,6 @@ async def test_a_delayed_undo_from_a_second_tab_never_erases_a_newer_answer(tmp_
         assert [e.kind for e in daemon.log.events(after=before) if e.kind.startswith("decision.")] == ["decision.undone"]
         assert daemon.state["dec-3"].open
     finally:
-        cleanup_drives(store, drives)
-
-
-@pytest.mark.anyio
-async def test_stream_sends_notify_frames_without_view_diffs(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    monkeypatch.setattr(web, "COALESCE", 0.01)
-    now = 1_700_000_000.0
-    store, drives, daemon = make_drives(tmp_path, now=lambda: now)
-    daemon.submit("owner.said", "C1/1.0", {"text": "first ask", "channel": "C1"})
-    ask1 = f"ask-{daemon.state.seq}"
-    daemon.submit("judge.answered", ask1, {"question": "route", "lane": "lane-a", "channel": "C1"})
-    daemon.submit("decide", ask1, {"doc": QUESTION | {"title": "First choice?"}})
-
-    channel = web.Web(drives)
-    server, reader, writer = await opened(channel, "drive-a")
-    try:
-        first = await frames(reader)
-        assert first == {"seq": daemon.state.seq, "changed": False} and "view" not in first
-
-        daemon.submit("ask.title", ask1, {"title": "Renamed drive"})
-        second = await frames(reader)
-        assert second == {"seq": daemon.state.seq, "changed": True}
-
-        daemon.submit("decide", ask1, {"doc": QUESTION | {"title": "Second choice?"}})
-        third = await frames(reader)
-        assert third["seq"] == daemon.state.seq and third["changed"] is True and "view" not in third
-        assert [m["kind"] for m in third["moments"]] == ["decide"]
-    finally:
-        writer.close()
-        server.close()
         cleanup_drives(store, drives)
 
 

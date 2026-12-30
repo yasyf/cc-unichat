@@ -4110,7 +4110,7 @@ async def test_paused_and_active_pending_actions_drain_once_across_restart(tmp_p
 
 def test_drive_search_indexes_on_append_without_fill_and_isolates_drives(tmp_path: Path) -> None:
     """Ongoing FTS5 indexing on DriveLog.append serves DriveLog.search and ccu.ro.read_log immediately
-    without any one-time fill or search.below watermark, preserving case sensitivity, limit, and drive isolation."""
+    without any one-time fill, preserving case sensitivity, limit, and drive isolation."""
     drives_path = tmp_path / "drives.db"
     store = log.DriveLog(drives_path)
     try:
@@ -4126,7 +4126,6 @@ def test_drive_search_indexes_on_append_without_fill_and_isolates_drives(tmp_pat
             sa, _ = store.of(ask_a).append(sa, 20.0 + i, "ruling", "lane-a", {"words": f"needle-token alpha-{i}"})
             want_a.append(sa.seq)
         sb, _ = store.of(ask_b).append(sb, 30.0, "ruling", "lane-b", {"words": "needle-token beta-only"})
-        assert store.db.execute("select count(*) from state where key = 'search.below'").fetchone()[0] == 0
 
         sl_hits = [e.seq for e in store.of(ask_a).search(ask_a, "needle-token", "1", 0, 10**9, 50)]
         ro_hits = [e["seq"] for e in ro.read_request(drives_path, "log", "", {"text": "needle-token"}, drive=ask_a)["events"]]

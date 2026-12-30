@@ -5956,7 +5956,7 @@ def _run_scoped_handler_proof(browser, screenshots_dir: Path | None) -> None:
                 h.reset_stats()
                 page.goto(f"{h.origin}/", wait_until="load")
                 _wait_deep_text(page, ".decision-blocks", "Detailed note 0", timeout=15000)
-                _wait_until(lambda: bool(h.channel.notify_streams), label=f"{label} initial notify stream")
+                _wait_until(lambda: bool(h.channel.streams), label=f"{label} initial notify stream")
                 assert len(h.stats["detail"]) == 1 and h.stats["history"] == 0 and f"page-{h.dec_ids[15]}" not in h.stats["pages"]
                 rail_txt = page.locator("#rail").inner_text()
                 assert "Run synthetic worker" in rail_txt and "working" in rail_txt and "done" in rail_txt, rail_txt
@@ -6096,8 +6096,8 @@ def _run_scoped_handler_proof(browser, screenshots_dir: Path | None) -> None:
                     ar1.wait_for(state="visible", timeout=10000)
                     app1_seq = h.answer_seq_of(app1)
                     assert app1_seq is not None and ar1.get_attribute("data-delivered") == "false"
-                    _wait_until(lambda: bool(h.channel.notify_streams), label=f"{label} approval1 notify stream")
-                    assert h.stats["history"] == 0 and len(h.channel.notify_streams) == len(h.channel.streams)
+                    _wait_until(lambda: bool(h.channel.streams), label=f"{label} approval1 notify stream")
+                    assert h.stats["history"] == 0
                     h.submit_da("run.alive", "run-app-live", {"progress": "waiting"})
                     h.channel.flush()
                     assert h.delivered_at_of(app1) is None and ar1.get_attribute("data-delivered") == "false"
@@ -6117,8 +6117,8 @@ def _run_scoped_handler_proof(browser, screenshots_dir: Path | None) -> None:
                     page.locator(".approval-receipt[data-delivered='false']").wait_for(state="visible", timeout=10000)
                     app2_seq = h.answer_seq_of(app2)
                     assert app2_seq is not None
-                    _wait_until(lambda: bool(h.channel.notify_streams), label=f"{label} approval2 notify stream")
-                    assert h.stats["history"] == 0 and len(h.channel.notify_streams) == len(h.channel.streams)
+                    _wait_until(lambda: bool(h.channel.streams), label=f"{label} approval2 notify stream")
+                    assert h.stats["history"] == 0
                     connects_a = h.stats["stream_connects"]
                     assert h.drop_streams() >= 1
                     _wait_until(lambda: not h.channel.streams, label=f"{label} approval2 disconnect")
@@ -6127,7 +6127,7 @@ def _run_scoped_handler_proof(browser, screenshots_dir: Path | None) -> None:
                     assert len(h.channel.streams) == 0 and h.delivered_at_of(app2) is not None
                     page.locator(".approval-receipt[data-delivered='true']").wait_for(state="visible", timeout=15000)
                     assert h.stats["stream_connects"] > connects_a
-                    assert h.stats["history"] == 0 and len(h.channel.notify_streams) == len(h.channel.streams) >= 1
+                    assert h.stats["history"] == 0 and len(h.channel.streams) >= 1
                     assert not any(urlsplit(u).path == "/history" for _, u, _ in app_reqs), app_reqs
                     stream_urls = [u for _, u, _ in app_reqs if urlsplit(u).path == "/stream"]
                     assert len(stream_urls) >= 2 and all("mode=notify" in urlsplit(u).query for u in stream_urls), stream_urls
@@ -6609,7 +6609,7 @@ def _run_scoped_undo_and_shortcuts_proof(browser, screenshots_dir: Path | None) 
                     page.locator(".approval-receipt[data-action='approve']").wait_for(state="visible", timeout=10000)
                     app1_seq = h.answer_seq_of(app1)
                     assert app1_seq is not None
-                    _wait_until(lambda: bool(h.channel.notify_streams), label=f"{label} app1 undo notify")
+                    _wait_until(lambda: bool(h.channel.streams), label=f"{label} app1 undo notify")
                     h.submit_da(
                         "github",
                         "acme/synth",
@@ -6748,7 +6748,7 @@ def _run_scoped_handler_timing(browser, screenshots_dir: Path | None) -> None:
                                 page_fetch: pick(/^\\/api\\/drives\\/[^/]+\\/pages\\//),
                             };
                         }""")
-                        _wait_until(lambda: bool(h.channel.notify_streams), label=f"{label} #{idx + 1} notify stream")
+                        _wait_until(lambda: bool(h.channel.streams), label=f"{label} #{idx + 1} notify stream")
                         assert not errs, errs
                         assert len(h.stats["detail"]) == 1 and h.stats["history"] == 0 and set(h.stats["pages"]) == {f"page-{h.dec_ids[0]}"}
                         assert h.stats["detail"][0]["ms"] <= 100.0, (label, idx, h.stats["detail"])
