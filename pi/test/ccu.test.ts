@@ -27,6 +27,7 @@ type RpcRequest = {
   after?: number;
   wait?: boolean;
   follow_turn?: boolean;
+  workers?: string[];
   data?: Record<string, unknown>;
 };
 
@@ -70,31 +71,50 @@ async function startFakeDaemon(
     for (const fn of waiters.splice(0)) fn();
   };
 
+  const workersChanged = (req: RpcRequest): boolean => {
+    if (!req.wait || !Array.isArray(req.workers)) return false;
+    const got = [...req.workers].sort();
+    const cur = workers
+      .filter((w) => w.role !== "owner")
+      .map((w) => w.run)
+      .sort();
+    return got.length !== cur.length || got.some((id, i) => id !== cur[i]);
+  };
+
   const probeTranscript = (req: RpcRequest): Record<string, unknown> | undefined => {
     const subject = req.subject ?? "";
     const after = req.after ?? 0;
+    const wc = workersChanged(req) ? { workers_changed: true } : {};
     if (subject === "" && req.wait && req.follow_turn) {
-      if (!coordLane) return { entries: [], next: after, ended: true };
+      if (!coordLane) return { entries: [], next: after, ended: true, ...wc };
       if (coordRuns.length > 0) {
-        return { entries: [], next: after, ended: true, next_run: coordRuns[0] };
+        return { entries: [], next: after, ended: true, next_run: coordRuns[0], ...wc };
       }
-      return coordStopped ? { entries: [], next: after, ended: true } : undefined;
+      if (coordStopped) return { entries: [], next: after, ended: true, ...wc };
+      return wc.workers_changed
+        ? { entries: [], next: after, ended: true, waiting: true, ...wc }
+        : undefined;
     }
     const run = runs.get(subject);
     if (!run) return { unknown: subject };
     const fresh = run.entries.filter((e) => e.cursor > after);
     const next = Math.max(run.next, after);
-    if (fresh.length > 0) return { entries: fresh, next, ended: !run.open };
-    if (run.open) return req.wait ? undefined : { entries: [], next };
+    if (fresh.length > 0) return { entries: fresh, next, ended: !run.open, ...wc };
+    if (run.open) {
+      if (!req.wait) return { entries: [], next };
+      return wc.workers_changed ? { entries: [], next, ended: false, ...wc } : undefined;
+    }
     if (req.wait && req.follow_turn && coordRuns.includes(subject)) {
       const idx = coordRuns.indexOf(subject);
       if (idx + 1 < coordRuns.length) {
-        return { entries: [], next, ended: true, next_run: coordRuns[idx + 1] };
+        return { entries: [], next, ended: true, next_run: coordRuns[idx + 1], ...wc };
       }
-      if (coordStopped) return { entries: [], next, ended: true };
-      return undefined;
+      if (coordStopped) return { entries: [], next, ended: true, ...wc };
+      return wc.workers_changed
+        ? { entries: [], next, ended: true, waiting: true, ...wc }
+        : undefined;
     }
-    return req.wait ? { entries: [], next, ended: true } : { entries: [], next };
+    return req.wait ? { entries: [], next, ended: true, ...wc } : { entries: [], next };
   };
 
   const flushHeld = () => {
@@ -207,6 +227,7 @@ async function startFakeDaemon(
     timeoutCount: () => timeouts,
     setWorkers: (next: Worker[]) => {
       workers = next;
+      flushHeld();
     },
     setCoordLane: (lane: string | null) => {
       coordLane = lane;
@@ -1008,4 +1029,88 @@ test("coordinator follow catches external turn 1 before any turn and survives id
   await new Promise((r) => setTimeout(r, 70));
   assert.equal(daemon.heldRequests().length, 0);
   assert.equal(daemon.requests.length, reqsAtStop);
+});
+
+test("coordinator follow refreshes worker list on worker start and end without polling or resetting cursor", async (t) => {
+  const daemon = await startFakeDaemon(t, {
+    drive: "alpha",
+    workers: [],
+    coordLane: "lane-a",
+    coordRuns: ["run-c1"],
+    runs: {
+      "run-c1": {
+        open: true,
+        entries: [{ cursor: 20, role: "assistant", text: "Coord turn 1" }],
+        next: 20,
+      },
+    },
+  });
+
+  withEnv(t, { CCU_SOCKET: daemon.socketPath, CCU_DRIVE: "alpha" });
+  const h = createHarness(t);
+  const onInit = h.waitText("Coord turn 1");
+  h.handlers.get("session_start")?.({}, h.ctx);
+  let lines = await onInit;
+  assert.ok(lines[0].includes("0 workers"));
+  await daemon.waitUntil(
+    () =>
+      daemon.heldRequests().length === 1 &&
+      daemon.heldRequests()[0].subject === "run-c1" &&
+      daemon.heldRequests()[0].after === 20,
+  );
+
+  const onW1 = h.waitText("run-w1");
+  daemon.setWorkers([
+    { run: "run-w1", role: "implement", lane: "lane-a", about: "task-1", progress: "starting" },
+  ]);
+  lines = await onW1;
+  assert.ok(lines[0].includes("1 worker"));
+  await daemon.waitUntil(
+    () =>
+      daemon.heldRequests().length === 1 &&
+      daemon.heldRequests()[0].subject === "run-c1" &&
+      daemon.heldRequests()[0].after === 20 &&
+      daemon.heldRequests()[0].workers?.join(",") === "run-w1",
+  );
+  const workersReqsAfterStart = daemon.requests.filter((r) => r.kind === "workers").length;
+  assert.equal(workersReqsAfterStart, 2);
+
+  const onFollowup = h.waitText("Coord still streaming");
+  daemon.pushEntry("run-c1", { cursor: 40, role: "assistant", text: "Coord still streaming" });
+  await onFollowup;
+  daemon.endRun("run-c1");
+  await daemon.waitUntil(
+    () =>
+      daemon.heldRequests().length === 1 &&
+      daemon.heldRequests()[0].subject === "run-c1" &&
+      daemon.heldRequests()[0].follow_turn === true,
+  );
+
+  const onW2 = h.waitText("run-w2");
+  daemon.setWorkers([
+    { run: "run-w1", role: "implement", lane: "lane-a", about: "task-1", progress: "coding" },
+    { run: "run-w2", role: "review", lane: "lane-a", about: "task-2", progress: "reviewing" },
+  ]);
+  lines = await onW2;
+  assert.ok(lines[0].includes("2 workers"));
+
+  const onW1Gone = h.waitText("1 worker");
+  daemon.setWorkers([
+    { run: "run-w2", role: "review", lane: "lane-a", about: "task-2", progress: "reviewing" },
+  ]);
+  lines = await onW1Gone;
+  assert.equal(
+    lines.some((l) => l.includes("run-w1")),
+    false,
+  );
+  assert.ok(lines.some((l) => l.includes("run-w2")));
+  await daemon.waitUntil(
+    () =>
+      daemon.heldRequests().length === 1 &&
+      daemon.heldRequests()[0].follow_turn === true &&
+      daemon.heldRequests()[0].workers?.join(",") === "run-w2",
+  );
+  const workersCountAtIdle = daemon.requests.filter((r) => r.kind === "workers").length;
+  await new Promise((r) => setTimeout(r, 50));
+  assert.equal(daemon.requests.filter((r) => r.kind === "workers").length, workersCountAtIdle);
 });

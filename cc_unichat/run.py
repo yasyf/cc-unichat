@@ -1679,20 +1679,32 @@ def steps(stream: Path, after: int = 0, size: int = 50) -> dict[str, Any]:
     return {"steps": rows[after : after + size], "next": after + size if len(rows) > after + size else None}
 
 
+def _prompt_text(raw: str) -> str:
+    with suppress(json.JSONDecodeError):
+        if isinstance(obj := json.JSONDecoder().raw_decode(raw.lstrip())[0], Mapping) and isinstance(obj.get("now"), str) and isinstance(evs := obj.get("events"), list):
+            pick = lambda m, ks: next((v.strip() for k in ks if isinstance(v := m.get(k), str) and v.strip()), "")
+            lines = [line for e in evs if isinstance(e, Mapping) for d in (e.get("data") if isinstance(e.get("data"), Mapping) else {},)
+                     if (line := pick(d, ("text", "answer", "brief", "words", "why")) or f"{e.get('kind') or ''} {e.get('subject') or ''}{f' ({o})' if e.get('kind') == 'run.ended' and isinstance(o := d.get('outcome'), str) and o else ''}".strip())]
+            proj = obj.get("projection") if isinstance(obj.get("projection"), Mapping) else {}
+            sub = proj.get("subject") if isinstance(proj.get("subject"), Mapping) else {}
+            return "\n".join(lines) or pick(sub, ("brief", "words", "title")) or pick(proj, ("brief",)) or pick(obj, ("resume_note",))
+    return raw
+
+
 def _entries(event: Mapping[str, Any]) -> Iterator[tuple[str, str]]:
     kind, msg = event.get("type"), event.get("message")
     if kind == "job.out" and isinstance(t := event.get("text"), str) and t.strip():
         yield "tool", t
     elif kind in ("assistant", "user") and isinstance(msg, Mapping):
         if isinstance(content := msg.get("content"), str):
-            if content.strip():
-                yield kind, content
+            if t := (_prompt_text(content) if kind == "user" else content).strip():
+                yield kind, t
             return
         for b in content if isinstance(content, list) else ():
             if not isinstance(b, Mapping):
                 continue
             bt = b.get("type")
-            if bt == "text" and isinstance(t := b.get("text"), str) and t.strip():
+            if bt == "text" and isinstance(raw_t := b.get("text"), str) and (t := (_prompt_text(raw_t) if kind == "user" else raw_t).strip()):
                 yield kind, t
             elif kind == "assistant" and bt == "tool_use" and b.get("name") != "ToolSearch":
                 name, inp = str(b.get("name") or ""), b.get("input")
@@ -2411,7 +2423,7 @@ async def follow(id: str, effect: Effect, state: State) -> Outcome | None:
 
 
 @contextmanager
-def watched(spool: BinaryIO) -> Iterator[Callable[[], Awaitable[None]]]:
+def watched(spool: BinaryIO | int) -> Iterator[Callable[[], Awaitable[None]]]:
     loop, queue, changed = asyncio.get_running_loop(), select.kqueue(), asyncio.Event()
     notes = select.KQ_NOTE_WRITE | select.KQ_NOTE_EXTEND
     queue.control([select.kevent(spool, select.KQ_FILTER_VNODE, select.KQ_EV_ADD | select.KQ_EV_CLEAR, notes)], 0)

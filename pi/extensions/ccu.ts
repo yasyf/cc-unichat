@@ -231,11 +231,13 @@ export default function ccuExtension(pi: ExtensionAPI): void {
     let eof = !run;
     try {
       while (!ac.signal.aborted) {
-        const req: RpcBody = { kind: "transcript", subject: run, after, wait: true };
+        const wids = workers.map((w) => w.run);
+        const req: RpcBody = { kind: "transcript", subject: run, after, wait: true, workers: wids };
         if (isCoord && eof) req.follow_turn = true;
         const res = await rpc(req, ac.signal);
         if (ac.signal.aborted) return;
-        const { entries, next, ended, next_run, waiting } = (res.ok ? res.body : {}) as RpcBody;
+        const body = (res.ok ? res.body : {}) as RpcBody;
+        const { entries, next, ended, next_run, waiting, workers_changed } = body;
         if (!res.ok || !Array.isArray(entries) || typeof next !== "number") {
           const why = res.ok ? "invalid transcript response" : res.reason;
           notice = { text: `transcript refused (${run || "coordinator"}): ${why}`, error: true };
@@ -245,6 +247,9 @@ export default function ccuExtension(pi: ExtensionAPI): void {
         if (entries.length) {
           txEntries = appendBounded(txEntries, entries as TranscriptEntry[]);
           syncWidget();
+        }
+        if (workers_changed === true && (isCoord || ended !== true)) {
+          if ((await loadWorkers()) || ac.signal.aborted) return;
         }
         if (isCoord && typeof next_run === "string") {
           run = coordRun = next_run;
