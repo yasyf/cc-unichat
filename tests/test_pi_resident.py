@@ -424,6 +424,9 @@ while not stop_ev.is_set():
         if ask_echo is not None:
             extra += f" ECHO={json.dumps(ask_echo, sort_keys=True)}"
         reply = f"done turn {turn_no} resumed={resumed} hist={len(history)}{extra}"
+        ev_txt = json.dumps((json.loads(msg).get("events") or [{}])[0]) if msg.startswith("{") else ""
+        ctx = int(ev_txt.split("CTX:", 1)[1].split()[0].strip('",}]')) if "CTX:" in ev_txt else 650
+        inp, cr = (50, ctx - 50) if ctx >= 50 else (ctx, 0)
         emit({
             "type": "message_end",
             "message": {
@@ -431,7 +434,7 @@ while not stop_ev.is_set():
                 "stopReason": "stop",
                 "content": [{"type": "text", "text": reply}],
                 "usage": {
-                    "input": 50, "output": 30, "cacheRead": 600, "cacheWrite": 0,
+                    "input": inp, "output": 30, "cacheRead": cr, "cacheWrite": 0,
                     "cost": {"input": 0.0005, "output": 0.003, "cacheRead": 0.0006, "cacheWrite": 0.0, "total": 0.0041},
                 },
             },
@@ -3986,3 +3989,66 @@ async def test_pi_ci_watch_and_retry_progress_without_masking_narration_or_leaki
         "Model retry 1 of 3",
         360.0,
     )
+
+
+@pytest.mark.anyio
+async def test_resident_coordinator_starts_fresh_after_context_threshold(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    home, _, _, _ = setup_fake_env(tmp_path, monkeypatch)
+    run.SENT.clear()
+    lane_id, seen_ids = "lane-pi", set[str]()
+    d = make_test_daemon(home, lane_id)
+
+    def user_prompt(r: Run) -> dict[str, Any]:
+        assert r.stream is not None
+        for e in pi.span_lines(Path(r.stream))[1]:
+            if e.get("type") == "message_end" and e["message"]["role"] == "user":
+                return json.loads(e["message"]["content"])
+        raise AssertionError("missing user prompt")
+
+    async def ask_and_wait(text: str) -> Run:
+        d.submit("lane.asked", lane_id, {"text": text})
+        done = await wait_until(
+            lambda: next(
+                (x for x in d.state.of(Run) if x.lane == lane_id and x.id not in seen_ids and not x.open), None
+            )
+        )
+        seen_ids.add(done.id)
+        return done
+
+    try:
+        d.submit("lane.configured", lane_id, {"model": "pi:claude-haiku-5-5", "driver": pi.DRIVER, "brief": "Ship v2"})
+        d.submit("lane.configured", lane_id, {"ledger": "Kept open note"})
+
+        # 1. Just below threshold (59,999): next natural turn reuses resident process and session.
+        r1 = await ask_and_wait("CTX:59999 turn 1")
+        assert r1.outcome == "ok" and r1.context == run.FRESH_CONTEXT - 1 and d.state[lane_id].run is None
+
+        # 2. Reuses session below threshold; ends with unknown context (0).
+        r2 = await ask_and_wait("CTX:0 turn 2")
+        assert r2.pid == r1.pid and r2.session == r1.session and "hist=2" in (r2.result or "")
+        assert "projection" not in user_prompt(r2) and r2.context == 0
+
+        # 3. Unknown context (0) still reuses session; ends at threshold (60,000) and stays idle.
+        r3 = await ask_and_wait("CTX:60000 turn 3")
+        assert r3.pid == r1.pid and r3.session == r1.session and "hist=3" in (r3.result or "")
+        assert r3.context == run.FRESH_CONTEXT and d.state[lane_id].run is None
+
+        # 4. Next natural turn after threshold starts fresh with full brief, ledger and open work.
+        r4 = await ask_and_wait("turn 4 fresh")
+        assert r4.pid and r4.pid != r1.pid and r4.session and r4.session != r1.session
+        assert "resumed=False" in (r4.result or "") and "hist=1" in (r4.result or "")
+        await wait_until(lambda: not run.living(r1.pid))
+        proj = user_prompt(r4)["projection"]
+        assert proj["brief"] == "Ship v2" and proj["ledger"] == ["Kept open note"] and proj["open"]
+
+        # 5. Below threshold after fresh turn resumes the new session; manual --fresh still cuts it.
+        r5 = await ask_and_wait("turn 5 reuse")
+        assert r5.pid == r4.pid and r5.session == r4.session and "projection" not in user_prompt(r5)
+        d.submit("lane.configured", lane_id, {"fresh": True})
+        r6 = await ask_and_wait("turn 6 manual fresh")
+        assert r6.pid != r4.pid and r6.session != r4.session and "projection" in user_prompt(r6)
+    finally:
+        await cleanup_daemon(d, home, lane_id)
+

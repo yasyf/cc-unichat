@@ -3840,6 +3840,98 @@ def test_warm_returns_none_when_newest_run_failed() -> None:
     assert (r := warm_run(State().put(ok), "lane-a", 120.0)) and r.session == "s-1"
 
 
+async def test_coordinator_idle_fresh_threshold_across_drivers_workers_and_paused_lanes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(run, "HOME", tmp_path)
+    monkeypatch.setattr(run.time, "time", lambda: 210.0)
+    monkeypatch.setattr(run, "SENT", {})
+    res_prof = PROFILES["role"]["research"] | {"model": "opus", "checkout": False}
+    monkeypatch.setitem(PROFILES["role"], "research", res_prof)
+    seen: list[tuple[list[str], bytes]] = []
+    monkeypatch.setattr(run, "detach", lambda argv, stream, body, *a, **kw: (seen.append((list(argv), body)), 7)[1])
+    budget = Budget(id=BUDGET, wait=None, ceilings={"0": 100.0, "1": 100.0, "2": 100.0}, meta=0.15, zone="UTC")
+
+    def payload_of(argv: list[str], raw: bytes) -> dict[str, Any]:
+        return json.loads(raw if argv[0] == "codex" else raw[int(argv[len(PROFILES["session"]["prelude"])]) :])
+
+    for idx, (model_name, resume_flag) in enumerate((("opus", "--resume"), ("gpt-6.3-astra", "resume")), 1):
+        lane_id = f"lane-{idx}"
+        lane = Lane(
+            id=lane_id,
+            wait=until(f"run-live-{idx}"),
+            channel="C1",
+            model=model_name,
+            brief="Ship v2",
+            ledger=("Kept open note",),
+        )
+        ask = Ask(id=f"ask-{idx}", wait=OWNER, words="Keep going", source=f"C1/{idx}", lane=lane_id)
+        for step_i, (ctx, expect_fresh) in enumerate(
+            ((0, False), (run.FRESH_CONTEXT - 1, False), (run.FRESH_CONTEXT, True)), 1
+        ):
+            prior = Run(
+                id=f"run-prev-{idx}-{step_i}",
+                wait=None,
+                role="owner",
+                about=lane_id,
+                lane=lane_id,
+                outcome="ok",
+                model=model_name,
+                session="s-prev",
+                started=200.0,
+                finished=205.0,
+                context=ctx,
+            )
+            live = Run(id=f"run-live-{idx}", wait=Wait(deadline=300.0), role="owner", about=lane_id, lane=lane_id)
+            st = State().put(budget, lane, ask, prior, live)
+            run.SENT[lane_id] = (prior.id, run.projection(st, lane_id))
+            eff = Effect("run.start", {"run": live.id, "role": "owner", "about": lane_id, "lane": lane_id})
+            assert (await run.start(f"{idx}.{step_i}", eff, st))[0] == "run.started"
+            argv, raw = seen[-1]
+            body = payload_of(argv, raw)
+            if expect_fresh:
+                assert resume_flag not in argv and "s-prev" not in argv and "session" not in body
+                proj = body["projection"]
+                assert proj["brief"] == "Ship v2" and proj["ledger"] == ["Kept open note"] and proj["open"]
+            else:
+                assert resume_flag in argv and "s-prev" in argv and "projection" not in body
+                assert body["session"] == {"context": ctx}
+
+    # Workers are unaffected even well past FRESH_CONTEXT.
+    lane_w = Lane(id="lane-w", wait=until("run-w2"), channel="C1")
+    ask_w = Ask(id="ask-w", wait=until("task-w"), words="look", source="C1/w", lane="lane-w")
+    task_w = Task(id="task-w", wait=Wait(deadline=300.0), ask="ask-w", lane="lane-w", role="research", brief="Check")
+    prev_w = Run(
+        id="run-w1",
+        wait=None,
+        role="research",
+        about="task-w",
+        lane="lane-w",
+        outcome="ok",
+        model="opus",
+        session="s-work",
+        started=200.0,
+        finished=205.0,
+        context=run.FRESH_CONTEXT + 20_000,
+    )
+    live_w = Run(id="run-w2", wait=Wait(deadline=300.0), role="research", about="task-w", lane="lane-w")
+    eff_w = Effect("run.start", {"run": "run-w2", "role": "research", "about": "task-w", "lane": "lane-w"})
+    st_w = State().put(budget, lane_w, ask_w, task_w, prev_w, live_w)
+    assert (await run.start("9.0", eff_w, st_w))[0] == "run.started"
+    assert "--resume" in seen[-1][0] and "s-work" in seen[-1][0]
+
+    # Paused lanes emit zero starts even when a prior turn ended above threshold.
+    paused_lane = Lane(id="lane-p", wait=until("run-p1"), channel="C1", run="run-p1", paused="paused", pending=(1,))
+    paused_run = Run(
+        id="run-p1", wait=Wait(deadline=300.0), role="owner", about="lane-p", lane="lane-p", started=200.0
+    )
+    st_p, effs_p = reduce.reduce(
+        State().put(paused_lane, paused_run),
+        Event(2, 205.0, "run.ended", "run-p1", {"outcome": "ok", "context": run.FRESH_CONTEXT + 20_000}),
+    )
+    assert st_p["lane-p"].run is None and not any(e.kind == "run.start" for e in effs_p)
+
+
 async def test_warm_run_starts_fresh_on_claude_pi_switch_within_warm_window(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
