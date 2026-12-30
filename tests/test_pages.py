@@ -187,7 +187,7 @@ def test_the_page_tool_revises_only_a_page_that_exists_or_draws_a_lanes_own_page
             f"{bad} {pages.NO_PAGE}"
         )
     for ok in ("page-lane-a", "page-dec-4", None):
-        data = words if ok is None else {"page": ok, **words}
+        data = words | ({"page": ok} if ok else {}) | ({"no_applet": "Binary signoff"} if ok == "page-dec-4" else {})
         assert refusal(story.state, {"kind": "page", "subject": "ask-1", "data": data}) is None
     for bad in unknown:
         story("page", "ask-1", page=bad, **words)
@@ -1633,3 +1633,97 @@ def test_decision_page_defaults_to_canonical_and_listed_dedupes_by_decision_iden
         story("page", "dec-bare", title="Note", blocks=[{"kind": "text", "text": text}])
         assert story.state[f"page-{story.state.seq}"].blocks[0]["text"] == text
     assert "page-dec-bare" not in story.state.subjects
+
+
+def test_decision_pages_require_an_interactive_applet_or_nonblank_reason(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(cli, "HOME", tmp_path)
+    monkeypatch.setenv("CCU_URL", "http://127.0.0.1:1")
+    runner = CliRunner()
+    story = asked()
+
+    def arch_doc(stories: list[dict[str, Any]] | None = None) -> dict[str, Any]:
+        doc: dict[str, Any] = {
+            "arch": 1,
+            "name": "logs",
+            "title": "Log path",
+            "nodes": [
+                {"id": "w", "kind": "worker", "name": "Worker", "role": "writes"},
+                {"id": "b", "kind": "store", "name": "Bucket", "role": "stores", "medium": "bucket"},
+            ],
+            "edges": [{"from": "w", "to": "b", "label": "copy"}],
+        }
+        return doc | ({"stories": stories} if stories is not None else {})
+
+    two_stories = [
+        {"id": "a", "label": "Today", "steps": [{"from": "w", "to": "b", "say": "Direct"}]},
+        {"id": "b", "label": "Copy", "steps": [{"from": "w", "to": "b", "say": "Copies"}]},
+    ]
+    custom_ok = {
+        "title": "Pick mode?",
+        "blocks": [{"kind": "custom", "html": "<button id='b'>Try</button>", "code": "b.onclick = () => {};"}],
+    }
+    arch_ok = {"title": "Pick path?", "blocks": [{"kind": "diagram", "arch": arch_doc(two_stories)}]}
+    static_compare = {
+        "title": "Pick mode?",
+        "blocks": [{"kind": "compare", "options": [{"title": "A", "points": ["+ fast"]}, {"title": "B", "points": ["- slow"]}]}],
+    }
+    static_visual_cmp = {
+        "title": "Pick mode?",
+        "blocks": [{"kind": "visual", "visual": "compare", "source": json.dumps({"options": [{"name": "A"}, {"name": "B"}]})}],
+    }
+    static_custom = {"title": "Pick mode?", "blocks": [{"kind": "custom", "html": "<p>Static only</p>"}]}
+    blank_code_custom = {"title": "Pick mode?", "blocks": [{"kind": "custom", "html": "<p>Static</p>", "code": "   "}]}
+    static_arch = {"title": "Pick path?", "blocks": [{"kind": "diagram", "arch": arch_doc()}]}
+    folded_arch = {"title": "Pick path?", "blocks": [{"kind": "diagram", "fold": True, "arch": arch_doc(two_stories)}]}
+    plain_text = {"title": "Pick mode?", "blocks": [{"kind": "text", "text": "Only prose."}]}
+
+    # Acceptance path 1: actual interactive pieces (custom with code; unfolded multi-story arch) pass offline & daemon
+    for ok_doc in (custom_ok, arch_ok):
+        res = runner.invoke(main, ["check", "page", "-", "--page", "page-dec-4"], input=json.dumps(ok_doc))
+        assert res.exit_code == 0 and json.loads(res.output)["ok"] is True, res.output
+        assert runner.invoke(main, ["page", "lane-a", json.dumps(ok_doc), "--page", "page-dec-4"]).exit_code == 1
+        assert refusal(story.state, {"kind": "page", "subject": "ask-1", "data": {"page": "page-dec-4", **ok_doc}}) is None
+
+    # Acceptance path 2: stated nonblank --no-applet reason passes offline, CLI, and daemon
+    reason = "Binary policy signoff with no interactive tradeoffs"
+    ok_exempt = runner.invoke(
+        main, ["check", "page", "-", "--page", "page-dec-4", "--no-applet", reason], input=json.dumps(static_compare)
+    )
+    assert ok_exempt.exit_code == 0 and json.loads(ok_exempt.output)["ok"] is True
+    assert runner.invoke(
+        main, ["page", "lane-a", json.dumps(static_compare), "--page", "page-dec-4", "--no-applet", reason]
+    ).exit_code == 1
+    assert runner.invoke(main, ["page", "dec-4", json.dumps(plain_text), "--no-applet", reason]).exit_code == 1
+    assert refusal(
+        story.state, {"kind": "page", "subject": "ask-1", "data": {"page": "page-dec-4", "no_applet": reason, **static_compare}}
+    ) is None
+
+    # Static comparisons, static custom HTML, static/folded arch, and prose are refused without a reason
+    for bad_doc in (static_compare, static_visual_cmp, static_custom, blank_code_custom, static_arch, folded_arch, plain_text):
+        chk = runner.invoke(main, ["check", "page", "-", "--page", "page-dec-4"], input=json.dumps(bad_doc))
+        snd_flag = runner.invoke(main, ["page", "lane-a", json.dumps(bad_doc), "--page", "page-dec-4"])
+        snd_about = runner.invoke(main, ["page", "dec-4", json.dumps(bad_doc)])
+        for got in (chk, snd_flag, snd_about):
+            assert got.exit_code == 2 and "--no-applet" in got.output and "interactive applet" in got.output
+        why = refusal(story.state, {"kind": "page", "subject": "ask-1", "data": {"page": "page-dec-4", **bad_doc}})
+        assert why is not None and "--no-applet" in why
+
+    # Blank --no-applet reason is refused everywhere
+    for blank in ("", "   "):
+        chk = runner.invoke(main, ["check", "page", "-", "--page", "page-dec-4", "--no-applet", blank], input=json.dumps(plain_text))
+        snd = runner.invoke(main, ["page", "lane-a", json.dumps(plain_text), "--page", "page-dec-4", "--no-applet", blank])
+        assert chk.exit_code == 2 and "nonblank reason" in chk.output
+        assert snd.exit_code == 2 and "nonblank reason" in snd.output
+        why = refusal(story.state, {"kind": "page", "subject": "ask-1", "data": {"page": "page-dec-4", "no_applet": blank, **plain_text}})
+        assert why is not None and "nonblank reason" in why
+
+    # Nondecision pages (lane, ask, unknown target) remain unaffected
+    for nondec in (plain_text, static_compare, static_arch):
+        assert runner.invoke(main, ["check", "page", json.dumps(nondec)]).exit_code == 0
+        assert runner.invoke(main, ["check", "page", json.dumps(nondec), "--page", "page-lane-a"]).exit_code == 0
+        assert runner.invoke(main, ["page", "ask-1", json.dumps(nondec)]).exit_code == 1
+        assert runner.invoke(main, ["page", "lane-a", json.dumps(nondec), "--page", "page-lane-a"]).exit_code == 1
+        assert refusal(story.state, {"kind": "page", "subject": "ask-1", "data": {"page": "page-lane-a", **nondec}}) is None
+    assert runner.invoke(main, ["check", "say", json.dumps(plain_text), "--page", "page-dec-4"]).exit_code == 2

@@ -113,7 +113,11 @@ def prepare(
                 doc.check_options(raw, reasons=True)
             except doc.DocError as error:
                 return str(error)
-    if kind == "page" and (why := pages.live_list_error(data)):
+    if kind == "page" and (
+        why := pages.live_list_error(data)
+        or reduce.RULES["page"](subjects, subject, data)
+        or pages.decision_applet_error(data, about=subject, page=data.get("page"), no_applet=data.get("no_applet"), subjects=subjects)
+    ):
         return why
     if kind == "change.reported":
         return data if (why := changes.report_refusal(state, *normalize_change(subject, data))) is None else why

@@ -425,7 +425,51 @@ def decision_numbers(raw: Mapping[str, Any]) -> list[dict[str, Any]] | None:
     return entries
 
 
-def check(raw: Mapping[str, Any], *, allow_live: bool = False) -> None:
+def interactive_block(block: Mapping[str, Any]) -> bool:
+    if block.get("kind") == "custom":
+        return isinstance(code := block.get("code"), str) and bool(code.strip())
+    if block.get("fold"):
+        return False
+    arch = block.get("arch") if block.get("kind") == "diagram" else None
+    if arch is None and block.get("kind") == "visual" and block.get("visual") == "arch" and isinstance(s := block.get("source"), str):
+        with contextlib.suppress(ValueError):
+            arch = json.loads(s)
+    return isinstance(arch, Mapping) and isinstance(st := arch.get("stories"), list | tuple) and (
+        len(st) >= 2 or (len(st) == 1 and isinstance(arch.get("path"), Mapping))
+    )
+
+
+def is_decision_target(*, about: str | None = None, page: str | None = None, subjects: Mapping[str, Subject] | None = None) -> bool:
+    key = page or about
+    if not key:
+        return False
+    if key.startswith(("page-dec-", "dec-")):
+        return True
+    if subjects is None:
+        return False
+    sub = subjects.get(key)
+    return (
+        (not page and type(sub) is Decision)
+        or (isinstance(sub, Page) and (sub.id.startswith("page-dec-") or type(subjects.get(sub.about)) is Decision))
+        or (bool(page) and type(subjects.get(key.removeprefix("page-"))) is Decision)
+    )
+
+
+def decision_applet_error(raw: Mapping[str, Any], *, about: str | None = None, page: str | None = None, no_applet: Any = None, subjects: Mapping[str, Subject] | None = None) -> str | None:
+    if no_applet is not None and not (isinstance(no_applet, str) and no_applet.strip()):
+        return "--no-applet requires a nonblank reason explaining why this decision page has no interactive applet"
+    if not is_decision_target(about=about, page=page, subjects=subjects) or (isinstance(no_applet, str) and no_applet.strip()):
+        return None
+    if any(isinstance(b, Mapping) and interactive_block(b) for b in raw.get("blocks") or ()):
+        return None
+    return (
+        "decision pages require an interactive applet (a custom block with nonblank code, or an unfolded arch "
+        "diagram with multiple stories; static compare/before_after/tables do not count), or pass --no-applet "
+        "REASON with a nonblank reason why none applies"
+    )
+
+
+def check(raw: Mapping[str, Any], *, allow_live: bool = False, about: str | None = None, page: str | None = None, no_applet: Any = None) -> None:
     """Refuse a page document that neither cc-ui nor this drive's own kinds can draw, naming the first problem."""
     if not (isinstance(raw, Mapping) and isinstance(raw.get("title"), str) and raw["title"].strip()):
         raise doc.DocError('a page is {"title": ..., "blocks": [...]} with at least one block')
@@ -450,6 +494,8 @@ def check(raw: Mapping[str, Any], *, allow_live: bool = False) -> None:
     if not allow_live and (why := live_list_error(raw)):
         raise doc.DocError(why)
     decision_numbers(raw)
+    if why := decision_applet_error(raw, about=about, page=page, no_applet=no_applet):
+        raise doc.DocError(why)
 
 
 def url(id: str, drive: str | None = None) -> str:

@@ -153,7 +153,7 @@ class WalCheckpointer:
         self._db.close()
 
 
-def check_doc(kind: str, value: str, *, reasons: bool = False) -> Any:
+def check_doc(kind: str, value: str, *, reasons: bool = False, about: str | None = None, page: str | None = None, no_applet: str | None = None) -> Any:
     try:
         raw = json.loads(value)
     except ValueError as error:
@@ -163,7 +163,7 @@ def check_doc(kind: str, value: str, *, reasons: bool = False) -> Any:
         if kind == "page":
             pages_mod = _lazy("pages")
             _lazy("asyncio").run(pages_mod.install())
-            pages_mod.check(raw)
+            pages_mod.check(raw, about=about, page=page, no_applet=no_applet)
             return raw
         doc_cls, check_opts = _lazy("Doc"), _lazy("check_options")
         doc, _ = doc_cls.of(raw), (doc_cls.of(raw["thread"]), check_opts(raw["thread"])) if "thread" in raw else None
@@ -818,9 +818,10 @@ def ruling(scope: str, words: str, **kw: Any) -> None:
 
 @main.command()
 @click.argument("about")
-@click.argument("doc", type=lambda v: check_doc("page", v))
+@click.argument("doc")
 @click.option("--page", help="A page that exists to revise in place, or page-<lane> for a lane's page.")
-def page(about: str, doc: Any, page: str | None) -> None:
+@click.option("--no-applet", help="Nonblank reason why a decision page has no interactive applet.")
+def page(about: str, doc: str, page: str | None, no_applet: str | None) -> None:
     """Draw DOC {"title", "summary", "glance": {"tone": plain|info|good|warn|bad, "status", "next"}, "blocks"};
     write static blocks or a link to the drive list (self-filling live list blocks are refused).
 
@@ -828,18 +829,24 @@ def page(about: str, doc: Any, page: str | None) -> None:
     static tasks/progress/path with inline items; "fold": true folds one. `ccu check page DOC` validates, unpublished.
     Custom blocks do not fold.
     """
-    send("page", about, **doc, **({"page": page} if page else {}))
+    raw = check_doc("page", doc, about=about, page=page, no_applet=no_applet)
+    extra = ({"page": page} if page else {}) | ({"no_applet": no_applet.strip()} if no_applet and no_applet.strip() else {})
+    send("page", about, **raw, **extra)
 
 
 @main.command()
 @click.argument("kind", type=click.Choice(["page", "say", "decide"]), metavar="page|say|decide")
 @click.argument("doc")
-def check(kind: str, doc: str) -> None:
+@click.option("--page", help="Target page or decision id (e.g. page-dec-N) to validate decision-page rules offline.")
+@click.option("--no-applet", help="Nonblank reason why a decision page has no interactive applet.")
+def check(kind: str, doc: str, page: str | None, no_applet: str | None) -> None:
     """Validate a page, say post or decision card offline without publishing; never use a throwaway page or post.
 
     Reuses the exact parser, schema and limit checks with no daemon, events, judges or Slack posts; pass `-` for stdin.
     """
-    raw = check_doc(kind, click.open_file("-").read() if doc == "-" else doc, reasons=kind == "decide")
+    if kind != "page" and (page is not None or no_applet is not None):
+        raise click.UsageError("--page and --no-applet apply only to `ccu check page`")
+    raw = check_doc(kind, click.open_file("-").read() if doc == "-" else doc, reasons=kind == "decide", page=page, no_applet=no_applet)
     nums = _lazy("pages").decision_numbers(raw) if kind == "page" else None
     click.echo(json.dumps({"ok": True, "kind": kind} | ({"numbers": nums} if nums is not None else {})))
 
