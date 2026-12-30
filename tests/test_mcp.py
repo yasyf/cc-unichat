@@ -8,10 +8,11 @@ from typing import Any
 import pytest
 
 from cc_unichat import cli, mcp, spend
+from cc_unichat.changes import Change
 from cc_unichat.daemon import Daemon
 from cc_unichat.effects import Outcome
 from cc_unichat.log import Log
-from cc_unichat.model import Ask, Effect, Run, State, Task
+from cc_unichat.model import OWNER, Ask, Effect, Lane, Run, State, Task
 
 
 async def started(id: str, effect: Effect, state: State) -> Outcome:
@@ -150,6 +151,33 @@ async def test_show_on_finished_task_returns_outcome_and_result_within_budget_an
     default_line = next(line for line in long_out.splitlines() if line.startswith("result: "))
     field_line = next(line for line in field_out.splitlines() if line.startswith("result: "))
     assert len(field_line) > len(default_line)
+
+
+@pytest.mark.anyio
+async def test_show_on_change_with_workflow_runs_returns_checks_and_runs_within_budget(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(cli, "HOME", tmp_path)
+    daemon = Daemon(Log(tmp_path / "log.db"), {}, now=lambda: 1_700_000_000.0)
+    change = Change(
+        id="o/r#1", wait=OWNER, repo="o/r", number=1, ask="ask-1", lane="lane-a", head="abc", active=1_700_000_000.0,
+        body="Detail. " * 400, checks={"CI / test": "failure"}, runs={"9001": "CI"},
+    )
+    daemon.state = daemon.state.put(
+        Lane(id="lane-a", wait=OWNER, channel="C1"), Ask(id="ask-1", wait=OWNER, words="w", source="C1/1"), change
+    )
+    daemon.log.persist(State(), daemon.state, {}, full=True)
+
+    try:
+        async with await daemon.listen(tmp_path / "ccu.sock"):
+            out, err = await call_tool("show", {"subject": change.id, "budget": 1500})
+            narrow, err_narrow = await call_tool("show", {"subject": change.id, "fields": ["checks", "runs"]})
+    finally:
+        await close_daemon(daemon)
+
+    assert not err and not err_narrow
+    assert len(out) <= 1500 and "https://github.com/o/r/pull/1" in out
+    assert narrow == 'checks: {"CI / test":"failure"}\nruns: {"9001":"CI"}'
 
 
 @pytest.mark.anyio

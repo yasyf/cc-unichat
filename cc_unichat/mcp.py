@@ -131,7 +131,7 @@ def run_show(subject: str = "", list: bool = False, fields: Sequence[str] = (), 
         reply = cli.rpc("show", subject, list=list, full=True)
         return compact(reply, fields, budget) if list else clip(reply["text"], budget)
     found = cli.rpc("show", subject)
-    parts = [found, *([cli.rpc("show", found["runs"][-1])] if found.get("runs") else [])]
+    parts = [found, *([cli.rpc("show", r[-1])] if isinstance(r := found.get("runs"), Sequence) and r else [])]
     live = "" if fields else clip("\n".join(live_rows(subject)), budget * 2 // 3)
     kept = [part for part in parts if rows_of(part, fields)]
     room = (budget - len(live)) // max(1, len(kept)) - 2
