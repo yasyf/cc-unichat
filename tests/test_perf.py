@@ -31,8 +31,9 @@ def test_perf_guards_against_timing_error_and_empty_responses() -> None:
     perf.check_web("web drive unknown", (404, json.dumps({"error": "unknown drive drive-none"}).encode(), "application/json"), ids)
     perf.check_web("web history drive", (200, json.dumps({"history": [{"seq": 1}]}).encode(), "application/json"), ids)
     perf.check_web("web history unknown", (404, json.dumps({"error": "unknown drive drive-none"}).encode(), "application/json"), ids)
-    stream = f'id: 5\ndata: {json.dumps({"view": {"id": "ask-10"}, "history": [{"seq": 1}]})}\n\n'.encode()
+    stream = f'id: 5\ndata: {json.dumps({"seq": 5, "changed": True})}\n\n'.encode()
     perf.check_web("web stream drive", (200, stream, "text/event-stream"), ids)
+    full = f'id: 5\ndata: {json.dumps({"view": {"id": "ask-10"}, "history": [{"seq": 1}]})}\n\n'.encode()
 
     # Error, empty, wrong-status, and wrong-drive responses are rejected before timing succeeds
     bad_web = [
@@ -46,6 +47,7 @@ def test_perf_guards_against_timing_error_and_empty_responses() -> None:
         ("web history unknown", (200, b'{"history": []}', "application/json")),
         ("web stream drive", (200, b"", "text/event-stream")),
         ("web stream drive", (200, b'data: {"error": "starting"}\n\n', "text/event-stream")),
+        ("web stream drive", (200, full, "text/event-stream")),
     ]
     for name, res in bad_web:
         with pytest.raises(RuntimeError):
