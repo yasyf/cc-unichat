@@ -446,8 +446,7 @@ async def serve() -> None:
             async with await running.listen(HOME / "ccu.sock") as server:
                 async with await wh.listen(running, key):
                     if reconciler is not None:
-                        row = store.db.execute("select at from events order by seq desc limit 1").fetchone()
-                        reconciler.attach(running, since=row[0] if row else None)
+                        reconciler.attach(running)
                     running.tasks.add(task := aio.create_task(install_ui(running), name="ui.install"))
                     task.add_done_callback(running.tasks.discard)
                     serving = aio.create_task(server.serve_forever(), name="ccu.serve")
