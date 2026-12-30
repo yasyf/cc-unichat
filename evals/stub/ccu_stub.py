@@ -14,6 +14,13 @@ from cc_unichat import cli, pages  # noqa: E402
 
 pages.MODULES = Path(os.environ["EVAL_UI_MODULES"])
 
+
+async def _already_installed() -> None:
+    return None
+
+
+pages.install = _already_installed
+
 ARGS = sys.argv[1:]
 VERB = " ".join(["ccu", *ARGS[: 2 if ARGS[:1] == ["context"] else 1]])
 REPLIES = {"say": ("post", "post"), "task": ("task", "task"), "lane.asked": ("ask", "ask")}

@@ -20,10 +20,9 @@ from urllib.parse import quote
 from jsonschema import Draft202012Validator
 from jsonschema.exceptions import best_match
 
-from . import context, doc, model, prcard, reduce
+from . import context, doc, effects, model, prcard, reduce
 from .changes import Approval, Change
 from .doc import CTRL, MANUAL, REF, clean_title, usable_title
-from .effects import HOME
 from .hosts import JOB, META, PROFILES, blocked_by, blockers, capped, failed_ancestor, local, occupancy, reachable, running, seq
 from .model import Ask, Decision, Effect, Event, Hold, Lane, Post, Record, Run, State, Subject, Task, Wait
 from .picture import MODULES, SITE
@@ -453,8 +452,9 @@ def check(raw: Mapping[str, Any], *, allow_live: bool = False) -> None:
 
 
 def url(id: str, drive: str | None = None) -> str:
-    base = tomllib.loads(c.read_text()).get("web", {}).get("url") if (c := HOME / "config.toml").exists() else None
-    root = base or DASHBOARD
+    cfg = effects.HOME / "config.toml"
+    base = tomllib.loads(cfg.read_text()).get("web", {}).get("url") if cfg.exists() else None
+    root = base or effects.URL or DASHBOARD
     return f"{root}#/drives/{quote(drive, safe='')}/pages/{quote(id, safe='')}" if drive else f"{root}#/page/{id}"
 
 

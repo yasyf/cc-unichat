@@ -14,7 +14,7 @@ import pytest
 from click.testing import CliRunner
 from jsonschema import Draft202012Validator
 
-from cc_unichat import cli, pages, picture, run, slack, web
+from cc_unichat import cli, effects, pages, picture, run, slack, web
 from cc_unichat.changes import Approval, Change
 from cc_unichat.cli import main
 from cc_unichat.daemon import TOOLS, Daemon
@@ -1633,3 +1633,21 @@ def test_decision_page_defaults_to_canonical_and_listed_dedupes_by_decision_iden
         story("page", "dec-bare", title="Note", blocks=[{"kind": "text", "text": text}])
         assert story.state[f"page-{story.state.seq}"].blocks[0]["text"] == text
     assert "page-dec-bare" not in story.state.subjects
+
+
+def test_page_links_fall_back_to_the_daemons_tailnet_address_before_loopback(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(effects, "HOME", tmp_path)
+    monkeypatch.setattr(effects, "URL", None)
+    assert pages.url("page-lane-a") == "http://127.0.0.1:41330/#/page/page-lane-a"
+    assert pages.url("page-lane-a", "drive-1") == "http://127.0.0.1:41330/#/drives/drive-1/pages/page-lane-a"
+
+    monkeypatch.setattr(effects, "URL", "https://box.tail.ts.net:41330/")
+    assert pages.url("page-lane-a") == "https://box.tail.ts.net:41330/#/page/page-lane-a"
+    assert pages.url("page-lane-a", "drive-1") == "https://box.tail.ts.net:41330/#/drives/drive-1/pages/page-lane-a"
+    assert slack.resolved("page-lane-a", routed().state) == "https://box.tail.ts.net:41330/#/page/page-lane-a"
+
+    (tmp_path / "config.toml").write_text('[web]\nurl = "https://configured.tail.ts.net:41330/"\n')
+    assert pages.url("page-lane-a") == "https://configured.tail.ts.net:41330/#/page/page-lane-a"
+    assert pages.url("page-lane-a", "drive-1") == "https://configured.tail.ts.net:41330/#/drives/drive-1/pages/page-lane-a"
