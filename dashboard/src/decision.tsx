@@ -182,8 +182,8 @@ export function deriveDecisionView(decision: DecisionItem, answered = false) {
 
   const rawG = isRecord(decision.glance) ? decision.glance : null;
   let gStatus = nonEmptyText(rawG?.status), gNext = nonEmptyText(rawG?.next), gChanged = nonEmptyText(rawG?.changed);
-  let gWhy = "", gTone = nonEmptyText(rawG?.tone), hoisted: PageBlock | null = null;
-  if (!gStatus && !gNext && !gChanged) {
+  let gWhy = nonEmptyText(rawG?.why), gTone = nonEmptyText(rawG?.tone), hoisted: PageBlock | null = null;
+  if (!gStatus && !gNext && !gChanged && !gWhy) {
     hoisted = [...page, ...card].find((b) => b?.kind === "status" && !Array.isArray(b.items) && (nonEmptyText(b.status) || nonEmptyText(b.next) || nonEmptyText(b.changed) || nonEmptyText(b.text))) ?? null;
     if (hoisted) {
       gStatus = nonEmptyText(hoisted.status) || nonEmptyText(hoisted.text);
@@ -194,9 +194,10 @@ export function deriveDecisionView(decision: DecisionItem, answered = false) {
   if (gStatus && isRedundant(gStatus, seenTexts)) gStatus = "";
   const statusNorm = normText(gStatus);
   if (gNext && (isRedundant(gNext, seenTexts) || (statusNorm && isRedundant(gNext, new Set([statusNorm]))))) gNext = "";
+  if (gWhy && (isRedundant(gWhy, seenTexts) || (gNext && isRedundant(gWhy, new Set([normText(gNext)]))))) gWhy = "";
   const glanceBlock: PageBlock | null = answered
     ? gChanged ? { kind: "status", tone: "info", changed: gChanged } : null
-    : gStatus || gNext || gChanged ? { kind: "status", tone: gTone || "info", status: gStatus, changed: gChanged, next: gNext, why: gWhy } : null;
+    : gStatus || gNext || gChanged || gWhy ? { kind: "status", tone: gTone || "info", status: gStatus, changed: gChanged, next: gNext, why: gWhy } : null;
 
   const isDupLead = (b: PageBlock): boolean =>
     leadKeys.has(blockKey(b)) ||
