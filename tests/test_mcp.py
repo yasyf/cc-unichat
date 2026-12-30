@@ -171,13 +171,13 @@ async def test_show_on_change_with_workflow_runs_returns_checks_and_runs_within_
     try:
         async with await daemon.listen(tmp_path / "ccu.sock"):
             out, err = await call_tool("show", {"subject": change.id, "budget": 1500})
-            narrow, err_narrow = await call_tool("show", {"subject": change.id, "fields": ["checks", "runs"]})
+            narrow, err_narrow = await call_tool("show", {"subject": change.id, "fields": ["head", "checks", "runs"]})
     finally:
         await close_daemon(daemon)
 
     assert not err and not err_narrow
     assert len(out) <= 1500 and "https://github.com/o/r/pull/1" in out
-    assert narrow == 'checks: {"CI / test":"failure"}\nruns: {"9001":"CI"}'
+    assert narrow == 'head: abc\nchecks: {"CI / test":"failure"}\nruns: {"9001":"CI"}'
 
 
 @pytest.mark.anyio
