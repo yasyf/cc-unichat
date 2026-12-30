@@ -8,10 +8,10 @@ from typing import Any
 import pytest
 
 from cc_unichat import intake
-from cc_unichat.daemon import Daemon
+from cc_unichat.daemon import Daemon, Drives
 from cc_unichat.effects import Outcome
 from cc_unichat.intake import CCU, REDELIVERY, TRANSPORT, Follower, Heard, event_of, mailboxes, reading, subscriber
-from cc_unichat.log import Log
+from cc_unichat.log import DriveLog
 from cc_unichat.model import OWNER as WAIT_OWNER
 from cc_unichat.model import Ask, Decision, Effect, Event, Lane, Run, State, Subjects, Task, Wait
 from tests.test_reduce import Story
@@ -291,11 +291,15 @@ async def titled(id: str, effect: Effect, state: State) -> Outcome:
     return "titled", effect.data["about"], {"title": effect.data["text"][:40]}
 
 
-def started(log: Log, path: Path, **executors: Any) -> Daemon:
-    table: dict[str, Any] = {"run.start": finished, "title": titled, **executors}
-    daemon = Daemon(log, table)
-    table["subscribe"] = subscriber(daemon.submit, OWNER, path)
-    return daemon
+async def noop(id: str, effect: Effect, state: State) -> Outcome:
+    return None
+
+
+def started(store: DriveLog, path: Path, **executors: Any) -> tuple[Drives, Daemon]:
+    table: dict[str, Any] = {"run.start": finished, "title": titled, "hear": noop, **executors}
+    drives = Drives(store, table)
+    table["subscribe"] = subscriber(drives, OWNER, path)
+    return drives, drives.open("drive-a")
 
 
 async def drained(daemon: Daemon) -> None:
@@ -303,11 +307,9 @@ async def drained(daemon: Daemon) -> None:
         await asyncio.gather(*pending)
 
 
-def stop(daemon: Daemon) -> None:
-    for task in daemon.running:
-        task.cancel()
-    if daemon.timer:
-        daemon.timer.cancel()
+async def stop(drives: Drives) -> None:
+    await drives.close()
+    drives.store.db.close()
 
 
 @pytest.mark.anyio
@@ -316,17 +318,22 @@ async def test_taps_edits_deletes_and_reactions_arrive_with_no_session_and_are_a
 ) -> None:
     slack = SlackSide(tmp_path / "t.sock", [*FRAMES.values(), tapped("cc-slack-card:opt:0", "foreign")])
     server = await slack.serve()
-    daemon = slack.daemon = started(Log(tmp_path / "log.db"), slack.path)
-    daemon.submit("transport.start", TRANSPORT, {})
-    await asyncio.wait_for(slack.acked.wait(), 5)
-    assert slack.acks == [f["id"] for f in slack.frames]
-    kinds = [e.kind for e in daemon.log.events()]
-    assert kinds[:2] == ["transport.start", "transport.up"]
-    for kind in ("decision.answered", "decision.undone", "decision.explain", "owner.edited", "owner.deleted"):
-        assert kind in kinds
-    assert "owner.reacted" in kinds
-    stop(daemon)
-    server.close()
+    store = DriveLog(tmp_path / "log.db")
+    store.of("drive-a").persist(State(), State().put(Lane(id="lane-a", wait=None, channel="C1")), {}, full=True)
+    drives, daemon = started(store, slack.path)
+    slack.daemon = daemon
+    try:
+        daemon.submit("transport.start", TRANSPORT, {})
+        await asyncio.wait_for(slack.acked.wait(), 5)
+        assert slack.acks == [f["id"] for f in slack.frames]
+        kinds = [e.kind for e in daemon.log.events()]
+        assert kinds[:2] == ["transport.start", "transport.up"]
+        for kind in ("decision.answered", "decision.undone", "decision.explain", "owner.edited", "owner.deleted"):
+            assert kind in kinds
+        assert "owner.reacted" in kinds
+    finally:
+        await stop(drives)
+        server.close()
 
 
 @pytest.mark.anyio
@@ -348,24 +355,29 @@ async def test_a_tap_sent_while_the_daemon_is_down_is_answered_after_restart(tmp
         return "run.ended", effect.data["run"], {"outcome": "ok"}
 
     fakes = {"judge": judge, "react": react, "publish": publish}
-    first = started(Log(tmp_path / "log.db"), path, **fakes, **{"run.start": owner})
-    first.submit("owner.said", LINK, {"text": "merge #41?"})
-    await drained(first)
-    first.submit("transport.start", TRANSPORT, {})
-    await drained(first)
-    stop(first)
-    decision = next(first.state.of(Decision)).id
-    assert first.state[TRANSPORT].open and first.state[decision].open
+    drives1, first = started(DriveLog(tmp_path / "log.db"), path, **fakes, **{"run.start": owner})
+    try:
+        first.submit("owner.said", LINK, {"text": "merge #41?"})
+        await drained(first)
+        first.submit("transport.start", TRANSPORT, {})
+        await drained(first)
+        decision = next(first.state.of(Decision)).id
+        assert first.state[TRANSPORT].open and first.state[decision].open
+    finally:
+        await stop(drives1)
 
     slack = SlackSide(path, [tapped(f"ccu:{decision}:0", "Merge")])
     server = await slack.serve()
-    second = slack.daemon = started(Log(tmp_path / "log.db"), path, **fakes)
-    second.resume()
-    await asyncio.wait_for(slack.acked.wait(), 5)
-    assert second.state[decision].answer == "Merge"
-    assert not second.state[TRANSPORT].open
-    stop(second)
-    server.close()
+    drives2, second = started(DriveLog(tmp_path / "log.db"), path, **fakes)
+    slack.daemon = second
+    try:
+        drives2.resume()
+        await asyncio.wait_for(slack.acked.wait(), 5)
+        assert second.state[decision].answer == "Merge"
+        assert not second.state[TRANSPORT].open
+    finally:
+        await stop(drives2)
+        server.close()
 
 
 def test_the_transport_is_told_every_lane_channel_once_it_is_up_and_whenever_the_set_changes() -> None:

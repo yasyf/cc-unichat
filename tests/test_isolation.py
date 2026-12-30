@@ -1431,6 +1431,7 @@ async def test_warm_box_release_carries_restarts_and_hands_off_within_drive_isol
     sa, _ = store.of(ask_a).append(sa, 12.0, "task", ask_a, {"brief": "first", "role": "implement", "repo": "o/r"})
     t1, r1 = f"task-{sa.seq}", f"run-{sa.seq}"
     sa, _ = store.of(ask_a).append(
+        sa, 13.0, "run.started", r1, {"host": "bx_1", "workspace": "w-1", "stream": "/s/1.jsonl", "driver": pi.DRIVER}
     )
     sa, _ = store.of(ask_a).append(sa, 20.0, "run.ended", r1, {"outcome": "ok", "session": "pi-sess-1", "head": "a" * 40})
     assert sa[f"release-{r1}"].release_after == 20.0 + reduce.WARM_BOX
@@ -1685,12 +1686,14 @@ async def test_scoped_serve_entry_lock_reads_local_box_budgets_fault_mail_paused
     sa, out = store.of(ask_a).append(sa, now_ts - 48, "task", ask_a, {"brief": "alpha local", "role": "find"})
     task_a, run_a = f"task-{sa.seq}", f"run-{sa.seq}"
     sa, _ = store.of(ask_a).append(
+        sa, now_ts - 47, "run.started", run_a,
         {"host": "local", "stream": str(tmp_path / "ra.jsonl"), "pid": 11},
         done=next(i for i, e in out if e.kind == "run.start"),
     )
     sa, out = store.of(ask_a).append(sa, now_ts - 46, "task", ask_a, {"brief": "alpha paid", "role": "builder", "needs": {"node": "work"}})
     paid_a = f"run-{sa.seq}"
     sa, _ = store.of(ask_a).append(
+        sa, now_ts - 45, "run.ended", paid_a, {"outcome": "ok", "dollars": 3.5},
         done=next(i for i, e in out if e.kind == "run.start"),
     )
 
@@ -1700,6 +1703,7 @@ async def test_scoped_serve_entry_lock_reads_local_box_budgets_fault_mail_paused
     sb, out = store.of(ask_b).append(sb, now_ts - 38, "task", ask_b, {"brief": "beta paid", "role": "builder", "needs": {"node": "work"}})
     paid_b = f"run-{sb.seq}"
     sb, _ = store.of(ask_b).append(
+        sb, now_ts - 37, "run.ended", paid_b, {"outcome": "ok", "dollars": 7.25},
         done=next(i for i, e in out if e.kind == "run.start"),
     )
 
@@ -2825,14 +2829,25 @@ async def test_joined_answers_option_identity_nested_ask_shell_token_undo_and_sc
             assert web.delivered_at(da.state, da.state[ov_app]) is None
             ch.flush()
             delta_ov = await next_sse(ra, bufa)
-            assert delta_ov["view"]["approval_delivery"][ov_app]["delivered_at"] is None
+            while delta_ov["seq"] < da.state.seq:
+                ch.flush()
+                delta_ov = await next_sse(ra, bufa)
+            assert delta_ov["changed"] is True and delta_ov["seq"] == da.state.seq
+            code_ov, body_ov = await http_get(port, "/api/drives/drive-a")
+            assert code_ov == 200 and json.loads(body_ov)["approval_delivery"][ov_app]["delivered_at"] is None
             clock[0] += 23.0
             ov_del_at = clock[0]
             da.submit("inbox.read", coord_a, {"read": len(da.state[coord_a].inbox)})
             assert web.delivered_at(da.state, da.state[ov_app]) == ov_del_at and ov_del_at > ov_ans_at
             ch.flush()
             delta_ov_del = await next_sse(ra, bufa)
-            assert delta_ov_del["view"]["approval_delivery"][ov_app]["delivered_at"] == ov_del_at
+            while delta_ov_del["seq"] < da.state.seq:
+                ch.flush()
+                delta_ov_del = await next_sse(ra, bufa)
+            assert delta_ov_del["changed"] is True and delta_ov_del["seq"] == da.state.seq
+            code_ov_del, body_ov_del = await http_get(port, "/api/drives/drive-a")
+            assert code_ov_del == 200
+            assert json.loads(body_ov_del)["approval_delivery"][ov_app]["delivered_at"] == ov_del_at
         finally:
             wa.close()
             wb.close()
@@ -3094,6 +3109,7 @@ async def test_pre_transfer_legacy_worker_calls_without_drive_through_adoption(
                     carried_store.db.execute("insert into outbox values(?,?,?,?)", (dr, oid, kind, raw_data))
                 for dr, subs in subs_by.items():
                     carried_store.of(dr).persist(
+                        State(), reduce.sync_lanes(State(), replace(State().put(*subs), seq=st_leg.seq)), {}, full=True
                     )
         finally:
             legacy_ro.db.close()
@@ -4874,11 +4890,13 @@ async def test_scoped_serve_new_drive_configured_limits_budget_shared_slots_and_
     st_a, out = store.of(ask_a).append(st_a, now_ts - 48, "task", ask_a, {"brief": "alpha local", "role": "find"})
     run_a = f"run-{st_a.seq}"
     st_a, _ = store.of(ask_a).append(
+        st_a, now_ts - 47, "run.started", run_a,
         {"host": "local", "stream": str(tmp_path / "ra.jsonl"), "pid": 11},
         done=next(i for i, e in out if e.kind == "run.start"),
     )
     st_a, out = store.of(ask_a).append(st_a, now_ts - 46, "task", ask_a, {"brief": "alpha paid", "role": "builder", "needs": {"node": "work"}})
     st_a, out = store.of(ask_a).append(
+        st_a, now_ts - 45, "run.ended", f"run-{st_a.seq}", {"outcome": "ok", "dollars": 4.0},
         done=next(i for i, e in out if e.kind == "run.start"),
     )
     for oid, eff in out:
@@ -5545,9 +5563,13 @@ async def test_scoped_board_questions_and_web_replies_isolation_sse_and_reopen(
                 {"request_id": "q-1", "about": dec_a, "text": "Why option A?", "reply": "Option A keeps latency flat."},
                 {"request_id": "q-2", "text": "What is left?", "reply": "Only one check left."},
             ]
+            want_seq = max(e.seq for e in da.log.events() if e.kind != "reacted")
             ch.flush()
             d3_sse = await _next_sse(ra, bufa)
-            assert d3_sse["changed"] is True and d3_sse["seq"] == da.state.seq
+            while d3_sse["seq"] < want_seq:
+                ch.flush()
+                d3_sse = await _next_sse(ra, bufa)
+            assert d3_sse["changed"] is True and d3_sse["seq"] == want_seq
             with pytest.raises(TimeoutError):
                 await asyncio.wait_for(rb.read(1), 0.05)
 
