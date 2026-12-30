@@ -2594,7 +2594,7 @@ async def test_seven_cross_drive_answers_refresh_nine_posts_once_across_restart(
         st.db.close()
 
     async def drain(dr: Drives) -> None:
-        while tasks := [t for d in dr.daemons.values() for t in list(d.running)]:
+        while tasks := [t for d in dr.daemons.values() for t in list(d.running) if not t.done()]:
             await asyncio.gather(*tasks)
 
     assert sorted(store.db.execute("select drive, subject, kind, target from refs").fetchall()) == sorted(

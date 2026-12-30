@@ -773,6 +773,8 @@ async def test_mail_and_provider_streams_share_durable_cursor_across_restarts(
                     (f := d1.daemons["ask-old"].state.subjects.get(sid)) is not None and f.up is not None
                     for sid in ("cci:ccu", "cci:ccu-ask-old", "cci:github", "cci:trunk")
                 )
+                and not d1.store.pending("lane-new", "cci.reads")
+                and not d1.store.pending("ask-old", "cci.reads")
             )
             # Provably fresh own mailbox used since=0 through restart; existing ask-old used since=400!
             assert (own_mail, "0") in reqs and ("ccu-ask-old", "400") in reqs

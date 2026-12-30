@@ -1195,7 +1195,9 @@ def daemon_started(state: State, event: Event) -> Result:
     live, d = [r for r in state.live(Run) if r.held is None and not task_stopped(state, r)], event.data
     filled, seen, has_seen = d.get("answered_at", {}), set(d.get("following", ())), "following" in d
     stopping = set(d.get("stopping", ()))
+    stop_runs = [r for r in state.live(Run) if r.held is None and r.stream is not None and task_stopped(state, r)]
     updates: list[Subject] = [replace(r, lapses=0, wait=Wait(deadline=event.at + RUN_LEASE)) for r in live]
+    updates += [replace(r, wait=Wait(deadline=event.at + CHECK_LEASE)) for r in stop_runs]
     seqs = d.get("answer_seq", {})
     fills = (state[id] for id in filled | seqs)
     updates += [
@@ -1203,11 +1205,7 @@ def daemon_started(state: State, event: Event) -> Result:
     ]
     effects = [Effect("run.check", {"run": r.id}) for r in live if r.stream is not None]
     effects += [follow(r, 0) for r in live if r.stream is not None and has_seen and r.id not in seen]
-    effects += [
-        Effect("run.stop", {"run": r.id})
-        for r in state.live(Run)
-        if r.held is None and r.stream is not None and task_stopped(state, r) and r.id not in stopping
-    ]
+    effects += [Effect("run.stop", {"run": r.id}) for r in stop_runs if r.id not in stopping]
     stale = [x for x in state.of(Decision) if not x.open and x.answer is not None and x.closed is None]
     stale = [x for x in stale if f"undo-{x.id}" not in state.subjects]
     cards: dict[str, list[Post]] = defaultdict(list)

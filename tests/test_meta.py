@@ -425,6 +425,8 @@ async def test_drive_operator_mailbox_single_plan_bind_wake_pause_archive_reopen
 
     async def settle_io() -> None:
         for _ in range(5):
+            if cur_daemon:
+                await cur_daemon[0].log.wait_durable(cur_daemon[0].log.wal_gen)
             await asyncio.sleep(0)
 
     # 1. Two open drives + two plans in lane-a; second plan gets no mail/operator and tells stay on main ask.
@@ -1104,17 +1106,21 @@ async def test_operator_mail_stores_reports_notes_and_delivers_pending_context_o
             store.persist(did, State(), dm.state, {}, full=True)
 
         da, db, dm_meta = dr.daemons["ask-a"], dr.daemons["ask-b"], dr.daemons["ask-meta"]
+
+        async def settle_all() -> None:
+            while pending := [t for d in dr.daemons.values() for t in d.running if not t.done()]:
+                await asyncio.gather(*pending)
+
         # Actual tell --operator (report) and note stay stored, advance cursor, never start an operator run.
         assert "seq" in da.answer({"kind": "tell", "subject": "run-ask-a", "data": {"text": "PR merged", "operator": True}})
         assert "seq" in db.answer({"kind": "tell", "subject": "run-ask-b", "data": {"text": "other drive", "operator": True}})
-        for _ in range(5):
-            await asyncio.sleep(0)
+        await settle_all()
         seqs["ccu-ask-a"] += 1
         da.submit("cci.record", "cci:ccu-ask-a", {"seq": seqs["ccu-ask-a"], "kind": "note", "lane": "lane-a", "text": "CI green", "to": ["operator@ccu-ask-a"]})
         # Explicit coordinator steer still wakes coordinator normally and stays out of operator context.
         seqs["ccu-ask-a"] += 1
         da.submit("cci.record", "cci:ccu-ask-a", {"seq": seqs["ccu-ask-a"], "kind": "note", "lane": "operator", "text": "steer coord", "to": ["lane-a@ccu-ask-a"]})
-        await asyncio.sleep(0)
+        await settle_all()
         assert da.state["ask-a"].mail_cursor == 3
         assert not any(role == "operator" for _, role, _ in starts)
         assert any(did == "ask-a" and role == "owner" for did, role, _ in starts)
@@ -1123,8 +1129,7 @@ async def test_operator_mail_stores_reports_notes_and_delivers_pending_context_o
         assert "seq" in da.answer(
             {"kind": "tell", "subject": "run-ask-a", "data": {"text": "need cap", "operator": True, "kind": "blocker"}}
         )
-        for _ in range(5):
-            await asyncio.sleep(0)
+        await settle_all()
         op1 = [about for did, role, about in starts if did == "ask-a" and role == "operator"]
         assert len(op1) == 1
         op1_run = next(r.id for r in da.state.live(Run) if r.about == op1[0])
@@ -1140,12 +1145,11 @@ async def test_operator_mail_stores_reports_notes_and_delivers_pending_context_o
         da.submit("run.ended", op1_run, {"outcome": "ok"})
         assert not da.state[op1[0]].open
         assert "seq" in da.answer({"kind": "tell", "subject": "run-ask-a", "data": {"text": "after op1", "operator": True}})
-        for _ in range(5):
-            await asyncio.sleep(0)
+        await settle_all()
         assert len([1 for _, role, _ in starts if role == "operator"]) == 1
         seqs["ccu-ask-a"] += 1
         da.submit("cci.record", "cci:ccu-ask-a", {"seq": seqs["ccu-ask-a"], "kind": "decide", "lane": "lane-a", "text": "pick A/B", "to": ["operator@ccu-ask-a"]})
-        await asyncio.sleep(0)
+        await settle_all()
         op2 = [about for did, role, about in starts if did == "ask-a" and role == "operator"]
         assert len(op2) == 2
         op2_run = next(r.id for r in da.state.live(Run) if r.about == op2[1])
@@ -1159,19 +1163,17 @@ async def test_operator_mail_stores_reports_notes_and_delivers_pending_context_o
         # Daemon alert prefixes ([problem], [fault], Stranded drive) also start operator even when cci kind is report.
         seqs["ccu-ask-a"] += 1
         da.submit("cci.record", "cci:ccu-ask-a", {"seq": seqs["ccu-ask-a"], "kind": "report", "lane": "lane-a", "text": "[problem] Problem reported (seq=9)", "to": ["operator@ccu-ask-a"]})
-        await asyncio.sleep(0)
+        await settle_all()
         assert len([1 for did, role, _ in starts if did == "ask-a" and role == "operator"]) == 3
 
         # Explicit owner steering forwarded via meta.forwarded (kind="owner") wakes lane-meta's operator.
         assert "seq" in dm_meta.answer({"kind": "tell", "subject": "run-ask-meta", "data": {"text": "meta update", "operator": True}})
-        for _ in range(5):
-            await asyncio.sleep(0)
+        await settle_all()
         assert not any(did == "ask-meta" and role == "operator" for did, role, _ in starts)
         dm_meta.submit("owner.said", "https://acme.slack.com/archives/D_META/p9", {"text": "check daemon", "channel": "D_META"})
         ask_m = f"ask-{dm_meta.state.seq}"
         dm_meta.submit("judge.answered", ask_m, {"question": "route", "lane": META, "channel": "D_META"})
-        for _ in range(5):
-            await asyncio.sleep(0)
+        await settle_all()
         op_m = [about for did, role, about in starts if did == "ask-meta" and role == "operator"]
         assert len(op_m) == 1
         op_m_run = next(r.id for r in dm_meta.state.live(Run) if r.about == op_m[0])

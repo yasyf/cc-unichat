@@ -3387,9 +3387,11 @@ async def test_a_task_stopped_while_its_run_launches_stops_the_launched_process_
     await settle(server)
     tid = f"task-{server.submit('task', 'ask-1', {'brief': 'build it', 'role': 'builder'}).seq}"
     rid = next(r.id for r in server.state.live(Run) if r.about == tid)
+    await server.log.wait_durable(server.log.wal_gen)
     for _ in range(5):
         await asyncio.sleep(0)
     server.submit("task.stopped", tid, {"why": "not needed"})
+    await server.log.wait_durable(server.log.wal_gen)
     for _ in range(5):
         await asyncio.sleep(0)
     assert not server.state[rid].open and stops == [(rid, None)]

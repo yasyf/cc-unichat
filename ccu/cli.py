@@ -121,6 +121,7 @@ class WalCheckpointer:
         import threading
 
         self._db = sqlite3.connect(path, isolation_level=None, check_same_thread=False)
+        self._db.execute("pragma checkpoint_fullfsync = 1")
         self._on_fail = on_fail
         self._stop, self._wake = threading.Event(), threading.Event()
         self._thread = threading.Thread(target=self._run, name="ccu-wal-checkpoint", daemon=True)
@@ -431,10 +432,12 @@ async def serve() -> None:
                     st,
                 )
             click.echo(f"dashboard: {' '.join(await dashboard.listen(home=HOME))}")
-            running.started()
             loop = aio.get_running_loop()
             ckpt_failed: Any = loop.create_future()
-            checkpointer = WalCheckpointer(store.path, lambda err: loop.call_soon_threadsafe(ckpt_failed.set_exception, err))
+            fail_wal = lambda err: ckpt_failed.done() or ckpt_failed.set_exception(err)
+            store._wal.on_fail = lambda err: (click.echo(f"wal sync failed: {err}", err=True), fail_wal(err))
+            running.started()
+            checkpointer = WalCheckpointer(store.path, lambda err: loop.call_soon_threadsafe(fail_wal, err))
             checkpointer.start()
             store.on_commit = checkpointer.kick
             store.db.execute("pragma wal_autocheckpoint = 0")
@@ -465,7 +468,7 @@ async def serve() -> None:
                     finally:
                         await _lazy("WATCHER").close()
             finally:
-                store.on_commit = None
+                store.on_commit = store._wal.on_fail = None
                 try:
                     if checkpointer is not None:
                         checkpointer.close()

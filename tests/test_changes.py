@@ -1787,6 +1787,8 @@ async def test_cli_refuses_stale_missing_head_and_unauthorized_hold_releases_wit
     daemon.submit("change.read", FREE, {"asked": H2, "head": H2, **(READ | {"checks": {"Socket": "success"}})})
     daemon.submit("change.graded", FREE, {"head": H2, "read": H2, "kind": "no approval", "verdict": "green"})
     daemon.submit("change.reported", FREE, {"run": holder_run, "ready": False, "why": "hold H2"})
+    while pending := [t for t in daemon.running if not t.done()]:
+        await asyncio.gather(*pending)
 
     async with await daemon.listen(tmp_path / "ccu.sock"):
         seq_before, snap = daemon.state.seq, daemon.state[FREE]
@@ -1831,6 +1833,8 @@ async def test_cli_refuses_stale_missing_head_and_unauthorized_hold_releases_wit
         # Operator-only hold refuses coordinator and stale operator, accepts operator at H2.
         held_op = await invoke(None, "--hold", "operator hold")
         assert held_op.exit_code == 0
+        while pending := [t for t in daemon.running if not t.done()]:
+            await asyncio.gather(*pending)
         seq_op = daemon.state.seq
         coord_op = await invoke(owner_run, "--head", H2, "--ready")
         assert coord_op.exit_code == 1 and "the operator" in coord_op.output

@@ -2177,6 +2177,7 @@ async def test_cli_compare_two_builds_from_same_saved_state(
             mp.setattr(cli, "HOME", copy)
             mp.setattr(cli, "EXECUTORS", dict.fromkeys(effects.EXECUTORS, record))
             mp.setattr(cli.intake, "subscriber", lambda *_: record)
+            mp.setattr(cli.cci, "follower", lambda *_: record)
             if handler is not None:
                 mp.setitem(reduce.HANDLERS, "ruling", handler)
             async with served() as drives:
