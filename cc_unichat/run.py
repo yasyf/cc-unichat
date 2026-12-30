@@ -25,6 +25,7 @@ from functools import partial
 from itertools import groupby
 from pathlib import Path
 from typing import Any, BinaryIO
+from weakref import WeakKeyDictionary
 
 from . import codex, config, context, drive, effects, hosts, pi, reduce, spend
 from .changes import CHANGE_ID, DRIVE_NOTES, HEX_ID_RE, NO_CLONE, PRE_PUSH, REPOS, Approval, Change, identities, push_guard, repo, spawned
@@ -40,6 +41,7 @@ DETACH_CLAIM = '(umask 077; set -C; echo $$ > "$0") 2> /dev/null || exit 0'
 DETACH_END = f'printf \'{EXIT}%s}}\\n\' "$rc"; exit "$rc"'
 SENT: dict[str, tuple[str, dict[str, Any]]] = {}
 REFRESHING: dict[Path, asyncio.Lock] = {}
+PI_PREP: WeakKeyDictionary[asyncio.AbstractEventLoop, dict[Path, asyncio.Lock]] = WeakKeyDictionary()
 STEP_TTL, WATCH_LIMIT = "24h", 16 * 1024 * 1024
 SIGNAL_WRAPPER = (
     'w=$(cat "$1" 2>/dev/null); case "$w" in ""|*[!0-9]*) exit 0;; esac; [ "$w" != "$$" ] '
@@ -445,11 +447,6 @@ async def pi_secrets(
     allow = mcp_allow(profile) | extra_allow
     names = (config.settings()["secrets"].keys() | allow) - config.kept() - ({"OPENAI_API_KEY", "EXA_API_KEY"} - allow)
     return {k: v for k in sorted(names) if (v := os.environ.get(k))} | extra_env
-
-
-def hook_packs(profile: Mapping[str, Any], *, is_pi: bool) -> str:
-    more = ("ccu@pi" if is_pi else str(PLUGIN),) if profile.get("plugin") else ()
-    return os.pathsep.join((*PROFILES["session"]["pi_packs" if is_pi else "packs"], *more))
 
 
 def hook_packs(profile: Mapping[str, Any], *, is_pi: bool) -> str:
@@ -1196,15 +1193,12 @@ async def start_local_pi(
     repo_name, task_model = (sub.repo, sub.model) if isinstance(sub, Task) else (None, None)
     provider, model_id = pi.resolve_model(role, profile, picked, task_model=task_model)
     watermark = int(head["read"]) if "read" in head else len(cur.inbox)
-
     def started_out(pid: Any, model: Any, sid: Any) -> Outcome:
         info = {"stream": str(stream), "pid": pid, "host": "local", "model": model, "session": sid}
         return "run.started", run_id, info | {"driver": pi.DRIVER, "read": watermark}
-
     if pi.span_started(stream, run_id):
         pid = head.get("pi_pid") or pi.ccu_pid(stream) or read_pid(gate)
         return started_out(pid, head.get("model") or model_id, head.get("session"))
-
     sys_rules = role_rules(role, rules, repo=repo_name)
     pi_cfg = (pi.mcp_flags(profile), pi.resolve_packages(profile), pi.resolve_args(profile), profile.get("args", ()))
     cfg = pi.config_fingerprint(provider, model_id, effort, sys_rules, *pi_cfg, PROFILES["pi"].get("env", {}))
@@ -1235,9 +1229,7 @@ async def start_local_pi(
         events_only = last is not None and not curated_fresh and sent_run == last.id and bool(live_meta or resume_sid)
         prior_sent = prev if events_only else None
     else:
-        prior = warm_run(state, data["about"], time.time()) if resuming else None
-        resume_sid = prior.session if prior else None
-
+        resume_sid = p.session if resuming and (p := warm_run(state, data["about"], time.time())) else None
     current, body = await prepare_prompt(
         state, data, bound, events_only=events_only, prior_sent=prior_sent, read_limit=watermark
     )
@@ -1254,7 +1246,11 @@ async def start_local_pi(
     base_head = {"type": "ccu.start", "driver": pi.DRIVER, "host": "local", "model": model_id, "run": run_id}
     base_head |= {"read": watermark} | ({"lane": lane_id} if lane_id else {}) | ({"drive": drive_id} if drive_id else {})
     check_stop = partial(stopped_reason, state, cur)
+    agent_dir = HOME / "pi" / "agents" / role
+    lock, held = PI_PREP.setdefault(asyncio.get_running_loop(), {}).setdefault(agent_dir, asyncio.Lock()), False
     try:
+        await lock.acquire()
+        held = True
         if live_meta is not None:
             out_file, pgid, sid = Path(live_meta["out"]), live_meta["pgid"], live_meta.get("session")
             pi_pid = live_meta.get("pi_pid") or pgid
@@ -1312,7 +1308,9 @@ async def start_local_pi(
             pi_pid = spawned_pid = pi.ccu_pid(out_file) or pgid
             if is_res and lane_id is not None:
                 pi.write_meta(HOME, lane_id, meta | {"session": sid, "pi_pid": pi_pid}, drive_id)
-        await pi.verify_packages(HOME / "pi" / "agents" / role, profile, spawned)
+        await pi.verify_packages(agent_dir, profile, spawned)
+        lock.release()
+        held = False
         guard_stopped(state, cur)
         if is_res:
             pi.write_atomic(out_file.with_suffix(".run"), run_id + "\n", mode=0o600)
@@ -1320,8 +1318,7 @@ async def start_local_pi(
             start_off = int(head["offset"]) if has_off else (out_file.stat().st_size if out_file.is_file() else 0)
             row = base_head | {"session": sid, "pi_pid": pi_pid, "pgid": pgid, "resident": str(out_file)}
             pi.write_atomic(stream, json.dumps(row | {"offset": start_off}) + "\n", mode=0o600)
-        msg = body.decode("utf-8")
-        resp = await pi_rpc(out_file, "prompt", message=msg, timeout=30.0, pgid=pgid, stopped=check_stop)
+        resp = await pi_rpc(out_file, "prompt", message=body.decode(), timeout=30.0, pgid=pgid, stopped=check_stop)
         if not resp.get("success"):
             raise RuntimeError(str(resp.get("error") or "pi prompt failed"))
     except BaseException:
@@ -1336,6 +1333,9 @@ async def start_local_pi(
         if trees and not reattach:
             await cleanup_checkouts(id, gate)
         raise
+    finally:
+        if held:
+            lock.release()
     if current is not None and role == "owner":
         _sent()[data["about"]] = (run_id, current)
     return started_out(pi_pid, model_id, sid)

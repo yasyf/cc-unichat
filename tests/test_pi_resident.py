@@ -131,9 +131,16 @@ if ad and (mirror := os.environ.get("FAKE_PI_GIT_MIRROR")):
         host = m[1].lower() if m[1] else (m[2] or m[3])
         dst = pathlib.Path(ad) / "git" / host / m[4].removesuffix(".git")
         if not dst.exists():
+            if (cg := os.environ.get("FAKE_PI_CLONE_GATE")) and ":" in cg:
+                want_role, ctag = cg.split(":", 1)
+                if pathlib.Path(ad).name == want_role:
+                    write_gate(f"{ctag}.clone", str(os.getpid()))
+                    while not (gate_dir / f"{ctag}.clonego").exists():
+                        time.sleep(0.005)
             dst.parent.mkdir(parents=True, exist_ok=True)
             subprocess.run(["git", "clone", "-q", mirror, str(dst)], check=True)
             subprocess.run(["git", "-C", str(dst), "checkout", "-q", m[5]], check=True)
+            record({"op": "clone", "pid": os.getpid(), "src": src, "agent_dir": ad})
 
 sess_dir = sess_dir or pathlib.Path(os.environ.get("PI_CODING_AGENT_SESSION_DIR", "."))
 sess_dir.mkdir(parents=True, exist_ok=True)
@@ -479,6 +486,7 @@ def setup_fake_env(
     monkeypatch.setenv("FAKE_PI_GATES", str(gate_dir))
     monkeypatch.delenv("FAKE_PI_GIT_MIRROR", raising=False)
     monkeypatch.delenv("FAKE_PI_SKIP_GIT", raising=False)
+    monkeypatch.delenv("FAKE_PI_CLONE_GATE", raising=False)
     if clear_packages:
         monkeypatch.setitem(
             hosts.PROFILES,
@@ -2867,6 +2875,91 @@ async def test_local_pi_verifies_git_package_checkouts_before_execution(
         await wait_until(lambda: not run.living(rows_res[-1]["pid"]))
     finally:
         await cleanup_daemon(d, home, lane_id)
+
+
+@pytest.mark.anyio
+async def test_concurrent_local_pi_starts_prepare_role_packages_once(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    home, _, log_file, gate_dir = setup_fake_env(tmp_path, monkeypatch)
+    origin, work = tmp_path / "pkg-origin.git", tmp_path / "pkg-work"
+
+    def git(*a: str) -> str:
+        return subprocess.run(["git", *a], check=True, capture_output=True, text=True).stdout.strip()
+
+    git("init", "--bare", "-b", "main", str(origin))
+    git("clone", str(origin), str(work))
+    (work / "ext.ts").write_text("v1\n")
+    git("-C", str(work), "add", "ext.ts")
+    git("-C", str(work), "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-m", "v1")
+    pin_sha = git("-C", str(work), "rev-parse", "HEAD")
+    git("-C", str(work), "push", "-u", "origin", "main")
+
+    pkg_src = f"git:github.com/org/pkg@{pin_sha}"
+    monkeypatch.setitem(
+        hosts.PROFILES,
+        "pi",
+        {
+            **hosts.PROFILES["pi"],
+            "local_packages": [pkg_src],
+            "local_plugin_packages": [],
+            "local_web_packages": [],
+        },
+    )
+    monkeypatch.setitem(hosts.PROFILES["role"], "research", {**hosts.PROFILES["role"]["research"], "checkout": False})
+    monkeypatch.setenv("FAKE_PI_GIT_MIRROR", str(origin))
+    monkeypatch.setenv("FAKE_PI_CLONE_GATE", "research:clone1")
+
+    def make_start(seq_no: int, role: str, brief: str) -> tuple[State, Effect]:
+        s = State()
+        s, _ = step(s, 1, "owner.said", "C1/1.0", {"text": "check concurrent", "channel": "C1"})
+        s, _ = step(s, 2, "judge.answered", "ask-1", {"question": "route", "lane": "lane-pi"})
+        s, effs = step(s, seq_no, "task", "ask-1", {"brief": brief, "role": role, "model": "pi:neon"})
+        return s, next(e for e in effs if e.kind == "run.start" and e.data["role"] == role)
+
+    def log_rows() -> list[dict[str, Any]]:
+        return [json.loads(ln) for ln in log_file.read_text().splitlines()] if log_file.is_file() else []
+
+    research_dir = home / "pi" / "agents" / "research"
+    find_dir = home / "pi" / "agents" / "find"
+    seqs = range(3, 12)
+    starts = [(seq_no, make_start(seq_no, "research", f"HOLD:w{seq_no}")) for seq_no in seqs]
+    s_find, eff_find = make_start(12, "find", "HOLD:findw")
+    tasks: list[asyncio.Task[Any]] = []
+    try:
+        tasks = [asyncio.create_task(run.start(f"{seq_no}.0", eff, s)) for seq_no, (s, eff) in starts]
+        await wait_until(lambda: (gate_dir / "clone1.clone").is_file())
+        assert not any(t.done() for t in tasks)
+        assert len([r for r in log_rows() if r["op"] == "launch" and r["agent_dir"] == str(research_dir)]) == 1
+
+        k_find, _, d_find = await run.start("12.0", eff_find, s_find)
+        assert k_find == "run.started" and d_find["driver"] == pi.DRIVER
+        assert len([r for r in log_rows() if r["op"] == "launch" and r["agent_dir"] == str(research_dir)]) == 1
+
+        (gate_dir / "clone1.clonego").write_text("go")
+        results = await asyncio.gather(*tasks)
+        assert len(results) == 9
+        assert all(k == "run.started" and d["driver"] == pi.DRIVER for k, _, d in results)
+        await wait_until(lambda: all((gate_dir / f"w{seq_no}.ready").is_file() for seq_no in seqs))
+
+        rows = log_rows()
+        assert len([r for r in rows if r["op"] == "launch" and r["agent_dir"] == str(research_dir)]) == 9
+        assert len([r for r in rows if r["op"] == "clone" and r["agent_dir"] == str(research_dir)]) == 1
+        assert len([r for r in rows if r["op"] == "clone" and r["agent_dir"] == str(find_dir)]) == 1
+        assert git("-C", str(research_dir / "git" / "github.com" / "org" / "pkg"), "rev-parse", "HEAD") == pin_sha
+    finally:
+        (gate_dir / "clone1.clonego").write_text("go")
+        (gate_dir / "findw.go").write_text("go")
+        for seq_no in seqs:
+            (gate_dir / f"w{seq_no}.go").write_text("go")
+        for t in tasks:
+            if not t.done():
+                t.cancel()
+        if tasks:
+            await asyncio.gather(*tasks, return_exceptions=True)
+        for p in (home / "runs").glob("*.pid"):
+            if (pgid := run.read_pid(p)) is not None:
+                await pi.terminate_group(pgid, pi.ccu_pid(p.with_suffix(".jsonl")))
 
 
 _BROWSER_ARRIVAL_SCRIPT = r"""
