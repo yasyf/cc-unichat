@@ -3900,34 +3900,39 @@ async def test_resident_coordinator_starts_fresh_after_context_threshold(
         d.submit("lane.configured", lane_id, {"model": "pi:claude-haiku-5-5", "driver": pi.DRIVER, "brief": "Ship v2"})
         d.submit("lane.configured", lane_id, {"ledger": "Kept open note"})
 
-        # 1. Just below threshold (59,999): next natural turn reuses resident process and session.
-        r1 = await ask_and_wait("CTX:59999 turn 1")
-        assert r1.outcome == "ok" and r1.context == run.FRESH_CONTEXT - 1 and d.state[lane_id].run is None
+        # 1. Large opening (80,000): next natural turn reuses resident process and session.
+        r1 = await ask_and_wait("CTX:80000 turn 1")
+        assert r1.outcome == "ok" and r1.context == 80_000 and d.state[lane_id].run is None
 
-        # 2. Reuses session below threshold; ends with unknown context (0).
+        # 2. Retains session after 80k opening; ends with unknown context (0).
         r2 = await ask_and_wait("CTX:0 turn 2")
         assert r2.pid == r1.pid and r2.session == r1.session and "hist=2" in (r2.result or "")
         assert "projection" not in user_prompt(r2) and r2.context == 0
 
-        # 3. Unknown context (0) still reuses session; ends at threshold (60,000) and stays idle.
-        r3 = await ask_and_wait("CTX:60000 turn 3")
+        # 3. Unknown context (0) still reuses session; ends 1 below opening + 60,000 (139,999).
+        r3 = await ask_and_wait("CTX:139999 turn 3")
         assert r3.pid == r1.pid and r3.session == r1.session and "hist=3" in (r3.result or "")
-        assert r3.context == run.FRESH_CONTEXT and d.state[lane_id].run is None
+        assert r3.context == 139_999 and d.state[lane_id].run is None
 
-        # 4. Next natural turn after threshold starts fresh with full brief, ledger and open work.
-        r4 = await ask_and_wait("turn 4 fresh")
-        assert r4.pid and r4.pid != r1.pid and r4.session and r4.session != r1.session
-        assert "resumed=False" in (r4.result or "") and "hist=1" in (r4.result or "")
+        # 4. Still kept at 139,999; ends at opening + 60,000 inclusive (140,000) and stays idle.
+        r4 = await ask_and_wait("CTX:140000 turn 4")
+        assert r4.pid == r1.pid and r4.session == r1.session and "hist=4" in (r4.result or "")
+        assert "projection" not in user_prompt(r4) and r4.context == 140_000 and d.state[lane_id].run is None
+
+        # 5. Next natural turn after 140,000 starts fresh with full brief, ledger and open work.
+        r5 = await ask_and_wait("CTX:80000 turn 5 fresh")
+        assert r5.pid and r5.pid != r1.pid and r5.session and r5.session != r1.session
+        assert "resumed=False" in (r5.result or "") and "hist=1" in (r5.result or "")
         await wait_until(lambda: not run.living(r1.pid))
-        proj = user_prompt(r4)["projection"]
+        proj = user_prompt(r5)["projection"]
         assert proj["brief"] == "Ship v2" and proj["ledger"] == ["Kept open note"] and proj["open"]
 
-        # 5. Below threshold after fresh turn resumes the new session; manual --fresh still cuts it.
-        r5 = await ask_and_wait("turn 5 reuse")
-        assert r5.pid == r4.pid and r5.session == r4.session and "projection" not in user_prompt(r5)
+        # 6. Fresh 80k opening is retained next turn; manual --fresh still cuts it.
+        r6 = await ask_and_wait("turn 6 reuse")
+        assert r6.pid == r5.pid and r6.session == r5.session and "projection" not in user_prompt(r6)
         d.submit("lane.configured", lane_id, {"fresh": True})
-        r6 = await ask_and_wait("turn 6 manual fresh")
-        assert r6.pid != r4.pid and r6.session != r4.session and "projection" in user_prompt(r6)
+        r7 = await ask_and_wait("turn 7 manual fresh")
+        assert r7.pid != r5.pid and r7.session != r5.session and "projection" in user_prompt(r7)
     finally:
         await cleanup_daemon(d, home, lane_id)
 
