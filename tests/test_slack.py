@@ -2680,7 +2680,7 @@ async def test_decision_with_page_delivers_rendered_picture_preserving_buttons_l
             },
         ],
     }
-    secret = "topsecretvalue999"
+    secret = "topsecretvalueXYZ"
     applet_marker = "UNTRUSTED_APPLET_MARKER"
     page_data = {
         "title": "WAL sync trade-off",
@@ -2693,6 +2693,16 @@ async def test_decision_with_page_delivers_rendered_picture_preserving_buttons_l
                 "code": f"throw new Error('{applet_marker}');",
             },
             {"kind": "risk", "text": "Overturns pick if burst writers exceed 200."},
+            {
+                "kind": "table",
+                "fold": True,
+                "title": "Where the numbers come from",
+                "columns": ["Measure", "Value", "Source"],
+                "rows": [
+                    ["Group commit p99", "3.2 ms", "bench run alpha"],
+                    ["Burst writer threshold", "200", "load profile beta"],
+                ],
+            },
         ],
     }
 
@@ -2767,7 +2777,28 @@ async def test_decision_with_page_delivers_rendered_picture_preserving_buttons_l
     assert len([b for b in fb_blocks if b["type"] == "image"]) == 1
     assert len(fb_out[2]["undrawn"]) == 1
 
-    # 6. Explicit card visual is preserved (no duplicate synthesized image) while keeping Open page link.
+    # 6. Valid page diagram renders directly on both the decision card and a decision page link post.
+    diag_story = routed()
+    diag_story("decide", "ask-1", doc=card)
+    d_dec, d_post = f"dec-{diag_story.state.seq}", f"post-{diag_story.state.seq}"
+    diag_story(
+        "page",
+        d_dec,
+        title="WAL flow",
+        blocks=[{"kind": "diagram", "format": "mermaid", "source": "flowchart LR\n  Write --> GroupCommit"}],
+    )
+    d_page_post = next(p for p in diag_story.state.of(Post) if p.about == f"page-{d_dec}")
+    d_fake = Fake()
+    seen_sources.clear()
+    await Slack(d_fake, tmp_path / "pics").publish(diag_story.state[d_post], diag_story.state)
+    await Slack(d_fake, tmp_path / "pics").publish(d_page_post, diag_story.state)
+    assert seen_sources and all(kind == "mermaid" for kind, _ in seen_sources)
+    for sent_call in d_fake.sent("send"):
+        sent_blocks = json.loads(flag(sent_call, "--blocks"))
+        assert len([b for b in sent_blocks if b["type"] == "image"]) == 1
+        assert {"Group commit", "Async flush", "Other", "Open page"} <= {b["text"]["text"] for b in buttons(sent_blocks)}
+
+    # 7. Explicit card visual is preserved (no duplicate synthesized image) while keeping Open page link.
     exp_card = {
         **card,
         "blocks": [
