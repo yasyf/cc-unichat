@@ -27,7 +27,7 @@ from .context import _repo_lanes, check_failed
 from .daemon import Daemon, Drives
 from .hosts import META
 from .log import DriveLog, Log, Row
-from .model import Lane, State
+from .model import State
 
 PORT, DOWNTIME_LOOKBACK, RECOVERY_INTERVAL = 40990, 86400.0, 3600.0
 HOOK_EVENTS = ("check_run", "issue_comment", "pull_request", "pull_request_review", "status")
@@ -84,7 +84,7 @@ def _repos(target: State | Daemon | Drives) -> list[str]:
     names = [*REPOS, *([at[0]] if isinstance(at := found(), tuple) else ())]
     for st in states:
         names += [c.home or c.repo for c in st.live(Change)]
-        names += [ln.context.partition(":")[0] for ln in st.live(Lane) if ln.context]
+        names += [ln.context.partition(":")[0] for i in sorted(st.linked("lane", ""), key=st.subjects.ordinal) if (ln := st[i]).context and ln.stopped is None and ln.paused is None]
     return list(dict.fromkeys(n for n in names if REPO_NAME.fullmatch(n)))
 
 
