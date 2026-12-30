@@ -1,7 +1,7 @@
 import * as React from "react";
 import { Badge, Button, Card } from "./ui";
 import {
-  Blocks, mergeCardAndPageBlocks, normalizeVisualBlock, RichText, toCcPageDoc,
+  Blocks, mergeCardAndPageBlocks, normalizeVisualBlock, RichText, stableJson, toCcPageDoc,
   type DecisionGlance, type LinkedPageData, type LinkMap, type PageBlock,
 } from "./cc-page";
 import { DecisionBlockers, getBlockingCount, type BlockerInput } from "./context";
@@ -153,11 +153,11 @@ function visualSig(b: PageBlock | null | undefined): string | null {
   const n = normVisual(b);
   if (!n) return null;
   const src = typeof n.source === "string" ? n.source.replace(/\s+/g, " ").trim() : "";
-  if (n.kind === "diagram") return isRecord(n.arch) ? `arch:${JSON.stringify(n.arch)}` : `diagram:${n.format === "dot" ? "dot" : "mermaid"}:${src}`;
-  if (n.kind === "chart") return `chart:${JSON.stringify(n.data ?? n.spec ?? "")}`;
-  if (n.kind === "compare") return `compare:${JSON.stringify(n.options ?? [])}`;
+  if (n.kind === "diagram") return isRecord(n.arch) ? `arch:${stableJson(n.arch)}` : `diagram:${n.format === "dot" ? "dot" : "mermaid"}:${src}`;
+  if (n.kind === "chart") return `chart:${stableJson(n.data ?? n.spec ?? "")}`;
+  if (n.kind === "compare") return `compare:${stableJson(n.options ?? [])}`;
   if (n.kind === "image") return `image:${nonEmptyText(n.src)}`;
-  return n.kind === "before_after" ? `ba:${JSON.stringify([n.before, n.after])}` : null;
+  return n.kind === "before_after" ? `ba:${stableJson([n.before, n.after])}` : null;
 }
 
 const visualCaption = (b: PageBlock | null | undefined): string => nonEmptyText(normVisual(b)?.caption);
@@ -167,7 +167,7 @@ export function deriveDecisionView(decision: DecisionItem, answered = false) {
   const page = Array.isArray(decision.page_blocks) ? decision.page_blocks : [];
   const hasPage = page.length > 0;
 
-  const storyBlock = [...card, ...page].find((b) => storyTexts(b).length > 0) ?? null;
+  const storyBlock = [...card, ...page].find((b) => b?.fold !== true && storyTexts(b).length > 0) ?? null;
   const summaryText = nonEmptyText(decision.story);
   const leadBlocks: PageBlock[] = [];
   const seenTexts = new Set<string>();
@@ -175,7 +175,7 @@ export function deriveDecisionView(decision: DecisionItem, answered = false) {
   if (storyBlock) addLead(storyBlock, storyTexts(storyBlock));
   if (summaryText && !isRedundant(summaryText, seenTexts)) addLead({ kind: "text", text: summaryText }, [normText(summaryText)]);
   else if (!leadBlocks.length) {
-    const firstText = card.find((b) => b?.kind === "text" && nonEmptyText(b.text));
+    const firstText = card.find((b) => b?.kind === "text" && b.fold !== true && nonEmptyText(b.text));
     if (firstText) addLead(firstText, [normText(firstText.text)]);
   }
   const leadKeys = new Set(leadBlocks.map(blockKey));
@@ -184,7 +184,7 @@ export function deriveDecisionView(decision: DecisionItem, answered = false) {
   let gStatus = nonEmptyText(rawG?.status), gNext = nonEmptyText(rawG?.next), gChanged = nonEmptyText(rawG?.changed);
   let gWhy = nonEmptyText(rawG?.why), gTone = nonEmptyText(rawG?.tone), hoisted: PageBlock | null = null;
   if (!gStatus && !gNext && !gChanged && !gWhy) {
-    hoisted = [...page, ...card].find((b) => b?.kind === "status" && !Array.isArray(b.items) && (nonEmptyText(b.status) || nonEmptyText(b.next) || nonEmptyText(b.changed) || nonEmptyText(b.text))) ?? null;
+    hoisted = [...page, ...card].find((b) => b?.kind === "status" && b.fold !== true && !Array.isArray(b.items) && (nonEmptyText(b.status) || nonEmptyText(b.next) || nonEmptyText(b.changed) || nonEmptyText(b.text))) ?? null;
     if (hoisted) {
       gStatus = nonEmptyText(hoisted.status) || nonEmptyText(hoisted.text);
       gNext = nonEmptyText(hoisted.next); gChanged = nonEmptyText(hoisted.changed);

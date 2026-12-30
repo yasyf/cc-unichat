@@ -2075,7 +2075,7 @@ def _synthetic_blocks_decision() -> dict:
             },
             {
                 "kind": "text",
-                "title": "Extra notes",
+                "title": "Extra synthetic retention and failover notes for narrow phone headers",
                 "fold": True,
                 "text": "Collapsed synthetic detail.",
             },
@@ -2253,6 +2253,17 @@ def _run_blocks_flow(browser, origin: str, store: SyntheticStore, shot_dir: Path
         # Fold and group tabs
         fold = blocks_wrap.locator("details.pb-fold, details.cc-fold").first
         assert fold.evaluate("el => !el.open")
+        fold_layout = fold.locator("summary").evaluate(
+            """s => {
+                const st = s.querySelector("strong") || s;
+                const sr = s.getBoundingClientRect(), tr = st.getBoundingClientRect();
+                const r = document.createRange(); r.selectNodeContents(st);
+                return { topDiff: tr.top - sr.top, leftDiff: tr.left - sr.left, lines: r.getClientRects().length };
+            }"""
+        )
+        assert fold_layout["topDiff"] <= 4 and fold_layout["leftDiff"] >= 6, (label, fold_layout)
+        if label == "phone":
+            assert fold_layout["lines"] >= 2, fold_layout
         fold.locator("summary").click()
         assert fold.evaluate("el => el.open")
         assert "Collapsed synthetic detail." in _deep_text(fold)
@@ -3999,7 +4010,9 @@ def _run_trial_dark_controls_flow(browser, origin: str, store: SyntheticStore) -
                     "explanation": "", "reason": "", "tables": [], "consequences": {},
                     "page_url": None, "since": 1700003100,
                     "options": [_opt("opt-compact", "Compact"), _opt("opt-wide", "Wide")],
-                    "recommended": "Compact", "blocking": 1, "bundle": None,
+                    "recommended": "Compact", "blocking": 1,
+                    "blockers": [{"id": "blk-1", "title": "Continue synthetic batch rollout"}],
+                    "bundle": None,
                     "revision": "rev-tdc-1", "page_blocks": [custom],
                 }],
             }
@@ -4053,6 +4066,26 @@ def _run_trial_dark_controls_flow(browser, origin: str, store: SyntheticStore) -
     assert metrics["bodyAlpha"] == 255 and metrics["canvasLum"] < 0.05 and "dark" in metrics["colorScheme"], metrics
     assert metrics["outlineContrast"] >= 4.5 and metrics["rangeLabelContrast"] >= 4.5, metrics
     assert metrics["rangeMutedContrast"] >= 4.5 and metrics["summaryContrast"] >= 4.5, metrics
+    warn_metrics = page.locator(".decision-blockers").evaluate(
+        """el => {
+            const composite = (...layers) => {
+                const c = document.createElement("canvas"); c.width = c.height = 1;
+                const x = c.getContext("2d");
+                for (const col of layers) { x.fillStyle = col; x.fillRect(0, 0, 1, 1); }
+                return Array.from(x.getImageData(0, 0, 1, 1).data);
+            };
+            const lum = ([r, g, b]) => [r, g, b].reduce((acc, v, i) => {
+                const s = v / 255;
+                return acc + [0.2126, 0.7152, 0.0722][i] * (s <= 0.03928 ? s / 12.92 : ((s + 0.055) / 1.055) ** 2.4);
+            }, 0);
+            const ratio = (a, b) => { const l1 = lum(a), l2 = lum(b); return (Math.max(l1, l2) + 0.05) / (Math.min(l1, l2) + 0.05); };
+            const bg = composite("#ffffff", getComputedStyle(el).backgroundColor);
+            const title = composite("#ffffff", getComputedStyle(el).backgroundColor, getComputedStyle(el.querySelector(".blockers-title")).color);
+            const item = composite("#ffffff", getComputedStyle(el).backgroundColor, getComputedStyle(el.querySelector(".blocker-item")).color);
+            return { bgLum: lum(bg), titleContrast: ratio(title, bg), itemContrast: ratio(item, bg) };
+        }"""
+    )
+    assert warn_metrics["bgLum"] > 0.8 and warn_metrics["titleContrast"] >= 4.5 and warn_metrics["itemContrast"] >= 4.5, warn_metrics
     assert not bad_requests and not page_errors, (bad_requests, page_errors)
     ctx.close()
 

@@ -87,6 +87,7 @@ test("bun run build emits pinned JS and Tailwind CSS from cc-ui/shadcn without C
   expect(css).toContain(":root");
   expect(css).toContain(".bg-card");
   expect(css).toContain("--warn-bg");
+  expect(css).not.toMatch(/@media\s*\(\s*prefers-color-scheme:\s*dark\s*\)/);
   expect(js).toContain("drive-switcher-menu");
   expect(js).not.toMatch(/https?:\/\/(cdn\.|unpkg\.com|esm\.sh|cdn\.jsdelivr\.net)/);
 });
