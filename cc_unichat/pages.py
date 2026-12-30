@@ -425,14 +425,47 @@ def decision_numbers(raw: Mapping[str, Any]) -> list[dict[str, Any]] | None:
     return entries
 
 
-def decision_applet_error(raw: Mapping[str, Any], target: str | None, no_applet: str | None = None) -> str | None:
+def _page_decision(subjects: Mapping[str, Subject], subject: str, page_id: str | None) -> Decision | None:
+    if not (isinstance(page_id, str) and page_id):
+        cand = subjects.get(subject)
+    elif page_id.startswith("page-dec-"):
+        cand = subjects.get(page_id.removeprefix("page-"))
+    elif isinstance(pg := subjects.get(page_id), Page):
+        cand = subjects.get(pg.about if subject in (page_id, pg.about) else subject)
+    else:
+        cand = None
+    return cand if isinstance(cand, Decision) and not isinstance(cand, Approval) else None
+
+
+def decision_page_error(subjects: Mapping[str, Subject], subject: str, data: Mapping[str, Any]) -> str | None:
+    page_id = data.get("page")
+    dec, target = _page_decision(subjects, subject, page_id), page_id or subject
+    if dec is None and not (isinstance(target, str) and target.startswith(("page-dec-", "dec-"))):
+        return None
+    if err := (lint := _decision_lint()).applet_error(data, data.get("no_applet")):
+        return err
+    if dec is None:
+        return None
+    cards = reduce.decision_cards(subjects, dec)
+    card = reduce.active_card(subjects, dec) or (cards[-1] if cards else None)
+    card_doc = card.doc if card is not None else dec.doc
+    if any(b.get("kind") == "change" for b in card_doc.get("blocks") or ()):
+        return None
+    return lint.visual_error(card_doc, data.get("no_visual"))
+
+
+def decision_applet_error(
+    raw: Mapping[str, Any], target: str | None, no_applet: str | None = None, no_visual: str | None = None
+) -> str | None:
     if not (isinstance(target, str) and target.startswith(("page-dec-", "dec-"))):
         return None
-    return _decision_lint().applet_error(raw, no_applet)
+    lint = _decision_lint()
+    return lint.applet_error(raw, no_applet) or (lint.visual_error({}, no_visual) if no_visual is not None else None)
 
 
 def check(
-    raw: Mapping[str, Any], *, allow_live: bool = False, page: str | None = None, no_applet: str | None = None
+    raw: Mapping[str, Any], *, allow_live: bool = False, page: str | None = None,
+    no_applet: str | None = None, no_visual: str | None = None,
 ) -> None:
     """Refuse a page document that neither cc-ui nor this drive's own kinds can draw, naming the first problem."""
     if not (isinstance(raw, Mapping) and isinstance(raw.get("title"), str) and raw["title"].strip()):
@@ -455,7 +488,7 @@ def check(
     ids = [b["id"] for b in raw["blocks"] if "id" in b]
     if dup := next((id for i, id in enumerate(ids) if id in ids[:i]), None):
         raise doc.DocError(f"duplicate block id {dup!r}")
-    if why := (None if allow_live else live_list_error(raw)) or decision_applet_error(raw, page, no_applet):
+    if why := (None if allow_live else live_list_error(raw)) or decision_applet_error(raw, page, no_applet, no_visual):
         raise doc.DocError(why)
     decision_numbers(raw)
 
