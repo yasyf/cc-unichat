@@ -184,3 +184,35 @@ def test_delivery_accept_search_median_reports_max_and_misses() -> None:
     assert delivery.accept(cand(2.0, 2.1, 2.2), search_median=True)[1] == ["search count: 3 < 5"]
     unreported = outlier | {"metrics": {k: v for k, v in outlier["metrics"].items() if k not in ("search max ms", "search misses")}}
     assert delivery.accept(unreported, search_median=True)[1] == ["search max ms: missing", "search misses: missing"]
+
+
+def test_delivery_accept_enforces_reply_median_and_p99_while_reporting_max() -> None:
+    delivery = _load_perf("delivery")
+    assert delivery.p99([171.6, *([0.7] * 99)]) == 0.7
+    assert delivery.p99([171.6, 100.0, *([0.7] * 98)]) == 100.0
+    assert delivery.p99([171.6, 100.1, *([0.7] * 98)]) == 100.1
+    assert delivery.p99([171.6]) == 171.6
+
+    base: dict[str, float] = {
+        **dict.fromkeys(delivery.RESPONSE_METRICS, 2.0),
+        **dict.fromkeys(delivery.ZERO_METRICS, 0.0),
+        "search count": 10.0, "search median ms": 2.8, "search max ms": 18.4, "search misses": 0.0,
+        "burst scheduled": 600.0, "burst measured": 600.0,
+        "sustained scheduled": 30.0, "sustained measured": 30.0, "restart ms": 7042.6,
+    }
+    cand = lambda **over: {"events": 820003, "build": "c", "metrics": base | over, "errors": {}}
+
+    rare = cand(**{"response median ms": 0.7, "response p99 ms": 2.5, "sustained max ms": 171.6, "response max ms": 171.6})
+    rows, failures = delivery.accept(rare, search_median=True)
+    assert failures == [] and delivery.accept(rare)[1] == []
+    assert any("sustained max ms" in r and "171.6" in r and "reported" in r for r in rows)
+    assert any("response max ms" in r and "171.6" in r and "reported" in r for r in rows)
+
+    assert delivery.accept(cand(**{"response median ms": 100.0, "response p99 ms": 100.0}))[1] == []
+    assert delivery.accept(cand(**{"response median ms": 0.7, "response p99 ms": 100.1}))[1] == ["response p99 ms: 100.1 ms > 100.0 ms"]
+    assert delivery.accept(cand(**{"response median ms": 100.1, "response p99 ms": 50.0}))[1] == ["response median ms: 100.1 ms > 100.0 ms"]
+    assert delivery.accept(cand(**{"sustained median ms": 100.1}))[1] == ["sustained median ms: 100.1 ms > 100.0 ms"]
+    assert delivery.accept(cand(**{"lost effects": 1.0}))[1] == ["lost effects: 1 != 0"]
+    for drop in ("response max ms", "response p99 ms"):
+        trimmed = rare | {"metrics": {k: v for k, v in rare["metrics"].items() if k != drop}}
+        assert delivery.accept(trimmed, search_median=True)[1] == [f"{drop}: missing"]
