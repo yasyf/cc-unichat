@@ -153,6 +153,39 @@ async def test_show_on_finished_task_returns_outcome_and_result_within_budget_an
 
 
 @pytest.mark.anyio
+async def test_show_on_a_pull_request_with_ci_workflow_runs_prints_its_fields(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(cli, "HOME", tmp_path)
+    daemon = Daemon(Log(tmp_path / "log.db"), {"run.start": started, "title": titled}, now=lambda: 1_700_000_000.0)
+    daemon.submit("budget.configured", spend.BUDGET, spend.DEFAULT)
+    daemon.submit("lane.configured", "lane-a", {"model": "opus"})
+    daemon.submit("lane.asked", "lane-a", {"text": "open a pull request"})
+    await drain(daemon)
+    ask_id = next(a.id for a in daemon.state.of(Ask) if a.lane == "lane-a")
+    daemon.submit("task", ask_id, {"brief": "build it", "role": "builder"})
+    await drain(daemon)
+    builder = next(r.id for r in daemon.state.live(Run) if r.about.startswith("task-"))
+    pr, head = "o/r#7", "1" * 40
+    daemon.submit("change.reported", pr, {"run": builder, "head": head})
+    seen = {"asked": head, "head": head, "title": "fix: the flake", "body": "", "state": "open", "base": "main"}
+    seen |= {"branch": "fix", "files": [], "comments": [], "checks": {"CI / test": "success"}, "runs": {"52": "CI"}}
+    daemon.submit("change.read", pr, seen)
+    await drain(daemon)
+
+    try:
+        async with await daemon.listen(tmp_path / "ccu.sock"):
+            text, is_error = await call_tool("show", {"subject": pr})
+            fields, fields_error = await call_tool("show", {"subject": pr, "fields": ["head", "runs"]})
+    finally:
+        await close_daemon(daemon)
+
+    assert not is_error and not fields_error
+    assert "title: fix: the flake" in text
+    assert fields == f'head: {head}\nruns: {{"52":"CI"}}'
+
+
+@pytest.mark.anyio
 async def test_log_filters_by_kind_keeps_newest_within_budget_at_5_and_500_events(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
