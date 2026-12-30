@@ -41,7 +41,7 @@ def make_drives(
     now: Any = time.time,
 ) -> tuple[DriveLog, Drives, Daemon]:
     store = DriveLog(tmp_path / name)
-    drives = Drives(store, executors or {}, now=now)
+    drives = Drives(store, {} if executors is None else executors, now=now)
     return store, drives, drives.open(drive)
 
 
@@ -367,8 +367,11 @@ async def test_dashboard_static_responses_gzip_when_accepted(tmp_path: Path) -> 
 async def test_a_change_pushes_exactly_once_and_an_idle_stream_sends_nothing(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    async def hang(*_: Any) -> None:
+        await asyncio.Event().wait()
+
     monkeypatch.setattr(web, "COALESCE", 0.01)
-    store, drives, daemon = make_drives(tmp_path)
+    store, drives, daemon = make_drives(tmp_path, defaultdict(lambda: hang))
     channel = web.Web(drives)
     server, reader, writer = await opened(channel, "drive-a")
     try:
