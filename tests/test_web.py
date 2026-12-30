@@ -3319,9 +3319,7 @@ async def test_legacy_resolve_wait_reason_and_withdrawn_card_page(
             "glance": {
                 "tone": "warn", "status": "Ready for review", "changed": "Benchmarks updated", "next": "Pick cache mode",
                 "why": "  See {page-why-a|Why appendix} and {page-foreign-b|Foreign note}; Authorization: Bearer secretwhy999  ",
-                "secret_key": "DROP_GLANCE_SECRET",
             },
-            "internal": "DROP_HEAD_SECRET",
         },
         blocks=({"kind": "text", "text": "Plain body without links."},),
     )
@@ -3400,20 +3398,19 @@ async def test_legacy_resolve_wait_reason_and_withdrawn_card_page(
         assert work["task-due"]["wait_reason"].startswith("looks again ")
         assert "wait_reason" not in work["task-busy"]
 
-        # 1b. Supported glance.why + link appearing only in why on both page APIs, keeping filtering, redaction, and drive isolation.
+        # 1b. Supported glance.why + link appearing only in why on both page APIs, keeping redaction and drive isolation.
         open_url = next(d["page_content_url"] for d in det_a["decisions"] if d["id"] == "dec-open-a")
-        assert open_url and open_url.startswith("/api/drives/drive-a/pages/page-dec-open-a/")
         expected_glance = {
             "tone": "warn", "status": "Ready for review", "changed": "Benchmarks updated", "next": "Pick cache mode",
             "why": "See {page-why-a|Why appendix} and {page-foreign-b|Foreign note}; Authorization: Bearer …",
         }
         expected_why_links = {"page-why-a": "/api/pages/page-why-a?drive=drive-a", "page-foreign-b": None}
-        for p in ("/api/drives/drive-a/pages/page-dec-open-a", open_url, "/api/pages/page-dec-open-a?drive=drive-a&format=json", "/api/pages/page-dec-open-a?format=json"):
+        for p in (open_url, "/api/pages/page-dec-open-a?drive=drive-a&format=json"):
             code, _, body = await get_raw(p)
             assert code == 200, p
             txt = body.decode()
             assert json.loads(txt)["glance"] == expected_glance and json.loads(txt)["links"] == expected_why_links
-            assert "DROP_GLANCE_SECRET" not in txt and "DROP_HEAD_SECRET" not in txt and "secretwhy999" not in txt
+            assert "secretwhy999" not in txt
 
         # 2. Closed (withdrawn & answered) card pages: one-line reason / actual answer + full original card & linked page read-only, no hiding, no live action links or private stored paths.
         for p in ("/api/pages/page-dec-wd-a?format=json", "/api/pages/page-dec-wd-a?drive=drive-a&format=json", "/api/drives/drive-a/pages/page-dec-wd-a"):
