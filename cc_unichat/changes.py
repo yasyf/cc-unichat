@@ -229,11 +229,16 @@ class Repo:
         states = set(change.checks.values()) - {"unrun"}
         return "red" if states & RED else "green" if states and states <= GREEN else "pending"
 
-    async def land(self, change: Change, admin: bool = False) -> str | None:
+    async def land(self, change: Change, admin: bool = False, *, undraft: bool = False) -> str | None:
         """Merge the green change at its head, by admin, or by auto-merge if it is not clean and the repo allows it."""
         opts = "auto: autoMergeAllowed squash: squashMergeAllowed rebase: rebaseMergeAllowed merge: mergeCommitAllowed"
-        query = f'{{node(id:"{change.node}"){{... on PullRequest{{mergeable mergeStateStatus repository{{{opts}}}}}}}}}'
+        fields = f"mergeable mergeStateStatus{' isDraft headRefOid' * undraft} repository{{{opts}}}"
+        query = f'{{node(id:"{change.node}"){{... on PullRequest{{{fields}}}}}}}'
         pr = json.loads(await gh("api", "graphql", "-f", f"query={query}"))["data"]["node"]
+        draft = undraft and (pr["isDraft"] if "isDraft" in pr else pr["mergeStateStatus"] == "DRAFT")
+        if draft and pr["mergeable"] != "CONFLICTING" and pr.get("headRefOid") == change.head:
+            await gh("pr", "ready", change.url)
+            pr = json.loads(await gh("api", "graphql", "-f", f"query={query}"))["data"]["node"]
         status = "DIRTY" if pr["mergeable"] == "CONFLICTING" else pr["mergeStateStatus"]
         auto = status != "CLEAN" and not admin and pr["repository"]["auto"]
         if status == "DIRTY" or status == "BEHIND" and not auto:
@@ -1042,6 +1047,7 @@ PULL = (
     " status completedAt startedAt detailsUrl checkSuite { updatedAt branch { name } workflowRun {"
     " workflow { name } } } } ... on StatusContext { context state createdAt } } } } } } } }"
 )
+_REPO_LAND = Repo.land
 
 
 async def pull(change: Change, *, by_name: bool = False) -> Mapping[str, Any] | None:
@@ -1164,7 +1170,8 @@ async def enqueuing(id: str, effect: Effect, state: State) -> tuple[str, str, Ma
         return kind, c.id, {"head": head, "stale": True}
     try:
         admin = {"admin": True} if setting(c.repo, "admin_merge", False) else {}
-        held = await (plug.land(c, **admin) if land else plug.withdraw(replace(c, head=head)))
+        undraft = {"undraft": True} if type(plug).land is _REPO_LAND else {}
+        held = await (plug.land(c, **(admin | undraft)) if land else plug.withdraw(replace(c, head=head)))
     except Exception as error:
         if not land and not isinstance(error, OSError) and NOT_QUEUED.search(str(error)):
             return kind, c.id, {"head": head}

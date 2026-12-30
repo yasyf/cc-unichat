@@ -3149,6 +3149,37 @@ async def test_landing_a_draft_never_marks_it_ready(monkeypatch: pytest.MonkeyPa
     assert not any(c[:2] == ("pr", "ready") or "mutation" in " ".join(c).lower() for c in calls)
 
 
+@pytest.mark.anyio
+async def test_authorized_landing_clears_draft_at_exact_head_only(monkeypatch: pytest.MonkeyPatch) -> None:
+    story, calls, draft, oid = quiet(approved()), [], [True], [H1]
+    url, effect = story.state[PR].url, Effect("enqueue", {"change": PR, "head": H1})
+
+    async def fake_gh(*argv: str) -> str:
+        calls.append(argv)
+        if argv[:2] == ("api", "graphql"):
+            repo = {"auto": True, "squash": True, "rebase": False, "merge": False}
+            status = "DRAFT" if draft[0] else "CLEAN"
+            node = {"isDraft": draft[0], "headRefOid": oid[0], "mergeable": "MERGEABLE", "mergeStateStatus": status}
+            return json.dumps({"data": {"node": node | {"repository": repo}}})
+        if argv == ("pr", "ready", url):
+            draft[0] = False
+            return ""
+        if argv[:2] == ("pr", "merge") and (draft[0] or oid[0] != H1):
+            raise RuntimeError(f"gh pr merge {url}: GraphQL: Pull Request is still a draft")
+        return ""
+
+    monkeypatch.setattr(changes, "gh", fake_gh)
+    assert await changes.enqueuing("1.0", effect, story.state) == ("change.landing", PR, {"head": H1})
+    assert [c[:2] for c in calls] == [("api", "graphql"), ("pr", "ready"), ("api", "graphql"), ("pr", "merge")]
+    assert calls[-1] == ("pr", "merge", url, "--squash", "--match-head-commit", H1)
+
+    calls.clear()
+    draft[0], oid[0] = True, H2
+    refused = await changes.enqueuing("2.0", effect, story.state)
+    assert refused[:2] == ("change.landing", PR) and "still a draft" in refused[2]["error"]
+    assert not any(c[:2] == ("pr", "ready") for c in calls)
+
+
 @pytest.mark.parametrize(
     ("free", "error"),
     [(False, "Base branch was modified"), (True, "Pull Request is still a draft")],
