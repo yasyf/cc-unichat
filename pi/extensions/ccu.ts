@@ -340,9 +340,7 @@ export default function ccuExtension(pi: ExtensionAPI): void {
         const req = { kind: "steer", subject: coordLane, data };
         const ok = await sendWrite(ctx, `steer (${coordLane})`, req);
         if (ok && target === "coordinator" && !followAbort && !(await loadWorkers())) {
-          if (target === "coordinator" && !followAbort && (coordRun || coordLane)) {
-            openTarget("coordinator", false);
-          }
+          if (target === "coordinator" && !followAbort) openTarget("coordinator", false);
         }
       }
     }

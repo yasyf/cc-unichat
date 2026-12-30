@@ -480,7 +480,7 @@ async def _handle_socket(
 def drive_ask(state: State, drive: str = "") -> Ask | None:
     if isinstance(r := state.subjects.get(drive), Ask) and r.mail and isinstance(state.subjects.get(r.lane or ""), Lane):
         return r
-    found = (a for a in state.of(Ask) if a.mail and a.lane and isinstance(state.subjects.get(a.lane), Lane))
+    found = (a for a in ((state[i] for i in state.linked("ask_mail_any", "")) if isinstance(state, State) else state.of(Ask)) if isinstance(a, Ask) and a.mail and a.lane and isinstance(state.subjects.get(a.lane), Lane))
     return max(found, key=lambda a: (a.parent is None, a.open, hosts.seq(a.id)), default=None)
 
 
