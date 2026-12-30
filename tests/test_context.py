@@ -3798,3 +3798,50 @@ def test_deviations_and_filed_bound_to_relevant_changes_without_history_walks(
     file_effs = [e for e in eff_filed if e.kind == "context.file"]
     assert len(file_effs) == 1 and file_effs[0].data["run"] == "run-100"
     assert s_filed.subjects.links == Subjects(dict(s_filed.subjects)).links
+
+
+def test_index_rows_compacts_repeated_labels_and_prefixes_losslessly() -> None:
+    def rec(rid: str, kind: str, status: str, title: str, cites: tuple[str, ...] = (), commit: str = "c1") -> Record:
+        return Record(
+            id=rid, wait=None, kind=kind, path=f"ctx/{rid}.md", title=title, status=status, cites=cites, commit=commit
+        )
+
+    kept = [
+        rec("store-v2/RS-cites", "research", "open", "B" * 68, ("RQ001", "RL001", "CH01:AC1")),
+        rec("store-v2/RS-audit-v2", "research", "open", "A" * 100, ("RQ001",)),
+        rec("store-v2/RS-audit", "research", "open", "Audit [checked]"),
+        rec("store-v2/CH02", "chunk", "open", "Parser core"),
+        rec("store-v2/CH01", "chunk", "open", "Lexer core", ("RQ001", "RL001")),
+        rec("store-v2/CH03", "chunk", "done", "Codegen"),
+        rec("store-v2/DV-lane-a-02", "deviation", "open", "Spill buffer", ("CH01:AC1",)),
+        rec("store-v2/DV-lane-a-01", "deviation", "open", "Copy tokens"),
+    ]
+    excluded = [
+        rec("store-v2/RL001", "ruling", "ruled", "Excluded ruling"),
+        rec("store-v2/CH99", "chunk", "pending", "Unindexed", commit=""),
+        rec("other/CH01", "chunk", "open", "Other project"),
+    ]
+    lane = Lane(id="lane-a", wait=OWNER, channel="C1", context="o/docs:context/store-v2")
+    state = State().put(lane, *kept, *excluded)
+    rows = run.projection(state, "lane-a")["context"]
+    assert rows == [
+        "[chunk open] store-v2/<id>:",
+        " CH01 Lexer core cites:RQ001,RL001",
+        " CH02 Parser core",
+        "store-v2/CH03 [chunk done] Codegen",
+        "[deviation open] store-v2/DV-lane-a-<id>:",
+        " 01 Copy tokens",
+        " 02 Spill buffer cites:CH01:AC1",
+        "[research open] store-v2/RS-<id>:",
+        " audit Audit [checked]",
+        f" audit-v2 {'A' * 82}…",
+        f" cites {'B' * 68} cites:RQ001,RL00…",
+    ]
+    assert rows == context.index_rows(State().put(lane, *reversed(kept), *excluded), lane.context or "")
+
+    mixed = [
+        rec("store-v2/RS-alpha", "research", "open", "Alpha report"),
+        rec("store-v2/custom-note", "research", "open", "Custom note"),
+    ]
+    mixed_rows = context.index_rows(State().put(lane, *mixed), lane.context or "")
+    assert mixed_rows == ["[research open] store-v2/<id>:", " RS-alpha Alpha report", " custom-note Custom note"]
