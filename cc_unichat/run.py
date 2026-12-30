@@ -42,7 +42,7 @@ DETACH_END = f'printf \'{EXIT}%s}}\\n\' "$rc"; exit "$rc"'
 SENT: dict[str, tuple[str, dict[str, Any]]] = {}
 REFRESHING: dict[Path, asyncio.Lock] = {}
 PI_PREP: dict[Path, asyncio.Lock] = {}
-STEP_TTL, WATCH_LIMIT, SETTLE_BASE, SETTLE_CAP, FRESH_CONTEXT = "24h", 16 * 1024 * 1024, 1.0, 30.0, 60_000
+STEP_TTL, WATCH_LIMIT, SETTLE_BASE, SETTLE_CAP, FRESH_CONTEXT = "24h", 16 * 1024 * 1024, 1.0, 30.0, 120_000
 SIGNAL_WRAPPER = (
     'w=$(cat "$1" 2>/dev/null); case "$w" in ""|*[!0-9]*) exit 0;; esac; [ "$w" != "$$" ] '
     '&& case "$(ps -ww -o command= -p "$w" 2>/dev/null)" in *" $1 "*) kill -USR1 "$w" 2>/dev/null;; esac; :'

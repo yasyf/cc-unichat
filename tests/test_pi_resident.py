@@ -3900,8 +3900,8 @@ async def test_resident_coordinator_starts_fresh_after_context_threshold(
         d.submit("lane.configured", lane_id, {"model": "pi:claude-haiku-5-5", "driver": pi.DRIVER, "brief": "Ship v2"})
         d.submit("lane.configured", lane_id, {"ledger": "Kept open note"})
 
-        # 1. Just below threshold (59,999): next natural turn reuses resident process and session.
-        r1 = await ask_and_wait("CTX:59999 turn 1")
+        # 1. Just below threshold: next natural turn reuses resident process and session.
+        r1 = await ask_and_wait(f"CTX:{run.FRESH_CONTEXT - 1} turn 1")
         assert r1.outcome == "ok" and r1.context == run.FRESH_CONTEXT - 1 and d.state[lane_id].run is None
 
         # 2. Reuses session below threshold; ends with unknown context (0).
@@ -3909,8 +3909,8 @@ async def test_resident_coordinator_starts_fresh_after_context_threshold(
         assert r2.pid == r1.pid and r2.session == r1.session and "hist=2" in (r2.result or "")
         assert "projection" not in user_prompt(r2) and r2.context == 0
 
-        # 3. Unknown context (0) still reuses session; ends at threshold (60,000) and stays idle.
-        r3 = await ask_and_wait("CTX:60000 turn 3")
+        # 3. Unknown context (0) still reuses session; ends at threshold and stays idle.
+        r3 = await ask_and_wait(f"CTX:{run.FRESH_CONTEXT} turn 3")
         assert r3.pid == r1.pid and r3.session == r1.session and "hist=3" in (r3.result or "")
         assert r3.context == run.FRESH_CONTEXT and d.state[lane_id].run is None
 
