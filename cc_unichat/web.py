@@ -2345,7 +2345,9 @@ class Web:
                             reply = err
                         elif path == "/box":
                             await self._on_writer(dm.wait_ready())
-                            if dm._is_paused():
+                            with self._ro_drives() as ro_store:
+                                paused = ro_store.paused(dr)
+                            if paused:
                                 reply = response(403, json.dumps({"refused": f"drive {dr} is paused"}).encode(), cache="no-store")
                             else:
                                 cur = asyncio.get_running_loop()
