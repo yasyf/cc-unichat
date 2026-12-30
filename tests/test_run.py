@@ -1651,7 +1651,7 @@ async def test_every_role_runs_light_at_high_or_medium_effort_with_no_advisor(
     assert env["CCU_RUN"] == env["HOOKS_CCU_RUN"] == "run-1"
     assert Path(env["HOOKS_CCU"]).name == "ccu"
     packs = PROFILES["session"]["pi_packs" if is_pi else "packs"]
-    plugin = ["ccu@pi" if is_pi else str(run.PLUGIN)] if profile.get("plugin") else []
+    plugin = [str(run.PLUGIN)] if profile.get("plugin") else []
     assert env["CAPT_HOOK_PACKS"].split(os.pathsep) == [*packs, *plugin]
     assert env["HOOKS_CCN_REPOS"] == ""
     assert env["HOOKS_CCN_LEDGER_NOTE"] == "off"
@@ -10218,7 +10218,10 @@ async def test_remote_pi_sets_hook_packs_waits_for_get_state_and_verifies_git_pa
         remote_log = (fakes / "cc-remote").read_text()
         assert all(k not in remote_log for k in ("HOOKS_CCU=", "HOOKS_CCN_REPOS=", str(run.PLUGIN)))
         assert (await run.environment("r-np", "find", task_model="pi:neon"))["CAPT_HOOK_PACKS"] == want_packs
-        assert (await run.environment("r-pl", "operator", task_model="pi:neon"))["CAPT_HOOK_PACKS"] == want_plugin_packs
+        want_local_plugin = os.pathsep.join(["cc-notes@pi", "extra@pi", str(run.PLUGIN)])
+        assert (await run.environment("r-pl", "operator", task_model="pi:neon"))["CAPT_HOOK_PACKS"] == want_local_plugin
+        want_claude_plugin = os.pathsep.join([*PROFILES["session"]["packs"], str(run.PLUGIN)])
+        assert (await run.environment("r-cl", "operator"))["CAPT_HOOK_PACKS"] == want_claude_plugin
     finally:
         if server.timer:
             server.timer.cancel()

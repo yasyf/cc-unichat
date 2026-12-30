@@ -95,6 +95,7 @@ record({
     "packages": pkgs,
     "agent_dir": ad,
     "drive": os.environ.get("CCU_DRIVE", ""),
+    "hook_packs": os.environ.get("CAPT_HOOK_PACKS", ""),
     "permission_mode": os.environ.get("PI_CC_PERMISSION_MODE", ""),
     "skip_version_check": os.environ.get("PI_SKIP_VERSION_CHECK", ""),
 })
@@ -498,7 +499,6 @@ def setup_fake_env(
                 "mcp": False,
                 "packages": [],
                 "local_packages": [],
-                "local_plugin_packages": [],
                 "remote_packages": [],
             },
         )
@@ -1840,14 +1840,13 @@ def test_remote_prepare_home_writes_box_files_and_secrets_with_private_modes(
 def test_pi_package_role_defaults_overrides_and_isolation(monkeypatch: pytest.MonkeyPatch) -> None:
     roles, pi_cfg = hosts.PROFILES["role"], hosts.PROFILES["pi"]
     impl, res = roles["implement"], roles["research"]
-    local, plugin, web, remote = (
-        tuple(pi_cfg[k]) for k in ("local_packages", "local_plugin_packages", "local_web_packages", "remote_packages")
-    )
+    assert "local_plugin_packages" not in pi_cfg
+    local, web, remote = (tuple(pi_cfg[k]) for k in ("local_packages", "local_web_packages", "remote_packages"))
     want = {
-        "owner": (*local, *plugin),
-        "operator": (*local, *plugin),
-        "research": (*local, *plugin, *web),
-        "design": (*local, *plugin, *web),
+        "owner": local,
+        "operator": local,
+        "research": (*local, *web),
+        "design": (*local, *web),
         "find": local,
         "review": local,
         "side": local,
@@ -2439,9 +2438,10 @@ async def test_default_pi_worker_loads_no_skills_while_explicit_overrides_do(
     work.mkdir()
 
     async def loaded(role: str) -> list[str]:
-        env = await run.environment(f"run-{role}", role, task_model="pi:neon")
+        kw = {"lane_model": "pi:neon"} if role == "owner" else {"task_model": "pi:neon"}
+        env = await run.environment(f"run-{role}", role, **kw)
         skill(Path(env["PI_CODING_AGENT_DIR"]) / "skills", f"{role}-user")
-        argv, _ = run.command(role, None, True, task_model="pi:neon")
+        argv, _ = run.command(role, None, True, model=kw.get("lane_model"), task_model=kw.get("task_model"))
         ask = b'{"id": "c", "type": "get_commands"}\n'
         out = subprocess.run(argv, input=ask, capture_output=True, cwd=work, env=env, timeout=60, check=False)
         reply = next(ev for ev in pi.iter_ndjson(out.stdout) if ev.get("id") == "c")
@@ -2451,14 +2451,20 @@ async def test_default_pi_worker_loads_no_skills_while_explicit_overrides_do(
     monkeypatch.setattr(run, "REPOS", {})
     skill(tmp_path / "pkg" / "skills", "pkg")
     pkgs = {"packages": [{"source": str(tmp_path / "pkg"), "skills": ["skills/pkg"]}]}
-    no_local = dict.fromkeys(("local_packages", "local_plugin_packages", "local_web_packages"), [])
+    no_local = dict.fromkeys(("local_packages", "local_web_packages"), [])
     monkeypatch.setitem(hosts.PROFILES, "pi", hosts.PROFILES["pi"] | pkgs | no_local)
     find = {"pi_args": [a for a in hosts.PROFILES["pi"]["args"] if a != "--no-skills"]}
     find["args"] = ["--skill", str(skill(tmp_path, "explicit"))]
     monkeypatch.setitem(hosts.PROFILES["role"], "find", hosts.PROFILES["role"]["find"] | find)
 
     assert await loaded("builder") == []
+    assert await loaded("owner") == []
+    assert await loaded("design") == []
+    assert await loaded("research") == ["skill:authoring-decisions"]
+    assert await loaded("operator") == ["skill:authoring-decisions"]
     assert await loaded("find") == ["skill:explicit", "skill:find-user", "skill:home-user", "skill:pkg"]
+    rem_res, _ = run.command("research", None, False, task_model="pi:neon")
+    assert "--no-skills" in rem_res and "--skill" not in rem_res
 
 
 @pytest.mark.skipif(
@@ -2712,10 +2718,9 @@ async def test_local_pi_environment_selects_pi_pack_ids_and_role_plugin(
     monkeypatch.setattr(run, "HOME", tmp_path / "home")
     monkeypatch.setattr(run, "REPOS", {})
     local_pkgs = hosts.PROFILES["pi"]["local_packages"]
-    plugin_pkgs = hosts.PROFILES["pi"]["local_plugin_packages"]
     remote_pkgs = hosts.PROFILES["pi"]["remote_packages"]
+    assert "local_plugin_packages" not in hosts.PROFILES["pi"]
     ch_pkg, notes_pkg = local_pkgs
-    (ccu_pkg,) = plugin_pkgs
     pin_of = lambda p: (p if isinstance(p, str) else p["source"]).rsplit("@", 1)[1]
 
     def read_pkgs(env: dict[str, str]) -> list[Any]:
@@ -2725,9 +2730,11 @@ async def test_local_pi_environment_selects_pi_pack_ids_and_role_plugin(
     op_pi = await run.environment("run-op-pi", "operator", task_model="pi:neon")
     owner_pi = await run.environment("run-owner-pi", "owner", lane_model="pi:neon")
     assert find_pi["CAPT_HOOK_PACKS"] == "cc-notes@pi"
-    assert op_pi["CAPT_HOOK_PACKS"] == owner_pi["CAPT_HOOK_PACKS"] == os.pathsep.join(["cc-notes@pi", "ccu@pi"])
-    assert read_pkgs(find_pi) == [ch_pkg, notes_pkg]
-    assert read_pkgs(op_pi) == read_pkgs(owner_pi) == [ch_pkg, notes_pkg, ccu_pkg]
+    assert op_pi["CAPT_HOOK_PACKS"] == owner_pi["CAPT_HOOK_PACKS"] == os.pathsep.join(["cc-notes@pi", str(run.PLUGIN)])
+    assert run.hook_packs(hosts.PROFILES["role"]["operator"], is_pi=True, local=False) == os.pathsep.join(
+        ["cc-notes@pi", "ccu@pi"]
+    )
+    assert read_pkgs(find_pi) == read_pkgs(op_pi) == read_pkgs(owner_pi) == [ch_pkg, notes_pkg]
     impl_default = pi.remote_prepare("implement", hosts.PROFILES["role"]["implement"], step="ccu-1-0")
     assert json.loads(impl_default["files"]["settings.json"] or "{}")["packages"] == list(remote_pkgs)
 
@@ -2749,31 +2756,26 @@ async def test_local_pi_environment_selects_pi_pack_ids_and_role_plugin(
     assert checked == [
         (str(op_dir / "git/github.com/yasyf/captain-hook/.git"), pin_of(ch_pkg)),
         (str(op_dir / "git/github.com/yasyf/cc-notes/.git"), pin_of(notes_pkg)),
-        (str(op_dir / "git/github.com/yasyf/cc-unichat/.git"), pin_of(ccu_pkg)),
     ]
 
-    async def stale_plugin(*argv: str) -> tuple[int, str]:
+    async def stale_notes(*argv: str) -> tuple[int, str]:
         pin = argv[-1].removesuffix("^{commit}")
-        return (0, f"deadbeef\n{pin}\n") if "cc-unichat" in argv[2] else (0, f"{pin}\n{pin}\n")
+        return (0, f"deadbeef\n{pin}\n") if "cc-notes" in argv[2] else (0, f"{pin}\n{pin}\n")
 
     with pytest.raises(RuntimeError, match="missing or stale pi package checkout") as exc:
-        await pi.verify_packages(op_dir, hosts.PROFILES["role"]["operator"], stale_plugin)
-    assert ccu_pkg in str(exc.value)
+        await pi.verify_packages(op_dir, hosts.PROFILES["role"]["operator"], stale_notes)
+    assert notes_pkg in str(exc.value)
 
     monkeypatch.setitem(hosts.PROFILES["session"], "pi_packs", ["cc-notes@pi", "extra@pi"])
     find_extra = await run.environment("run-find-x", "find", task_model="pi:neon")
     op_extra = await run.environment("run-op-x", "operator", task_model="pi:neon")
     assert find_extra["CAPT_HOOK_PACKS"] == os.pathsep.join(["cc-notes@pi", "extra@pi"])
-    assert op_extra["CAPT_HOOK_PACKS"] == os.pathsep.join(["cc-notes@pi", "extra@pi", "ccu@pi"])
+    assert op_extra["CAPT_HOOK_PACKS"] == os.pathsep.join(["cc-notes@pi", "extra@pi", str(run.PLUGIN)])
 
     existing = ["npm:pi-notify@1.5.0"]
     monkeypatch.setitem(hosts.PROFILES, "pi", {**hosts.PROFILES["pi"], "packages": existing})
     assert read_pkgs(await run.environment("run-find-cfg", "find", task_model="pi:neon")) == [*existing, *local_pkgs]
-    assert read_pkgs(await run.environment("run-op-cfg", "operator", task_model="pi:neon")) == [
-        *existing,
-        *local_pkgs,
-        *plugin_pkgs,
-    ]
+    assert read_pkgs(await run.environment("run-op-cfg", "operator", task_model="pi:neon")) == [*existing, *local_pkgs]
     impl_cfg = pi.remote_prepare("implement", hosts.PROFILES["role"]["implement"], step="ccu-1-1")
     assert json.loads(impl_cfg["files"]["settings.json"] or "{}")["packages"] == existing
 
@@ -2800,7 +2802,6 @@ async def test_shipped_pi_defaults_refuse_missing_and_stale_checkouts_without_ov
 
     want_ch = hosts.PROFILES["pi"]["local_packages"][0]["source"]
     want_local = list(hosts.PROFILES["pi"]["local_packages"])
-    want_plugin = [*want_local, *hosts.PROFILES["pi"]["local_plugin_packages"]]
 
     def log_rows() -> list[dict[str, Any]]:
         return [json.loads(ln) for ln in log_file.read_text().splitlines()] if log_file.is_file() else []
@@ -2837,7 +2838,7 @@ async def test_shipped_pi_defaults_refuse_missing_and_stale_checkouts_without_ov
         assert f"missing or stale pi package checkout: {want_ch}" in do["result"]
         assert not pi.meta_path(home, "lane-pi", "drive-guard").exists()
         rows3 = log_rows()
-        assert len(rows3) == 3 and rows3[-1]["packages"] == want_plugin and rows3[-1]["drive"] == "drive-guard"
+        assert len(rows3) == 3 and rows3[-1]["packages"] == want_local and rows3[-1]["drive"] == "drive-guard"
         assert not any(r["op"] == "turn" for r in rows3)
         await wait_until(lambda: not run.living(rows3[-1]["pid"]))
     finally:
@@ -2868,14 +2869,12 @@ async def test_local_pi_verifies_git_package_checkouts_before_execution(
 
     ch_src = f"git:github.com/org/captain-hook@{new_sha}"
     notes_src = f"git:github.com/org/cc-notes@{new_sha}"
-    plugin_src = f"git:github.com/org/cc-unichat@{new_sha}"
     monkeypatch.setitem(
         hosts.PROFILES,
         "pi",
         {
             **hosts.PROFILES["pi"],
             "local_packages": [{"source": ch_src, "skills": []}, notes_src],
-            "local_plugin_packages": [plugin_src],
         },
     )
     monkeypatch.setitem(hosts.PROFILES["role"], "operator", {**hosts.PROFILES["role"]["operator"], "checkout": False})
@@ -2939,7 +2938,7 @@ async def test_local_pi_verifies_git_package_checkouts_before_execution(
     ek_ok, _, ed_ok = await follow_end("5.1", r_ok.id, d_ok["stream"], s_ok.put(r_ok))
     assert ek_ok == "run.ended" and ed_ok["outcome"] == "ok"
     await wait_until(lambda: not run.living(d_ok["pid"]))
-    for name in ("captain-hook", "cc-notes", "cc-unichat"):
+    for name in ("captain-hook", "cc-notes"):
         dst = agent_dir / "git" / "github.com" / "org" / name
         assert git("-C", str(dst), "rev-parse", "HEAD") == new_sha
     assert len([r for r in log_rows() if r["op"] == "turn"]) == 1
@@ -2996,7 +2995,6 @@ async def test_concurrent_local_pi_starts_prepare_role_packages_once(
         {
             **hosts.PROFILES["pi"],
             "local_packages": [pkg_src],
-            "local_plugin_packages": [],
             "local_web_packages": [],
         },
     )
@@ -3065,7 +3063,7 @@ async def test_reattach_off_pin_ends_owned_idle_and_preserves_cancelled_and_acti
     monkeypatch.setitem(
         hosts.PROFILES,
         "pi",
-        {**hosts.PROFILES["pi"], "local_packages": [pkg_src], "local_plugin_packages": [], "local_web_packages": []},
+        {**hosts.PROFILES["pi"], "local_packages": [pkg_src], "local_web_packages": []},
     )
     monkeypatch.setitem(hosts.PROFILES["role"], "research", {**hosts.PROFILES["role"]["research"], "checkout": False})
     s = State()
@@ -3986,3 +3984,85 @@ async def test_pi_ci_watch_and_retry_progress_without_masking_narration_or_leaki
         "Model retry 1 of 3",
         360.0,
     )
+
+
+@pytest.mark.anyio
+async def test_local_pi_install_change_relaunches_on_demand_preserving_session_and_isolating_paused_and_research_skills(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    home, _, log_file, _ = setup_fake_env(tmp_path, monkeypatch)
+    for role in ("research", "design"):
+        monkeypatch.setitem(hosts.PROFILES["role"], role, {**hosts.PROFILES["role"][role], "checkout": False})
+    p1, p2 = tmp_path / "install-v1" / "plugin", tmp_path / "install-v2" / "plugin"
+    p1.mkdir(parents=True)
+    p2.mkdir(parents=True)
+    link = tmp_path / "current-plugin"
+    link.symlink_to(p1)
+    monkeypatch.setattr(run, "PLUGIN", link)
+    monkeypatch.setitem(hosts.PROFILES, "pi", {**hosts.PROFILES["pi"], "local_web_packages": []})
+
+    d = make_test_daemon(home)
+    live, paused = "lane-live", "lane-paused"
+    try:
+        for lid in (live, paused):
+            d.submit("lane.configured", lid, {"model": "pi:claude-haiku-5-5", "driver": pi.DRIVER})
+            d.submit("lane.asked", lid, {"text": f"ECHO_META first {lid}"})
+        r_live1 = await wait_until(lambda: next((x for x in d.state.of(Run) if x.lane == live and not x.open), None))
+        r_pause1 = await wait_until(lambda: next((x for x in d.state.of(Run) if x.lane == paused and not x.open), None))
+        assert r_live1.outcome == "ok" and r_pause1.outcome == "ok"
+        pid1, sid1 = r_live1.pid, r_live1.session
+        paused_ask = next(a.id for a in d.state.of(Ask) if a.lane == paused)
+        live_ask = next(a.id for a in d.state.of(Ask) if a.lane == live)
+        assert "seq" in d.answer({"kind": "drive.paused", "subject": paused_ask, "data": {"why": "hold"}})
+
+        link.unlink()
+        link.symlink_to(p2)
+        await asyncio.sleep(0.05)
+        assert run.living(pid1)
+        assert len([x for x in d.state.of(Run) if x.lane == live]) == 1
+        assert len([x for x in d.state.of(Run) if x.lane == paused]) == 1
+
+        d.submit("lane.asked", paused, {"text": "while paused"})
+        d.submit("lane.asked", live, {"text": "ECHO_META after symlink"})
+        r_live2 = await wait_until(
+            lambda: next((x for x in d.state.of(Run) if x.lane == live and x.id != r_live1.id and not x.open), None)
+        )
+        assert r_live2.outcome == "ok" and r_live2.pid != pid1 and not run.living(pid1)
+        assert r_live2.session == sid1 and "resumed=True" in (r_live2.result or "")
+        assert len([x for x in d.state.of(Run) if x.lane == paused]) == 1
+
+        pid2 = r_live2.pid
+        monkeypatch.setattr(run, "PLUGIN", p2)
+        d.submit("lane.asked", live, {"text": "ECHO_META after path"})
+        r_live3 = await wait_until(
+            lambda: next(
+                (x for x in d.state.of(Run) if x.lane == live and x.id not in (r_live1.id, r_live2.id) and not x.open),
+                None,
+            )
+        )
+        assert r_live3.outcome == "ok" and r_live3.pid != pid2 and not run.living(pid2)
+        assert r_live3.session == sid1 and "resumed=True" in (r_live3.result or "")
+        assert len([x for x in d.state.of(Run) if x.lane == paused]) == 1
+
+        d.submit("task", live_ask, {"brief": "draft decision", "role": "research", "model": "pi:neon"})
+        d.submit("task", live_ask, {"brief": "compare options", "role": "design", "model": "pi:neon"})
+        r_res = await wait_until(lambda: next((x for x in d.state.of(Run) if x.role == "research" and not x.open), None))
+        r_des = await wait_until(lambda: next((x for x in d.state.of(Run) if x.role == "design" and not x.open), None))
+        assert r_res.outcome == "ok" and r_des.outcome == "ok"
+
+        launches = [json.loads(ln) for ln in log_file.read_text().splitlines() if json.loads(ln).get("op") == "launch"]
+        owner_launches = [r for r in launches if Path(r["agent_dir"]).name == "owner"]
+        [res_launch] = [r for r in launches if Path(r["agent_dir"]).name == "research"]
+        [des_launch] = [r for r in launches if Path(r["agent_dir"]).name == "design"]
+        want_skill = str(p2 / "skills" / "authoring-decisions")
+        want_packs = os.pathsep.join(["cc-notes@pi", str(p2)])
+        assert all("--no-skills" in r["argv"] and "--skill" not in r["argv"] for r in owner_launches)
+        assert owner_launches[-1]["hook_packs"] == want_packs
+        assert "--no-skills" in res_launch["argv"] and res_launch["hook_packs"] == want_packs
+        assert res_launch["argv"][res_launch["argv"].index("--skill") + 1] == want_skill
+        assert "--no-skills" in des_launch["argv"] and "--skill" not in des_launch["argv"]
+        assert des_launch["hook_packs"] == want_packs
+    finally:
+        await cleanup_daemon(d, home, live)
+        await pi.terminate_residents(home)
+
