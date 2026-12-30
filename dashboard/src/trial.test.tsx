@@ -94,6 +94,9 @@ test("trialDocument bundles local cc-ui/shadcn controls and CSS into opaque sand
     dataset: {} as Record<string, string>,
     classList: { toggle: () => false },
     scrollWidth: 320,
+    clientWidth: 320,
+    clientHeight: 180,
+    scrollHeight: 180,
     getBoundingClientRect: () => ({ height: 180 }),
   };
   const fakeParent = { postMessage: (msg: unknown) => posted.push(msg) };
@@ -144,10 +147,14 @@ test("trialDocument bundles local cc-ui/shadcn controls and CSS into opaque sand
   expect(drawCalls).toBe(1);
   expect(docEl.dataset.kitState).toBe("ready");
 
-  // Load posts only ready lifecycle message
+  // Load posts only ready lifecycle message; cc-ui:measure reports scrollbar gutter and root vertical overflow
   for (const fn of listeners.get("load") ?? []) fn({});
   expect(posted.some((m) => (m as { type?: string }).type === "cc-ui:ready")).toBe(true);
   expect(posted.some((m) => ["cc-ui:answer", "cc-ui:open", "cc-ui:ask", "cc-ui:model"].includes((m as { type?: string }).type ?? ""))).toBe(false);
+  docEl.clientWidth = 305;
+  docEl.scrollHeight = 187;
+  for (const fn of listeners.get("message") ?? []) fn({ source: fakeParent, data: { type: "cc-ui:measure" } });
+  expect(posted.at(-1)).toEqual({ type: "cc-ui:height", id: "pb-frame-1", height: 187, sb: true, measured: true });
 
   // Real cc-ui/shadcn controls exposed on kit.ui render actual data-slot components (not CSS imitations)
   const { h, Button, Card, CardHeader, CardTitle, CardContent, Badge, Collapsible: uiCollapsible, CollapsibleTrigger: uiTrigger, CollapsibleContent: uiContent } = kit.ui;

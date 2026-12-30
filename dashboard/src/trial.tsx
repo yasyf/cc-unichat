@@ -40,8 +40,31 @@ export function trialDocument(frameId: string, block: TrialBlock): string {
   return `<!doctype html><html><head><meta http-equiv="Content-Security-Policy" content="${CUSTOM_CSP}"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><style>${css}</style></head><body>${runtimeTag}${html}${codeTag}</body></html>`;
 }
 
-const activeFrames = new Map<string, { iframe: HTMLIFrameElement; minHeight: number }>();
+type FrameEntry = { iframe: HTMLIFrameElement; minHeight: number; probeBoost: number; pending?: Record<string, unknown> };
+const activeFrames = new Map<string, FrameEntry>();
 let listenerBound = false;
+
+function flushFrameState(entry: FrameEntry, msg?: Record<string, unknown>): void {
+  const s = msg ?? entry.pending;
+  if (!s) return;
+  entry.pending = undefined;
+  const ds = entry.iframe.dataset;
+  if (typeof s.state === "string") ds.kitState = s.state;
+  if (typeof s.error === "string" && s.error) ds.kitError = s.error;
+  if (typeof s.overflow === "boolean") ds.kitOverflow = String(s.overflow);
+}
+
+function applyFrameHeight(entry: FrameEntry, h: number, sb: boolean, measured: boolean): boolean {
+  if (!h) { if (measured) { entry.probeBoost = 0; flushFrameState(entry); } return false; }
+  if (sb && h < MAX_H) {
+    if (entry.probeBoost > 0 && !measured) return true;
+    const curH = parseInt(entry.iframe.style.height, 10) || 0, nextBoost = entry.probeBoost ? Math.min(MAX_H, entry.probeBoost * 2) : 64;
+    const probed = clampH(Math.max(h, curH) + nextBoost, entry.minHeight);
+    if (probed > curH && entry.probeBoost < MAX_H) { entry.probeBoost = nextBoost; entry.iframe.style.height = `${probed}px`; entry.iframe.contentWindow?.postMessage({ type: "cc-ui:measure" }, "*"); return true; }
+  }
+  entry.probeBoost = 0; entry.iframe.style.height = `${h}px`; flushFrameState(entry);
+  return false;
+}
 
 function handleFrameMessage(event: MessageEvent): void {
   const msg = event.data as Record<string, unknown> | null;
@@ -49,32 +72,22 @@ function handleFrameMessage(event: MessageEvent): void {
   const entry = activeFrames.get(msg.id);
   if (!entry || !entry.iframe.isConnected || event.source !== entry.iframe.contentWindow) return;
   const h = typeof msg.height === "number" && Number.isFinite(msg.height) && msg.height > 0 ? clampH(msg.height, entry.minHeight) : 0;
+  const sb = msg.sb === true, measured = msg.measured === true;
   if (msg.type === "cc-ui:ready") entry.iframe.contentWindow?.postMessage({ type: "cc-ui:rows", scope: "isolated", rows: {}, now: Date.now() }, "*");
-  else if (msg.type === "cc-ui:height" && h) entry.iframe.style.height = `${h}px`;
+  else if (msg.type === "cc-ui:height") applyFrameHeight(entry, h, sb, measured);
   else if (msg.type === "cc-ui:reveal") {
-    if (h) entry.iframe.style.height = `${h}px`;
-    const top = msg.top, bottom = msg.bottom;
-    if (typeof top === "number" && typeof bottom === "number" && Number.isFinite(top) && Number.isFinite(bottom) && bottom > top) {
-      const rect = entry.iframe.getBoundingClientRect();
-      const vh = window.innerHeight || document.documentElement.clientHeight || 0;
-      if (vh > 0) {
-        const pad = 16;
-        const resTop = rect.top + Math.max(0, Math.min(rect.height, top));
-        const resBottom = rect.top + Math.max(0, Math.min(rect.height, bottom));
-        if (resBottom > vh - pad) {
-          const delta = Math.min(Math.ceil(resBottom - (vh - pad)), Math.max(0, Math.floor(resTop - pad)));
-          if (delta > 0) window.scrollBy({ top: delta, behavior: "auto" });
-        } else if (resTop < pad) {
-          const delta = Math.floor(resTop - pad);
-          if (delta < 0) window.scrollBy({ top: delta, behavior: "auto" });
-        }
-      }
+    applyFrameHeight(entry, h, sb, false);
+    const top = msg.top, bottom = msg.bottom, vh = window.innerHeight || document.documentElement.clientHeight || 0;
+    if (vh > 0 && typeof top === "number" && typeof bottom === "number" && Number.isFinite(top) && Number.isFinite(bottom) && bottom > top) {
+      const rect = entry.iframe.getBoundingClientRect(), pad = 16;
+      const resTop = rect.top + Math.max(0, Math.min(rect.height, top)), resBottom = rect.top + Math.max(0, Math.min(rect.height, bottom));
+      const delta = resBottom > vh - pad ? Math.min(Math.ceil(resBottom - (vh - pad)), Math.max(0, Math.floor(resTop - pad))) : resTop < pad ? Math.floor(resTop - pad) : 0;
+      if (delta !== 0) window.scrollBy({ top: delta, behavior: "auto" });
     }
   } else if (msg.type === "cc-ui:state") {
-    if (typeof msg.state === "string") entry.iframe.dataset.kitState = msg.state;
-    if (typeof msg.error === "string" && msg.error) entry.iframe.dataset.kitError = msg.error;
-    if (typeof msg.overflow === "boolean") entry.iframe.dataset.kitOverflow = String(msg.overflow);
-    if (h) entry.iframe.style.height = `${h}px`;
+    if (h) { if (applyFrameHeight(entry, h, sb, false)) entry.pending = msg; else flushFrameState(entry, msg); }
+    else if (msg.state === "ready") { entry.pending = msg; entry.iframe.contentWindow?.postMessage({ type: "cc-ui:measure" }, "*"); }
+    else flushFrameState(entry, msg);
   } else if (msg.type === "cc-ui:error" && typeof msg.message === "string" && msg.message) {
     entry.iframe.dataset.kitError = entry.iframe.dataset.kitError ? `${entry.iframe.dataset.kitError}; ${msg.message}` : msg.message;
   }
@@ -100,7 +113,7 @@ export function TrialFrame({ block }: { block: TrialBlock }) {
     delete iframe.dataset.kitError;
     delete iframe.dataset.kitOverflow;
     iframe.style.height = `${initialHeight}px`;
-    activeFrames.set(id, { iframe, minHeight });
+    activeFrames.set(id, { iframe, minHeight, probeBoost: 0 });
     return () => { activeFrames.delete(id); };
   }, [id, minHeight, initialHeight, srcdoc]);
 
@@ -162,11 +175,16 @@ function installTrialRuntime(): void {
   const ring = (done: number, total: number, label = "") => { const c = 2 * Math.PI * 26, fill = total ? (done / total) * c : 0; return `<figure class="kit-ring" data-kit-component="progress" role="img" aria-label="${esc(`${done} of ${total} ${label}`)}"><svg viewBox="0 0 64 64"><circle r="26" cx="32" cy="32"/><circle class="done" r="26" cx="32" cy="32" stroke-dasharray="${fill} ${c}"/></svg><figcaption><b>${done}</b>/${total} ${esc(label)}</figcaption></figure>`; };
   const counter = (el: HTMLElement, to: unknown) => { el.dataset.kitCount = String(to); el.textContent = String(to); };
   const prose = (text: unknown) => String(text ?? "").split(/\n\s*\n/).filter((p) => p.trim()).map((p) => `<p>${esc(p).replace(/\*\*([^*]+)\*\*/g, "<strong>$1</strong>").replace(/`([^`]+)`/g, "<code>$1</code>").replace(/\n/g, "<br>")}</p>`).join("");
-  const measureHeight = () => Math.ceil(Math.max(document.body?.scrollHeight ?? 0, document.documentElement?.getBoundingClientRect().height ?? 0));
+  const measureHeight = () => {
+    const de = document.documentElement, b = document.body, ds = de && de.scrollHeight > de.clientHeight ? de.scrollHeight : 0;
+    return Math.ceil(Math.max(b?.scrollHeight ?? 0, b?.getBoundingClientRect?.().height ?? 0, de?.getBoundingClientRect?.().height ?? 0, ds));
+  };
+  const hasVScroll = () => { const de = document.documentElement; return Boolean(de && typeof de.clientWidth === "number" && de.clientWidth > 0 && (window.innerWidth || 0) - de.clientWidth > 1); };
+  const postHeight = (measured = false) => window.parent.postMessage({ type: "cc-ui:height", id: frameId, height: measureHeight(), sb: hasVScroll(), ...(measured ? { measured: true } : {}) }, "*");
   const setState = (state: string, error?: string) => {
     document.documentElement.dataset.kitState = state;
     if (error) document.documentElement.dataset.kitError = error;
-    window.parent.postMessage({ type: "cc-ui:state", id: frameId, state, error, overflow: document.documentElement.scrollWidth > window.innerWidth + 1, height: measureHeight() }, "*");
+    window.parent.postMessage({ type: "cc-ui:state", id: frameId, state, error, overflow: document.documentElement.scrollWidth > window.innerWidth + 1, height: measureHeight(), sb: hasVScroll() }, "*");
   };
   const runDrawers = (payload: Record<string, unknown>) => {
     drawing = drawing.then(async () => { document.documentElement.dataset.kitState = "drawing"; for (const draw of drawers) await draw(payload.rows, payload); setState("ready"); })
@@ -186,9 +204,10 @@ function installTrialRuntime(): void {
   const ui: TrialUiApi = Object.freeze({ ...UI, compare: Object.freeze({ ...UI.compare }), h: React.createElement, Fragment: React.Fragment, useState: React.useState, useEffect: React.useEffect, useMemo: React.useMemo, mount });
   win.kit = Object.freeze({ live, patch: patchDom, prose, ring, counter, esc, time, ui });
   window.addEventListener("message", (e) => {
-    if (e.source !== window.parent || !e.data || typeof e.data !== "object" || (e.data as Record<string, unknown>).type !== "cc-ui:rows") return;
-    lastPayload = e.data as Record<string, unknown>;
-    runDrawers(lastPayload);
+    const d = e.source === window.parent && e.data && typeof e.data === "object" ? (e.data as Record<string, unknown>) : null;
+    if (!d) return;
+    if (d.type === "cc-ui:measure") { if (typeof requestAnimationFrame === "function") requestAnimationFrame(() => requestAnimationFrame(() => postHeight(true))); else postHeight(true); return; }
+    if (d.type === "cc-ui:rows") { lastPayload = d; runDrawers(lastPayload); }
   });
   const CTRL_SEL = "button,input,select,textarea,[role='button'],[role='tab'],[role='radio'],[role='checkbox']";
   const isControl = (n: Node | null): boolean => Boolean(n && n.nodeType === 1 && (n as Element).matches(CTRL_SEL));
@@ -228,7 +247,7 @@ function installTrialRuntime(): void {
       if (r.width > 0 && r.height > 0) { if (r.top + sy < top) top = r.top + sy; if (r.bottom + sy > bottom) bottom = r.bottom + sy; }
     }
     if (bottom > top) {
-      window.parent.postMessage({ type: "cc-ui:reveal", id: frameId, top: Math.floor(top), bottom: Math.ceil(bottom), height: measureHeight() }, "*");
+      window.parent.postMessage({ type: "cc-ui:reveal", id: frameId, top: Math.floor(top), bottom: Math.ceil(bottom), height: measureHeight(), sb: hasVScroll() }, "*");
       changedNodes.clear();
     }
   };
@@ -248,12 +267,12 @@ function installTrialRuntime(): void {
   if (typeof document.addEventListener === "function") {
     for (const ev of ["click", "change", "input"] as const) document.addEventListener(ev, onInteract, true);
   }
-  if (typeof ResizeObserver !== "undefined") {
-    const ro = new ResizeObserver(() => window.parent.postMessage({ type: "cc-ui:height", id: frameId, height: measureHeight() }, "*"));
-    ro.observe(document.documentElement);
-    if (document.body) ro.observe(document.body);
-  }
-  window.addEventListener("load", () => { window.parent.postMessage({ type: "cc-ui:ready", id: frameId }, "*"); if (!drawers.size) setState("ready"); });
+  if (typeof ResizeObserver !== "undefined") { const ro = new ResizeObserver(() => postHeight()); ro.observe(document.documentElement); if (document.body) ro.observe(document.body); }
+  (document as Document & { fonts?: { ready?: Promise<unknown> } }).fonts?.ready?.then?.(() => postHeight());
+  window.addEventListener("load", () => {
+    window.parent.postMessage({ type: "cc-ui:ready", id: frameId }, "*");
+    if (!drawers.size) { const de = document.documentElement; if (typeof de.clientWidth === "number" && de.clientWidth === 0 && typeof requestAnimationFrame === "function") requestAnimationFrame(() => setState("ready")); else setState("ready"); }
+  });
 }
 
 if (typeof __TRIAL_RUNTIME_MODE__ !== "undefined" && __TRIAL_RUNTIME_MODE__) installTrialRuntime();

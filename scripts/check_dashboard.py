@@ -4139,6 +4139,97 @@ def _run_trial_compare_flow(browser, origin: str, store: SyntheticStore) -> None
     ctx.close()
 
 
+def _run_trial_initial_sizing_flow(browser, origin: str, store: SyntheticStore) -> None:
+    """Trial frame fits responsive SVG content on first load without a scrollbar or hidden overflow, and resizes on change."""
+    store.reset()
+    custom = {
+        "kind": "custom",
+        "title": "Compare synthetic rollout curves",
+        "html": (
+            '<div class="opts"><button type="button" data-option="Short" aria-pressed="true">Short</button>'
+            '<button type="button" data-option="Expanded" aria-pressed="false">Expanded</button></div>'
+            '<div id="result" aria-live="polite"></div>'
+        ),
+        "css": ".opts{display:flex;gap:6px;margin-bottom:8px}.viz{display:block;width:100%;height:auto}",
+        "code": (
+            "const { h, mount, Card, CardHeader, CardTitle, CardContent } = kit.ui;"
+            "const draw = (mode) => {"
+            " for (const b of document.querySelectorAll('[data-option]')) b.setAttribute('aria-pressed', String(b.dataset.option === mode));"
+            " mount('#result', h(Card, null,"
+            "  h(CardHeader, null, h(CardTitle, null, mode)),"
+            "  h(CardContent, null,"
+            "   h('svg', { className: 'viz', viewBox: '0 0 600 260' }, h('rect', { x: 10, y: 10, width: 580, height: 240, fill: '#266b5c' })),"
+            "   h('p', { className: 'mt-2', style: { whiteSpace: 'pre-line' } }, mode === 'Expanded' ? 'Line 1\\nLine 2\\nLine 3\\nLine 4' : 'Single summary line.')"
+            "  )));};"
+            "for (const b of document.querySelectorAll('[data-option]')) b.onclick = () => draw(b.dataset.option);"
+            "draw('Short');"
+        ),
+    }
+    with store.lock:
+        store.items = {
+            "trial-sizing": {
+                "id": "trial-sizing", "name": "Trial sizing", "waiting": 1, "active": True,
+                "state": "active", "position": 1, "counts": {}, "running": [], "spend": None,
+                "decisions": [{
+                    "id": "d-trial-sizing", "title": "Choose synthetic rollout curve?",
+                    "explanation": "", "reason": "Fits preview without scrollbar.", "tables": [], "consequences": {},
+                    "page_url": None, "since": 1700003300,
+                    "options": [_opt("opt-short", "Short"), _opt("opt-exp", "Expanded")],
+                    "recommended": "Short", "blocking": 1, "bundle": None,
+                    "revision": "rev-sz-1", "page_blocks": [custom],
+                }],
+            }
+        }
+
+    measure_js = (
+        "() => { const de = document.documentElement;"
+        " return { sbW: window.innerWidth - de.clientWidth, clientH: de.clientHeight, scrollH: de.scrollHeight,"
+        "  overflowY: getComputedStyle(de).overflowY, xOver: de.scrollWidth > de.clientWidth + 1 }; }"
+    )
+    for label, viewport, is_mobile in (("desktop", {"width": 1280, "height": 800}, False), ("phone", {"width": 390, "height": 844}, True)):
+        ctx = browser.new_context(viewport=viewport, is_mobile=is_mobile, has_touch=is_mobile, color_scheme="light", reduced_motion="reduce")
+        page = ctx.new_page()
+        bad_requests, page_errors = _attach_guards(page, origin)
+        page.goto(f"{origin}/", wait_until="load")
+        page.wait_for_function("() => document.querySelector('.decision-trial iframe.pb-custom-frame')?.dataset.kitState === 'ready'", timeout=5000)
+        frame_el = page.locator(".decision-trial iframe.pb-custom-frame")
+        assert frame_el.get_attribute("sandbox") == "allow-scripts"
+        frame = page.frame_locator(".decision-trial iframe.pb-custom-frame")
+        frame.locator("svg.viz").wait_for(state="visible", timeout=5000)
+        h0 = frame_el.evaluate("el => el.getBoundingClientRect().height")
+        m0 = frame.locator("body").evaluate(measure_js)
+        assert m0["overflowY"] not in ("hidden", "clip"), (label, m0)
+        assert m0["sbW"] == 0 and m0["scrollH"] <= m0["clientH"] and not m0["xOver"], (label, h0, m0)
+        assert abs(h0 - m0["scrollH"]) <= 1, (label, h0, m0)
+        assert page.evaluate("document.documentElement.scrollWidth <= document.documentElement.clientWidth"), label
+
+        frame.locator("[data-option='Expanded']").click()
+        frame.locator("p", has_text="Line 4").wait_for(state="visible", timeout=5000)
+        page.wait_for_function(
+            "(prev) => (document.querySelector('.decision-trial iframe.pb-custom-frame')?.getBoundingClientRect().height || 0) > prev + 20",
+            arg=h0, timeout=5000,
+        )
+        page.evaluate(
+            "() => new Promise(r => { let last = -1, n = 0; const f = () => {"
+            " const h = document.querySelector('.decision-trial iframe.pb-custom-frame')?.getBoundingClientRect().height || 0;"
+            " n = h === last ? n + 1 : 0; last = h; if (n >= 3) r(); else requestAnimationFrame(f); }; requestAnimationFrame(f); })"
+        )
+        h1 = frame_el.evaluate("el => el.getBoundingClientRect().height")
+        m1 = frame.locator("body").evaluate(measure_js)
+        assert m1["sbW"] == 0 and m1["scrollH"] <= m1["clientH"] and abs(h1 - m1["scrollH"]) <= 1, (label, h1, m1)
+
+        frame.locator("[data-option='Short']").click()
+        frame.locator("p", has_text="Single summary line.").wait_for(state="visible", timeout=5000)
+        page.wait_for_function(
+            "(want) => Math.abs((document.querySelector('.decision-trial iframe.pb-custom-frame')?.getBoundingClientRect().height || 0) - want) <= 1",
+            arg=h0, timeout=5000,
+        )
+        m2 = frame.locator("body").evaluate(measure_js)
+        assert m2["sbW"] == 0 and m2["scrollH"] <= m2["clientH"], (label, m2)
+        assert len(store.calls) == 0 and not bad_requests and not page_errors, (label, store.calls, bad_requests, page_errors)
+        ctx.close()
+
+
 MILESTONES = {
     "drive": "() => { const n = document.getElementById('drive-name')?.textContent; return n && n !== 'Loading drive…' && performance.now(); }",
     "decision": "() => { const b = document.querySelector('.option-btn:not([disabled])'); return b && b.getClientRects().length && performance.now(); }",
@@ -6821,6 +6912,7 @@ def main() -> int:
                 _run_trial_contrast_flow(browser, origin, store)
                 _run_trial_dark_controls_flow(browser, origin, store)
                 _run_trial_compare_flow(browser, origin, store)
+                _run_trial_initial_sizing_flow(browser, origin, store)
                 _run_scoped_controls_flow(browser, origin, store, args.screenshots_dir)
                 _run_scoped_questions_flow(browser, origin, store, args.screenshots_dir)
                 _run_shortcuts_flow(browser, origin, store, args.screenshots_dir)
