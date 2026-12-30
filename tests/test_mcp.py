@@ -8,10 +8,11 @@ from typing import Any
 import pytest
 
 from cc_unichat import cli, mcp, spend
+from cc_unichat.changes import Change
 from cc_unichat.daemon import Daemon
 from cc_unichat.effects import Outcome
 from cc_unichat.log import Log
-from cc_unichat.model import Ask, Effect, Run, State, Task
+from cc_unichat.model import OWNER, Ask, Effect, Lane, Run, State, Task
 
 
 async def started(id: str, effect: Effect, state: State) -> Outcome:
@@ -150,6 +151,55 @@ async def test_show_on_finished_task_returns_outcome_and_result_within_budget_an
     default_line = next(line for line in long_out.splitlines() if line.startswith("result: "))
     field_line = next(line for line in field_out.splitlines() if line.startswith("result: "))
     assert len(field_line) > len(default_line)
+
+
+@pytest.mark.anyio
+async def test_show_on_change_with_workflow_runs_returns_pr_details_within_budget(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(cli, "HOME", tmp_path)
+    daemon = Daemon(Log(tmp_path / "log.db"), {}, now=lambda: 1_700_000_000.0)
+    pr_id = "yasyf/cc-unichat#785"
+    change = Change(
+        id=pr_id,
+        wait=OWNER,
+        repo="yasyf/cc-unichat",
+        number=785,
+        ask="ask-1",
+        lane="lane-a",
+        head="4219bc088aafe9b27132cad74b77c52ecf20dddf",
+        active=1_700_000_000.0,
+        title="Decision pages: require a card visual or reason",
+        body="Summary.\n\n" + ("Detail paragraph. " * 200),
+        status="open",
+        base="main",
+        branch="decision-pages",
+        files=("cc_unichat/pages.py",),
+        comments=("Review note.\n\n## Details\n\nLong body.",),
+        checks={"CI / test": "failure", "CI / lint": "success"},
+        runs={"9001": "CI"},
+        check_at={"CI / test": 1_700_000_000.0},
+        heard=frozenset({"guid-1"}),
+    )
+    daemon.state = daemon.state.put(
+        Lane(id="lane-a", wait=OWNER, channel="C1"),
+        Ask(id="ask-1", wait=OWNER, words="land #785", source="C1/1", lane="lane-a"),
+        change,
+    )
+    daemon.log.persist(State(), daemon.state, {}, full=True)
+
+    try:
+        async with await daemon.listen(tmp_path / "ccu.sock"):
+            out, err = await call_tool("show", {"subject": pr_id, "budget": 1500})
+            narrow, err_narrow = await call_tool("show", {"subject": pr_id, "fields": ["checks", "runs"]})
+    finally:
+        await close_daemon(daemon)
+
+    assert not err and not err_narrow
+    assert len(out) <= 1500
+    assert "https://github.com/yasyf/cc-unichat/pull/785" in out
+    assert '"CI / test":"failure"' in out and '"9001":"CI"' in out
+    assert narrow == 'checks: {"CI / test":"failure","CI / lint":"success"}\nruns: {"9001":"CI"}'
 
 
 @pytest.mark.anyio
