@@ -1689,7 +1689,8 @@ def test_decision_pages_require_a_card_visual_or_nonblank_reason(
 
     # Missing card visual refused even with applet code, page-only visual, or --no-applet; blank --no-visual refused
     story.state = story.state.put(
-        pages.Page(id="page-99", wait=None, about="dec-4", lane="lane-a", title="Alt", at=story.at)
+        pages.Page(id="page-99", wait=None, about="dec-4", lane="lane-a", title="Alt", at=story.at),
+        Decision(id="dec-bare", wait=OWNER, ask="ask-1", lane="lane-a", doc=QUESTION),
     )
     for sub, data in (
         ("ask-1", {"page": "page-dec-4", **custom_ok}),
@@ -1697,10 +1698,13 @@ def test_decision_pages_require_a_card_visual_or_nonblank_reason(
         ("ask-1", {"page": "page-dec-4", "no_applet": "Binary signoff", **plain}),
         ("ask-1", {"page": "page-dec-4", "no_visual": "   ", **custom_ok}),
         ("dec-4", custom_ok),
+        ("dec-bare", custom_ok),
         ("page-99", {"page": "page-99", **custom_ok}),
     ):
         why = refusal(story.state, {"kind": "page", "subject": sub, "data": data})
         assert why is not None and "--no-visual" in why
+    bare_ok = {"kind": "page", "subject": "dec-bare", "data": {"no_visual": reason, **custom_ok}}
+    assert refusal(story.state, bare_ok) is None
     # Nonblank --no-visual passes with applet (or --no-applet), but does not waive the applet requirement
     ok_reason = {"page": "page-dec-4", "no_visual": reason, **custom_ok}
     assert refusal(story.state, {"kind": "page", "subject": "ask-1", "data": ok_reason}) is None
@@ -1722,7 +1726,16 @@ def test_decision_pages_require_a_card_visual_or_nonblank_reason(
     assert refusal(story.state, {"kind": "page", "subject": dec_ok, "data": custom_ok}) is None
     plain_req = {"kind": "page", "subject": "ask-1", "data": {"page": f"page-{dec_ok}", **plain}}
     assert "--no-applet" in (refusal(story.state, plain_req) or "")
-    # Unaffected: ordinary pages and standalone decide without a visual
+    # Unaffected: ordinary pages, approval/change cards, and standalone decide without a visual
+    chg_doc = {"blocks": [{"kind": "change", "change": "change-1"}, QUESTION["blocks"][-1]]}
+    story.state = story.state.put(
+        Approval(id="dec-app", wait=OWNER, ask="ask-1", lane="lane-a", doc=chg_doc, change="change-1"),
+        pages.Page(id="page-dec-app", wait=None, about="dec-app", lane="lane-a", title="PR", at=story.at),
+        Decision(id="dec-chg", wait=OWNER, ask="ask-1", lane="lane-a", doc=chg_doc),
+    )
+    app_req = {"kind": "page", "subject": "ask-1", "data": {"page": "page-dec-app", **custom_ok}}
+    assert refusal(story.state, app_req) is None
+    assert refusal(story.state, {"kind": "page", "subject": "dec-chg", "data": custom_ok}) is None
     assert refusal(story.state, {"kind": "page", "subject": "ask-1", "data": plain}) is None
     assert refusal(story.state, {"kind": "page", "subject": "ask-1", "data": {"page": "page-lane-a", **plain}}) is None
     dec_only = {**QUESTION, "blocks": [*QUESTION["blocks"][:-1], {**QUESTION["blocks"][-1], "reason": "Safer."}]}
