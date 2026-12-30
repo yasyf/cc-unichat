@@ -87,6 +87,15 @@ def warm_run(state: State, about: str, now: float, *, since: float = 0.0, driver
     return r if now - r.finished < window and (r.started or 0.0) >= since else None
 
 
+def session_grown(state: State, prior: Run | None) -> bool:
+    if not (prior and prior.context and prior.session):
+        return False
+    ids = state.linked("run_session", prior.session)
+    turns = (r for i in ids if (r := state[i]).about == prior.about and r.finished is not None and r.context)
+    base = min(turns, key=lambda r: (r.finished, state.subjects.ordinal(r.id)), default=prior).context
+    return prior.context >= base + FRESH_CONTEXT
+
+
 def live_runs(state: State) -> dict[str, Run]:
     return {r.about: r for r in state.live(Run) if r.role != "judge"}
 
@@ -1237,7 +1246,7 @@ async def start_local_pi(
         last = max(finished, key=lambda r: r.finished, default=None)
         ran = max((r for r in finished if r.stream), key=lambda r: r.finished, default=None)
         curated_fresh = bool(last and (last.started or 0.0) < bound.curated or ran and ran.driver != pi.DRIVER)
-        curated_fresh |= bool(last and last.context >= FRESH_CONTEXT)
+        curated_fresh |= session_grown(state, last)
         meta = pi.read_meta(HOME, lane_id, drive_id)
         m_out, m_pgid = Path(p) if isinstance(p := meta.get("out"), str) and p else None, meta.get("pgid")
         if m_out and await ours(m_pgid, m_out):
@@ -1417,7 +1426,7 @@ async def start(id: str, effect: Effect, state: State) -> Outcome:
         drive_id = hosts.DRIVE.get()
         if owner and prior is not None:
             sent_run, prior_sent = _sent().get(data["about"], (None, {}))
-            keep = sent_run == prior.id and prior.context < FRESH_CONTEXT
+            keep = sent_run == prior.id and not session_grown(state, prior)
             events_only, sent, resume = (True, prior_sent, resume) if keep else (False, None, None)
         current, body = await prepare_prompt(
             state, data, bound, events_only=events_only, prior_sent=sent, read_limit=read

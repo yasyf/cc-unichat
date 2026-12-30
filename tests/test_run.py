@@ -3869,24 +3869,29 @@ async def test_coordinator_idle_fresh_threshold_across_drivers_workers_and_pause
             ledger=("Kept open note",),
         )
         ask = Ask(id=f"ask-{idx}", wait=OWNER, words="Keep going", source=f"C1/{idx}", lane=lane_id)
-        for step_i, (ctx, expect_fresh) in enumerate(
-            ((0, False), (run.FRESH_CONTEXT - 1, False), (run.FRESH_CONTEXT, True)), 1
-        ):
-            prior = Run(
-                id=f"run-prev-{idx}-{step_i}",
-                wait=None,
-                role="owner",
-                about=lane_id,
-                lane=lane_id,
-                outcome="ok",
-                model=model_name,
-                session="s-prev",
-                started=200.0,
-                finished=205.0,
-                context=ctx,
+        opening = Run(
+            id=f"run-open-{idx}",
+            wait=None,
+            role="owner",
+            about=lane_id,
+            lane=lane_id,
+            outcome="ok",
+            model=model_name,
+            session="s-prev",
+            started=190.0,
+            finished=195.0,
+            context=80_000,
+        )
+        steps: tuple[tuple[int | None, bool], ...] = ((None, False), (0, False), (139_999, False), (140_000, True))
+        for step_i, (ctx, expect_fresh) in enumerate(steps, 1):
+            extra = (
+                ()
+                if ctx is None
+                else (replace(opening, id=f"run-prev-{idx}-{step_i}", started=200.0, finished=205.0, context=ctx),)
             )
+            prior = extra[-1] if extra else opening
             live = Run(id=f"run-live-{idx}", wait=Wait(deadline=300.0), role="owner", about=lane_id, lane=lane_id)
-            st = State().put(budget, lane, ask, prior, live)
+            st = State().put(budget, lane, ask, opening, *extra, live)
             run.SENT[lane_id] = (prior.id, run.projection(st, lane_id))
             eff = Effect("run.start", {"run": live.id, "role": "owner", "about": lane_id, "lane": lane_id})
             assert (await run.start(f"{idx}.{step_i}", eff, st))[0] == "run.started"
@@ -3899,9 +3904,9 @@ async def test_coordinator_idle_fresh_threshold_across_drivers_workers_and_pause
                 assert proj["brief"] == "Ship v2" and proj["ledger"] == ["Kept open note"] and proj["open"]
             else:
                 assert resume_flag in argv and "s-prev" in argv and "projection" not in body
-                assert body["session"] == {"context": ctx}
+                assert body["session"] == {"context": prior.context}
 
-    # Workers are unaffected even well past FRESH_CONTEXT.
+    # Workers are unaffected even after growing by FRESH_CONTEXT.
     lane_w = Lane(id="lane-w", wait=until("run-w2"), channel="C1")
     ask_w = Ask(id="ask-w", wait=until("task-w"), words="look", source="C1/w", lane="lane-w")
     task_w = Task(id="task-w", wait=Wait(deadline=300.0), ask="ask-w", lane="lane-w", role="research", brief="Check")
@@ -3916,11 +3921,12 @@ async def test_coordinator_idle_fresh_threshold_across_drivers_workers_and_pause
         session="s-work",
         started=200.0,
         finished=205.0,
-        context=run.FRESH_CONTEXT + 20_000,
+        context=80_000 + run.FRESH_CONTEXT,
     )
+    open_w = replace(prev_w, id="run-w0", started=190.0, finished=195.0, context=80_000)
     live_w = Run(id="run-w2", wait=Wait(deadline=300.0), role="research", about="task-w", lane="lane-w")
     eff_w = Effect("run.start", {"run": "run-w2", "role": "research", "about": "task-w", "lane": "lane-w"})
-    st_w = State().put(budget, lane_w, ask_w, task_w, prev_w, live_w)
+    st_w = State().put(budget, lane_w, ask_w, task_w, open_w, prev_w, live_w)
     assert (await run.start("9.0", eff_w, st_w))[0] == "run.started"
     assert "--resume" in seen[-1][0] and "s-work" in seen[-1][0]
 
