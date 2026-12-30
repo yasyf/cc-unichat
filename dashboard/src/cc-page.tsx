@@ -458,6 +458,10 @@ function blockDedupKey(raw: PageBlock): string | null {
   }
 }
 
+export function foldCardArch(raw: PageBlock): PageBlock {
+  const n = raw.fold === false ? null : normalizeVisualBlock(raw);
+  return n?.kind === "diagram" && isRecord(n.arch) ? { ...raw, fold: true, title: nonEmptyText(n.title) || nonEmptyText(n.arch.title) || nonEmptyText(n.caption) || "Architecture diagram" } : raw;
+}
 export function mergeCardAndPageBlocks(
   cardBlocks: readonly PageBlock[] | null | undefined,
   pageBlocks: readonly PageBlock[] | null | undefined,
@@ -469,13 +473,14 @@ export function mergeCardAndPageBlocks(
   const seen = new Set<string>(), storyNorm = nonEmptyText(story).replace(/\s+/g, " ").toLowerCase();
   if (storyNorm) seen.add(`text:${storyNorm}`);
   const foldedPageKeys = new Set(page.filter((b) => b.fold === true).map(blockDedupKey).filter((k): k is string => k !== null));
+  const pageArchKeys = page.some((b) => b.fold === true && archBlockKey(b) !== null) ? new Set(page.map(archBlockKey).filter((k): k is string => k !== null)) : null;
   const out: PageBlock[] = [];
   for (const [isCard, list] of [[true, card], [false, page]] as const) {
     for (const b of list) {
       const key = blockDedupKey(b);
       if (key && (seen.has(key) || (isCard && foldedPageKeys.has(key)))) continue;
       if (key) seen.add(key);
-      out.push(b);
+      out.push(isCard && pageArchKeys && !pageArchKeys.has(archBlockKey(b) ?? "") ? foldCardArch(b) : b);
     }
   }
   return out;

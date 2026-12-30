@@ -1,7 +1,7 @@
 import * as React from "react";
 import { Badge, Button, Card } from "./ui";
 import {
-  Blocks, mergeCardAndPageBlocks, normalizeVisualBlock, RichText, stableJson, toCcPageDoc,
+  archBlockKey, Blocks, foldCardArch, mergeCardAndPageBlocks, normalizeVisualBlock, RichText, stableJson, toCcPageDoc,
   type DecisionGlance, type LinkedPageData, type LinkMap, type PageBlock,
 } from "./cc-page";
 import { DecisionBlockers, getBlockingCount, type BlockerInput } from "./context";
@@ -281,7 +281,7 @@ export function deriveDecisionView(decision: DecisionItem, answered = false) {
   const trialBlocks = filtered.filter((b) => b.kind === "custom" && !nonEmptyText(b.group) && b.fold !== true);
   const tuck = hasPage && trialBlocks.length > 0;
   let detailBlocks = [
-    ...cardExtras,
+    ...(hasPage && page.some((b) => b?.fold === true && archBlockKey(b) !== null) ? cardExtras.map(foldCardArch) : cardExtras),
     ...filtered.filter((b) => !trialBlocks.includes(b)).map((b) => {
       const sig = hasPage ? visualSig(b) : null, cap = sig && !visualCaption(b) ? cardVisualCaptions?.get(sig) : "";
       const item = cap ? { ...b, caption: cap } : b;

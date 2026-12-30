@@ -122,3 +122,57 @@ test("folded diagrams stay folded once in place even when card arch JSON keys di
     ["diagram", true],
   ]);
 });
+
+test("distinct card arch with differing node count stays available but folded with meaningful label when page folds an arch, while staying open without a folded page arch", () => {
+  const cardArch = {
+    nodes: [{ id: "gw", name: "Gateway" }, { id: "db", name: "Store" }],
+    edges: [{ from: "gw", to: "db" }],
+  };
+  const pageArch = {
+    nodes: [{ id: "gw", name: "Gateway" }, { id: "q", name: "Queue" }, { id: "db", name: "Store" }],
+    edges: [{ from: "gw", to: "q" }, { from: "q", to: "db" }],
+  };
+  const cardBlocks = [
+    { kind: "visual", visual: "arch", source: JSON.stringify(cardArch), caption: "Card queue overview" },
+    { kind: "visual", visual: "mermaid", source: "flowchart TD\n  In --> Out", caption: "Card summary flow" },
+  ];
+  const decision = {
+    id: "dec-distinct-folded-arch",
+    title: "Pick synthetic queue topology?",
+    options: [{ id: "opt-a", label: "Alpha" }],
+    card_blocks: cardBlocks,
+    page_blocks: [
+      { kind: "risk", text: "Spikes still fill the ingress buffer." },
+      { kind: "diagram", fold: true, title: "Detailed queue architecture", arch: pageArch },
+    ],
+  };
+
+  for (const raw of [deriveDecisionView(decision).detailBlocks, mergeCardAndPageBlocks(cardBlocks, decision.page_blocks)]) {
+    const blocks = toCcPageDoc({ page_blocks: raw }).blocks;
+    expect(blocks.map((b) => [b.kind, Boolean(b.fold)])).toEqual([
+      ["diagram", true],
+      ["diagram", false],
+      ["risk", false],
+      ["diagram", true],
+    ]);
+    expect(blocks[0]?.title).toBe("Card queue overview");
+    expect(blocks[0]?.kind === "diagram" ? blocks[0].arch?.nodes?.length : 0).toBe(2);
+    expect(blocks[1]?.kind === "diagram" ? blocks[1].caption : "").toBe("Card summary flow");
+    expect(blocks[3]?.title).toBe("Detailed queue architecture");
+    expect(blocks[3]?.kind === "diagram" ? blocks[3].arch?.nodes?.length : 0).toBe(3);
+  }
+
+  const unfoldedPage = [{ kind: "diagram", title: "Open queue architecture", arch: pageArch }];
+  const openDetail = toCcPageDoc({ page_blocks: deriveDecisionView({ ...decision, page_blocks: unfoldedPage }).detailBlocks }).blocks;
+  expect(openDetail.map((b) => [b.kind, Boolean(b.fold)])).toEqual([
+    ["diagram", false],
+    ["diagram", false],
+    ["diagram", false],
+  ]);
+  const openMerged = toCcPageDoc({ page_blocks: mergeCardAndPageBlocks(cardBlocks, unfoldedPage) }).blocks;
+  expect(openMerged.map((b) => [b.kind, Boolean(b.fold)])).toEqual([
+    ["diagram", false],
+    ["diagram", false],
+    ["diagram", false],
+  ]);
+});
