@@ -5,7 +5,7 @@ import * as UI from "./ui";
 
 declare const __TRIAL_RUNTIME_MODE__: boolean | undefined, __TRIAL_CSS__: string | undefined, __TRIAL_RUNTIME_JS__: string | undefined;
 
-/** Sandboxed trial document builder and frame exposing real `./ui` controls on `window.kit.ui`. */
+/** Sandboxed trial document builder and frame exposing real `./ui` controls and pieces on `window.kit.ui`. */
 export interface TrialBlock { kind?: "custom"; title?: string; height?: number; html?: string; css?: string; code?: string; }
 export type TrialUiApi = Readonly<typeof UI & Pick<typeof React, "Fragment" | "useState" | "useEffect" | "useMemo">> & {
   readonly h: typeof React.createElement;
@@ -183,7 +183,7 @@ function installTrialRuntime(): void {
     try { flushSync(() => root.render(node)); } catch { root.render(node); }
     return () => { roots.delete(el); root.unmount(); };
   };
-  const ui: TrialUiApi = Object.freeze({ ...UI, h: React.createElement, Fragment: React.Fragment, useState: React.useState, useEffect: React.useEffect, useMemo: React.useMemo, mount });
+  const ui: TrialUiApi = Object.freeze({ ...UI, compare: Object.freeze({ ...UI.compare }), h: React.createElement, Fragment: React.Fragment, useState: React.useState, useEffect: React.useEffect, useMemo: React.useMemo, mount });
   win.kit = Object.freeze({ live, patch: patchDom, prose, ring, counter, esc, time, ui });
   window.addEventListener("message", (e) => {
     if (e.source !== window.parent || !e.data || typeof e.data !== "object" || (e.data as Record<string, unknown>).type !== "cc-ui:rows") return;
