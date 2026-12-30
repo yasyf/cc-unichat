@@ -4,9 +4,9 @@ The history is generated, never copied from a real log. Each drive opens asks fr
 them, runs a task that heartbeats, puts a decision to the owner, takes the answer and posts the result; the
 last few asks of every drive stay open on their decision. A scale of 1 is 820,000 events over 24 drives,
 and both grow with the scale. The base build folds the history into its saved state once, and each build
-then starts on a copy of that file, as an install starts on the state the previous one saved. The history
-ends when the fixture is made, so each build gets a fixture made just before it is measured, and both see
-the same open decisions the same distance from their next deadline.
+then starts on its own copy of that one file, as an install starts on the state the previous one saved.
+Each result names the build it ran as the digest of the package its interpreter imports, so a run that
+times the wrong build, or the same build twice, can be refused.
 
 Nothing leaves the machine: the daemon runs under a private HOME with a stripped environment, stub
 executables stand in for cc-slack, the agent CLIs, bun and tailscale, HTTP proxies point at a closed port,
@@ -32,6 +32,7 @@ Commands:
 from __future__ import annotations
 
 import argparse
+import hashlib
 import heapq
 import http.client
 import json
@@ -116,23 +117,6 @@ STUB_CCI = (
 )
 STUBS = ("claude", "codex", "pi", "gh", "bun", "tailscale", "cc-remote", "cursor-agent", "tmux")
 CONFIG = 'owner = "U0OWNER"\n[budget]\nceilings = {"0" = 0, "1" = 0, "2" = 0}\ndrive = 0\n'
-CARRY_SCRIPT = (
-    "import json, sys\n"
-    "from pathlib import Path\n"
-    "from cc_unichat import log\n"
-    "if not hasattr(log, 'DriveLog'):\n"
-    "    raise SystemExit(3)\n"
-    "import cc_unichat.cli\n"
-    "src, dst = Path(sys.argv[1]), Path(sys.argv[2])\n"
-    "from cc_unichat.sim import scoped_store\n"
-    "store = scoped_store(src, dst)\n"
-    "try:\n"
-    "    lanes = {lid: dr for dr, lid in store.db.execute(\"select drive, id from subjects where kind = 'Lane'\")}\n"
-    "    store.db.execute('pragma wal_checkpoint(truncate)')\n"
-    "finally:\n"
-    "    store.db.close()\n"
-    "print(json.dumps(lanes))\n"
-)
 
 Row = tuple[float, str, str, str, int]
 
@@ -266,24 +250,28 @@ def read_lanes(path: Path) -> dict[str, str]:
     return {lid: dr for dr, lid in rows}
 
 
-def prepare_db(ccu: Path, fix: Path, db_path: Path, root: Path, env: Mapping[str, str]) -> dict[str, str] | None:
-    if is_drive_db(fix):
-        shutil.copy(fix, db_path)
-        return read_lanes(db_path)
-    legacy_path = root / "legacy.db"
-    shutil.copy(fix, legacy_path)
-    res = subprocess.run(
-        [ccu_python(ccu), "-P", "-c", CARRY_SCRIPT, str(legacy_path), str(db_path)],
-        cwd=root, env=env, capture_output=True, text=True, timeout=300,
-    )
-    if res.returncode == 3:
-        legacy_path.replace(db_path)
-        return None
-    for ext in ("", "-wal", "-shm"):
-        (root / f"legacy.db{ext}").unlink(missing_ok=True)
-    if res.returncode != 0:
-        raise RuntimeError(f"carry exited {res.returncode}: {(res.stderr or res.stdout).strip()[-400:]}")
-    return dict(json.loads(res.stdout.strip().splitlines()[-1]))
+def unindexed(path: Path) -> int:
+    with closing(sqlite3.connect(f"file:{path}?mode=ro", uri=True)) as db:
+        return db.execute("select count(*) from events where seq not in (select rowid from search)").fetchone()[0]
+
+
+def digest(package: Path) -> str:
+    return hashlib.sha256(
+        b"".join(f"{f.relative_to(package)}\0".encode() + f.read_bytes() for f in sorted(package.rglob("*.py")))
+    ).hexdigest()
+
+
+def loaded(ccu: Path, root: Path, env: Mapping[str, str]) -> Path:
+    probe = [ccu_python(ccu), "-P", "-c", "import cc_unichat; print(cc_unichat.__file__)"]
+    found = subprocess.run(probe, cwd=root, env=env, capture_output=True, text=True, check=True).stdout
+    return Path(found.strip()).parent
+
+
+def prepare_db(fix: Path, db_path: Path) -> dict[str, str]:
+    if not is_drive_db(fix):
+        raise RuntimeError(f"{fix} is not a DriveLog fixture")
+    shutil.copy(fix, db_path)
+    return read_lanes(db_path)
 
 
 def listening(port: int) -> bool:
@@ -603,12 +591,12 @@ def measure(ccu: Path, fix: Path, out: Path) -> None:
         env = {"PATH": f"{stubs}:{ccu.parent}:/usr/bin:/bin", "HOME": str(root), "LANG": "C.UTF-8"}
         env |= {"XDG_STATE_HOME": str(root / "state"), "XDG_CONFIG_HOME": str(root / "config"), "PERF_SENT": str(sent)}
         env |= dict.fromkeys(("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy"), closed)
-        build = subprocess.run([ccu, "--version"], env=env, capture_output=True, text=True).stdout.strip()
+        build = digest(package := loaded(ccu, root, env))
         lanes: dict[str, str] | None = None
         try:
-            lanes = prepare_db(ccu, fix, db_path, root, env)
-        except (RuntimeError, OSError, subprocess.SubprocessError, ValueError) as err:
-            errors["carry"] = str(err)
+            lanes = prepare_db(fix, db_path)
+        except (RuntimeError, OSError) as err:
+            errors["fixture"] = str(err)
 
         lane_names = sorted(
             lanes or {},
@@ -638,8 +626,8 @@ def measure(ccu: Path, fix: Path, out: Path) -> None:
             raise RuntimeError(f"{build}: daemon did not become ready within {START_TIMEOUT} s")
 
         try:
-            if "carry" in errors:
-                raise RuntimeError(errors["carry"])
+            if "fixture" in errors:
+                raise RuntimeError(errors["fixture"])
             if not lanes or drive0 is None or drive1 is None or drive2 is None:
                 raise RuntimeError("scoped perf benchmark requires a multi-drive DriveLog")
             settle((proc := start()).pid)
@@ -732,7 +720,14 @@ def measure(ccu: Path, fix: Path, out: Path) -> None:
         total = db.execute("select max(seq) from events").fetchone()[0]
     out.write_text(
         json.dumps(
-            {"build": build, "events": total, "metrics": metrics, "operations": operations, "errors": errors},
+            {
+                "build": build,
+                "package": str(package),
+                "events": total,
+                "metrics": metrics,
+                "operations": operations,
+                "errors": errors,
+            },
             indent=1,
         )
     )
