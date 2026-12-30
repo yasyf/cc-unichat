@@ -232,8 +232,12 @@ class Repo:
     async def land(self, change: Change, admin: bool = False) -> str | None:
         """Merge the green change at its head, by admin, or by auto-merge if it is not clean and the repo allows it."""
         opts = "auto: autoMergeAllowed squash: squashMergeAllowed rebase: rebaseMergeAllowed merge: mergeCommitAllowed"
-        query = f'{{node(id:"{change.node}"){{... on PullRequest{{mergeable mergeStateStatus repository{{{opts}}}}}}}}}'
+        fields = f"isDraft headRefOid mergeable mergeStateStatus repository{{{opts}}}"
+        query = f'{{node(id:"{change.node}"){{... on PullRequest{{{fields}}}}}}}'
         pr = json.loads(await gh("api", "graphql", "-f", f"query={query}"))["data"]["node"]
+        if pr["isDraft"] and change.queued == change.head == pr["headRefOid"] and pr["mergeable"] != "CONFLICTING":
+            await gh("pr", "ready", change.url)
+            pr = json.loads(await gh("api", "graphql", "-f", f"query={query}"))["data"]["node"]
         status = "DIRTY" if pr["mergeable"] == "CONFLICTING" else pr["mergeStateStatus"]
         auto = status != "CLEAN" and not admin and pr["repository"]["auto"]
         if status == "DIRTY" or status == "BEHIND" and not auto:

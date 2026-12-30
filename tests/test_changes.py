@@ -1256,15 +1256,20 @@ def landing(
     squash: bool = True,
     rebase: bool = False,
     merge: bool = False,
+    head: str = H1,
+    after: str | None = None,
 ) -> list[tuple[str, ...]]:
     calls: list[tuple[str, ...]] = []
 
     async def fake_gh(*argv: str) -> str:
+        nonlocal status
         calls.append(argv)
         if argv[:2] == ("api", "graphql"):
             repo = {"auto": auto, "squash": squash, "rebase": rebase, "merge": merge}
-            node = {"mergeable": mergeable, "mergeStateStatus": status, "repository": repo}
-            return json.dumps({"data": {"node": node}})
+            node = {"isDraft": status == "DRAFT", "headRefOid": head, "mergeable": mergeable}
+            return json.dumps({"data": {"node": node | {"mergeStateStatus": status, "repository": repo}}})
+        if argv[:2] == ("pr", "ready") and after is not None:
+            status = after
         return ""
 
     monkeypatch.setattr(changes, "gh", fake_gh)
@@ -1424,8 +1429,8 @@ def rollup_gh(
         if argv[:2] == ("api", "graphql"):
             if "mergeStateStatus" in argv[-1]:
                 repo = {"auto": False, "squash": True, "rebase": False, "merge": False}
-                node = {"mergeable": "MERGEABLE", "mergeStateStatus": "BLOCKED", "repository": repo}
-                return json.dumps({"data": {"node": node}})
+                node = {"isDraft": False, "headRefOid": H1, "mergeable": "MERGEABLE", "mergeStateStatus": "BLOCKED"}
+                return json.dumps({"data": {"node": node | {"repository": repo}}})
             return pulled(argv[-1], "yasyf/cc-unichat", rollup=rollup, files=("cc_unichat/changes.py",), suites=suites)
         if argv[0] == "api" and "/jobs" in argv[1]:
             run = argv[1].split("/runs/")[1].split("/")[0]
@@ -3127,8 +3132,8 @@ async def test_a_held_pending_change_refreshes_checks_without_releasing_its_hold
     d2.log.db.close()
 
 
-def refuse_merge(monkeypatch: pytest.MonkeyPatch, status: str, error: str) -> list[tuple[str, ...]]:
-    calls = landing(monkeypatch, "MERGEABLE", status, auto=False)
+def refuse_merge(monkeypatch: pytest.MonkeyPatch, status: str, error: str, *, head: str = H1) -> list[tuple[str, ...]]:
+    calls = landing(monkeypatch, "MERGEABLE", status, auto=False, head=head)
     base = changes.gh
 
     async def fake_gh(*argv: str) -> str:
@@ -3143,10 +3148,26 @@ def refuse_merge(monkeypatch: pytest.MonkeyPatch, status: str, error: str) -> li
 
 @pytest.mark.anyio
 async def test_landing_a_draft_never_marks_it_ready(monkeypatch: pytest.MonkeyPatch) -> None:
-    change, calls = approved().state[PR], refuse_merge(monkeypatch, "DRAFT", "Pull Request is still a draft")
+    change = replace(approved().state[PR], queued=None)
+    calls = refuse_merge(monkeypatch, "DRAFT", "Pull Request is still a draft")
     with suppress(RuntimeError):
         await Repo("o/r", {}).land(change, admin=True)
     assert not any(c[:2] == ("pr", "ready") or "mutation" in " ".join(c).lower() for c in calls)
+
+
+@pytest.mark.anyio
+async def test_authorized_landing_clears_draft_at_exact_head_only(monkeypatch: pytest.MonkeyPatch) -> None:
+    story, effect = quiet(approved()), Effect("enqueue", {"change": PR, "head": H1})
+    url = story.state[PR].url
+    calls = landing(monkeypatch, "MERGEABLE", "DRAFT", auto=True, after="CLEAN")
+    assert await changes.enqueuing("1.0", effect, story.state) == ("change.landing", PR, {"head": H1})
+    assert [c[:2] for c in calls] == [("api", "graphql"), ("pr", "ready"), ("api", "graphql"), ("pr", "merge")]
+    assert calls[1] == ("pr", "ready", url) and calls[-1] == ("pr", "merge", url, "--squash", "--match-head-commit", H1)
+
+    stale = refuse_merge(monkeypatch, "DRAFT", "Pull Request is still a draft", head=H2)
+    refused = await changes.enqueuing("2.0", effect, story.state)
+    assert refused[:2] == ("change.landing", PR) and "still a draft" in refused[2]["error"]
+    assert not any(c[:2] == ("pr", "ready") for c in stale)
 
 
 @pytest.mark.parametrize(
