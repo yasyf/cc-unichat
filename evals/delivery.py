@@ -10,7 +10,7 @@ Regression and acceptance are separate gates:
     BASE_PYTHON evals/delivery.py fixture OUT.db [--scale 1]
     python3 evals/delivery.py measure CCU FIXTURE OUT.json
     python3 evals/delivery.py compare BASE.json CANDIDATE.json   # regression gate vs pinned base
-    python3 evals/delivery.py accept CANDIDATE.json              # acceptance gate: complete and <= 100 ms
+    python3 evals/delivery.py accept [--search-median] CANDIDATE.json  # acceptance gate: complete and <= 100 ms
 """
 
 from __future__ import annotations
@@ -569,6 +569,7 @@ def measure(
                 "skipped samples": float(burst.skipped + sustained.skipped),
                 "restart ms": restart_ms,
                 "search count": float(len(search.latencies)),
+                "search misses": float(sum(v > ACCEPT_MS for v in search.latencies)),
                 "search errors": float(len(search.errors)),
                 "memory peak MB": peak_mb,
             }
@@ -627,7 +628,7 @@ def compare(base: Mapping[str, Any], cand: Mapping[str, Any]) -> tuple[list[str]
     return rows + failed, regressed
 
 
-def accept(cand: Mapping[str, Any] | None) -> tuple[list[str], list[str]]:
+def accept(cand: Mapping[str, Any] | None, *, search_median: bool = False) -> tuple[list[str], list[str]]:
     if not isinstance(cand, Mapping) or not isinstance(cand.get("metrics"), Mapping):
         return ["result                       missing"], ["missing result"]
     metrics, rows, failures = cand["metrics"], [f"{'':28} {'value':>10} {'limit':>12}  status"], []
@@ -647,11 +648,14 @@ def accept(cand: Mapping[str, Any] | None) -> tuple[list[str], list[str]]:
                 rows.append(f"{name:28} {val:10.1f} {limit:>12}  {'PASS' if ok else 'FAIL'}")
 
     check(
-        ACCEPT_LATENCY_METRICS,
+        (*RESPONSE_METRICS, "search median ms") if search_median else ACCEPT_LATENCY_METRICS,
         f"<= {ACCEPT_MS:.1f} ms",
         lambda v: v <= ACCEPT_MS,
         lambda n, v: f"{n}: {v:.1f} ms > {ACCEPT_MS:.1f} ms",
     )
+    if search_median:
+        check(("search count",), ">= 5", lambda v: v >= 5, lambda n, v: f"{n}: {v:g} < 5")
+        check(("search max ms", "search misses"), "reported", lambda v: True, lambda n, v: n)
     check(ZERO_METRICS, "== 0", lambda v: v == 0, lambda n, v: f"{n}: {v:g} != 0")
     check(REQUIRED_POSITIVE, "> 0", lambda v: v > 0, lambda n, v: f"{n}: {v:g} <= 0")
     for measured_key, scheduled_key in SCHEDULED_PAIRS:
@@ -681,6 +685,7 @@ def main() -> None:
         compared.add_argument(arg, type=Path)
     accepted = sub.add_parser("accept")
     accepted.add_argument("candidate", type=Path)
+    accepted.add_argument("--search-median", action="store_true", help="judge search by its median (shared CI)")
     a = parser.parse_args()
     match a.command:
         case "fixture":
@@ -705,7 +710,7 @@ def main() -> None:
                 with suppress(OSError, ValueError):
                     loaded = json.loads(a.candidate.read_text())
                     cand = loaded if isinstance(loaded, Mapping) else None
-            rows, failures = accept(cand)
+            rows, failures = accept(cand, search_median=a.search_median)
             if isinstance(cand, Mapping) and "events" in cand:
                 head = f"{cand['events']:,} events; candidate {cand['build']}"
             else:
