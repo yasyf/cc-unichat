@@ -40,12 +40,12 @@ function SwitcherOption({
       {(hasWaiting || isOlderTag) && (
         <span className="switcher-option-meta inline-flex shrink-0 items-center gap-1.5">
           {hasWaiting && isFinished && (
-            <Badge variant="secondary">{nonEmptyText(drive.state) || "Finished"}</Badge>
+            <Badge variant="secondary" nowrap>{nonEmptyText(drive.state) || "Finished"}</Badge>
           )}
           {hasWaiting ? (
-            <Badge variant="waiting">{drive.waiting} waiting</Badge>
+            <Badge variant="waiting" nowrap>{drive.waiting} waiting</Badge>
           ) : (
-            <Badge variant="secondary">Older</Badge>
+            <Badge variant="secondary" nowrap>Older</Badge>
           )}
         </span>
       )}
@@ -202,6 +202,7 @@ export function DriveHeader({
             <Badge
               id="drive-state"
               variant="secondary"
+              nowrap
               data-active={headerStateText ? (isDriveActive(stateSource) ? "true" : "false") : undefined}
               hidden={hideStatusBadges || !headerStateText}
             >
@@ -210,6 +211,7 @@ export function DriveHeader({
             <Badge
               id="drive-waiting"
               variant={waitingNum && waitingNum > 0 ? "waiting" : "secondary"}
+              nowrap
               hidden={hideStatusBadges || waitingNum === null}
             >
               {waitingNum === null ? "" : `${waitingNum} waiting`}
