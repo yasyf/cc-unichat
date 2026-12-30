@@ -3311,6 +3311,20 @@ async def test_legacy_resolve_wait_reason_and_withdrawn_card_page(
     t_dep = Task(id="task-dep", wait=OWNER, ask=ask_a, lane="lane-alpha", role="builder", brief="Blocked on dep", after=("task-fail",))
     t_due = Task(id="task-due", wait=Wait(deadline=now_t + 3600.0), ask=ask_a, lane="lane-alpha", role="builder", brief="Timer task")
     dec_open = Decision(id="dec-open-a", wait=OWNER, ask=ask_a, lane="lane-alpha", doc={"title": "Open choice", "blocks": [{"kind": "options", "options": [{"label": "Go"}, {"label": "Stop"}]}]})
+    why_pg_a = pages.Page(id="page-why-a", wait=None, about=ask_a, lane="lane-alpha", title="Why appendix", at=now_t - 1250.0, blocks=({"kind": "text", "text": "Appendix body"},))
+    page_open_a = pages.Page(
+        id="page-dec-open-a", wait=None, about="dec-open-a", lane="lane-alpha", title="Open choice brief", at=now_t - 1250.0,
+        head={
+            "summary": "Short summary.",
+            "glance": {
+                "tone": "warn", "status": "Ready for review", "changed": "Benchmarks updated", "next": "Pick cache mode",
+                "why": "  See {page-why-a|Why appendix} and {page-foreign-b|Foreign note}; Authorization: Bearer secretwhy999  ",
+                "secret_key": "DROP_GLANCE_SECRET",
+            },
+            "internal": "DROP_HEAD_SECRET",
+        },
+        blocks=({"kind": "text", "text": "Plain body without links."},),
+    )
     linked_pg_a = pages.Page(id="page-linked-a", wait=None, about=ask_a, lane="lane-alpha", title="Linked spec", at=now_t - 1300.0, blocks=({"kind": "text", "text": "Linked body"},))
     ch_closed = web.Change(id="acme/synth#91", wait=None, repo="acme/synth", number=91, ask=ask_a, lane="lane-alpha", head="a" * 40, active=now_t - 1500.0, read="a" * 40, title="Closed PR", body="Closed PR body.", staging="Staging ok", stored=("private/closed_secret_path.db",), base="main", branch="feat/closed", status="closed")
     rich_card_doc = {
@@ -3347,7 +3361,7 @@ async def test_legacy_resolve_wait_reason_and_withdrawn_card_page(
     post_rej = Post(id="post-rej-a", wait=None, about="dec-rej-a", channel="C1", doc={"title": "Rejected choice"}, at=now_t - 1200.0, returned=("withdrawn",))
     page_rej = pages.Page(id="page-dec-rej-a", wait=None, about="dec-rej-a", lane="lane-alpha", title="Rejected choice", at=now_t - 1200.0, blocks=({"kind": "text", "text": "SECRET_REJECTED"},))
     shared_r = web.Ruling(id="ruling-dup", wait=None, scope="ops", words="shared", source="C1/1", at=now_t)
-    st_a = da.state.put(run_busy, t_busy, t_slot, t_fail, t_dep, t_due, dec_open, linked_pg_a, ch_closed, dec_wd, post_wd, page_wd, dec_ans, post_ans, page_ans, ap_closed, post_ap_closed, page_ap_closed, page_live_stored, dec_rej, post_rej, page_rej, shared_r)
+    st_a = da.state.put(run_busy, t_busy, t_slot, t_fail, t_dep, t_due, dec_open, why_pg_a, page_open_a, linked_pg_a, ch_closed, dec_wd, post_wd, page_wd, dec_ans, post_ans, page_ans, ap_closed, post_ap_closed, page_ap_closed, page_live_stored, dec_rej, post_rej, page_rej, shared_r)
     store.of("drive-a").persist(da.state, st_a, {})
     da.state = st_a
 
@@ -3379,11 +3393,27 @@ async def test_legacy_resolve_wait_reason_and_withdrawn_card_page(
         # 1. page.wait-reason: stored no slot, specific task dependency, and next check time.
         code, _, body = await get_raw("/api/drives/drive-a")
         assert code == 200
-        work = {w["id"]: w for w in json.loads(body)["work"]}
+        det_a = json.loads(body)
+        work = {w["id"]: w for w in det_a["work"]}
         assert work["task-slot"]["wait_reason"] == "Waiting for an agent slot, all 1 in use"
         assert work["task-dep"]["wait_reason"] == "Blocked by task-fail (failed)"
         assert work["task-due"]["wait_reason"].startswith("looks again ")
         assert "wait_reason" not in work["task-busy"]
+
+        # 1b. Supported glance.why + link appearing only in why on both page APIs, keeping filtering, redaction, and drive isolation.
+        open_url = next(d["page_content_url"] for d in det_a["decisions"] if d["id"] == "dec-open-a")
+        assert open_url and open_url.startswith("/api/drives/drive-a/pages/page-dec-open-a/")
+        expected_glance = {
+            "tone": "warn", "status": "Ready for review", "changed": "Benchmarks updated", "next": "Pick cache mode",
+            "why": "See {page-why-a|Why appendix} and {page-foreign-b|Foreign note}; Authorization: Bearer …",
+        }
+        expected_why_links = {"page-why-a": "/api/pages/page-why-a?drive=drive-a", "page-foreign-b": None}
+        for p in ("/api/drives/drive-a/pages/page-dec-open-a", open_url, "/api/pages/page-dec-open-a?drive=drive-a&format=json", "/api/pages/page-dec-open-a?format=json"):
+            code, _, body = await get_raw(p)
+            assert code == 200, p
+            txt = body.decode()
+            assert json.loads(txt)["glance"] == expected_glance and json.loads(txt)["links"] == expected_why_links
+            assert "DROP_GLANCE_SECRET" not in txt and "DROP_HEAD_SECRET" not in txt and "secretwhy999" not in txt
 
         # 2. Closed (withdrawn & answered) card pages: one-line reason / actual answer + full original card & linked page read-only, no hiding, no live action links or private stored paths.
         for p in ("/api/pages/page-dec-wd-a?format=json", "/api/pages/page-dec-wd-a?drive=drive-a&format=json", "/api/drives/drive-a/pages/page-dec-wd-a"):
