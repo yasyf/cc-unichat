@@ -6496,7 +6496,7 @@ async def test_stopping_a_live_run_emits_one_stopped_ended_event_and_a_dead_open
     gate.touch()
     if hasattr(os, "pidfd_open") or hasattr(select, "kqueue"):
         await until_true(lambda: not server.state[lost_run_id].open)
-    if (wait := server.state[lost_run_id].wait) is not None:
+    elif (wait := server.state[lost_run_id].wait) is not None:
         server.submit("deadline.fired", lost_run_id, {"deadline": wait.deadline})
     await settle(server)
 
