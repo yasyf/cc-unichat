@@ -118,7 +118,7 @@ Nothing is sent. The owner had already picked staging first, with no rush to shi
 Under the card, ten blocks: the question restated, three lines of the owner's own message pasted whole, an eight-row table of every measure, a second table of where the time went, a paragraph on which code was timed, a six-row table of open items and links to the raw results.
 </example>
 <example label="after: the story behind the pick">
-Under the card: how it works today and what the pick changes, in two sentences; one picture of the difference; the few numbers that separate the options; why the pick wins and what would change it; and one link to the results.
+Under the card: how it works today and what each option changes via an interactive applet (or multi-story `arch`); the few numbers that separate the options; why the pick wins and what would change it; folded evidence and one link to the results.
 </example>
 </examples>
 
@@ -148,7 +148,7 @@ A decision card: the question as its title, one line on what changed, a picture 
 ```
 </example>
 
-The decision page behind that card. The card with its buttons draws at the top; below it, `glance`, an interactive `arch` diagram of today against the pick, `compare` with the recommendation first, `risk` for what could overturn it, the owner's binding words as a one-line quote, and supporting measurements tucked into a fold:
+The decision page behind that card: card buttons at the top, `glance`, an interactive multi-story `arch` diagram (or `custom` applet), `risk` for what could overturn it, the owner's binding words as a one-line quote, and folded `compare` (recommendation first) and supporting measurements:
 
 <example label="decision page">
 ```json
@@ -194,6 +194,7 @@ The decision page behind that card. The card with its buttons draws at the top; 
     },
     {
       "kind": "compare",
+      "fold": true,
       "title": "The three options side by side",
       "options": [
         {
