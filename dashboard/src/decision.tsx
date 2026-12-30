@@ -414,7 +414,7 @@ export function DecisionPanel({
         {!retainedAnswer && (blockingCount > 0 || since) && (
           <div className="decision-meta flex flex-wrap items-center gap-x-1.5 gap-y-0.5 sm:gap-x-2 sm:gap-y-1">
             {blockingCount > 0 && (
-              <Badge variant="waiting" className="badge badge-blocking px-1.5 py-0.5 text-[0.6875rem] sm:px-2.5 sm:text-xs">
+              <Badge variant="waiting" nowrap className="badge-blocking px-1.5 py-0.5 text-[0.6875rem] sm:px-2.5 sm:text-xs">
                 Waiting for this decision ({blockingCount})
               </Badge>
             )}
@@ -446,7 +446,7 @@ export function DecisionPanel({
                 className={`decision-receipt flex scroll-my-4 flex-wrap items-center justify-between gap-1.5 rounded-lg border px-2.5 py-1.5 sm:gap-2 sm:px-3 sm:py-2 ${CLS.savedBox}`}
               >
                 <div className="decision-receipt-copy flex min-w-0 flex-1 flex-wrap items-center gap-1.5 break-words">
-                  <Badge variant="outline" className={CLS.savedBadge}>{delivered ? "Delivered" : "Saved"}</Badge>
+                  <Badge variant="outline" nowrap className={CLS.savedBadge}>{delivered ? "Delivered" : "Saved"}</Badge>
                   <p className="decision-receipt-text m-0 text-[0.84375rem] leading-[1.35] break-words sm:text-[0.9rem] sm:leading-[1.42]">
                     <strong className="decision-receipt-label font-semibold">{retainedAnswer.label}</strong>
                     {isPositiveInt(retainedAnswer.answer_seq) && <span className="decision-receipt-seq opacity-85 tabular-nums"> (receipt #{retainedAnswer.answer_seq})</span>}
@@ -470,7 +470,7 @@ export function DecisionPanel({
               {view.reason && (
                 <div className={`decision-recommendation flex flex-col gap-0.5 rounded-lg border px-2.5 py-1.5 sm:gap-1 sm:px-3 sm:py-2 ${CLS.recBox}`}>
                   <div className="recommendation-header flex flex-wrap items-center gap-2">
-                    <Badge variant="outline" className={CLS.recBadge}>Recommended</Badge>
+                    <Badge variant="outline" nowrap className={CLS.recBadge}>Recommended</Badge>
                     {view.recommended && <span className="recommendation-choice text-sm font-semibold text-foreground">{view.recommended}</span>}
                   </div>
                   <p className="recommendation-reason m-0 text-[0.84375rem] leading-[1.35] whitespace-pre-line break-words text-foreground sm:text-[0.9rem] sm:leading-[1.42]">
@@ -503,7 +503,7 @@ export function DecisionPanel({
                             <span className="option-label min-w-0 flex-1 break-words">{option.label}</span>
                             {(isRec || isPending) && (
                               <span className="option-tags inline-flex shrink-0 items-center gap-1.5">
-                                {isRec && <Badge variant="outline" className={isPending ? CLS.recBadgePending : CLS.recBadge}>Recommended</Badge>}
+                                {isRec && <Badge variant="outline" nowrap className={isPending ? CLS.recBadgePending : CLS.recBadge}>Recommended</Badge>}
                                 {isPending && <span className="option-pending-label text-xs font-semibold">Saving…</span>}
                               </span>
                             )}
@@ -675,7 +675,7 @@ export function DriveListView({
     <Card id="drive-list-view" role="region" aria-labelledby="drive-list-heading" className="decision-card drive-list-card min-w-0 gap-3! px-3 py-3! sm:px-5 sm:py-4! md:px-[1.375rem]">
       <div className="flex items-center justify-between gap-2">
         <h2 id="drive-list-heading" className={`${CLS.title} m-0`}>Drives</h2>
-        <Badge variant="secondary">{drives.length}</Badge>
+        <Badge variant="secondary" nowrap>{drives.length}</Badge>
       </div>
       {loading && drives.length === 0 ? (
         <p className="muted-state m-0 text-sm text-muted-foreground">Loading drives…</p>
@@ -701,8 +701,8 @@ export function DriveListView({
                 >
                   <span className="min-w-0 flex-1 break-words">{nonEmptyText(drv.name) || drv.id}</span>
                   <span className="inline-flex shrink-0 items-center gap-1.5">
-                    {hasWaiting && <Badge variant="waiting">{drv.waiting} waiting</Badge>}
-                    <Badge variant="secondary">{nonEmptyText(drv.state) || (isActive ? "Active" : "Older")}</Badge>
+                    {hasWaiting && <Badge variant="waiting" nowrap>{drv.waiting} waiting</Badge>}
+                    <Badge variant="secondary" nowrap>{nonEmptyText(drv.state) || (isActive ? "Active" : "Older")}</Badge>
                   </span>
                 </a>
               </li>
@@ -743,7 +743,7 @@ export function FocusedItemBanner({ item, onDismiss }: { item: FocusedItem; onDi
     <Card id="focused-item-banner" role="region" aria-label="Linked item" className="min-w-0 gap-1! border-primary/40 px-3 py-2.5! sm:px-4" data-item-id={item.id} data-item-kind={item.kind}>
       <div className="flex flex-wrap items-center justify-between gap-2">
         <div className="flex min-w-0 flex-wrap items-center gap-2">
-          <Badge variant="secondary">{item.kind}</Badge>
+          <Badge variant="secondary" nowrap>{item.kind}</Badge>
           <span className="focused-item-title text-sm font-semibold text-foreground [overflow-wrap:anywhere]">{item.title}</span>
           <code className="text-xs text-muted-foreground">{item.id}</code>
           {item.status && <Badge variant="outline">{item.status}</Badge>}
@@ -762,7 +762,7 @@ export function WaitingList({
     <Card id="waiting-card" role="region" aria-labelledby="waiting-heading" hidden={hidden} className="rail-card min-w-0 gap-3! p-4!">
       <div className="rail-header flex items-center justify-between gap-2">
         <h2 id="waiting-heading" className="rail-title m-0 text-sm font-semibold tracking-wide text-muted-foreground uppercase">Waiting</h2>
-        <Badge id="waiting-count" variant="secondary">{decisions.length}</Badge>
+        <Badge id="waiting-count" variant="secondary" nowrap>{decisions.length}</Badge>
       </div>
       <ul id="waiting-list" className="waiting-list m-0 flex list-none flex-col gap-1.5 p-0">
         {loading ? (

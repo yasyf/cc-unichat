@@ -289,7 +289,7 @@ export function KeyboardShortcuts({ board }: { board: UseBoardResult }) {
             <dl className="m-0 flex flex-col gap-2 text-sm">
               {SHORTCUTS.map((item) => (
                 <div key={item.keys} className="flex items-center justify-between gap-3 border-b border-border/60 pb-1.5 last:border-b-0 last:pb-0">
-                  <dt className="shrink-0"><Badge variant="secondary" className="font-mono text-xs">{item.keys}</Badge></dt>
+                  <dt className="shrink-0"><Badge variant="secondary" nowrap className="font-mono text-xs">{item.keys}</Badge></dt>
                   <dd className="m-0 text-right text-xs text-muted-foreground sm:text-sm">{item.label}</dd>
                 </div>
               ))}
