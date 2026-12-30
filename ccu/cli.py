@@ -826,6 +826,7 @@ def page(about: str, doc: Any, page: str | None) -> None:
 
     Blocks are compare, before_after, diagram, chart, risk, table, custom (sandboxed html, css and code), and
     static tasks/progress/path with inline items; "fold": true folds one. `ccu check page DOC` validates, unpublished.
+    Custom blocks do not fold.
     """
     send("page", about, **doc, **({"page": page} if page else {}))
 

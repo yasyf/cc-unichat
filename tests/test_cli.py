@@ -1627,7 +1627,8 @@ def test_cli_check_validates_page_say_and_decide_offline_without_side_effects(
     check_help = runner.invoke(main, ["check", "--help"]).output
     assert "page|say|decide DOC" in check_help and "throwaway" in check_help
     assert "ccu check page|say|decide DOC" in cli.usage()
-    assert "ccu check page DOC" in runner.invoke(main, ["page", "--help"]).output
+    page_help = runner.invoke(main, ["page", "--help"]).output
+    assert "ccu check page DOC" in page_help and "Custom blocks do not fold." in page_help
 
     def arch_page(note_len: int = 56, hold_len: int = 60) -> dict[str, Any]:
         return {
