@@ -17,6 +17,14 @@ UNWIRE = re.compile(r"(?:_[0-9a-f]{2})+")
 SOCKET = HOME.parent / "cc-slack/transport.sock"
 TRANSPORT, NAMESPACE, CCU = "transport", "ccu", "cci:ccu"
 CONNECT, LEASE, REDELIVERY, HEALTHY = 10.0, 30.0, 3 * 3600.0, 60.0
+OPERATOR_WAKE = frozenset({"ask", "decide", "blocker", "problem", "fault", "stranded", "owner"})
+
+
+def _operator_wakes(data: Mapping[str, Any]) -> bool:
+    return (
+        str(data.get("kind") or "").strip().lower() in OPERATOR_WAKE
+        or str(data.get("text") or "").lstrip().startswith(("[problem]", "[fault]", "Stranded drive "))
+    )
 
 Submit = Callable[[str, str, Mapping[str, Any]], Any]
 
@@ -367,6 +375,8 @@ def cci_record(state: State, event: Event) -> Result:
             state, more = settle(deliver(state, drive.lane, event, reopened_id, live=True), drive.lane, event)
             effects += more
         elif drive.operator and target == drive.operator and not drive.operator_session:
+            if not _operator_wakes(event.data):
+                continue
             if not drive.open:
                 drive = replace(drive, front=None, wait=OWNER)
                 state = state.put(drive)

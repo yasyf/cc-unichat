@@ -808,7 +808,7 @@ async def test_mail_and_provider_streams_share_durable_cursor_across_restarts(
 
         # 2. Downtime records (one monotonic sequence): mail + multi-event GitHub merge + Trunk ejection.
         push_rec({"drive": "ccu", "seq": 420, "kind": "note", "lane": "operator", "text": "shared-first-420", "to": ["lane-new@ccu"]})
-        push_rec({"drive": own_mail, "seq": 421, "kind": "report", "lane": "lane-new", "text": "own-op-421", "to": [f"operator@{own_mail}"]})
+        push_rec({"drive": own_mail, "seq": 421, "kind": "ask", "lane": "lane-new", "text": "own-op-421", "to": [f"operator@{own_mail}"]})
         push_rec({"drive": "ccu-ask-old", "seq": 422, "kind": "note", "lane": "operator", "text": "old-own-422", "to": ["lane-old@ccu-ask-old"]})
         push_rec(record("pull_request", "merged", {"base": "main", "branch": "fix"}) | {"id": "gh-merge-423", "seq": 423})
         push_rec({"drive": "trunk", "seq": 424, "refs": {"prs": [pr8]}, "text": f"{pr8} downtime ejection"})
@@ -1121,7 +1121,7 @@ async def test_closed_drive_reopens_on_addressed_mail_and_owned_slack_reply_pres
             assert not any(dr in ("ask-stop", "ask-paused") for dr, _, _ in started), started
 
             # 5. Active Hold preserved: operator mail reopens ask-hold and creates operator task, while held builder stays on HOLD_BOX.
-            push_rec({"drive": "ccu-ask-hold", "seq": 507, "kind": "report", "lane": "lane-hold", "text": "op check", "to": ["operator@ccu-ask-hold"]})
+            push_rec({"drive": "ccu-ask-hold", "seq": 507, "kind": "ask", "lane": "lane-hold", "text": "op check", "to": ["operator@ccu-ask-hold"]})
             await wait_for(
                 lambda: d1.daemons["ask-hold"].state["ask-hold"].open
                 and any(dr == "ask-hold" and role == "operator" for dr, role, _ in started)

@@ -540,23 +540,39 @@ def returned(state: State, event: Event, log: Log | None = None) -> dict[str, An
     return {}
 
 
-def load_events(state: State, seqs: Sequence[int], *, drive: str | None = None) -> list[dict[str, Any]]:
+def load_events(
+    state: State, seqs: Sequence[int], *, drive: str | None = None, about: str | None = None
+) -> list[dict[str, Any]]:
     path = LOG_PATH.get() or (HOME / "log.db")
-    if not seqs or not path.is_file():
+    task = state.subjects.get(about or "")
+    op_mail = isinstance(task, Task) and task.role == "operator" and "mail" in task.needs
+    if not (seqs or op_mail) or not path.is_file():
         return []
+
+    def read(log: Any) -> list[dict[str, Any]]:
+        pick = list(seqs)
+        if op_mail and isinstance(task, Task):
+            from .intake import _operator_wakes
+
+            drv, mail, cur_seq = state.subjects.get(task.ask), task.needs["mail"], hosts.seq(task.id)
+            op, box = drv.operator if isinstance(drv, Ask) and drv.operator else "operator", f"@{mail}"
+            evs = log.page("kind='cci.record' and subject=?", 0, cur_seq + 1, 50, (f"cci:{mail}",))
+            addr = [e for e in evs if any(isinstance(t, str) and ("@" not in t or t.endswith(box)) and t.removesuffix(box) == op for t in (e.data.get("to") or ()))]
+            prev = next((i for i in range(len(addr) - 1, -1, -1) if addr[i].seq < cur_seq and _operator_wakes(addr[i].data)), -1)
+            m = [e.seq for e in addr[prev + 1 :]]
+            pick = [*m, *(s for s in pick if s not in m)]
+        evs = log.events(pick)
+        clean = [{k: v for k, v in e.data.items() if k not in DROP} if e.kind == "run.ended" else e.data for e in evs]
+        return [asdict(e) | {"data": d} | returned(state, e, log) for e, d in zip(evs, clean)]
+
     dr = drive if drive is not None else hosts.DRIVE.get()
     if dr or is_drive_log(path):
         if not dr:
             return []
         with closing((store := DriveLog(path, readonly=True)).db):
-            log = store.of(dr)
-            evs = log.events(list(seqs))
-            clean = [{k: v for k, v in e.data.items() if k not in DROP} if e.kind == "run.ended" else e.data for e in evs]
-            return [asdict(e) | {"data": d} | returned(state, e, log) for e, d in zip(evs, clean)]
+            return read(store.of(dr))
     with closing((log := Log(path, readonly=True)).db):
-        evs = log.events(list(seqs))
-        clean = [{k: v for k, v in e.data.items() if k not in DROP} if e.kind == "run.ended" else e.data for e in evs]
-        return [asdict(e) | {"data": d} | returned(state, e, log) for e, d in zip(evs, clean)]
+        return read(log)
 
 
 def prompt_inputs(
@@ -567,7 +583,7 @@ def prompt_inputs(
     run, raw = state[data["run"]], data.get("events", [])
     inbox = run.inbox[run.read : read_limit]
     seqs = [*raw, *(s for s in inbox if s not in raw)]
-    events = load_events(state, seqs)
+    events = load_events(state, seqs, about=data["about"])
     posting = config.text("voice/turn.md").strip() if data["role"] in ROLES else None
     side = (
         f"{told('side')}\n\n<usage>\n{usage(*PROFILES['role']['side']['verbs'])}\n</usage>"

@@ -1663,8 +1663,8 @@ def tell(state: State, event: Event) -> Result:
     lane, drive = state[state[event.subject].lane], drive_of(state.subjects, event.subject)
     state = state.put(replace(state[done], wait=None)) if (done := event.data.get("done")) else state
     if event.data.get("operator") or "to" in event.data:
-        to = {"to": event.data["to"]} if "to" in event.data else {}
-        return state, [mail(drive, event.subject, lane.id, event.data["text"], **to)]
+        extra = ({"to": event.data["to"]} if "to" in event.data else {}) | ({"kind": k} if (k := event.data.get("kind")) else {})
+        return state, [mail(drive, event.subject, lane.id, event.data["text"], **extra)]
     return deliver(state, lane.id, event, wake=False, live=True), []
 
 
@@ -1674,6 +1674,8 @@ def tell_refusal(subjects: model.Subjects, subject: str, data: Mapping[str, Any]
     ask = subjects.get(data.get("done", ""))
     if "done" in data and not (isinstance(ask, Ask) and ask.open and ask.lane == run.lane):
         return f"--done names an open ask of your lane, not {data['done']!r}"
+    if (k := data.get("kind")) is not None and (k not in ("ask", "blocker") or not data.get("operator")):
+        return f"--blocker requires --operator and kind ask or blocker, not {k!r}"
     if (to := data.get("to")) is not None and not (isinstance(to, str) and CCI_LANE.fullmatch(to)):
         return f"--to names one cci lane, as LANE or LANE@DRIVE, not {to!r}"
     if to is not None and to.partition("@")[0].lower() in ("owner", "all", "owner-relay"):
