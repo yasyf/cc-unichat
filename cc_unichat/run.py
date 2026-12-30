@@ -29,7 +29,7 @@ from weakref import WeakKeyDictionary
 
 from . import codex, config, context, drive, effects, hosts, pi, reduce, spend
 from .changes import CHANGE_ID, DRIVE_NOTES, HEX_ID_RE, NO_CLONE, PRE_PUSH, REPOS, Approval, Change, identities, push_guard, repo, spawned
-from .effects import HOME, Outcome, Refused, executor
+from .effects import HOME, Outcome, executor
 from .hosts import BOX, JOB, PROFILES, lane_caps, parse_json, seq
 from .log import DriveLog, Log, is_drive_log
 from .model import Ask, Decision, Effect, Event, Hold, Lane, Post, Record, Ruling, Run, State, Subject, Task
@@ -2308,38 +2308,6 @@ class PiHost(Host):
         if lane_id:
             pi.meta_path(HOME, lane_id, dr).unlink(missing_ok=True)
 
-    async def steer_run(self, request: Mapping[str, Any], *, state: State | None = None) -> dict[str, Any]:
-        req = request if isinstance(request, Mapping) else {}
-        run_id = req.get("run") if isinstance(req.get("run"), str) else ""
-        drive_id = req.get("drive") if isinstance(req.get("drive"), str) else ""
-        text = req.get("text") if isinstance(req.get("text"), str) else ""
-        why = next((f"{k} is required" for k, v in (("drive", drive_id), ("run", run_id), ("text", text)) if not v.strip()), None)
-        run = state.subjects.get(run_id) if why is None and state is not None else None
-        if why is None and state is not None:
-            if not (isinstance(run, Run) and reduce.pi_steerable(run) and not reduce.task_stopped(state, run)):
-                why = f"{run_id} is not an active local pi worker run"
-            elif not (isinstance(t := state.subjects.get(run.about), Task) and t.open and t.role != "parent") or reduce.current_task_run(state.subjects, t) != run:
-                why = f"{run_id} is not the current active worker run"
-        if why is not None:
-            return {"run": run_id, "status": "refused", "reason": why}
-        if not (isinstance(run, Run) and run.stream):
-            return {"run": run_id, "status": "refused", "reason": f"{run_id} has no live stream"}
-        stream = Path(run.stream)
-        async with STEERING.setdefault(_steer_key(run_id, drive_id), asyncio.Lock()):
-            head, _, res, exited, _, _, _ = inspect_stream(stream)
-            is_res, out_file, pgid = self._target(stream, head)
-            if res is not None or exited is not None or head.get("driver") != pi.DRIVER or head.get("run") != run_id or is_res:
-                return {"run": run_id, "status": "refused", "reason": f"{run_id} is no longer live"}
-            if head.get("drive") and head["drive"] != drive_id:
-                return {"run": run_id, "status": "refused", "reason": f"{run_id} belongs to {head['drive']}, not {drive_id}"}
-            if not await ours(pgid, out_file):
-                return {"run": run_id, "status": "refused", "reason": f"{run_id} is no longer running"}
-            st = await pi_state(out_file, pgid=pgid)
-            if not st or not (st.get("isStreaming") or st.get("isCompacting")):
-                return {"run": run_id, "status": "refused", "reason": f"{run_id} is not streaming"}
-            resp = await pi_rpc(out_file, "steer", message=text, pgid=pgid)
-            return {"run": run_id, "status": "queued"} if resp.get("success") else {"run": run_id, "status": "refused", "reason": str(resp.get("error") or "pi steer failed")}
-
     async def settle(self, stream: Path, head: Mapping[str, Any]) -> None:
         is_res, out_file, pgid = self._target(stream, head)
         if not is_res and pgid is not None and await ours(pgid, out_file):
@@ -2616,11 +2584,6 @@ async def check(id: str, effect: Effect, state: State) -> Outcome:
 
 @executor("run.steer")
 async def steer_run(id: str, effect: Effect, state: State) -> Outcome | None:
-    if "text" in effect.data and "seqs" not in effect.data:
-        res = await PI_HOST.steer_run(effect.data, state=state)
-        if res.get("status") != "queued":
-            raise Refused(str(res.get("reason") or "steer refused"))
-        return None
     run = state.subjects.get(effect.data.get("run", ""))
     if not isinstance(run, Run) or not run.open or not run.stream or not reduce.can_steer(state, run):
         return None

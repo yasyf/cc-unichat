@@ -425,6 +425,84 @@ def test_cli_steer_ledger_and_supersede_brief_preserve_provenance_and_order(monk
     assert "--supersede-brief" in cli.usage("lane")
 
 
+def test_cli_steer_from_other_cci_drive_posts_without_drive_as_operator_mail(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    from cc_unichat.daemon import mail as mail_line
+
+    calls: list[list[str]] = []
+    reject_drive = [False]
+
+    def fake_run(argv: list[str], check: bool = False) -> None:
+        calls.append(list(argv))
+        if reject_drive[0] and "--drive" in argv:
+            raise subprocess.CalledProcessError(1, argv)
+
+    monkeypatch.delenv("CCI_DRIVE", raising=False)
+    monkeypatch.delenv("CCI_SESSION_ID", raising=False)
+    monkeypatch.setattr(cli, "rpc", lambda kind, subject, **data: {"id": subject, "mail": "ccu-ask-1", "operator": "operator"})
+    monkeypatch.setattr(cli, "subprocess", type("Sub", (), {"run": staticmethod(fake_run)}))
+    runner = CliRunner()
+
+    # Bound via CCI_DRIVE to another cci drive: omits --drive, preserves --lane operator and --to LANE@ccu-ask-ID.
+    monkeypatch.setenv("CCI_DRIVE", "other-drive")
+    assert runner.invoke(main, ["steer", "lane-a", "Focus on pause fix"]).exit_code == 0
+    assert runner.invoke(main, ["steer", "lane-a@ccu-ask-2", "Explicit target"]).exit_code == 0
+    assert calls == [
+        ["cci", "post", "--lane", "operator", "--kind", "note", "--to", "lane-a@ccu-ask-1", "Focus on pause fix"],
+        ["cci", "post", "--lane", "operator", "--kind", "note", "--to", "lane-a@ccu-ask-2", "Explicit target"],
+    ]
+
+    # Bound to the same cci drive: preserves normal --drive steering.
+    calls.clear()
+    monkeypatch.setenv("CCI_DRIVE", "ccu-ask-1")
+    assert runner.invoke(main, ["steer", "lane-a", "Same drive"]).exit_code == 0
+    assert calls == [
+        ["cci", "post", "--drive", "ccu-ask-1", "--lane", "operator", "--kind", "note", "--to", "lane-a@ccu-ask-1", "Same drive"],
+    ]
+
+    # Session bound in cci via CCI_SESSION_ID (no CCI_DRIVE): retries without --drive on refusal; unbound fails.
+    calls.clear()
+    monkeypatch.delenv("CCI_DRIVE", raising=False)
+    reject_drive[0] = True
+    assert runner.invoke(main, ["steer", "lane-a", "Unbound fail"]).exit_code != 0
+    assert len(calls) == 1 and "--drive" in calls[0]
+
+    calls.clear()
+    monkeypatch.setenv("CCI_SESSION_ID", "sess-other")
+    assert runner.invoke(main, ["steer", "lane-a", "Session fallback"]).exit_code == 0
+    assert calls == [
+        ["cci", "post", "--drive", "ccu-ask-1", "--lane", "operator", "--kind", "note", "--to", "lane-a@ccu-ask-1", "Session fallback"],
+        ["cci", "post", "--lane", "operator", "--kind", "note", "--to", "lane-a@ccu-ask-1", "Session fallback"],
+    ]
+
+    # Delivered to the target drive's mailbox, the lane treats the steer as operator mail (no Ask, no owner post).
+    posted = calls[-1]
+    lane_arg, kind_arg, to_arg, body_arg = (
+        posted[posted.index("--lane") + 1],
+        posted[posted.index("--kind") + 1],
+        posted[posted.index("--to") + 1],
+        posted[-1],
+    )
+    store = DriveLog(tmp_path / "steer-mail.db")
+    seed = State().put(
+        Lane(id="lane-a", wait=OWNER, channel="C1"),
+        Ask(id="ask-1", wait=OWNER, words="Alpha", source="C1/1.0", lane="lane-a", mail="ccu-ask-1", operator="operator"),
+    )
+    try:
+        with store.db:
+            store.persist("drive-a", State(), seed, {}, full=True)
+        rec = {"seq": 10, "kind": kind_arg, "lane": lane_arg, "to": [to_arg], "text": body_arg}
+        after, outbox = store.append("drive-a", seed, 100.0, "cci.record", "cci:ccu-ask-1", rec)
+        ev = store.events("drive-a")[-1]
+        assert ev.kind == "cci.record" and ev.subject == "cci:ccu-ask-1" and ev.data["lane"] == "operator"
+        assert mail_line(ev) == {"kind": "cci.record", "text": "operator (note): Session fallback"}
+        assert after["lane-a"].run is not None and any(e.kind == "run.start" for _, e in outbox)
+        assert len(list(after.of(Ask))) == 1 and not list(after.of(Post))
+    finally:
+        store.db.close()
+
+
 def test_cli_change_normalizes_pr_urls_and_keeps_usage_unchanged(monkeypatch: pytest.MonkeyPatch) -> None:
     sent: list[tuple[str, str, dict[str, Any]]] = []
     monkeypatch.setattr(cli, "send", lambda kind, subject, **data: sent.append((kind, subject, data)))

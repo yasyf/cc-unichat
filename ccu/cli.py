@@ -804,8 +804,19 @@ def steer(lane: str, text: str, **kw: Any) -> None:
         op = shown.get("operator") or op
     if cfg := lane_data(kw, auto_fresh=True):
         rpc("lane.configured", target, **cfg)
-    note = ["--drive", box, "--lane", op, "--kind", "note", "--to", f"{target}@{box}", text]
-    _lazy("subprocess").run(["cci", "post", *note], check=True)
+    import subprocess as _sub
+
+    sub = _lazy("subprocess")
+    note = ["--lane", op, "--kind", "note", "--to", f"{target}@{box}", text]
+    if (bound := (os.environ.get("CCI_DRIVE") or "").strip()) and bound != box:
+        sub.run(["cci", "post", *note], check=True)
+        return
+    try:
+        sub.run(["cci", "post", "--drive", box, *note], check=True)
+    except _sub.CalledProcessError:
+        if not os.environ.get("CCI_SESSION_ID"):
+            raise
+        sub.run(["cci", "post", *note], check=True)
 
 
 @main.command()

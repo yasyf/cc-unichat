@@ -1468,12 +1468,21 @@ class DriveSlice(Log):
     def replay(self, *, rebuild: bool = False) -> State:
         return self.store.load(self.drive)
 
+    def _completing(self, done: Any) -> bool:
+        if not isinstance(done, str):
+            return False
+        row = self.db.execute("select kind from outbox where drive = ? and id = ?", (self.drive, done)).fetchone()
+        return row is not None and row[0] not in ("subscribe", "cci.follow")
+
     def _append_rows(
         self, state: State, at: float, rows: Sequence[Row], **kw: Any
     ) -> tuple[State, Outbox, list[Event]]:
         if self.store.inert(self.drive):
             raise StateError(f"drive {self.drive} is inert")
-        if self.store.paused(self.drive) and not (len(rows) == 1 and rows[0][0] == "drive.resumed"):
+        if self.store.paused(self.drive) and not (
+            len(rows) == 1
+            and (rows[0][0] == "drive.resumed" or (kw.get("queued") is None and self._completing(kw.get("done"))))
+        ):
             raise StateError(f"drive {self.drive} is paused")
         return super()._append_rows(state, at, rows, **kw)
 

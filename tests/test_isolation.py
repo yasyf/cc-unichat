@@ -2885,73 +2885,6 @@ async def test_joined_answers_option_identity_nested_ask_shell_token_undo_and_sc
 
 
 @pytest.mark.anyio
-async def test_web_act_steer_dispatches_single_steer_run_for_active_worker_only_no_resume(tmp_path: Path) -> None:
-    steered: list[dict[str, Any]] = []
-    started: list[str] = []
-
-    async def start_run(_id: str, effect: Effect, _state: State) -> tuple[str, str, dict[str, Any]]:
-        rid = effect.data["run"]
-        started.append(rid)
-        return "run.started", rid, {"host": "local", "stream": str(tmp_path / f"{rid}.jsonl"), "pid": 1, "driver": pi.DRIVER}
-
-    async def fake_steer(_id: str, effect: Effect, _state: State) -> None:
-        steered.append(dict(effect.data))
-
-    async def noop(_id: str, _effect: Effect, _state: State) -> None:
-        return None
-
-    execs = {"run.start": start_run, "run.steer": fake_steer, **{k: noop for k in ("run.follow", "run.stop", "judge", "title", "publish", "react", "cci.follow", "cci.reads")}}
-    store = log.DriveLog(tmp_path / "steer-web.db")
-    drives = Drives(store, execs, now=lambda: 100.0, slots=PhysicalSlots(local=4, jobs=2))
-    channel = web.Web(drives)
-    urls = await channel.listen(port=0)
-    port = int(urls[0].rsplit(":", 1)[1].rstrip("/"))
-    try:
-        da, db = drives.open("drive-a"), drives.open("drive-b")
-        da.submit("lane.configured", "lane-a", {"channel": "C1"})
-        da.submit("lane.asked", "lane-a", {"text": "alpha"})
-        ask_a, coord_a = f"ask-{da.state.seq}", da.state["lane-a"].run
-        da.submit("task", ask_a, {"brief": "active worker", "role": "operator"})
-        task_a, run_a = f"task-{da.state.seq}", f"run-{da.state.seq}"
-        db.submit("lane.configured", "lane-b", {"channel": "C2"})
-        db.submit("lane.asked", "lane-b", {"text": "beta"})
-        ask_b = f"ask-{db.state.seq}"
-        db.submit("task", ask_b, {"brief": "other worker", "role": "operator"})
-        run_b = f"run-{db.state.seq}"
-        while da.running or db.running:
-            await asyncio.gather(*list(da.running), *list(db.running))
-
-        # Auth, origin, fromCustom, blank text, cross-drive, coordinator refusals.
-        assert (await http_post_full(port, "/act", {"drive": "drive-a", "action": f"steer:{run_a}", "value": "hi"}, None))[0] == 403
-        assert (await http_post_full(port, "/act", {"drive": "drive-a", "action": f"steer:{run_a}", "value": "hi"}, channel.token, origin="http://evil.invalid"))[0] == 403
-        assert (await http_post_full(port, "/act", {"drive": "drive-a", "action": f"steer:{run_a}", "value": "hi", "fromCustom": True}, channel.token))[0] == 403
-        assert (await http_post_full(port, "/act", {"drive": "drive-a", "action": f"steer:{run_a}", "value": "   "}, channel.token))[0] == 400
-        assert (await http_post_full(port, "/act", {"drive": "drive-b", "action": f"steer:{run_a}", "value": "hi"}, channel.token))[0] == 409
-        assert (await http_post_full(port, "/act", {"drive": "drive-a", "action": f"steer:{coord_a}", "value": "hi"}, channel.token))[0] == 409
-        assert steered == []
-
-        # Valid steer on active worker dispatches once to steer_run({drive, run, text}).
-        c_ok, _, b_ok = await http_post_full(port, "/act", {"drive": "drive-a", "action": f"steer:{run_a}", "value": "focus on tests"}, channel.token)
-        assert c_ok == 200 and json.loads(b_ok)["status"] == "queued"
-        assert steered == [{"drive": "drive-a", "run": run_a, "text": "focus on tests"}]
-
-        # Ended run is refused with 409 and NEVER resumed or restarted.
-        starts_before = len(started)
-        da.submit("run.ended", run_a, {"outcome": "ok"})
-        assert (await http_post_full(port, "/act", {"drive": "drive-a", "action": f"steer:{run_a}", "value": "too late"}, channel.token))[0] == 409
-        assert len(steered) == 1 and len(started) == starts_before
-        assert db.state[run_b].open
-    finally:
-        await channel.close()
-        for d in drives.daemons.values():
-            if d.timer is not None:
-                d.timer.cancel()
-            for t in list(d.running):
-                t.cancel()
-        store.db.close()
-
-
-@pytest.mark.anyio
 async def test_scoped_approval_get_eligibility_and_post_receipt_head_bound_and_idempotent(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -6578,7 +6511,7 @@ async def test_terminal_cli_drive_resolution_steer_reads_writes_collisions_and_s
     drives.started()
     sock_srv = await drives.listen(sock)
 
-    base_env = {k: v for k, v in os.environ.items() if not k.startswith("CCU_")} | {
+    base_env = {k: v for k, v in os.environ.items() if not k.startswith(("CCU_", "CCI_"))} | {
         "XDG_STATE_HOME": str(state_root),
         "PATH": f"{fake_bin}:{os.environ.get('PATH', '')}",
     }
@@ -6651,6 +6584,11 @@ async def test_terminal_cli_drive_resolution_steer_reads_writes_collisions_and_s
         assert r_wk_log.returncode == 0 and r_wk_log.stdout.strip() and "Drives (" not in r_wk_log.stdout
         r_exp_steer = await run_sub([sys.executable, "-m", "cc_unichat", "steer", "lane-a", "no cross"], {"CCU_DRIVE": "drive-b"})
         assert r_exp_steer.returncode != 0 and "works in no drive" in (r_exp_steer.stderr + r_exp_steer.stdout)
+        r_exp_cci = await run_sub(
+            [sys.executable, "-m", "cc_unichat", "steer", "lane-a", "no cross"],
+            {"CCU_DRIVE": "drive-b", "CCI_DRIVE": "other-drive"},
+        )
+        assert r_exp_cci.returncode != 0 and "works in no drive" in (r_exp_cci.stderr + r_exp_cci.stdout)
         r_wk_read = await run_sub([sys.executable, "-c", thin_guard, "show", "ask-20"], {"CCU_RUN": "run-10"})
         assert r_wk_read.returncode == 0 and json.loads(r_wk_read.stdout) == {"unknown": "ask-20"}
         r_wk_write = await run_sub([sys.executable, "-m", "cc_unichat", "stop", "task-20", "no"], {"CCU_RUN": "run-10"})
@@ -6667,9 +6605,12 @@ async def test_terminal_cli_drive_resolution_steer_reads_writes_collisions_and_s
         assert drives.daemons["drive-a"].state["lane-a"].brief == "v2 brief"
         r_st_b = await run_sub([sys.executable, "-m", "cc_unichat", "steer", "lane-b", "Shared op ping"])
         assert r_st_b.returncode == 0, r_st_b.stderr + r_st_b.stdout
+        r_st_other = await run_sub([sys.executable, "-m", "cc_unichat", "steer", "lane-a", "Cross cci"], {"CCI_DRIVE": "other-drive"})
+        assert r_st_other.returncode == 0, r_st_other.stderr + r_st_other.stdout
         assert cci_posts() == [
             ["post", "--drive", "ccu-ask-10", "--lane", "op-a", "--kind", "note", "--to", "lane-a@ccu-ask-10", "Check PR #12"],
             ["post", "--drive", "ccu", "--lane", "operator", "--kind", "note", "--to", "lane-b@ccu", "Shared op ping"],
+            ["post", "--lane", "op-a", "--kind", "note", "--to", "lane-a@ccu-ask-10", "Cross cci"],
         ]
         r_title = await run_sub([sys.executable, "-m", "cc_unichat", "title", "ask-10", "Alpha renamed"])
         assert r_title.returncode == 0 and drives.daemons["drive-a"].state["ask-10"].title == "Alpha renamed"
