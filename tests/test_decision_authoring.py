@@ -509,7 +509,6 @@ def test_eval_dashboard_fails_first_dead_tap_and_prefers_bundled_chromium(
     d_actions, d_calls, d_res = run_case(1280, {"Split shift"})
     assert d_actions == [("click", "Split shift")] and len(d_calls) == 1 and d_res["trial_interaction"] == "click"
 
-    monkeypatch.setattr(ed.shutil, "which", lambda n: "/usr/bin/google-chrome" if n == "google-chrome" else None)
     launch_calls: list[dict[str, Any]] = []
 
     def ok_launch(**kw: Any) -> Any:
@@ -520,13 +519,14 @@ def test_eval_dashboard_fails_first_dead_tap_and_prefers_bundled_chromium(
     assert launch_calls == [{"headless": True}] and info == {"source": "playwright_bundled", "version": "161.0"}
 
     fb_calls: list[dict[str, Any]] = []
+    orig_err = RuntimeError("missing bundled chromium")
 
     def fb_launch(**kw: Any) -> Any:
         fb_calls.append(kw)
-        if "executable_path" not in kw:
-            raise RuntimeError("missing bundled chromium")
-        return SimpleNamespace(version="151.0")
+        raise orig_err
 
-    _, fb_info = ed._launch_chromium(SimpleNamespace(chromium=SimpleNamespace(launch=fb_launch)))
-    assert fb_calls == [{"headless": True}, {"headless": True, "executable_path": "/usr/bin/google-chrome"}]
-    assert fb_info == {"source": "path_fallback", "version": "151.0"}
+    with pytest.raises(RuntimeError, match="playwright install chromium") as exc_info:
+        ed._launch_chromium(SimpleNamespace(chromium=SimpleNamespace(launch=fb_launch)))
+    assert fb_calls == [{"headless": True}]
+    assert "missing bundled chromium" in str(exc_info.value) and exc_info.value.__cause__ is orig_err
+    assert "\n" not in str(exc_info.value)

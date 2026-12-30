@@ -22,7 +22,6 @@ import hashlib
 import importlib.util
 import json
 import re
-import shutil
 import statistics
 import threading
 import time
@@ -1343,16 +1342,12 @@ def approve_pr_on_page(
 
 
 def _launch_chromium(playwright: Any) -> tuple[Browser, dict[str, Any]]:
-    """Prefer Playwright bundled Chromium over PATH while keeping default browser isolation unchanged."""
+    """Launch Playwright bundled Chromium with default browser isolation unchanged."""
     try:
         browser = playwright.chromium.launch(headless=True)
-        return browser, {"source": "playwright_bundled", "version": browser.version}
-    except Exception:
-        exe = shutil.which("google-chrome") or shutil.which("chromium") or shutil.which("chromium-browser")
-        if not exe:
-            raise
-        browser = playwright.chromium.launch(headless=True, executable_path=exe)
-        return browser, {"source": "path_fallback", "version": browser.version}
+    except Exception as exc:
+        raise RuntimeError(f"Playwright Chromium failed to launch; run 'playwright install chromium': {exc}") from exc
+    return browser, {"source": "playwright_bundled", "version": browser.version}
 
 
 def _verify_trial_and_native_receipt(
