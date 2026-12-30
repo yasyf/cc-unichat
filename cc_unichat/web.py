@@ -2345,14 +2345,9 @@ class Web:
                             reply = err
                         elif path == "/box":
                             await self._on_writer(dm.wait_ready())
-                            with self._ro_drives() as ro_store:
-                                paused = ro_store.paused(dr)
-                            if paused:
-                                reply = response(403, json.dumps({"refused": f"drive {dr} is paused"}).encode(), cache="no-store")
-                            else:
-                                cur = asyncio.get_running_loop()
-                                out_w = writer if self._writer_loop in (None, cur) else _BridgeWriter(writer, cur)
-                                return await self._on_writer(dm.box(out_w, auth_run, body, local=False))
+                            cur = asyncio.get_running_loop()
+                            out_w = writer if self._writer_loop in (None, cur) else _BridgeWriter(writer, cur)
+                            return await self._on_writer(dm.box(out_w, auth_run, body, local=False))
                         else:
                             data = {**(body.get("data") or {}), "run": auth_run.id}
                             if body.get("kind") in ("show", "spend", "log"):

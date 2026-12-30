@@ -1047,6 +1047,8 @@ class Daemon:
         ans: dict[str, Any] = {}
         if caller is None:
             ans = {"refused": f"no open local run for {body.get('run') or 'caller'}"}
+        elif self._is_paused():
+            ans = {"refused": f"drive {self.drive} is paused"}
         elif (task := body.get("task")) is None:
             needs = {k: body[k] for k in ("command", "ref") if body.get(k) is not None} | {"host": hosts.BOX}
             data = {"run": caller.id, "brief": body.get("command"), "role": hosts.JOB, "repo": body.get("repo")}
