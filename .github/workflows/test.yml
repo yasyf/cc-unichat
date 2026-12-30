@@ -176,6 +176,10 @@ jobs:
               sys.exit(f"OLD startup proof missing/skipped/failed: missing={miss} tests={t} skipped={sk} failures={f} errors={e}")
           ' "$REPORT"
 
+      - name: Install the Chromium headless shell for the Playwright the browser tests run
+        if: matrix.shard == 'rest'
+        run: uv run --no-project --with playwright playwright install --only-shell chromium
+
       - name: Test (pytest)
         timeout-minutes: 10
         run: uv run pytest ${{ matrix.paths }} --basetemp=/tmp/ccu --durations=25 --verbosity=1
