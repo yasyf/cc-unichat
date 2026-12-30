@@ -1191,3 +1191,78 @@ async def test_operator_mail_stores_reports_notes_and_delivers_pending_context_o
         await dr.close()
         store.db.close()
 
+
+def test_closed_drive_stays_closed_on_fault_mail_and_auto_reports_while_preserving_reopens() -> None:
+    from cc_unichat import spend
+    from cc_unichat.model import OWNER, Lane
+
+    def closed_drive() -> Story:
+        s = Story()
+        s.state = s.state.put(
+            Lane(id="lane-a", wait=until("run-1"), channel="C1", run="run-1"),
+            Ask(
+                id="ask-1", wait=OWNER, words="ship fix", source="C1/1.0", lane="lane-a",
+                deliverable="ship fix", mail="ccu-ask-1", operator="operator",
+            ),
+            Run(id="run-1", wait=OWNER, role="owner", about="lane-a", lane="lane-a"),
+            spend.Budget(
+                id=BUDGET, wait=None, ceilings={"0": 400.0, "1": 200.0, "2": 100.0}, meta=0.25, zone="UTC", scoped=True
+            ),
+        )
+        s("tell", "run-1", run="run-1", text="done", done="ask-1")
+        s("run.ended", "run-1", outcome="ok")
+        return s
+
+    tok = meta.MAILBOX.set("")
+    try:
+        story = closed_drive()
+        assert not story.state["ask-1"].open and story.state["lane-a"].run is None
+        story("effect.failed", "o/r#1", kind="github.read", error="timeout")
+        faults = [
+            e for e in story("effect.failed", "o/r#1", kind="github.read", error="timeout") if e.kind == "operator.tell"
+        ]
+        assert len(faults) == 1 and faults[0].data["operator"] == "operator@ccu-ask-1"
+        for seq_n, kind, text in (
+            (1, "report", meta.alert_text("fault", faults[0].data)),
+            (2, "report", "[problem] Problem reported (seq=4)"),
+            (3, "report", "Stranded drive lane-a (ask-1): coordinator finished"),
+            (4, "fault", "timeout"),
+            (5, "report", "routine update"),
+        ):
+            rec = {"seq": seq_n, "kind": kind, "lane": "lane-a", "text": text, "to": ["operator@ccu-ask-1"]}
+            assert story("cci.record", "cci:ccu-ask-1", **rec) == []
+        assert not story.state["ask-1"].open and story.state["lane-a"].run is None
+        assert story.state["ask-1"].mail_cursor == 5 and story.state["cci:ccu-ask-1"].cursor == 5
+        assert list(story.state.live(Task)) == [] and list(story.state.of(pages.Idle)) == []
+        story.at += pages.IDLE_GRACE + 1.0
+        assert pages.stranded_targets(story.state) == {}
+        assert not any(e.kind in ("run.start", "operator.tell") for e in story("daemon.started", "daemon"))
+
+        # Positive: kind="owner" reopens closed drive, and active drive still wakes operator on [fault].
+        op_reopen = story(
+            "cci.record", "cci:ccu-ask-1", seq=6, kind="owner", lane=META, text="owner note", to=["operator@ccu-ask-1"]
+        )
+        assert story.state["ask-1"].open
+        assert [e.data["role"] for e in op_reopen if e.kind == "run.start"] == ["operator"]
+        op_fault = story(
+            "cci.record", "cci:ccu-ask-1", seq=7, kind="report", lane="lane-a",
+            text="[fault] Repeated fault (seq=9)", to=["operator@ccu-ask-1"],
+        )
+        assert [e.data["role"] for e in op_fault if e.kind == "run.start"] == ["operator"]
+
+        # Positive: steer, owner words, and explicit new work (blocker) still reopen a closed drive.
+        for trigger in ("steer", "owner.said", "blocker"):
+            s2 = closed_drive()
+            if trigger == "steer":
+                rec = {"seq": 1, "kind": "note", "lane": "operator", "text": "recheck", "to": ["lane-a@ccu-ask-1"]}
+                got, want = s2("cci.record", "cci:ccu-ask-1", **rec), ["owner"]
+            elif trigger == "owner.said":
+                s2("owner.said", "C1/2.0", text="new work", channel="C1")
+                got = s2("judge.answered", f"ask-{s2.state.seq}", question="route", lane="lane-a", channel="C1")
+                want = ["owner"]
+            else:
+                rec = {"seq": 1, "kind": "blocker", "lane": "lane-a", "text": "need cap", "to": ["operator@ccu-ask-1"]}
+                got, want = s2("cci.record", "cci:ccu-ask-1", **rec), ["operator"]
+            assert s2.state["ask-1"].open and [e.data["role"] for e in got if e.kind == "run.start"] == want
+    finally:
+        meta.MAILBOX.reset(tok)
