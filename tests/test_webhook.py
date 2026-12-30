@@ -1733,3 +1733,84 @@ def test_edited_webhook_overtaking_read_reissues_read_and_grades_without_overwri
     grade(story, H2, verdict="green")
     assert read(story, H2, title="old-title", updated_at=200.0) == []
     assert story.state[PR].title == "edited-title"
+
+
+@pytest.mark.anyio
+async def test_github_connect_outage_counts_once_per_sweep_while_preserving_faults_and_recovery(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(webhook, "REPOS", {n: Repo(n, {}) for n in ("acme/a", "acme/b", "acme/c")})
+    monkeypatch.setattr(webhook, "found", lambda: None)
+    db_path = tmp_path / "outage.db"
+    init = DriveLog(db_path)
+    init.of("drive-a").append(State(), 10.0, "lane.configured", "lane-a", {"channel": "C-a"})
+    init.db.execute("delete from outbox")
+    init.db.commit()
+    init.db.close()
+
+    mode, seen, tells = ["connect"], list[tuple[str, str]](), list[Mapping[str, Any]]()
+
+    async def noop(*_: Any) -> None:
+        return None
+
+    async def on_tell(_id: str, effect: Effect, _state: State) -> None:
+        tells.append(effect.data)
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.append((request.method, request.url.path))
+        if mode[0] == "connect":
+            raise httpx.ConnectError("down", request=request)
+        if mode[0] == "timeout":
+            raise httpx.ConnectTimeout("timed out", request=request)
+        match request.method, request.url.path:
+            case "GET", "/repos/acme/a/hooks":
+                return httpx.Response(404)
+            case "GET", "/repos/acme/b/hooks":
+                return httpx.Response(500)
+            case "GET", "/repos/acme/c/hooks":
+                return httpx.Response(200, json=[{"id": 30, "name": "web", "config": {"url": TARGET_URL}}])
+            case "GET", "/repos/acme/c/hooks/30/deliveries":
+                row = {
+                    "id": 301,
+                    "guid": "g-c1",
+                    "event": "pull_request",
+                    "status_code": 502,
+                    "delivered_at": "2025-12-28T10:05:00Z",
+                }
+                return httpx.Response(200, json=[row])
+            case "POST", "/repos/acme/c/hooks/30/deliveries/301/attempts":
+                return httpx.Response(202)
+        raise AssertionError(f"unexpected request {request.method} {request.url}")
+
+    async def token() -> str:
+        return "synth-token"
+
+    store = DriveLog(db_path)
+    execs: dict[str, Any] = dict.fromkeys(EXECUTORS, noop) | {"operator.tell": on_tell}
+    drives = Drives(store, execs, now=lambda: 1766917000.0)
+    client = GitHubHooks(token, transport=httpx.MockTransport(handler))
+    reconciler = Reconciler(client, TARGET_URL, now=lambda: 1766917000.0)
+    try:
+        dm = drives.daemons["drive-a"]
+        await reconciler.recover(drives)
+        await asyncio.gather(*list(dm.running))
+        assert seen == [("GET", "/repos/acme/a/hooks")]
+        assert dm.state.defects == {"effect.failed:webhook.reconcile": 1} and tells == []
+
+        seen.clear()
+        mode[0] = "timeout"
+        await reconciler.recover(drives)
+        await asyncio.gather(*list(dm.running))
+        assert seen == [("GET", "/repos/acme/a/hooks")]
+        assert dm.state.defects == {"effect.failed:webhook.reconcile": 2}
+        assert len(tells) == 1 and tells[0]["kind"] == "fault"
+
+        seen.clear()
+        mode[0] = "mixed"
+        await reconciler.recover(drives)
+        await asyncio.gather(*list(dm.running))
+        assert dm.state.defects == {"effect.failed:webhook.reconcile": 4}
+        assert ("POST", "/repos/acme/c/hooks/30/deliveries/301/attempts") in seen
+    finally:
+        await drives.close()
+        store.db.close()
