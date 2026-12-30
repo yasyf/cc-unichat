@@ -3806,41 +3806,42 @@ def test_index_rows_compacts_repeated_labels_and_prefixes_losslessly() -> None:
             id=rid, wait=None, kind=kind, path=f"ctx/{rid}.md", title=title, status=status, cites=cites, commit=commit
         )
 
-    def decode(lines: list[str]) -> list[tuple[str, str, str, str]]:
-        out: list[tuple[str, str, str, str]] = []
-        cur: tuple[str, str, str] | None = None
+    def old_row(r: Record) -> str:
+        row = f"{r.id} [{r.kind} {r.status}] {r.title}" + (f" cites:{','.join(r.cites)}" if r.cites else "")
+        return row if len(row) <= 120 else f"{row[:119]}…"
+
+    def expand(lines: list[str]) -> list[str]:
+        out: list[str] = []
+        cur: tuple[str, str] | None = None
         for line in lines:
             if line.startswith("["):
-                head, _, rest = line[1:].partition("] ")
-                kind, _, status = head.partition(" ")
-                cur = (kind, status, rest.removesuffix("<id>:"))
+                head, _, rest = line.partition("] ")
+                cur = (f"{head}]", rest.removesuffix("<id>:"))
             elif line.startswith(" "):
                 assert cur is not None
                 suffix, _, body = line[1:].partition(" ")
-                out.append((cur[2] + suffix, cur[0], cur[1], body))
+                out.append(f"{cur[1]}{suffix} {cur[0]} {body}")
             else:
-                rid, _, rest = line.partition(" [")
-                head, _, body = rest.partition("] ")
-                kind, _, status = head.partition(" ")
-                out.append((rid, kind, status, body))
+                out.append(line)
         return out
 
-    long_title = "Long title preserved past old 120-char budget once repeated labels are factored out (2026-12-08)"
-    records = [
-        rec("store-v2/RS-plan", "research", "open", "Storage plan"),
-        rec("store-v2/RS-audit-v2", "research", "open", long_title),
-        rec("store-v2/RS-audit", "research", "open", "2026-12-07 audit [checked]"),
+    kept = [
+        rec("store-v2/RS-cites", "research", "open", "B" * 68, ("RQ001", "RL001", "CH01:AC1")),
+        rec("store-v2/RS-audit-v2", "research", "open", "A" * 100, ("RQ001",)),
+        rec("store-v2/RS-audit", "research", "open", "Audit [checked]"),
         rec("store-v2/CH02", "chunk", "open", "Parser core"),
         rec("store-v2/CH01", "chunk", "open", "Lexer core", ("RQ001", "RL001")),
         rec("store-v2/CH03", "chunk", "done", "Codegen"),
         rec("store-v2/DV-lane-a-02", "deviation", "open", "Spill buffer", ("CH01:AC1",)),
         rec("store-v2/DV-lane-a-01", "deviation", "open", "Copy tokens"),
+    ]
+    excluded = [
         rec("store-v2/RL001", "ruling", "ruled", "Excluded ruling"),
         rec("store-v2/CH99", "chunk", "pending", "Unindexed", commit=""),
         rec("other/CH01", "chunk", "open", "Other project"),
     ]
     lane = Lane(id="lane-a", wait=OWNER, channel="C1", context="o/docs:context/store-v2")
-    state = State().put(lane, *records)
+    state = State().put(lane, *kept, *excluded)
     rows = run.projection(state, "lane-a")["context"]
     assert rows == [
         "[chunk open] store-v2/<id>:",
@@ -3851,48 +3852,21 @@ def test_index_rows_compacts_repeated_labels_and_prefixes_losslessly() -> None:
         " 01 Copy tokens",
         " 02 Spill buffer cites:CH01:AC1",
         "[research open] store-v2/RS-<id>:",
-        " audit 2026-12-07 audit [checked]",
-        f" audit-v2 {long_title}",
-        " plan Storage plan",
+        " audit Audit [checked]",
+        f" audit-v2 {'A' * 82}…",
+        f" cites {'B' * 68} cites:RQ001,RL00…",
     ]
-    assert all(len(line) <= 120 for line in rows)
-    assert decode(rows) == [
-        ("store-v2/CH01", "chunk", "open", "Lexer core cites:RQ001,RL001"),
-        ("store-v2/CH02", "chunk", "open", "Parser core"),
-        ("store-v2/CH03", "chunk", "done", "Codegen"),
-        ("store-v2/DV-lane-a-01", "deviation", "open", "Copy tokens"),
-        ("store-v2/DV-lane-a-02", "deviation", "open", "Spill buffer cites:CH01:AC1"),
-        ("store-v2/RS-audit", "research", "open", "2026-12-07 audit [checked]"),
-        ("store-v2/RS-audit-v2", "research", "open", long_title),
-        ("store-v2/RS-plan", "research", "open", "Storage plan"),
-    ]
-    assert rows == context.index_rows(State().put(lane, *reversed(records)), lane.context or "")
+    assert sorted(expand(rows)) == sorted(old_row(r) for r in kept)
+    assert rows == context.index_rows(State().put(lane, *reversed(kept), *excluded), lane.context or "")
 
-    # Mixed RS- and non-RS- research IDs fall back to project/ prefix rather than forcing RS-.
-    mixed = State().put(
-        lane,
+    mixed = [
         rec("store-v2/RS-alpha", "research", "open", "Alpha report"),
         rec("store-v2/custom-note", "research", "open", "Custom note"),
-    )
-    mixed_rows = context.index_rows(mixed, lane.context or "")
-    assert mixed_rows == [
-        "[research open] store-v2/<id>:",
-        " RS-alpha Alpha report",
-        " custom-note Custom note",
     ]
-    assert decode(mixed_rows) == [
-        ("store-v2/RS-alpha", "research", "open", "Alpha report"),
-        ("store-v2/custom-note", "research", "open", "Custom note"),
-    ]
+    mixed_rows = context.index_rows(State().put(lane, *mixed), lane.context or "")
+    assert mixed_rows == ["[research open] store-v2/<id>:", " RS-alpha Alpha report", " custom-note Custom note"]
+    assert sorted(expand(mixed_rows)) == sorted(old_row(r) for r in mixed)
 
-    # Over-120-char entry still caps at 120 chars; projection_diff stays quiet when unchanged and flags changes.
-    huge = State().put(
-        lane,
-        rec("store-v2/RS-a", "research", "open", "x" * 130),
-        rec("store-v2/RS-b", "research", "open", "ok"),
-    )
-    huge_rows = context.index_rows(huge, lane.context or "")
-    assert len(huge_rows[1]) == 120 and huge_rows[1].endswith("…")
     before = run.projection(state, "lane-a")
     assert run.projection_diff(before, run.projection(state, "lane-a")) == {}
     changed = state.put(rec("store-v2/CH02", "chunk", "done", "Parser core"))
