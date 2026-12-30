@@ -1,0 +1,52 @@
+{
+  "title": "How should the shop finish the synthetic print run by 12:00?",
+  "summary": "Explore how each path behaves with and without the helper before picking on the card.",
+  "glance": {
+    "tone": "warn",
+    "status": "Waiting on your pick.",
+    "next": "Switch option and helper availability to see what holds or stalls before 12:00."
+  },
+  "blocks": [
+    {
+      "kind": "custom",
+      "title": "How each option behaves before 12:00",
+      "html": "<div class=\"group\" role=\"group\" aria-labelledby=\"opt-label\">\n  <span id=\"opt-label\" class=\"group-label\">Option</span>\n  <div class=\"btn-row\">\n    <button type=\"button\" data-option=\"Rent press\" aria-pressed=\"true\">Rent press</button>\n    <button type=\"button\" data-option=\"Split shift\" aria-pressed=\"false\">Split shift</button>\n  </div>\n</div>\n<div class=\"group\" role=\"group\" aria-labelledby=\"helper-label\">\n  <span id=\"helper-label\" class=\"group-label\">Helper availability</span>\n  <div class=\"btn-row\">\n    <button type=\"button\" data-helper=\"yes\" aria-pressed=\"true\">Helper confirmed</button>\n    <button type=\"button\" data-helper=\"no\" aria-pressed=\"false\">No helper</button>\n  </div>\n</div>\n<div id=\"result\" aria-live=\"polite\"></div>\n",
+      "css": ".group {\n  display: grid;\n  gap: 6px;\n  margin-bottom: 10px;\n}\n\n.group-label {\n  font-size: 12px;\n  font-weight: 600;\n  line-height: 1.3;\n  color: var(--muted);\n}\n\n.btn-row {\n  display: flex;\n  flex-wrap: wrap;\n  gap: 6px;\n}\n\n.btn-row button {\n  min-height: 40px;\n  padding: 6px 12px;\n  border: 1px solid var(--line);\n  border-radius: 8px;\n  background: var(--bg);\n  color: var(--ink);\n  font-family: inherit;\n  font-size: 13px;\n  font-weight: 600;\n  line-height: 1.25;\n}\n\n.btn-row button[aria-pressed=\"true\"] {\n  border-color: var(--accent);\n  background: var(--accent-soft);\n}\n\n.chips {\n  display: flex;\n  flex-wrap: wrap;\n  gap: 6px;\n  margin-top: 4px;\n}\n\n.chips [data-slot=\"badge\"] {\n  font-size: 12px;\n  line-height: 1.3;\n}\n\n.outcome {\n  margin: 0;\n  font-size: 14px;\n  line-height: 1.45;\n  color: var(--ink);\n}\n\n.sequence {\n  display: grid;\n  gap: 8px;\n  margin-top: 12px;\n  padding-top: 12px;\n  border-top: 1px solid var(--line);\n}\n\n.seq-note {\n  margin: 0;\n  font-size: 12px;\n  line-height: 1.3;\n  color: var(--muted);\n}\n\n.markers {\n  display: grid;\n  gap: 8px;\n  margin: 0;\n  padding: 0;\n  list-style: none;\n}\n\n.marker {\n  display: grid;\n  grid-template-columns: 16px minmax(0, 1fr);\n  gap: 10px;\n  align-items: start;\n  padding: 8px 10px;\n  border: 1px solid var(--line);\n  border-radius: 8px;\n  background: var(--panel);\n}\n\n.marker.is-empty {\n  border-style: dashed;\n  background: transparent;\n}\n\n.marker.is-cutoff {\n  border-color: var(--ink);\n  background: var(--bg);\n}\n\n.dot {\n  width: 12px;\n  height: 12px;\n  margin-top: 3px;\n  border-radius: 999px;\n  border: 2px solid var(--muted);\n  background: var(--bg);\n}\n\n.dot.good {\n  border-color: var(--good);\n  background: var(--good);\n}\n\n.dot.warn {\n  border-color: var(--warn);\n  border-style: dashed;\n  background: var(--bg);\n}\n\n.dot.bad {\n  border-color: var(--bad);\n  background: var(--bad);\n}\n\n.dot.empty {\n  border-color: var(--muted);\n  border-style: dashed;\n  background: transparent;\n}\n\n.dot.cutoff {\n  border-radius: 2px;\n  border-color: var(--ink);\n  background: var(--ink);\n}\n\n.marker-body {\n  display: grid;\n  gap: 2px;\n  min-width: 0;\n}\n\n.marker-title {\n  font-size: 13px;\n  font-weight: 600;\n  line-height: 1.3;\n  color: var(--ink);\n}\n\n.marker-detail {\n  font-size: 12px;\n  line-height: 1.35;\n  color: var(--muted);\n}\n\n@media (min-width: 560px) {\n  .markers {\n    grid-template-columns: repeat(3, minmax(0, 1fr));\n  }\n}\n",
+      "code": "const { h, mount, Card, CardHeader, CardTitle, CardContent, Badge } = kit.ui;\nconst CASES = {\n  \"Rent press\": {\n    yes: {\n      badge: \"Conditional on lead time\",\n      variant: \"secondary\",\n      note: \"Clears the 12:00 cutoff with the wider margin if rental delivery arrives in time; helper is not needed.\",\n      markers: [\n        { dot: \"warn\", title: \"Rental delivery\", detail: \"Lead time unconfirmed\" },\n        { dot: \"good\", title: \"Press finishes\", detail: \"Wider margin if delivered\" },\n        { dot: \"cutoff\", cls: \"is-cutoff\", title: \"12:00 cutoff\", detail: \"Fixed deadline\" },\n      ],\n    },\n    no: {\n      badge: \"Conditional on lead time\",\n      variant: \"secondary\",\n      note: \"Unaffected by a missing helper; clears the 12:00 cutoff with the wider margin only if rental delivery arrives in time.\",\n      markers: [\n        { dot: \"warn\", title: \"Rental delivery\", detail: \"Lead time unconfirmed\" },\n        { dot: \"good\", title: \"Press finishes\", detail: \"No helper needed\" },\n        { dot: \"cutoff\", cls: \"is-cutoff\", title: \"12:00 cutoff\", detail: \"Fixed deadline\" },\n      ],\n    },\n  },\n  \"Split shift\": {\n    yes: {\n      badge: \"Needs helper\",\n      variant: \"outline\",\n      note: \"Clears the 12:00 cutoff with the tighter margin once the helper arrives, avoiding the rental fee.\",\n      markers: [\n        { dot: \"good\", title: \"Helper arrives\", detail: \"Confirmed in this view\" },\n        { dot: \"good\", title: \"Split finishes\", detail: \"Tighter margin before cutoff\" },\n        { dot: \"cutoff\", cls: \"is-cutoff\", title: \"12:00 cutoff\", detail: \"Fixed deadline\" },\n      ],\n    },\n    no: {\n      badge: \"Blocked\",\n      variant: \"destructive\",\n      note: \"Cannot run the split without the helper; no finish before 12:00 and no fallback timing is stated.\",\n      markers: [\n        { dot: \"bad\", title: \"Helper missing\", detail: \"Split cannot run\" },\n        { dot: \"empty\", cls: \"is-empty\", title: \"No finish\", detail: \"Fallback unstated\" },\n        { dot: \"cutoff\", cls: \"is-cutoff\", title: \"12:00 cutoff\", detail: \"Fixed deadline\" },\n      ],\n    },\n  },\n};\n\nconst state = { option: document.querySelector(\"[data-option]\").dataset.option, helper: \"yes\" };\n\nconst sync = (attr, val) => {\n  for (const b of document.querySelectorAll(`[${attr}]`)) {\n    b.setAttribute(\"aria-pressed\", String(b.getAttribute(attr) === val));\n  }\n};\n\nconst draw = () => {\n  const row = CASES[state.option][state.helper];\n  mount(\"#result\", h(Card, null,\n    h(CardHeader, null,\n      h(CardTitle, null, state.option),\n      h(\"div\", { className: \"chips\" },\n        state.option === \"Rent press\" ? h(Badge, { variant: \"default\" }, \"Recommended\") : null,\n        h(Badge, { variant: row.variant }, row.badge)\n      )\n    ),\n    h(CardContent, null,\n      h(\"p\", { className: \"outcome\" }, row.note),\n      h(\"div\", { className: \"sequence\", role: \"group\", \"aria-label\": `${state.option}: ${row.badge}` },\n        h(\"p\", { className: \"seq-note\" }, \"Ordered milestones (unscaled)\"),\n        h(\"ol\", { className: \"markers\" },\n          ...row.markers.map((m) =>\n            h(\"li\", { key: m.title, className: m.cls ? `marker ${m.cls}` : \"marker\" },\n              h(\"span\", { className: `dot ${m.dot}`, \"aria-hidden\": \"true\" }),\n              h(\"span\", { className: \"marker-body\" },\n                h(\"span\", { className: \"marker-title\" }, m.title),\n                h(\"span\", { className: \"marker-detail\" }, m.detail)\n              )\n            )\n          )\n        )\n      )\n    )\n  ));\n};\n\ndocument.addEventListener(\"click\", (e) => {\n  const opt = e.target.closest(\"[data-option]\");\n  const helper = e.target.closest(\"[data-helper]\");\n  if (opt) { state.option = opt.dataset.option; sync(\"data-option\", state.option); }\n  else if (helper) { state.helper = helper.dataset.helper; sync(\"data-helper\", state.helper); }\n  else return;\n  draw();\n});\n\ndraw();\ndocument.documentElement.dataset.openedMs = String(Math.round(performance.now()));\n"
+    },
+    {
+      "kind": "risk",
+      "tone": "warn",
+      "title": "What would change this",
+      "text": "If rental delivery cannot arrive early enough to finish before 12:00, Rent press misses the cutoff too; if the helper confirms before booking, Split shift avoids the rental fee."
+    },
+    {
+      "kind": "table",
+      "fold": true,
+      "title": "Where the numbers come from",
+      "text": "Synthetic example: every name and figure here is invented.",
+      "columns": [
+        "Measure",
+        "Value",
+        "Source"
+      ],
+      "rows": [
+        [
+          "Run cutoff",
+          "12:00",
+          "Supplied fixed deadline"
+        ],
+        [
+          "Rent press",
+          "11:30, $80",
+          "Supplied rental finish and fee"
+        ],
+        [
+          "Split shift",
+          "11:50, $25",
+          "Supplied split finish and fee"
+        ]
+      ]
+    }
+  ]
+}

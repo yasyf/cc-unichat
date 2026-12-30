@@ -1,0 +1,161 @@
+.group {
+  display: grid;
+  gap: 6px;
+  margin-bottom: 10px;
+}
+
+.group-label {
+  font-size: 12px;
+  font-weight: 600;
+  line-height: 1.3;
+  color: var(--muted);
+}
+
+.btn-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.btn-row button {
+  min-height: 40px;
+  padding: 6px 12px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--bg);
+  color: var(--ink);
+  font-family: inherit;
+  font-size: 13px;
+  font-weight: 600;
+  line-height: 1.25;
+}
+
+.btn-row button[aria-pressed="true"] {
+  border-color: var(--accent);
+  background: var(--accent-soft);
+}
+
+.chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: 4px;
+}
+
+.chips [data-slot="badge"] {
+  font-size: 12px;
+  line-height: 1.3;
+}
+
+.outcome {
+  margin: 0;
+  font-size: 14px;
+  line-height: 1.45;
+  color: var(--ink);
+}
+
+.sequence {
+  display: grid;
+  gap: 8px;
+  margin-top: 12px;
+  padding-top: 12px;
+  border-top: 1px solid var(--line);
+}
+
+.seq-note {
+  margin: 0;
+  font-size: 12px;
+  line-height: 1.3;
+  color: var(--muted);
+}
+
+.markers {
+  display: grid;
+  gap: 8px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.marker {
+  display: grid;
+  grid-template-columns: 16px minmax(0, 1fr);
+  gap: 10px;
+  align-items: start;
+  padding: 8px 10px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--panel);
+}
+
+.marker.is-empty {
+  border-style: dashed;
+  background: transparent;
+}
+
+.marker.is-cutoff {
+  border-color: var(--ink);
+  background: var(--bg);
+}
+
+.dot {
+  width: 12px;
+  height: 12px;
+  margin-top: 3px;
+  border-radius: 999px;
+  border: 2px solid var(--muted);
+  background: var(--bg);
+}
+
+.dot.good {
+  border-color: var(--good);
+  background: var(--good);
+}
+
+.dot.warn {
+  border-color: var(--warn);
+  border-style: dashed;
+  background: var(--bg);
+}
+
+.dot.bad {
+  border-color: var(--bad);
+  background: var(--bad);
+}
+
+.dot.empty {
+  border-color: var(--muted);
+  border-style: dashed;
+  background: transparent;
+}
+
+.dot.cutoff {
+  border-radius: 2px;
+  border-color: var(--ink);
+  background: var(--ink);
+}
+
+.marker-body {
+  display: grid;
+  gap: 2px;
+  min-width: 0;
+}
+
+.marker-title {
+  font-size: 13px;
+  font-weight: 600;
+  line-height: 1.3;
+  color: var(--ink);
+}
+
+.marker-detail {
+  font-size: 12px;
+  line-height: 1.35;
+  color: var(--muted);
+}
+
+@media (min-width: 560px) {
+  .markers {
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+  }
+}
