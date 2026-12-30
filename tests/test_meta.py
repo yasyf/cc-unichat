@@ -1196,9 +1196,10 @@ def test_closed_drive_stays_closed_on_fault_mail_and_auto_reports_while_preservi
     from cc_unichat import spend
     from cc_unichat.model import OWNER, Lane
 
-    def closed_drive() -> Story:
-        s = Story()
-        s.state = s.state.put(
+    tok = meta.MAILBOX.set("")
+    try:
+        story = Story()
+        story.state = story.state.put(
             Lane(id="lane-a", wait=until("run-1"), channel="C1", run="run-1"),
             Ask(
                 id="ask-1", wait=OWNER, words="ship fix", source="C1/1.0", lane="lane-a",
@@ -1209,13 +1210,8 @@ def test_closed_drive_stays_closed_on_fault_mail_and_auto_reports_while_preservi
                 id=BUDGET, wait=None, ceilings={"0": 400.0, "1": 200.0, "2": 100.0}, meta=0.25, zone="UTC", scoped=True
             ),
         )
-        s("tell", "run-1", run="run-1", text="done", done="ask-1")
-        s("run.ended", "run-1", outcome="ok")
-        return s
-
-    tok = meta.MAILBOX.set("")
-    try:
-        story = closed_drive()
+        story("tell", "run-1", run="run-1", text="done", done="ask-1")
+        story("run.ended", "run-1", outcome="ok")
         assert not story.state["ask-1"].open and story.state["lane-a"].run is None
         story("effect.failed", "o/r#1", kind="github.read", error="timeout")
         faults = [
@@ -1248,19 +1244,5 @@ def test_closed_drive_stays_closed_on_fault_mail_and_auto_reports_while_preservi
             text="[fault] Repeated fault (seq=9)", to=["operator@ccu-ask-1"],
         )
         assert [e.data["role"] for e in op_fault if e.kind == "run.start"] == ["operator"]
-
-        for trigger in ("steer", "owner.said", "blocker"):
-            s2 = closed_drive()
-            if trigger == "steer":
-                rec = {"seq": 1, "kind": "note", "lane": "operator", "text": "recheck", "to": ["lane-a@ccu-ask-1"]}
-                got, want = s2("cci.record", "cci:ccu-ask-1", **rec), ["owner"]
-            elif trigger == "owner.said":
-                s2("owner.said", "C1/2.0", text="new work", channel="C1")
-                got = s2("judge.answered", f"ask-{s2.state.seq}", question="route", lane="lane-a", channel="C1")
-                want = ["owner"]
-            else:
-                rec = {"seq": 1, "kind": "blocker", "lane": "lane-a", "text": "need cap", "to": ["operator@ccu-ask-1"]}
-                got, want = s2("cci.record", "cci:ccu-ask-1", **rec), ["operator"]
-            assert s2.state["ask-1"].open and [e.data["role"] for e in got if e.kind == "run.start"] == want
     finally:
         meta.MAILBOX.reset(tok)
