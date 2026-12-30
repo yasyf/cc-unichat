@@ -25,7 +25,6 @@ from functools import partial
 from itertools import groupby
 from pathlib import Path
 from typing import Any, BinaryIO
-from weakref import WeakKeyDictionary
 
 from . import codex, config, context, drive, effects, hosts, pi, reduce, spend
 from .changes import CHANGE_ID, DRIVE_NOTES, HEX_ID_RE, NO_CLONE, PRE_PUSH, REPOS, Approval, Change, identities, push_guard, repo, spawned
@@ -41,7 +40,7 @@ DETACH_CLAIM = '(umask 077; set -C; echo $$ > "$0") 2> /dev/null || exit 0'
 DETACH_END = f'printf \'{EXIT}%s}}\\n\' "$rc"; exit "$rc"'
 SENT: dict[str, tuple[str, dict[str, Any]]] = {}
 REFRESHING: dict[Path, asyncio.Lock] = {}
-PI_PREP: WeakKeyDictionary[asyncio.AbstractEventLoop, dict[Path, asyncio.Lock]] = WeakKeyDictionary()
+PI_PREP: dict[Path, asyncio.Lock] = {}
 STEP_TTL, WATCH_LIMIT = "24h", 16 * 1024 * 1024
 SIGNAL_WRAPPER = (
     'w=$(cat "$1" 2>/dev/null); case "$w" in ""|*[!0-9]*) exit 0;; esac; [ "$w" != "$$" ] '
@@ -79,12 +78,12 @@ PUBLIC_ENV = (
 Spool = tuple[Mapping[str, Any], int, Any, Any, str | None, dict[Any, tuple[float, dict[str, int]]], int]
 
 
-def warm_run(state: State, about: str, now: float, *, since: float = 0.0) -> Run | None:
-    ended = [r for r in state.of(Run) if r.about == about and r.finished]
-    r = max(ended, key=lambda run: run.finished, default=None)
-    window = codex.WARM if r and codex.is_codex(r.model or "") else WARM
-    ok = r and r.outcome == "ok" and r.session and now - r.finished < window and (r.started or 0.0) >= since
-    return r if ok else None
+def warm_run(state: State, about: str, now: float, *, since: float = 0.0, driver: str | None = None) -> Run | None:
+    r = max((x for x in state.of(Run) if x.about == about and x.finished), key=lambda x: x.finished, default=None)
+    if not (r and r.outcome == "ok" and r.session and (r.driver == pi.DRIVER) == (driver == pi.DRIVER)):
+        return None
+    window = codex.WARM if codex.is_codex(r.model or "") else WARM
+    return r if now - r.finished < window and (r.started or 0.0) >= since else None
 
 
 def live_runs(state: State) -> dict[str, Run]:
@@ -1211,8 +1210,9 @@ async def start_local_pi(
     events_only, prior_sent = False, None
     if is_res and bound is not None and lane_id is not None:
         finished = [r for r in state.of(Run) if r.about == data["about"] and r.finished is not None and r.id != run_id]
-        last = max(finished, key=lambda r: r.finished) if finished else None
-        curated_fresh = bound.curated > 0.0 and last is not None and (last.started or 0.0) < bound.curated
+        last = max(finished, key=lambda r: r.finished, default=None)
+        ran = max((r for r in finished if r.stream), key=lambda r: r.finished, default=None)
+        curated_fresh = bool(last and (last.started or 0.0) < bound.curated or ran and ran.driver != pi.DRIVER)
         meta = pi.read_meta(HOME, lane_id, drive_id)
         m_out, m_pgid = Path(p) if isinstance(p := meta.get("out"), str) and p else None, meta.get("pgid")
         if m_out and await ours(m_pgid, m_out):
@@ -1234,7 +1234,7 @@ async def start_local_pi(
         events_only = last is not None and not curated_fresh and sent_run == last.id and bool(live_meta or resume_sid)
         prior_sent = prev if events_only else None
     else:
-        resume_sid = p.session if resuming and (p := warm_run(state, data["about"], time.time())) else None
+        resume_sid = p.session if resuming and (p := warm_run(state, data["about"], time.time(), driver=pi.DRIVER)) else None
     current, body = await prepare_prompt(
         state, data, bound, events_only=events_only, prior_sent=prior_sent, read_limit=watermark
     )
@@ -1246,76 +1246,87 @@ async def start_local_pi(
     rec = (
         (f"refs/heads/ccu/{id}" if not repo_name or repo(repo_name).clone else "") if node == "work" and trees else None
     )
-    spawned_pgid = spawned_pid = None
+    spawned_pgid = spawned_pid = reattach_idle = None
     created: list[Path] = []
     base_head = {"type": "ccu.start", "driver": pi.DRIVER, "host": "local", "model": model_id, "run": run_id}
     base_head |= {"read": watermark} | ({"lane": lane_id} if lane_id else {}) | ({"drive": drive_id} if drive_id else {})
     check_stop = partial(stopped_reason, state, cur)
     agent_dir = HOME / "pi" / "agents" / role
-    lock, held = PI_PREP.setdefault(asyncio.get_running_loop(), {}).setdefault(agent_dir, asyncio.Lock()), False
-    try:
-        await lock.acquire()
-        held = True
-        if live_meta is not None:
-            out_file, pgid, sid = Path(live_meta["out"]), live_meta["pgid"], live_meta.get("session")
-            pi_pid = live_meta.get("pi_pid") or pgid
-        elif reattach:
-            out_file, pgid = stream, read_pid(gate)
-            if not await ours(pgid, stream) or (st := await pi_state(out_file, timeout=30.0, pgid=pgid)) is None:
-                raise RuntimeError(pi.err_tail(stream, "local pi exited before prompt"))
-            pi_pid, sid = pi.ccu_pid(out_file) or pgid, str(st.get("sessionId") or head.get("session") or "") or None
-            if st.get("isStreaming"):
-                return started_out(pi_pid, head.get("model") or model_id, sid)
-        else:
-            local_env = await environment(run_id, role, verify=True, lane_model=picked, task_model=task_model, drive=drive_id)
-            sess_dir = Path(local_env["PI_CODING_AGENT_SESSION_DIR"])
-            if trees:
-                roots = {var: r.split("/")[1] for var, r in PROFILES["session"]["roots"].items()}
-                local_env |= {v: str(t) for v, n in roots.items() for t in trees if t.name == n}
-            if is_res and lane_id is not None:
-                out_file = HOME / "pi" / f"{pi.meta_path(HOME, lane_id, drive_id).stem}-{uuid.uuid4().hex[:8]}.jsonl"
-                run_file: Path | None = out_file.with_suffix(".run")
-                local_env["CCU_RUN_FILE"] = str(run_file)
-            else:
-                out_file, run_file = stream, None
-            sys_file = out_file.with_suffix(".sys.md") if sys_rules else None
-            resume_arg = pi.session_arg(sess_dir, resume_sid) if resume_sid and not is_res else None
-            new_sid = None if resume_arg else (resume_sid or str(uuid.uuid4()))
+    async def stop_spawned(target: tuple[int | None, int | None] | None = None) -> None:
+        nonlocal spawned_pgid
+        pg, pid = target or (spawned_pgid, spawned_pid)
+        spawned_pgid = None
+        if pg is not None:
+            await pi.terminate_group(pg, pid)
             if not is_res:
-                pi.write_atomic(stream, json.dumps(base_head | {"session": resume_sid or new_sid}) + "\n", mode=0o600)
-            if sys_file is not None:
-                pi.write_atomic(sys_file, sys_rules.encode("utf-8"), mode=0o600)
-                created.append(sys_file)
-            cleanup = [p for p in (sys_file, run_file) if p is not None]
-            cmd = pi.pi_argv(
-                provider,
-                model_id,
-                effort,
-                profile,
-                session_dir=sess_dir,
-                session_id=new_sid,
-                resume=resume_arg,
-                sys_file=sys_file,
-            )
-            guard_stopped(state, cur)
-            pgid = spawned_pgid = detach(
-                cmd, out_file, b"", out_file.with_suffix(".pid"), local_env, trees, rec, fifo=True, cleanup=cleanup
-            )
-            created.extend(p for p in (out_file.with_suffix(".in"), run_file) if p is not None)
-            meta = {"session": new_sid, "pgid": pgid, "out": str(out_file), "config": cfg}
-            if is_res and lane_id is not None:
-                pi.write_meta(HOME, lane_id, meta, drive_id)
-            resp = await pi_rpc(out_file, "get_state", timeout=30.0, pgid=pgid, boot=True, stopped=check_stop)
-            if not resp.get("success"):
-                raise RuntimeError(str(resp.get("error") or pi.err_tail(out_file, "local pi exited before get_state")))
-            got_sid = d.get("sessionId") if isinstance(d := resp.get("data"), Mapping) else None
-            sid = str(got_sid or new_sid or resume_sid or "") or None
-            pi_pid = spawned_pid = pi.ccu_pid(out_file) or pgid
-            if is_res and lane_id is not None:
-                pi.write_meta(HOME, lane_id, meta | {"session": sid, "pi_pid": pi_pid}, drive_id)
-        await pi.verify_packages(agent_dir, profile, spawned)
-        lock.release()
-        held = False
+                gate.unlink(missing_ok=True)
+            elif lane_id is not None and pi.read_meta(HOME, lane_id, drive_id).get("pgid") == pg:
+                pi.meta_path(HOME, lane_id, drive_id).unlink(missing_ok=True)
+    try:
+        async with PI_PREP.setdefault(agent_dir, asyncio.Lock()):
+            try:
+                if live_meta is not None:
+                    out_file, pgid, sid = Path(live_meta["out"]), live_meta["pgid"], live_meta.get("session")
+                    pi_pid = live_meta.get("pi_pid") or pgid
+                elif reattach:
+                    out_file, pgid = stream, read_pid(gate)
+                    if not await ours(pgid, stream) or (st := await pi_state(out_file, timeout=30.0, pgid=pgid)) is None:
+                        raise RuntimeError(pi.err_tail(stream, "local pi exited before prompt"))
+                    pi_pid, sid = pi.ccu_pid(out_file) or pgid, str(st.get("sessionId") or head.get("session") or "") or None
+                    if st.get("isStreaming"):
+                        return started_out(pi_pid, head.get("model") or model_id, sid)
+                    reattach_idle = None if (st.get("isCompacting") or st.get("pendingMessageCount")) else (pgid, pi_pid)
+                else:
+                    local_env = await environment(run_id, role, verify=True, lane_model=picked, task_model=task_model, drive=drive_id)
+                    sess_dir = Path(local_env["PI_CODING_AGENT_SESSION_DIR"])
+                    if trees:
+                        roots = {var: r.split("/")[1] for var, r in PROFILES["session"]["roots"].items()}
+                        local_env |= {v: str(t) for v, n in roots.items() for t in trees if t.name == n}
+                    if is_res and lane_id is not None:
+                        out_file = HOME / "pi" / f"{pi.meta_path(HOME, lane_id, drive_id).stem}-{uuid.uuid4().hex[:8]}.jsonl"
+                        run_file: Path | None = out_file.with_suffix(".run")
+                        local_env["CCU_RUN_FILE"] = str(run_file)
+                    else:
+                        out_file, run_file = stream, None
+                    sys_file = out_file.with_suffix(".sys.md") if sys_rules else None
+                    resume_arg = pi.session_arg(sess_dir, resume_sid) if resume_sid and not is_res else None
+                    new_sid = None if resume_arg else (resume_sid or str(uuid.uuid4()))
+                    if not is_res:
+                        pi.write_atomic(stream, json.dumps(base_head | {"session": resume_sid or new_sid}) + "\n", mode=0o600)
+                    if sys_file is not None:
+                        pi.write_atomic(sys_file, sys_rules.encode("utf-8"), mode=0o600)
+                        created.append(sys_file)
+                    cleanup = [p for p in (sys_file, run_file) if p is not None]
+                    cmd = pi.pi_argv(
+                        provider,
+                        model_id,
+                        effort,
+                        profile,
+                        session_dir=sess_dir,
+                        session_id=new_sid,
+                        resume=resume_arg,
+                        sys_file=sys_file,
+                    )
+                    guard_stopped(state, cur)
+                    pgid = spawned_pgid = detach(
+                        cmd, out_file, b"", out_file.with_suffix(".pid"), local_env, trees, rec, fifo=True, cleanup=cleanup
+                    )
+                    created.extend(p for p in (out_file.with_suffix(".in"), run_file) if p is not None)
+                    meta = {"session": new_sid, "pgid": pgid, "out": str(out_file), "config": cfg}
+                    if is_res and lane_id is not None:
+                        pi.write_meta(HOME, lane_id, meta, drive_id)
+                    resp = await pi_rpc(out_file, "get_state", timeout=120.0, pgid=pgid, boot=True, stopped=check_stop)
+                    if not resp.get("success"):
+                        raise RuntimeError(str(resp.get("error") or pi.err_tail(out_file, "local pi exited before get_state")))
+                    got_sid = d.get("sessionId") if isinstance(d := resp.get("data"), Mapping) else None
+                    sid = str(got_sid or new_sid or resume_sid or "") or None
+                    pi_pid = spawned_pid = pi.ccu_pid(out_file) or pgid
+                    if is_res and lane_id is not None:
+                        pi.write_meta(HOME, lane_id, meta | {"session": sid, "pi_pid": pi_pid}, drive_id)
+                await pi.verify_packages(agent_dir, profile, spawned)
+            except BaseException as err:
+                await stop_spawned(reattach_idle if isinstance(err, Exception) else None)
+                raise
         guard_stopped(state, cur)
         if is_res:
             pi.write_atomic(out_file.with_suffix(".run"), run_id + "\n", mode=0o600)
@@ -1327,20 +1338,12 @@ async def start_local_pi(
         if not resp.get("success"):
             raise RuntimeError(str(resp.get("error") or "pi prompt failed"))
     except BaseException:
-        if spawned_pgid is not None:
-            await pi.terminate_group(spawned_pgid, spawned_pid)
-            if is_res and lane_id is not None and pi.read_meta(HOME, lane_id, drive_id).get("pgid") == spawned_pgid:
-                pi.meta_path(HOME, lane_id, drive_id).unlink(missing_ok=True)
-            if not is_res:
-                gate.unlink(missing_ok=True)
+        await stop_spawned()
         for p in created:
             p.unlink(missing_ok=True)
         if trees and not reattach:
             await cleanup_checkouts(id, gate)
         raise
-    finally:
-        if held:
-            lock.release()
     if current is not None and role == "owner":
         _sent()[data["about"]] = (run_id, current)
     return started_out(pi_pid, model_id, sid)

@@ -30,6 +30,7 @@ def linux_watch(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(run, "SENT", {})
     monkeypatch.setattr(run, "STEERING", {})
     monkeypatch.setattr(run, "REFRESHING", {})
+    monkeypatch.setattr(run, "PI_PREP", {})
     monkeypatch.setattr(run, "STEP", 0.02)
     monkeypatch.setattr(run, "ALIVE", 0.2)
     monkeypatch.setattr(run, "verify_push_guard", lambda *a, **kw: asyncio.sleep(0))
@@ -743,6 +744,98 @@ def test_defect_07_reducer_stop_during_first_startup() -> None:
     assert r1_id is not None and s["lane-pi"].session is None
     s, effs = step(s, 3, "lane.stopped", "lane-pi", {"why": "cancelled during boot"})
     assert any(e.kind == "lane.stop" and e.data == {"lane": "lane-pi", "session": None} for e in effs)
+
+
+@pytest.mark.anyio
+async def test_resident_coordinator_pi_claude_pi_starts_fresh_and_pi_to_pi_resumes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    home, _, _, gate_dir = setup_fake_env(tmp_path, monkeypatch)
+    run.SENT.clear()
+    owner_pi = {**hosts.PROFILES["role"]["owner"], "model": "pi:claude-haiku-5-5", "host": "local"}
+    owner_cc = {**hosts.PROFILES["role"]["owner"], "model": "opus", "host": "local"}
+    monkeypatch.setitem(hosts.PROFILES["role"], "owner", owner_pi)
+
+    cc_seen: list[tuple[list[str], bytes]] = []
+    real_detach = run.detach
+    cc_ready, cc_go = gate_dir / "cc.ready", gate_dir / "cc.go"
+    cc_script = (
+        "import json, os, pathlib, time\n"
+        f"pathlib.Path({str(cc_ready)!r}).write_text(str(os.getpid()))\n"
+        f"while not pathlib.Path({str(cc_go)!r}).exists(): time.sleep(0.005)\n"
+        "print(json.dumps({'type': 'result', 'subtype': 'success', 'session_id': 's-cc', "
+        "'result': 'claude ok', 'usage': {}}), flush=True)\n"
+    )
+
+    def intercept_detach(argv: list[str], stream: Path, stdin: bytes, gate: Path, *args: Any, **kw: Any) -> int:
+        if kw.get("fifo"):
+            return real_detach(argv, stream, stdin, gate, *args, **kw)
+        cc_seen.append((list(argv), stdin))
+        return real_detach([sys.executable, "-c", cc_script], stream, b"", gate, *args, **kw)
+
+    monkeypatch.setattr(run, "detach", intercept_detach)
+
+    def user_prompt(r: Run) -> dict[str, Any]:
+        assert r.stream is not None
+        evs = pi.span_lines(Path(r.stream))[1]
+        for e in evs:
+            if e.get("type") == "message_end" and e["message"]["role"] == "user":
+                return json.loads(e["message"]["content"])
+        raise AssertionError("missing user prompt")
+
+    lane_id = "lane-pi"
+    d = make_test_daemon(home, lane_id)
+    try:
+        # 1. pi turn 1: starts resident pi process and stores session + driver.
+        d.submit("lane.asked", lane_id, {"text": "pi turn 1"})
+        r1 = await wait_until(lambda: next((x for x in d.state.of(Run) if x.lane == lane_id and not x.open), None))
+        assert r1.outcome == "ok" and r1.driver == pi.DRIVER and r1.pid and r1.session
+        pid1, sid1 = r1.pid, r1.session
+        assert run.living(pid1) and "projection" in user_prompt(r1)
+
+        # 2. pi -> Claude (owner profile flip while pi process stays alive and ln.driver stays "pi"):
+        #    Claude starts fresh, is NOT steerable as pi, and never overwrites ln.session.
+        monkeypatch.setitem(hosts.PROFILES["role"], "owner", owner_cc)
+        d.submit("lane.asked", lane_id, {"text": "claude turn 2"})
+        await wait_until(lambda: cc_ready.is_file())
+        r2_live = await wait_until(
+            lambda: (r := next((x for x in d.state.live(Run) if x.lane == lane_id), None)) and r.stream and r
+        )
+        assert r2_live.driver is None and reduce.resident_lane(d.state[lane_id], r2_live) is False
+        assert reduce.can_steer(d.state, r2_live) is False
+        assert d.state[lane_id].driver == pi.DRIVER and d.state[lane_id].session == sid1
+        cc_argv, cc_body = cc_seen[-1]
+        assert "--resume" not in cc_argv and sid1 not in cc_argv
+        lead_len = int(cc_argv[len(hosts.PROFILES["session"]["prelude"])])
+        assert "projection" in json.loads(cc_body[lead_len:])
+        cc_go.write_text("go")
+        r2 = await wait_until(lambda: (r := d.state[r2_live.id]) and not r.open and r)
+        assert r2.outcome == "ok" and r2.session == "s-cc"
+        assert d.state[lane_id].session == sid1 and run.living(pid1)
+
+        # 3. Claude -> pi with first pi process still alive: ends old process, new session id, full prompt.
+        monkeypatch.setitem(hosts.PROFILES["role"], "owner", owner_pi)
+        d.submit("lane.asked", lane_id, {"text": "pi turn 3"})
+        seen_ids = {r1.id, r2.id}
+
+        def next_done(exclude: set[str]) -> Run | None:
+            return next((x for x in d.state.of(Run) if x.lane == lane_id and x.id not in exclude and not x.open), None)
+
+        r3 = await wait_until(lambda: next_done(seen_ids))
+        assert r3.outcome == "ok" and r3.driver == pi.DRIVER and r3.pid and r3.session
+        assert r3.pid != pid1 and r3.session not in (sid1, "s-cc")
+        res3 = r3.result or ""
+        assert "projection" in user_prompt(r3) and "resumed=False" in res3 and "hist=1" in res3
+        await wait_until(lambda: not run.living(pid1))
+
+        # 4. pi -> pi after switch still resumes the new process and session.
+        d.submit("lane.asked", lane_id, {"text": "pi turn 4"})
+        seen_ids.add(r3.id)
+        r4 = await wait_until(lambda: next_done(seen_ids))
+        assert r4.outcome == "ok" and r4.pid == r3.pid and r4.session == r3.session and "hist=2" in (r4.result or "")
+        assert "projection" not in user_prompt(r4)
+    finally:
+        await cleanup_daemon(d, home, lane_id)
 
 
 @pytest.mark.anyio
@@ -2960,6 +3053,74 @@ async def test_concurrent_local_pi_starts_prepare_role_packages_once(
         for p in (home / "runs").glob("*.pid"):
             if (pgid := run.read_pid(p)) is not None:
                 await pi.terminate_group(pgid, pi.ccu_pid(p.with_suffix(".jsonl")))
+
+
+@pytest.mark.anyio
+async def test_reattach_off_pin_ends_owned_idle_and_preserves_cancelled_and_active(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    home, _, _, _ = setup_fake_env(tmp_path, monkeypatch)
+    pkg_src = "git:github.com/org/pkg@0123456789abcdef0123456789abcdef01234567"
+    monkeypatch.setitem(
+        hosts.PROFILES,
+        "pi",
+        {**hosts.PROFILES["pi"], "local_packages": [pkg_src], "local_plugin_packages": [], "local_web_packages": []},
+    )
+    monkeypatch.setitem(hosts.PROFILES["role"], "research", {**hosts.PROFILES["role"]["research"], "checkout": False})
+    s = State()
+    s, _ = step(s, 1, "owner.said", "C1/1.0", {"text": "reattach check", "channel": "C1"})
+    s, _ = step(s, 2, "judge.answered", "ask-1", {"question": "route", "lane": "lane-pi"})
+    s, effs = step(s, 3, "task", "ask-1", {"brief": "check", "role": "research", "model": "pi:neon"})
+    eff = next(e for e in effs if e.kind == "run.start" and e.data["role"] == "research")
+    stream = home / "runs" / "3.0.jsonl"
+    stream.parent.mkdir(parents=True, exist_ok=True)
+    gate, sess_dir = stream.with_suffix(".pid"), tmp_path / "reattach-sess"
+    sess_dir.mkdir()
+    pi.write_atomic(
+        stream,
+        json.dumps({"type": "ccu.start", "driver": pi.DRIVER, "host": "local", "run": eff.data["run"]}) + "\n",
+        mode=0o600,
+    )
+    env = {**os.environ, "PI_CODING_AGENT_SESSION_DIR": str(sess_dir)}
+    argv = [pi.resolve_binary(local=True), "--mode", "rpc", "--session-dir", str(sess_dir)]
+    pgid = run.detach(argv, stream, b"", gate, env, fifo=True)
+    pi_pid: int | None = None
+    try:
+        resp = await run.pi_rpc(stream, "get_state", timeout=15.0, pgid=pgid, boot=True)
+        assert resp.get("success") and gate.exists()
+        pi_pid = pi.ccu_pid(stream) or pgid
+
+        real_verify = pi.verify_packages
+
+        async def cancel_verify(*_a: Any, **_kw: Any) -> None:
+            raise asyncio.CancelledError
+
+        monkeypatch.setattr(pi, "verify_packages", cancel_verify)
+        with pytest.raises(asyncio.CancelledError):
+            await run.start("3.0", eff, s)
+        assert run.living(pgid) and run.living(pi_pid) and gate.exists()
+
+        monkeypatch.setattr(pi, "verify_packages", real_verify)
+        real_state = run.pi_state
+
+        async def compacting_state(out_file: Path, *, timeout: float = 5.0, pgid: int | None = None) -> Any:
+            st = await real_state(out_file, timeout=timeout, pgid=pgid)
+            return None if st is None else {**st, "isCompacting": True}
+
+        monkeypatch.setattr(run, "pi_state", compacting_state)
+        k_act, _, d_act = await run.start("3.0", eff, s)
+        assert k_act == "run.ended" and d_act["outcome"] == "unstarted"
+        assert f"missing or stale pi package checkout: {pkg_src}" in d_act["result"]
+        assert run.living(pgid) and run.living(pi_pid) and gate.exists()
+
+        monkeypatch.setattr(run, "pi_state", real_state)
+        k_idle, _, d_idle = await run.start("3.0", eff, s)
+        assert k_idle == "run.ended" and d_idle["outcome"] == "unstarted"
+        assert f"missing or stale pi package checkout: {pkg_src}" in d_idle["result"]
+        await wait_until(lambda: not run.living(pgid) and not run.living(pi_pid))
+        assert not gate.exists()
+    finally:
+        await pi.terminate_group(pgid, pi_pid)
 
 
 _BROWSER_ARRIVAL_SCRIPT = r"""
