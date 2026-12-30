@@ -353,7 +353,8 @@ def command(
     if not forked and pi.is_pi(role, profile, model, task_model=task_model):
         pi.resolve_packages(profile)
         prov, mod = pi.resolve_model(role, profile, model, task_model=task_model)
-        return pi.pi_argv(prov, mod, effort, profile, resume=resume, local=local), rules.encode()
+        skills = pi_skills(role, profile, local=local)
+        return pi.pi_argv(prov, mod, effort, profile, resume=resume, skills=skills, local=local), rules.encode()
     cands = (task_model, profile["model"], src["model"], model) if forked else ()
     picked = next((m for m in cands if m and codex.is_codex(m)), task_model or profile["model"])
     if forked or codex.is_codex(picked):
@@ -449,9 +450,14 @@ async def pi_secrets(
     return {k: v for k in sorted(names) if (v := os.environ.get(k))} | extra_env
 
 
-def hook_packs(profile: Mapping[str, Any], *, is_pi: bool) -> str:
-    more = ("ccu@pi" if is_pi else str(PLUGIN),) if profile.get("plugin") else ()
+def hook_packs(profile: Mapping[str, Any], *, is_pi: bool, local: bool = True) -> str:
+    more = ("ccu@pi" if is_pi and not local else str(PLUGIN),) if profile.get("plugin") else ()
     return os.pathsep.join((*PROFILES["session"]["pi_packs" if is_pi else "packs"], *more))
+
+
+def pi_skills(role: str, profile: Mapping[str, Any], *, local: bool = True) -> tuple[Path, ...]:
+    want = local and role != "owner" and profile.get("plugin") and "voice/rules.md" in profile.get("voice", ())
+    return (PLUGIN / "skills" / "authoring-decisions",) if want else ()
 
 
 async def environment(
@@ -1222,8 +1228,9 @@ async def start_local_pi(
         pid = head.get("pi_pid") or pi.ccu_pid(stream) or read_pid(gate)
         return started_out(pid, head.get("model") or model_id, head.get("session"))
     sys_rules = role_rules(role, rules, repo=repo_name)
+    hooks = (hook_packs(profile, is_pi=True), str(PLUGIN.resolve()) if profile.get("plugin") else "")
     pi_cfg = (pi.mcp_flags(profile), pi.resolve_packages(profile), pi.resolve_args(profile), profile.get("args", ()))
-    cfg = pi.config_fingerprint(provider, model_id, effort, sys_rules, *pi_cfg, PROFILES["pi"].get("env", {}))
+    cfg = pi.config_fingerprint(provider, model_id, effort, sys_rules, *pi_cfg, hooks, PROFILES["pi"].get("env", {}))
     live_meta: dict[str, Any] | None = None
     events_only, prior_sent = False, None
     if is_res and bound is not None and lane_id is not None:
@@ -1316,14 +1323,8 @@ async def start_local_pi(
                         created.append(sys_file)
                     cleanup = [p for p in (sys_file, run_file) if p is not None]
                     cmd = pi.pi_argv(
-                        provider,
-                        model_id,
-                        effort,
-                        profile,
-                        session_dir=sess_dir,
-                        session_id=new_sid,
-                        resume=resume_arg,
-                        sys_file=sys_file,
+                        provider, model_id, effort, profile, session_dir=sess_dir, session_id=new_sid,
+                        resume=resume_arg, sys_file=sys_file, skills=pi_skills(role, profile),
                     )
                     guard_stopped(state, cur)
                     pgid = spawned_pgid = detach(
@@ -1501,7 +1502,7 @@ async def start(id: str, effect: Effect, state: State) -> Outcome:
                         got = json.loads(await output(*prep_cmd, stdin=json.dumps(payload)))
                         pi_env, ef, ad = PROFILES["pi"].get("env", {}), payload["env_file"], got["agent_dir"]
                         extra |= {"PI_CODING_AGENT_DIR": ad, "PI_CODING_AGENT_SESSION_DIR": got["sess_dir"]}
-                        extra["CAPT_HOOK_PACKS"] = hook_packs(profile, is_pi=True)
+                        extra["CAPT_HOOK_PACKS"] = hook_packs(profile, is_pi=True, local=False)
                         sdir = Path(got["sess_dir"]).parent / "steps" / head["step"]
                         fifo, w_pid = str(sdir / "rpc"), str(sdir / "pid")
                         argv += ["--append-system-prompt", str(sdir / "sys.md")] if lead else []
