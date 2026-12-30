@@ -230,14 +230,14 @@ async def test_simultaneous_drives_isolate_state_spend_holds_mail_faults_and_rea
         stream_writer.write(b"GET /stream?drive=drive-a HTTP/1.1\r\nHost: x\r\n\r\n")
         await stream_writer.drain()
         first = await frames(reader)
-        assert first["view"]["id"] == "drive-a"
-        assert all(w["id"] != db_task for w in first["view"]["work"])
+        assert first == {"seq": da.state.seq, "changed": False}
         db.submit("decide", db_ask, {"doc": QUESTION | {"title": "Beta only?"}})
         with pytest.raises(TimeoutError):
             await asyncio.wait_for(frames(reader), 0.15)
         da.submit("decide", da_ask, {"doc": QUESTION | {"title": "Alpha only?"}})
         second = await asyncio.wait_for(frames(reader), 1.0)
-        assert any(d and d.get("title") == "Alpha only?" for d in second["view"].get("decisions", {}).values())
+        assert second["seq"] == da.state.seq and second["changed"] is True
+        assert any(m["kind"] == "decide" and "Alpha only?" in m["text"] for m in second["moments"])
     finally:
         if stream_writer is not None:
             stream_writer.close()
@@ -374,9 +374,9 @@ async def test_scoped_reads_search_pause_authority_midnight_parity_and_indexed_p
         store.db.executemany("insert into events values(?,?,?,?,?,?)", ev_rows)
         store.db.executemany(log.INDEX, [(seq, f"\x1f{dr}\x1f", data) for seq, dr, _, _, _, data in ev_rows])
         store.db.execute("insert into outbox values('ask-20', '105.0', 'run.start', '{\"about\": \"task-20.w\", \"run\": \"run-20x\"}')")
-        store.persist("ask-10", State(), sa0, {}, full=True)
-        store.persist("ask-20", State(), sb0, {}, full=True)
-        store.persist("archive", State(), sarch0, {}, full=True)
+        store.of("ask-10").persist(State(), sa0, {}, full=True)
+        store.of("ask-20").persist(State(), sb0, {}, full=True)
+        store.of("archive").persist(State(), sarch0, {}, full=True)
         store.db.execute(log.DRIVE_META, ("archive", "inert", "true"))
     assert store.drives() == ["ask-10", "ask-20"] and store.paused("ask-20")
 
@@ -389,7 +389,7 @@ async def test_scoped_reads_search_pause_authority_midnight_parity_and_indexed_p
     # one_drive forbids inserting another drive's Lane or Ask.
     store.db.execute("begin immediate")
     with pytest.raises(sqlite3.IntegrityError, match="another drive"), store.db:
-        store.persist("ask-20", store.load("ask-20"), store.load("ask-20").put(store.load("ask-10")["lane-shared"]), {})
+        store.of("ask-20").persist(store.load("ask-20"), store.load("ask-20").put(store.load("ask-10")["lane-shared"]), {})
 
     # No full history scan on startup when reopening DriveLog and Drives.
     reopened = log.DriveLog(drives_db)
@@ -408,13 +408,13 @@ async def test_scoped_reads_search_pause_authority_midnight_parity_and_indexed_p
     # Paused drive ask-20 emits zero starts, wakes, or posts across started()/resume().
     drives.started()
     drives.resume()
-    assert started_effects == [] and reopened.pending("ask-20") == [] and reopened.deadlines("ask-20") == []
+    assert started_effects == [] and reopened.of("ask-20").pending() == [] and drives.daemons["ask-20"].timer is None
     assert "paused" in drives.answer({"drive": "ask-20", "kind": "lane.asked", "subject": "lane-other", "data": {"text": "blocked"}})["refused"]
 
     # Explicit drive.resumed clears the single Lane.paused authority and unpauses immediately.
     assert "seq" in drives.answer({"drive": "ask-20", "kind": "drive.resumed", "subject": "ask-20", "data": {}})
     assert not reopened.paused("ask-20") and reopened.load("ask-20")["lane-other"].paused is None
-    assert len(reopened.pending("ask-20", "run.start")) == 1
+    assert len(reopened.of("ask-20").pending("run.start")) == 1
 
     # Scoped reads: show, inbox, spend, log hits/misses (including short text and imported events with no lane).
     assert drives.answer({"drive": "ask-10", "kind": "show", "subject": "ask-11"})["id"] == "ask-11"
@@ -486,17 +486,14 @@ async def test_scoped_reads_search_pause_authority_midnight_parity_and_indexed_p
         assert web._load_drive_detail(sl_b, "ask-20", before_mid)["spend"]["usd"] == pytest.approx(ro_b_before["dollars"])
         got_b_after = web._load_drive_detail(sl_b, "ask-20", after_mid)["spend"]
         assert (got_b_after["usd"] if got_b_after else 0.0) == pytest.approx(ro_b_after["dollars"])
-        # Verify drive_work_rows uses indexed selection (subjects_work) and show LANE --list uses indexed selection.
+        # Verify show LANE --list uses indexed selection.
         traced: list[str] = []
         ro_store.db.set_trace_callback(traced.append)
         try:
-            sl.drive_work_rows()
             ro.read_db(ro_store.db, "show", "lane-shared", {"list": True}, now=before_mid, drive="ask-10")
         finally:
             ro_store.db.set_trace_callback(None)
-        work_sql = next(s for s in traced if "needs.node" in s)
         list_sql = next(s for s in traced if "$.lane" in s and "union" in s.lower())
-        assert any("subjects_work" in r[3] for r in ro_store.db.execute(f"explain query plan {work_sql}"))
         list_eqp = " ".join(r[3] for r in ro_store.db.execute(f"explain query plan {list_sql}"))
         assert "subjects_lane" in list_eqp and "subjects_ask" in list_eqp and "subjects_about" in list_eqp
     finally:
@@ -649,9 +646,9 @@ async def test_paused_writer_never_blocks_cli_or_dashboard_reads_on_selected_or_
                 assert code_a == 200 and json.loads(body_a)["name"] == "Before title"
                 assert code_b == 200 and json.loads(body_b)["name"] == "Other drive"
                 sse_seq_a, sse_a = sync_sse_first("/stream?drive=drive-a")
-                _, sse_b = sync_sse_first("/stream?drive=drive-b")
-                assert sse_seq_a == pre_seq_a and sse_a["view"]["name"] == "Before title"
-                assert sse_a["view"]["id"] == "drive-a" and sse_b["view"]["name"] == "Other drive"
+                sse_seq_b, sse_b = sync_sse_first("/stream?drive=drive-b")
+                assert sse_seq_a == pre_seq_a and sse_a == {"seq": pre_seq_a, "changed": False}
+                assert sse_seq_b == db.state.seq and sse_b == {"seq": db.state.seq, "changed": False}
             except BaseException as exc:
                 probe_err.append(exc)
             finally:
@@ -671,7 +668,7 @@ async def test_paused_writer_never_blocks_cli_or_dashboard_reads_on_selected_or_
         assert code_post == 200 and json.loads(body_post)["name"] == "After title"
         sse_seq_post, sse_post = await sse_first(port, "/stream?drive=drive-a")
         assert sse_seq_post == da.state.seq and sse_seq_post > pre_seq_a
-        assert sse_post["view"]["name"] == "After title"
+        assert sse_post == {"seq": da.state.seq, "changed": False}
     finally:
         release.set()
         await channel.close()
@@ -1428,20 +1425,19 @@ async def test_warm_box_release_carries_restarts_and_hands_off_within_drive_isol
     link_a, link_b = "https://acme.slack.com/archives/C1/p1", "https://acme.slack.com/archives/C2/p2"
     store = log.DriveLog(tmp_path / "drives.db")
     ask_a, ask_b = "ask-1", "ask-6"
-    sa, _ = store.append(ask_a, State(), 10.0, "owner.said", link_a, {"text": "drive a", "channel": "C1"})
+    sa, _ = store.of(ask_a).append(State(), 10.0, "owner.said", link_a, {"text": "drive a", "channel": "C1"})
     assert f"ask-{sa.seq}" == ask_a
-    sa, _ = store.append(ask_a, sa, 11.0, "judge.answered", ask_a, {"question": "route", "lane": "lane-a", "channel": "C1"})
-    sa, _ = store.append(ask_a, sa, 12.0, "task", ask_a, {"brief": "first", "role": "implement", "repo": "o/r"})
+    sa, _ = store.of(ask_a).append(sa, 11.0, "judge.answered", ask_a, {"question": "route", "lane": "lane-a", "channel": "C1"})
+    sa, _ = store.of(ask_a).append(sa, 12.0, "task", ask_a, {"brief": "first", "role": "implement", "repo": "o/r"})
     t1, r1 = f"task-{sa.seq}", f"run-{sa.seq}"
-    sa, _ = store.append(
-        ask_a, sa, 13.0, "run.started", r1, {"host": "bx_1", "workspace": "w-1", "stream": "/s/1.jsonl", "driver": pi.DRIVER}
+    sa, _ = store.of(ask_a).append(
     )
-    sa, _ = store.append(ask_a, sa, 20.0, "run.ended", r1, {"outcome": "ok", "session": "pi-sess-1", "head": "a" * 40})
+    sa, _ = store.of(ask_a).append(sa, 20.0, "run.ended", r1, {"outcome": "ok", "session": "pi-sess-1", "head": "a" * 40})
     assert sa[f"release-{r1}"].release_after == 20.0 + reduce.WARM_BOX
 
-    sb, _ = store.append(ask_b, State(), 21.0, "owner.said", link_b, {"text": "drive b", "channel": "C2"})
+    sb, _ = store.of(ask_b).append(State(), 21.0, "owner.said", link_b, {"text": "drive b", "channel": "C2"})
     assert f"ask-{sb.seq}" == ask_b
-    sb, _ = store.append(ask_b, sb, 22.0, "judge.answered", ask_b, {"question": "route", "lane": "lane-b", "channel": "C2"})
+    sb, _ = store.of(ask_b).append(sb, 22.0, "judge.answered", ask_b, {"question": "route", "lane": "lane-b", "channel": "C2"})
     store.db.close()
 
     reopened = log.DriveLog(tmp_path / "drives.db")
@@ -1545,13 +1541,13 @@ async def test_repeated_fault_and_explicit_problem_mail_mailbox_once_across_rest
             assert mail_a is not None
 
             da1.submit("no.such.kind", "x", {})
-            assert da1.state.defects == {fault: 1} and store1.pending("drive-a", "operator.tell") == []
+            assert da1.state.defects == {fault: 1} and store1.of("drive-a").pending("operator.tell") == []
 
             da1.submit("no.such.kind", "x", {})
             assert da1.state.defects == {fault: 2} and meta.META not in da1.state.subjects
-            assert len([e for e in store1.events("drive-a") if e.kind == "no.such.kind"]) == 2
+            assert len([e for e in store1.of("drive-a").events() if e.kind == "no.such.kind"]) == 2
             assert started == [] and judged == [] and sent == []
-            [queued] = store1.pending("drive-a", "operator.tell")
+            [queued] = store1.of("drive-a").pending("operator.tell")
             assert (queued[1].data["kind"], queued[1].data["mail"], queued[1].data["operator"]) == (
                 "fault",
                 mail_a,
@@ -1569,7 +1565,7 @@ async def test_repeated_fault_and_explicit_problem_mail_mailbox_once_across_rest
             await drain(drives2)
             da2 = drives2.daemons["drive-a"]
             assert len(sent) == 1 and sent[0][1]["operator"] == f"operator@{mail_a}"
-            assert store2.pending("drive-a", "operator.tell") == []
+            assert store2.of("drive-a").pending("operator.tell") == []
 
             da2.submit("no.such.kind", "x", {})
             da2.submit("no.such.kind", "x", {})
@@ -1591,7 +1587,7 @@ async def test_repeated_fault_and_explicit_problem_mail_mailbox_once_across_rest
         try:
             drives3.resume()
             await drain(drives3)
-            assert len(sent) == 1 and store3.pending("drive-a", "operator.tell") == []
+            assert len(sent) == 1 and store3.of("drive-a").pending("operator.tell") == []
 
             db3 = drives3.open("drive-b")
             db3.submit("lane.configured", "lane-b", {"channel": "C2"})
@@ -1632,7 +1628,7 @@ async def test_repeated_fault_and_explicit_problem_mail_mailbox_once_across_rest
         try:
             drives4.resume()
             await drain(drives4)
-            assert len(sent) == 3 and store4.pending("drive-b", "operator.tell") == []
+            assert len(sent) == 3 and store4.of("drive-b").pending("operator.tell") == []
         finally:
             await close_drives(drives4, store4)
     finally:
@@ -1683,41 +1679,38 @@ async def test_scoped_serve_entry_lock_reads_local_box_budgets_fault_mail_paused
     # Build multi-drive DriveLog directly with two active drives (distinct limits, daily spend, grant) + one paused drive.
     store = log.DriveLog(db_path)
     ask_a, ask_b, ask_p = "ask-2", "ask-8", "ask-12"
-    sa, _ = store.append(ask_a, State(), now_ts - 50, "lane.configured", "lane-a", {"channel": "C1"})
-    sa, _ = store.append(ask_a, sa, now_ts - 49, "lane.asked", "lane-a", {"text": "Alpha drive"})
+    sa, _ = store.of(ask_a).append(State(), now_ts - 50, "lane.configured", "lane-a", {"channel": "C1"})
+    sa, _ = store.of(ask_a).append(sa, now_ts - 49, "lane.asked", "lane-a", {"text": "Alpha drive"})
     assert f"ask-{sa.seq}" == ask_a
-    sa, out = store.append(ask_a, sa, now_ts - 48, "task", ask_a, {"brief": "alpha local", "role": "find"})
+    sa, out = store.of(ask_a).append(sa, now_ts - 48, "task", ask_a, {"brief": "alpha local", "role": "find"})
     task_a, run_a = f"task-{sa.seq}", f"run-{sa.seq}"
-    sa, _ = store.append(
-        ask_a, sa, now_ts - 47, "run.started", run_a,
+    sa, _ = store.of(ask_a).append(
         {"host": "local", "stream": str(tmp_path / "ra.jsonl"), "pid": 11},
         done=next(i for i, e in out if e.kind == "run.start"),
     )
-    sa, out = store.append(ask_a, sa, now_ts - 46, "task", ask_a, {"brief": "alpha paid", "role": "builder", "needs": {"node": "work"}})
+    sa, out = store.of(ask_a).append(sa, now_ts - 46, "task", ask_a, {"brief": "alpha paid", "role": "builder", "needs": {"node": "work"}})
     paid_a = f"run-{sa.seq}"
-    sa, _ = store.append(
-        ask_a, sa, now_ts - 45, "run.ended", paid_a, {"outcome": "ok", "dollars": 3.5},
+    sa, _ = store.of(ask_a).append(
         done=next(i for i, e in out if e.kind == "run.start"),
     )
 
-    sb, _ = store.append(ask_b, State(), now_ts - 40, "lane.configured", "lane-b", {"channel": "C2"})
-    sb, _ = store.append(ask_b, sb, now_ts - 39, "lane.asked", "lane-b", {"text": "Beta drive"})
+    sb, _ = store.of(ask_b).append(State(), now_ts - 40, "lane.configured", "lane-b", {"channel": "C2"})
+    sb, _ = store.of(ask_b).append(sb, now_ts - 39, "lane.asked", "lane-b", {"text": "Beta drive"})
     assert f"ask-{sb.seq}" == ask_b
-    sb, out = store.append(ask_b, sb, now_ts - 38, "task", ask_b, {"brief": "beta paid", "role": "builder", "needs": {"node": "work"}})
+    sb, out = store.of(ask_b).append(sb, now_ts - 38, "task", ask_b, {"brief": "beta paid", "role": "builder", "needs": {"node": "work"}})
     paid_b = f"run-{sb.seq}"
-    sb, _ = store.append(
-        ask_b, sb, now_ts - 37, "run.ended", paid_b, {"outcome": "ok", "dollars": 7.25},
+    sb, _ = store.of(ask_b).append(
         done=next(i for i, e in out if e.kind == "run.start"),
     )
 
-    sp, _ = store.append(ask_p, State(), now_ts - 30, "lane.configured", "lane-p", {"channel": "C3"})
-    sp, _ = store.append(ask_p, sp, now_ts - 29, "lane.asked", "lane-p", {"text": "Paused drive"})
+    sp, _ = store.of(ask_p).append(State(), now_ts - 30, "lane.configured", "lane-p", {"channel": "C3"})
+    sp, _ = store.of(ask_p).append(sp, now_ts - 29, "lane.asked", "lane-p", {"text": "Paused drive"})
     assert f"ask-{sp.seq}" == ask_p
-    sp, _ = store.append(ask_p, sp, now_ts - 28, "task", ask_p, {"brief": "paused pending start", "role": "builder"})
+    sp, _ = store.of(ask_p).append(sp, now_ts - 28, "task", ask_p, {"brief": "paused pending start", "role": "builder"})
     run_p = f"run-{sp.seq}"
-    sp, _ = store.append(ask_p, sp, now_ts - 27, "task", ask_p, {"brief": "paused deadline", "role": "builder", "at": 1.0})
-    sp, _ = store.append(ask_p, sp, now_ts - 26, "say", ask_p, {"doc": {"title": "Hold post", "blocks": [{"kind": "text", "text": "hold"}]}})
-    store.enqueue(ask_p, "lane.asked", "lane-p", {"text": "queued while paused", "frame": "fp-1"})
+    sp, _ = store.of(ask_p).append(sp, now_ts - 27, "task", ask_p, {"brief": "paused deadline", "role": "builder", "at": 1.0})
+    sp, _ = store.of(ask_p).append(sp, now_ts - 26, "say", ask_p, {"doc": {"title": "Hold post", "blocks": [{"kind": "text", "text": "hold"}]}})
+    store.of(ask_p).enqueue("lane.asked", "lane-p", {"text": "queued while paused", "frame": "fp-1"})
     store.pause(ask_p)
 
     day, day_wait = spend.today(now_ts, "UTC"), Wait(deadline=spend.bounds(now_ts, "UTC")[1])
@@ -1732,8 +1725,8 @@ async def test_scoped_serve_entry_lock_reads_local_box_budgets_fault_mail_paused
     sb_custom = sb.put(
         spend.Budget(id=BUDGET, wait=day_wait, ceilings={"0": 95.0, "1": 65.0, "2": 42.0, ask_b: 30.0}, drive=44.0, meta=0.0, meta_base=None, zone="UTC", scoped=True)
     )
-    store.persist(ask_a, sa, sa_custom, {})
-    store.persist(ask_b, sb, sb_custom, {})
+    store.of(ask_a).persist(sa, sa_custom, {})
+    store.of(ask_b).persist(sb, sb_custom, {})
     store.db.close()
 
     # Conflicting global [budget] in HOME / config.toml must NEVER overwrite per-drive budgets in scoped entry!
@@ -1857,7 +1850,7 @@ async def test_scoped_serve_entry_lock_reads_local_box_budgets_fault_mail_paused
         assert all(ev[0] != run_p for ev in events_seen["run.start"])
         assert events_seen["publish"] == []
         assert len(dr1.store.db.execute("select 1 from inbox where drive = ?", (ask_p,)).fetchall()) == 1
-        assert [e.kind for e in dr1.store.events(ask_p) if e.kind in ("daemon.started", "deadline.fired")] == []
+        assert [e.kind for e in dr1.store.of(ask_p).events() if e.kind in ("daemon.started", "deadline.fired")] == []
     finally:
         t1.cancel()
         with contextlib.suppress(asyncio.CancelledError):
@@ -1870,7 +1863,7 @@ async def test_scoped_serve_entry_lock_reads_local_box_budgets_fault_mail_paused
         sock = tmp_path / "ccu.sock"
         # No budget.configured appended on either start or reopen; grants not duplicated.
         for dr in (ask_a, ask_b):
-            assert [e for e in dr2.store.events(dr) if e.kind == "budget.configured"] == []
+            assert [e for e in dr2.store.of(dr).events() if e.kind == "budget.configured"] == []
         assert len(list(dr2.daemons[ask_a].state.of(spend.Raise))) == 1
         sc_a2 = await _unix_rpc(sock, {"drive": ask_a, "kind": "spend", "subject": ask_a})
         sc_b2 = await _unix_rpc(sock, {"drive": ask_b, "kind": "spend", "subject": ask_b})
@@ -1886,7 +1879,7 @@ async def test_scoped_serve_entry_lock_reads_local_box_budgets_fault_mail_paused
         # Paused drive STILL has zero activity across restart until explicit drive.resumed.
         assert all(ev[0] != run_p for ev in events_seen["run.start"])
         assert events_seen["publish"] == []
-        assert [e.kind for e in dr2.store.events(ask_p) if e.kind in ("daemon.started", "deadline.fired")] == []
+        assert [e.kind for e in dr2.store.of(ask_p).events() if e.kind in ("daemon.started", "deadline.fired")] == []
 
         res_unpause = await _unix_rpc(sock, {"drive": ask_p, "kind": "drive.resumed", "subject": ask_p, "data": {}})
         assert "seq" in res_unpause
@@ -1926,7 +1919,7 @@ async def test_scoped_serve_27fa940_pending_start_one_start_and_one_follow_acros
     store = log.DriveLog(db_path)
     store.db.execute("begin immediate")
     with store.db:
-        store.persist(drive_id, State(), st, {}, full=True)
+        store.of(drive_id).persist(State(), st, {}, full=True)
         store.db.execute("insert into outbox values(?,?,?,?)", (drive_id, "9.0", start_eff.kind, json.dumps(start_eff.data)))
     store.db.close()
 
@@ -1975,8 +1968,8 @@ async def test_scoped_serve_27fa940_pending_start_one_start_and_one_follow_acros
     try:
         await asyncio.wait_for(follow_hit.wait(), 5.0)
         assert starts == [run_id] and follows == [run_id]
-        assert dr1.store.pending(drive_id, "run.start") == []
-        assert len(dr1.store.pending(drive_id, "run.follow")) == 1
+        assert dr1.store.of(drive_id).pending("run.start") == []
+        assert len(dr1.store.of(drive_id).pending("run.follow")) == 1
     finally:
         t1.cancel()
         with contextlib.suppress(asyncio.CancelledError):
@@ -1988,9 +1981,9 @@ async def test_scoped_serve_27fa940_pending_start_one_start_and_one_follow_acros
     try:
         await asyncio.wait_for(follow_hit.wait(), 5.0)
         assert starts == [run_id] and follows == [run_id, run_id]
-        assert dr2.store.pending(drive_id, "run.start") == []
-        assert len(dr2.store.pending(drive_id, "run.follow")) == 1
-        assert [e.subject for e in dr2.store.events(drive_id) if e.kind == "run.started" and e.subject == run_id] == [run_id]
+        assert dr2.store.of(drive_id).pending("run.start") == []
+        assert len(dr2.store.of(drive_id).pending("run.follow")) == 1
+        assert [e.subject for e in dr2.store.of(drive_id).events() if e.kind == "run.started" and e.subject == run_id] == [run_id]
     finally:
         t2.cancel()
         with contextlib.suppress(asyncio.CancelledError):
@@ -2138,13 +2131,13 @@ def test_scoped_serve_subprocess_startup_read_and_durable_write_timings_and_no_h
         def seed_drive_log(db_p: Path) -> tuple[str, str, str]:
             st_db = log.DriveLog(db_p)
             a_id, b_id = "ask-2", "ask-5"
-            sa, _ = st_db.append(a_id, State(), 10.0, "lane.configured", "lane-a", {"channel": "C1"})
-            sa, _ = st_db.append(a_id, sa, 11.0, "lane.asked", "lane-a", {"text": "Alpha"})
+            sa, _ = st_db.of(a_id).append(State(), 10.0, "lane.configured", "lane-a", {"channel": "C1"})
+            sa, _ = st_db.of(a_id).append(sa, 11.0, "lane.asked", "lane-a", {"text": "Alpha"})
             assert f"ask-{sa.seq}" == a_id
-            sa, _ = st_db.append(a_id, sa, 12.0, "task", a_id, {"brief": "alpha work", "role": "builder"})
+            sa, _ = st_db.of(a_id).append(sa, 12.0, "task", a_id, {"brief": "alpha work", "role": "builder"})
             t_id = f"task-{sa.seq}"
-            sb, _ = st_db.append(b_id, State(), 13.0, "lane.configured", "lane-b", {"channel": "C2"})
-            sb, _ = st_db.append(b_id, sb, 14.0, "lane.asked", "lane-b", {"text": "Beta"})
+            sb, _ = st_db.of(b_id).append(State(), 13.0, "lane.configured", "lane-b", {"channel": "C2"})
+            sb, _ = st_db.of(b_id).append(sb, 14.0, "lane.asked", "lane-b", {"text": "Beta"})
             assert f"ask-{sb.seq}" == b_id
             st_db.db.close()
             return a_id, t_id, b_id
@@ -2701,16 +2694,18 @@ async def test_joined_answers_option_identity_nested_ask_shell_token_undo_and_sc
         assert m_tok is not None
         shell_token = m_tok.group(1)
 
-        # Open scoped SSE streams on both drive-a and drive-b.
+        # Open scoped SSE streams on both drive-a and drive-b, and load drive-a detail.
         ra, wa, bufa, snapa = await open_sse(port, "/stream?drive=drive-a")
         rb, wb, bufb, _ = await open_sse(port, "/stream?drive=drive-b")
         try:
-            dec_view = next(d for d in snapa["view"]["decisions"] if d["id"] == dec_id)
+            assert snapa == {"seq": da.state.seq, "changed": False}
+            det0 = json.loads((await http_get(port, "/api/drives/drive-a"))[1])
+            dec_view = next(d for d in det0["decisions"] if d["id"] == dec_id)
             opts = dec_view["options"]
             assert len(opts) == 2 and opts[0]["label"] == opts[1]["label"] == "Proceed" and opts[0]["id"] != opts[1]["id"]
-            dec_ids = [d["id"] for d in snapa["view"]["decisions"]]
+            dec_ids = [d["id"] for d in det0["decisions"]]
             assert dec_id in dec_ids and app_id not in dec_ids and pq_id not in dec_ids
-            assert [a["approval"] for a in snapa["view"]["approvals"]] == [app_id]
+            assert [a["approval"] for a in det0["approvals"]] == [app_id]
             rev = dec_view["revision"]
             second_opt = opts[1]["id"]
 
@@ -2748,10 +2743,11 @@ async def test_joined_answers_option_identity_nested_ask_shell_token_undo_and_sc
             # Scoped stream change reaches drive-a board after answer, NOT drive-b; receipt is NOT delivered yet.
             ch.flush()
             delta_ans = await next_sse(ra, bufa)
-            assert delta_ans["view"]["decisions"][dec_id] is None
-            assert delta_ans["view"]["past_decisions"][dec_id]["answer"] == "Proceed"
-            assert delta_ans["view"]["past_decisions"][dec_id]["answer_seq"] == seq1
-            assert delta_ans["view"]["past_decisions"][dec_id]["delivered_at"] is None
+            assert delta_ans["changed"] is True and delta_ans["seq"] == da.state.seq
+            det_ans = json.loads((await http_get(port, "/api/drives/drive-a"))[1])
+            assert all(d["id"] != dec_id for d in det_ans["decisions"])
+            past_ans = next(p for p in det_ans["past_decisions"] if p["id"] == dec_id)
+            assert past_ans["answer"] == "Proceed" and past_ans["answer_seq"] == seq1 and past_ans["delivered_at"] is None
             with pytest.raises(TimeoutError):
                 await asyncio.wait_for(rb.read(1), 0.05)
 
@@ -2772,7 +2768,7 @@ async def test_joined_answers_option_identity_nested_ask_shell_token_undo_and_sc
             assert web.delivered_at(da.state, da.state[dec_id]) == del1_at
             ch.flush()
             delta_del = await next_sse(ra, bufa)
-            assert delta_del["view"]["past_decisions"][dec_id]["delivered_at"] == del1_at
+            assert delta_del["changed"] is True
             code_dd, body_dd = await http_get(port, "/api/drives/drive-a")
             assert code_dd == 200
             past_row = next(p for p in json.loads(body_dd)["past_decisions"] if p["id"] == dec_id)
@@ -2787,7 +2783,10 @@ async def test_joined_answers_option_identity_nested_ask_shell_token_undo_and_sc
             assert c_u == 200 and da.state[dec_id].open and da.state[dec_id].answer is None
             ch.flush()
             delta_undo = await next_sse(ra, bufa)
-            assert delta_undo["view"]["decisions"][dec_id]["id"] == dec_id and delta_undo["view"]["past_decisions"][dec_id] is None
+            assert delta_undo["changed"] is True and delta_undo["seq"] == da.state.seq
+            det_undo = json.loads((await http_get(port, "/api/drives/drive-a"))[1])
+            assert any(d["id"] == dec_id for d in det_undo["decisions"])
+            assert all(p["id"] != dec_id for p in det_undo["past_decisions"])
             with pytest.raises(TimeoutError):
                 await asyncio.wait_for(rb.read(1), 0.05)
 
@@ -3094,8 +3093,7 @@ async def test_pre_transfer_legacy_worker_calls_without_drive_through_adoption(
                     dr = ask_b if ("lane-b" in raw_data or ask_b in raw_data or rem_run in raw_data) else ask_a
                     carried_store.db.execute("insert into outbox values(?,?,?,?)", (dr, oid, kind, raw_data))
                 for dr, subs in subs_by.items():
-                    carried_store.persist(
-                        dr, State(), reduce.sync_lanes(State(), replace(State().put(*subs), seq=st_leg.seq)), {}, full=True
+                    carried_store.of(dr).persist(
                     )
         finally:
             legacy_ro.db.close()
@@ -3356,7 +3354,8 @@ async def test_context_ingestion_scopes_additions_removals_and_wakeups_to_owning
         assert {r.id for r in db.state.of(Record)} == {"proj-b/CH01", "proj-b/RL001"}
         assert {r.id for r in db.state.of(Ruling)} == {"ruling-proj-b/RL001"}
         assert [ln for ln, _ in woke] == ["lane-a"]
-        assert store.owner("proj-a/RL001") == "drive-a" and store.owner("proj-b/RL001") == "drive-b"
+        assert store.subject_drives("proj-a/RL001") == [("drive-a", "Record")]
+        assert store.subject_drives("proj-b/RL001") == [("drive-b", "Record")]
 
         # Actual live merge ingestion: webhook.deliver -> context.merged -> context.read -> context.indexed.
         for d in (da, db):
@@ -3382,8 +3381,8 @@ async def test_context_ingestion_scopes_additions_removals_and_wakeups_to_owning
         assert {r.id for r in db.state.of(Record)} == {"proj-b/RL001", "proj-b/DV-lane-b-01"}
         assert db.state["proj-b/DV-lane-b-01"].wait == until("lane-b")
         assert [ln for ln, _ in woke] == ["lane-b"]
-        idx_a = [e for e in store.events("drive-a") if e.kind == "context.indexed"][-1].data
-        idx_b = [e for e in store.events("drive-b") if e.kind == "context.indexed"][-1].data
+        idx_a = [e for e in store.of("drive-a").events() if e.kind == "context.indexed"][-1].data
+        idx_b = [e for e in store.of("drive-b").events() if e.kind == "context.indexed"][-1].data
         assert [r["id"] for r in idx_a["records"]] == ["proj-a/CH02"] and idx_a["removed"] == []
         assert [r["id"] for r in idx_b["records"]] == ["proj-b/DV-lane-b-01"]
         assert idx_b["removed"] == ["context/proj-b/plans/CH01-b.md"]
@@ -3391,7 +3390,7 @@ async def test_context_ingestion_scopes_additions_removals_and_wakeups_to_owning
         # one_drive remains enforced: saving drive-a's Record into drive-b still aborts.
         store.db.execute("begin immediate")
         with pytest.raises(sqlite3.IntegrityError, match="another drive"), store.db:
-            store.persist("drive-b", db.state, db.state.put(da.state["proj-a/RL001"]), {})
+            store.of("drive-b").persist(db.state, db.state.put(da.state["proj-a/RL001"]), {})
     finally:
         for d in drives.daemons.values():
             if d.timer is not None:
@@ -3544,10 +3543,10 @@ async def test_scoped_serve_reloads_coordinator_sent_state_per_drive_across_rest
 
     now_ts, db_path = _time.time(), tmp_path / "log.db"
     store = log.DriveLog(db_path)
-    sa, _ = store.append("drive-a", State(), now_ts - 20, "budget.configured", BUDGET, DEFAULT | {"scoped": True})
-    sa, _ = store.append("drive-a", sa, now_ts - 19, "lane.configured", "lane-a", {"channel": "C1"})
-    sb, _ = store.append("drive-b", State(), now_ts - 20, "budget.configured", BUDGET, DEFAULT | {"scoped": True})
-    sb, _ = store.append("drive-b", sb, now_ts - 19, "lane.configured", "lane-b", {"channel": "C2"})
+    sa, _ = store.of("drive-a").append(State(), now_ts - 20, "budget.configured", BUDGET, DEFAULT | {"scoped": True})
+    sa, _ = store.of("drive-a").append(sa, now_ts - 19, "lane.configured", "lane-a", {"channel": "C1"})
+    sb, _ = store.of("drive-b").append(State(), now_ts - 20, "budget.configured", BUDGET, DEFAULT | {"scoped": True})
+    sb, _ = store.of("drive-b").append(sb, now_ts - 19, "lane.configured", "lane-b", {"channel": "C2"})
     store.db.close()
     (tmp_path / "config.toml").write_text('owner = "U1"\n')
 
@@ -3612,7 +3611,7 @@ async def test_scoped_serve_reloads_coordinator_sent_state_per_drive_across_rest
     # Colliding foreign sent rows + global SENT poison must not cross drives across restart.
     raw_store = log.DriveLog(db_path)
     try:
-        sent_b = raw_store.sent("drive-b")["lane-b"]
+        sent_b = raw_store.of("drive-b").sent()["lane-b"]
         raw_store.db.execute(
             "insert or replace into state values (?, ?, ?)",
             ("drive-b", "sent:lane-a", json.dumps(log.enc(("run-wrong", {"brief": "foreign-b"})))),
@@ -3723,9 +3722,9 @@ async def test_committed_listener_checkpoints_and_single_transport_sock_across_d
     )
     store.db.execute("begin immediate")
     with store.db:
-        store.persist("ask-10", State(), sa, {}, full=True)
-        store.persist("ask-20", State(), sb, {}, full=True)
-        store.persist("ask-30", State(), sc, {}, full=True)
+        store.of("ask-10").persist(State(), sa, {}, full=True)
+        store.of("ask-20").persist(State(), sb, {}, full=True)
+        store.of("ask-30").persist(State(), sc, {}, full=True)
         store.db.executemany(
             "insert into outbox values(?,?,?,?)",
             [
@@ -3990,11 +3989,10 @@ async def test_paused_and_active_pending_actions_drain_once_across_restart(tmp_p
     store = log.DriveLog(drives_path)
     store.db.execute("begin immediate")
     with store.db:
-        store.persist("ask-a", State(), reduce.sync_lanes(State(), State().put(lanes["ask-a"], asks["ask-a"])), {}, full=True)
-        store.persist("ask-b", State(), reduce.sync_lanes(State(), State().put(lanes["ask-b"], asks["ask-b"], rec_b)), {}, full=True)
-        store.persist("ask-c", State(), reduce.sync_lanes(State(), State().put(lanes["ask-c"], asks["ask-c"])), {}, full=True)
-        store.persist(
-            "ask-meta",
+        store.of("ask-a").persist(State(), reduce.sync_lanes(State(), State().put(lanes["ask-a"], asks["ask-a"])), {}, full=True)
+        store.of("ask-b").persist(State(), reduce.sync_lanes(State(), State().put(lanes["ask-b"], asks["ask-b"], rec_b)), {}, full=True)
+        store.of("ask-c").persist(State(), reduce.sync_lanes(State(), State().put(lanes["ask-c"], asks["ask-c"])), {}, full=True)
+        store.of("ask-meta").persist(
             State(),
             reduce.sync_lanes(State(), State().put(lanes["ask-meta"], asks["ask-meta"], run_stopped, rel_stopped)),
             {},
@@ -4002,12 +4000,12 @@ async def test_paused_and_active_pending_actions_drain_once_across_restart(tmp_p
         )
     st_m = store.load("ask-meta")
     for i in range(4):
-        st_m, _ = store.append("ask-meta", st_m, 20.0 + i, "config.merged", "acme/config", {"base": "main"})
-    st_a, out = store.append("ask-a", store.load("ask-a"), 30.0, "lane.configured", "lane-a", {"context": "acme/docs:context/alpha-2"})
+        st_m, _ = store.of("ask-meta").append(st_m, 20.0 + i, "config.merged", "acme/config", {"base": "main"})
+    st_a, out = store.of("ask-a").append(store.load("ask-a"), 30.0, "lane.configured", "lane-a", {"context": "acme/docs:context/alpha-2"})
     ctx_lane_id = out[0][0]
-    st_b, out = store.append("ask-b", store.load("ask-b"), 31.0, "context.merged", "acme/docs", {"commit": "c42", "number": 42})
+    st_b, out = store.of("ask-b").append(store.load("ask-b"), 31.0, "context.merged", "acme/docs", {"commit": "c42", "number": 42})
     ctx_pr_id = out[0][0]
-    st_c, out = store.append("ask-c", store.load("ask-c"), 32.0, "context.merged", "acme/sole", {"commit": "c77"})
+    st_c, out = store.of("ask-c").append(store.load("ask-c"), 32.0, "context.merged", "acme/sole", {"commit": "c77"})
     ctx_sole_id = out[0][0]
     store.db.execute(
         "insert into outbox values(?,?,?,?)",
@@ -4059,7 +4057,7 @@ async def test_paused_and_active_pending_actions_drain_once_across_restart(tmp_p
     st1 = log.DriveLog(drives_path)
     dr1 = Drives(st1, execs, now=lambda: 50.0)
     try:
-        assert st1.pending("ask-meta") == []
+        assert st1.of("ask-meta").pending() == []
         dr1.started()
         dr1.resume()
         await drain(dr1)
@@ -4089,7 +4087,7 @@ async def test_paused_and_active_pending_actions_drain_once_across_restart(tmp_p
     try:
         dr3.resume()
         await drain(dr3)
-        assert len(ran) == 8 and all(st3.pending(d) == [] for d in st3.drives())
+        assert len(ran) == 8 and all(st3.of(d).pending() == [] for d in st3.drives())
     finally:
         await close_drives(dr3, st3)
 
@@ -4101,20 +4099,20 @@ def test_drive_search_indexes_on_append_without_fill_and_isolates_drives(tmp_pat
     store = log.DriveLog(drives_path)
     try:
         ask_a, ask_b = "ask-2", "ask-4"
-        sa, _ = store.append(ask_a, State(), 10.0, "lane.configured", "lane-a", {"channel": "C1"})
-        sa, _ = store.append(ask_a, sa, 12.0, "owner.said", "C1/1", {"text": "alpha", "channel": "C1"})
+        sa, _ = store.of(ask_a).append(State(), 10.0, "lane.configured", "lane-a", {"channel": "C1"})
+        sa, _ = store.of(ask_a).append(sa, 12.0, "owner.said", "C1/1", {"text": "alpha", "channel": "C1"})
         assert f"ask-{sa.seq}" == ask_a
-        sb, _ = store.append(ask_b, State(), 11.0, "lane.configured", "lane-b", {"channel": "C2"})
-        sb, _ = store.append(ask_b, sb, 13.0, "owner.said", "C2/1", {"text": "beta", "channel": "C2"})
+        sb, _ = store.of(ask_b).append(State(), 11.0, "lane.configured", "lane-b", {"channel": "C2"})
+        sb, _ = store.of(ask_b).append(sb, 13.0, "owner.said", "C2/1", {"text": "beta", "channel": "C2"})
         assert f"ask-{sb.seq}" == ask_b
         want_a: list[int] = []
         for i in range(6):
-            sa, _ = store.append(ask_a, sa, 20.0 + i, "ruling", "lane-a", {"words": f"needle-token alpha-{i}"})
+            sa, _ = store.of(ask_a).append(sa, 20.0 + i, "ruling", "lane-a", {"words": f"needle-token alpha-{i}"})
             want_a.append(sa.seq)
-        sb, _ = store.append(ask_b, sb, 30.0, "ruling", "lane-b", {"words": "needle-token beta-only"})
+        sb, _ = store.of(ask_b).append(sb, 30.0, "ruling", "lane-b", {"words": "needle-token beta-only"})
         assert store.db.execute("select count(*) from state where key = 'search.below'").fetchone()[0] == 0
 
-        sl_hits = [e.seq for e in store.search(ask_a, ask_a, "needle-token", "1", 0, 10**9, 50)]
+        sl_hits = [e.seq for e in store.of(ask_a).search(ask_a, "needle-token", "1", 0, 10**9, 50)]
         ro_hits = [e["seq"] for e in ro.read_request(drives_path, "log", "", {"text": "needle-token"}, drive=ask_a)["events"]]
         lim_hits = [e["seq"] for e in ro.read_request(drives_path, "log", "", {"text": "needle-token", "limit": 3}, drive=ask_a)["events"]]
         case_miss = ro.read_request(drives_path, "log", "", {"text": "NEEDLE-TOKEN"}, drive=ask_a)["events"]
@@ -4135,15 +4133,15 @@ async def test_scoped_serve_new_drive_create_start_once_and_reopen(
 
     db_path, ask_a = tmp_path / "log.db", "ask-2"
     store = log.DriveLog(db_path)
-    st, _ = store.append(ask_a, State(), 1.0, "lane.configured", "lane-a", {"channel": "C1"})
-    st, out = store.append(ask_a, st, 2.0, "lane.asked", "lane-a", {"text": "Existing work"})
+    st, _ = store.of(ask_a).append(State(), 1.0, "lane.configured", "lane-a", {"channel": "C1"})
+    st, out = store.of(ask_a).append(st, 2.0, "lane.asked", "lane-a", {"text": "Existing work"})
     assert f"ask-{st.seq}" == ask_a
     out_id, run_a = next((i, e.data["run"]) for i, e in out if e.kind == "run.start")
-    st, _ = store.append(ask_a, st, 3.0, "run.started", run_a, {"stream": "/s/a.jsonl", "pid": 1}, done=out_id)
-    st, _ = store.append(ask_a, st, 4.0, "run.ended", run_a, {"outcome": "ok"})
+    st, _ = store.of(ask_a).append(st, 3.0, "run.started", run_a, {"stream": "/s/a.jsonl", "pid": 1}, done=out_id)
+    st, _ = store.of(ask_a).append(st, 4.0, "run.ended", run_a, {"outcome": "ok"})
     store.db.execute("begin immediate")
     with store.db:
-        store.persist("archive", State(), replace(State().put(Lane(id="lane-archived", wait=None, channel="C9")), seq=st.seq), {}, full=True)
+        store.of("archive").persist(State(), replace(State().put(Lane(id="lane-archived", wait=None, channel="C9")), seq=st.seq), {}, full=True)
         store.db.execute(log.DRIVE_META, ("archive", "inert", "true"))
     store.db.close()
 
@@ -4215,7 +4213,7 @@ async def test_scoped_serve_new_drive_create_start_once_and_reopen(
         await asyncio.wait_for(follow_hit.wait(), 5.0)
         new_run = next(r.id for r in dr1.daemons["lane-new"].state.live(Run) if r.about == new_task)
         assert starts == [new_run] and follows == [new_run]
-        assert dr1.store.pending("lane-new", "run.start") == [] and len(dr1.store.pending("lane-new", "run.follow")) == 1
+        assert dr1.store.of("lane-new").pending("run.start") == [] and len(dr1.store.of("lane-new").pending("run.follow")) == 1
 
         assert (await _unix_rpc(sock, {"kind": "show", "subject": new_ask})) == {"refused": "drive id is required"}
         assert (await _unix_rpc(sock, {"drive": "ghost", "kind": "show", "subject": ""})) == {"refused": "unknown drive ghost"}
@@ -4261,8 +4259,8 @@ async def test_scoped_serve_new_drive_create_start_once_and_reopen(
         assert sorted(dr2.store.drives()) == sorted([ask_a, "lane-new"])
         assert sorted(dr2.daemons) == sorted([ask_a, "lane-new"])
         assert starts == [new_run] and follows == [new_run, new_run]
-        assert [e.subject for e in dr2.store.events("lane-new") if e.kind == "run.started" and e.subject == new_run] == [new_run]
-        assert dr2.store.pending("lane-new", "run.start") == [] and len(dr2.store.pending("lane-new", "run.follow")) == 1
+        assert [e.subject for e in dr2.store.of("lane-new").events() if e.kind == "run.started" and e.subject == new_run] == [new_run]
+        assert dr2.store.of("lane-new").pending("run.start") == [] and len(dr2.store.of("lane-new").pending("run.follow")) == 1
         r_re = await run_cli(["lane", "lane-new", "--brief", "phase 2"], env={"CCU_DRIVE": "lane-new"})
         assert r_re.exit_code == 0 and json.loads(r_re.output)["drive"] == "lane-new", r_re.output
         r_dup = await run_cli(["drive", "check", "lane-new", str(defn_path)], env={"CCU_DRIVE": "lane-new"})
@@ -4308,7 +4306,7 @@ async def test_joined_new_drive_intake_atomic_allocation_and_shared_cci_mailbox(
     store.db.execute("begin immediate")
     with store.db:
         store.db.execute("insert into events values(2, 'ask-2', 10.0, 'lane.asked', 'lane-a', '{}')")
-        store.persist("ask-2", State(), st, {}, full=True)
+        store.of("ask-2").persist(State(), st, {}, full=True)
         store.db.executemany(
             "insert into outbox values(?,?,?,?)",
             [
@@ -4642,14 +4640,14 @@ async def test_cross_drive_ruling_citations_link_to_inert_archive_across_reopen(
     )
     drives_db = tmp_path / "drives.db"
     store = log.DriveLog(drives_db)
-    store.persist("ask-10", State(), State().put(lane_a, ask10, dec10, page10, task10), {}, full=True)
+    store.of("ask-10").persist(State(), State().put(lane_a, ask10, dec10, page10, task10), {}, full=True)
     st_b = State().put(lane_b, ask20)
-    store.persist("ask-20", State(), st_b, {}, full=True)
-    st_b, _ = store.append("ask-20", st_b, 1.0, "ruling", "lane-b", {"words": "Keep alpha frozen", "source": "ask-20"})
-    st_b, _ = store.append("ask-20", st_b, 2.0, "ruling", "shared-policy", {"words": "Explicitly placed in B", "source": "s2"})
-    st_b, _ = store.append("ask-20", st_b, 3.0, "ruling", "lane-b", {"words": "Uncited beta rule", "source": "ask-20"})
-    store.persist("ask-30", State(), State(seq=st_b.seq).put(lane_c, ask30), {}, full=True)
-    store.persist("archive", State(), State(seq=st_b.seq).put(st_b["ruling-1"], st_b["ruling-2"]), {}, full=True)
+    store.of("ask-20").persist(State(), st_b, {}, full=True)
+    st_b, _ = store.of("ask-20").append(st_b, 1.0, "ruling", "lane-b", {"words": "Keep alpha frozen", "source": "ask-20"})
+    st_b, _ = store.of("ask-20").append(st_b, 2.0, "ruling", "shared-policy", {"words": "Explicitly placed in B", "source": "s2"})
+    st_b, _ = store.of("ask-20").append(st_b, 3.0, "ruling", "lane-b", {"words": "Uncited beta rule", "source": "ask-20"})
+    store.of("ask-30").persist(State(), State(seq=st_b.seq).put(lane_c, ask30), {}, full=True)
+    store.of("archive").persist(State(), State(seq=st_b.seq).put(st_b["ruling-1"], st_b["ruling-2"]), {}, full=True)
     store.db.execute(log.DRIVE_META, ("archive", "inert", "true"))
     store.db.executemany(
         "insert into refs values(?,?,?,?)",
@@ -4669,8 +4667,8 @@ async def test_cross_drive_ruling_citations_link_to_inert_archive_across_reopen(
     port = int(url.rsplit(":", 1)[1].rstrip("/"))
     try:
         # Original event ownership and explicit placements are preserved; uncited ruling is not archived.
-        assert [e.seq for e in reopened.events("ask-20") if e.kind == "ruling"] == [1, 2, 3]
-        assert [e.seq for e in reopened.events("archive") if e.kind == "ruling"] == []
+        assert [e.seq for e in reopened.of("ask-20").events() if e.kind == "ruling"] == [1, 2, 3]
+        assert [e.seq for e in reopened.of("archive").events() if e.kind == "ruling"] == []
         assert {"ruling-1", "ruling-2", "ruling-3"} <= set(reopened.load("ask-20").subjects)
         assert {"ruling-1", "ruling-2"} <= set(reopened.load("archive").subjects)
         assert "ruling-3" not in reopened.load("archive").subjects
@@ -4688,7 +4686,7 @@ async def test_cross_drive_ruling_citations_link_to_inert_archive_across_reopen(
         assert not ({"ruling-1", "ruling-2", "ruling-3"} & set(s_a.subjects))
         assert run.projection(s_a, "lane-a")["rulings"] == []
         assert run.projection(s_a, "task-10")["rulings"] == []
-        assert reopened.archived_citations("ask-30") == {}
+        assert reopened.of("ask-30").archived_citations() == {}
 
         # Live changes in the owning drive never leak into the frozen archived citation.
         drives.daemons["ask-20"].submit("ruling", "lane-b", {"words": "Updated live beta", "supersedes": "ruling-1"})
@@ -4733,11 +4731,9 @@ async def test_cross_drive_ruling_citations_link_to_inert_archive_across_reopen(
         assert (await http_get(port, "/api/drives/ask-30/citations/ruling-1"))[0] == 404
         assert (await http_get(port, "/api/drives/ask-10/citations/ruling-3"))[0] == 404
 
-        # Scoped /stream emits drive_detail with archived citation links; legacy /api/item is retired.
+        # Scoped /stream emits notify frame; legacy /api/item is retired.
         _, sse_a = await sse_first(port, "/stream?drive=ask-10")
-        sse_dec = next(d for d in sse_a["view"]["decisions"] if d["id"] == "dec-10")
-        assert sse_dec["links"] == {"ruling-1": "/api/drives/ask-10/citations/ruling-1"}
-        assert sse_dec["page_content_url"] == page_url
+        assert sse_a == {"seq": drives.daemons["ask-10"].state.seq, "changed": False}
         assert (await http_get(port, "/api/item/ruling-2?drive=ask-10", {"X-CCU-Token": channel.token}))[0] == 404
     finally:
         await channel.close()
@@ -4874,22 +4870,20 @@ async def test_scoped_serve_new_drive_configured_limits_budget_shared_slots_and_
         Lane(id="lane-a", wait=None, channel="C1", asks=frozenset({ask_a})),
         Ask(id=ask_a, wait=OWNER, words="Carried alpha", source="C1/10.0", lane="lane-a"),
     )
-    store.persist(ask_a, State(), st_a, {}, full=True)
-    st_a, out = store.append(ask_a, st_a, now_ts - 48, "task", ask_a, {"brief": "alpha local", "role": "find"})
+    store.of(ask_a).persist(State(), st_a, {}, full=True)
+    st_a, out = store.of(ask_a).append(st_a, now_ts - 48, "task", ask_a, {"brief": "alpha local", "role": "find"})
     run_a = f"run-{st_a.seq}"
-    st_a, _ = store.append(
-        ask_a, st_a, now_ts - 47, "run.started", run_a,
+    st_a, _ = store.of(ask_a).append(
         {"host": "local", "stream": str(tmp_path / "ra.jsonl"), "pid": 11},
         done=next(i for i, e in out if e.kind == "run.start"),
     )
-    st_a, out = store.append(ask_a, st_a, now_ts - 46, "task", ask_a, {"brief": "alpha paid", "role": "builder", "needs": {"node": "work"}})
-    st_a, out = store.append(
-        ask_a, st_a, now_ts - 45, "run.ended", f"run-{st_a.seq}", {"outcome": "ok", "dollars": 4.0},
+    st_a, out = store.of(ask_a).append(st_a, now_ts - 46, "task", ask_a, {"brief": "alpha paid", "role": "builder", "needs": {"node": "work"}})
+    st_a, out = store.of(ask_a).append(
         done=next(i for i, e in out if e.kind == "run.start"),
     )
     for oid, eff in out:
         if eff.kind == "run.start":
-            st_a, _ = store.append(ask_a, st_a, now_ts - 44, "run.ended", eff.data["run"], {"outcome": "ok"}, done=oid)
+            st_a, _ = store.of(ask_a).append(st_a, now_ts - 44, "run.ended", eff.data["run"], {"outcome": "ok"}, done=oid)
 
     st_p = State(seq=20).put(
         spend.Budget(
@@ -4900,8 +4894,8 @@ async def test_scoped_serve_new_drive_configured_limits_budget_shared_slots_and_
         Lane(id="lane-p", wait=None, channel="C3", asks=frozenset({ask_p})),
         Ask(id=ask_p, wait=OWNER, words="Carried paused", source="C3/20.0", lane="lane-p"),
     )
-    store.persist(ask_p, State(), st_p, {}, full=True)
-    st_p, _ = store.append(ask_p, st_p, now_ts - 28, "task", ask_p, {"brief": "paused work", "role": "builder"})
+    store.of(ask_p).persist(State(), st_p, {}, full=True)
+    st_p, _ = store.of(ask_p).append(st_p, now_ts - 28, "task", ask_p, {"brief": "paused work", "role": "builder"})
     run_p = f"run-{st_p.seq}"
     store.pause(ask_p)
     store.db.close()
@@ -4974,7 +4968,7 @@ async def test_scoped_serve_new_drive_configured_limits_budget_shared_slots_and_
     try:
         sock = tmp_path / "ccu.sock"
         assert dr1.daemons[ask_a].state[BUDGET].caps == 2 and dr1.daemons[ask_a].state[BUDGET].drive == 22.0
-        assert [e for e in dr1.store.events(ask_a) if e.kind == "budget.configured"] == []
+        assert [e for e in dr1.store.of(ask_a).events() if e.kind == "budget.configured"] == []
         assert all(rid != run_p for _, _, rid in starts)
 
         r_cfg = await run_cli(["lane", "lane-new", "--brief", "Synthetic limits"])
@@ -4984,7 +4978,7 @@ async def test_scoped_serve_new_drive_configured_limits_budget_shared_slots_and_
         assert (b_new.meta, b_new.meta_base) == (0.0, None)
         assert (b_new.caps, b_new.job_caps, b_new.drive, b_new.long_run_hours, b_new.zone) == (5, 4, 18.0, 6.5, "America/Los_Angeles")
         assert b_new.ceilings == {"0": 90.0, "1": 45.0, "2": 24.0} and b_new.repo_caps == {"acme/cap-repo": {"agents": 4}}
-        assert len([e for e in dr1.store.events("lane-new") if e.kind == "budget.configured"]) == 1
+        assert len([e for e in dr1.store.of("lane-new").events() if e.kind == "budget.configured"]) == 1
 
         # Meta authority is initialized only on lane-meta; invalid budget_config refuses with no partial drive creation.
         with contextlib.closing((meta_store := log.DriveLog(tmp_path / "meta.db")).db):
@@ -5036,8 +5030,8 @@ async def test_scoped_serve_new_drive_configured_limits_budget_shared_slots_and_
             5, 4, 18.0, 6.5, "America/Los_Angeles", True
         )
         assert b_re.repo_caps == {"acme/cap-repo": {"agents": 4}}
-        assert len([e for e in dr2.store.events("lane-new") if e.kind == "budget.configured"]) == 1
-        assert [e for e in dr2.store.events(ask_a) if e.kind == "budget.configured"] == []
+        assert len([e for e in dr2.store.of("lane-new").events() if e.kind == "budget.configured"]) == 1
+        assert [e for e in dr2.store.of(ask_a).events() if e.kind == "budget.configured"] == []
         assert dr2.daemons[ask_a].state[BUDGET].caps == 2 and dr2.daemons[ask_a].state[BUDGET].drive == 22.0
         assert len([rid for d, role, rid in starts if (d, role) == ("lane-new", "builder")]) == 5
         assert len(hosts.queued(dr2.daemons["lane-new"].state)) == 2
@@ -5053,7 +5047,7 @@ async def test_scoped_serve_new_drive_configured_limits_budget_shared_slots_and_
         last_held = [r for r in dr2.daemons["lane-new"].state.live(Run) if r.held is not None and r.role == "builder"]
         assert len(last_held) == 1 and last_held[0].wait == until(BUDGET)
         assert all(rid != run_p for _, _, rid in starts)
-        assert [e.kind for e in dr2.store.events(ask_p) if e.kind in ("daemon.started", "budget.configured")] == []
+        assert [e.kind for e in dr2.store.of(ask_p).events() if e.kind in ("daemon.started", "budget.configured")] == []
     finally:
         t2.cancel()
         with contextlib.suppress(asyncio.CancelledError):
@@ -5067,7 +5061,7 @@ async def test_scoped_serve_new_drive_configured_limits_budget_shared_slots_and_
         'owner = "U1"\n\n[budget]\ncaps = 5\ndrive = 18.0\nmeta = 0.2\nmeta_base = 50.0\nceilings = { 0 = 90.0, 1 = 45.0, 2 = 24.0 }\n'
     )
     with contextlib.closing((arch_st := log.DriveLog(arch_home / "log.db")).db):
-        arch_st.persist("archive", State(), State().put(Lane(id=spend.META, wait=None, channel="Cm")), {}, full=True)
+        arch_st.of("archive").persist(State(), State().put(Lane(id=spend.META, wait=None, channel="Cm")), {}, full=True)
         arch_st.db.execute(log.DRIVE_META, ("archive", "inert", "true"))
     monkeypatch.setattr(cli, "HOME", arch_home)
     ta, dra = await run_entry()
@@ -5091,7 +5085,7 @@ async def test_scoped_serve_new_drive_configured_limits_budget_shared_slots_and_
         assert r_m.exit_code == 0 and json.loads(r_m.output)["drive"] == spend.META, r_m.output
         bm1 = drm1.daemons[spend.META].state[BUDGET]
         assert (bm1.meta, bm1.meta_base, bm1.scoped) == (0.2, 50.0, True)
-        assert len([e for e in drm1.store.events(spend.META) if e.kind == "budget.configured"]) == 1
+        assert len([e for e in drm1.store.of(spend.META).events() if e.kind == "budget.configured"]) == 1
     finally:
         tm1.cancel()
         with contextlib.suppress(asyncio.CancelledError):
@@ -5101,7 +5095,7 @@ async def test_scoped_serve_new_drive_configured_limits_budget_shared_slots_and_
     try:
         bm2 = drm2.daemons[spend.META].state[BUDGET]
         assert (bm2.meta, bm2.meta_base, bm2.scoped) == (0.2, 50.0, True)
-        assert len([e for e in drm2.store.events(spend.META) if e.kind == "budget.configured"]) == 1
+        assert len([e for e in drm2.store.of(spend.META).events() if e.kind == "budget.configured"]) == 1
     finally:
         tm2.cancel()
         with contextlib.suppress(asyncio.CancelledError):
@@ -5470,7 +5464,9 @@ async def test_scoped_board_questions_and_web_replies_isolation_sse_and_reopen(
         ra, wa, bufa, snapa = await _open_sse(port, "/stream?drive=drive-a")
         rb, wb, bufb, snapb = await _open_sse(port, "/stream?drive=drive-b")
         try:
-            assert snapa["view"]["questions"] == [] and snapb["view"]["questions"] == []
+            assert snapa == {"seq": da.state.seq, "changed": False} and snapb == {"seq": db.state.seq, "changed": False}
+            assert json.loads((await http_get(port, "/api/drives/drive-a"))[1])["questions"] == []
+            assert json.loads((await http_get(port, "/api/drives/drive-b"))[1])["questions"] == []
 
             q_item_body = {"drive": "drive-a", "action": "question", "value": "Why option A?", "request_id": "q-1", "about": dec_a}
             assert (await http_post_full(port, "/act", q_item_body, None))[0] == 403
@@ -5506,7 +5502,10 @@ async def test_scoped_board_questions_and_web_replies_isolation_sse_and_reopen(
 
             ch.flush()
             d1_sse = await _next_sse(ra, bufa)
-            assert d1_sse["view"]["questions"] == [{"request_id": "q-1", "about": dec_a, "text": "Why option A?"}]
+            assert d1_sse["changed"] is True and d1_sse["seq"] == da.state.seq
+            assert json.loads((await http_get(port, "/api/drives/drive-a"))[1])["questions"] == [
+                {"request_id": "q-1", "about": dec_a, "text": "Why option A?"}
+            ]
             with pytest.raises(TimeoutError):
                 await asyncio.wait_for(rb.read(1), 0.05)
 
@@ -5527,7 +5526,8 @@ async def test_scoped_board_questions_and_web_replies_isolation_sse_and_reopen(
 
             ch.flush()
             d2_sse = await _next_sse(ra, bufa)
-            assert d2_sse["view"]["questions"] == [
+            assert d2_sse["changed"] is True and d2_sse["seq"] == da.state.seq
+            assert json.loads((await http_get(port, "/api/drives/drive-a"))[1])["questions"] == [
                 {"request_id": "q-1", "about": dec_a, "text": "Why option A?"},
                 {"request_id": "q-2", "text": "What is left?"},
             ]
@@ -5547,7 +5547,7 @@ async def test_scoped_board_questions_and_web_replies_isolation_sse_and_reopen(
             ]
             ch.flush()
             d3_sse = await _next_sse(ra, bufa)
-            assert d3_sse["view"]["questions"] == want_qs
+            assert d3_sse["changed"] is True and d3_sse["seq"] == da.state.seq
             with pytest.raises(TimeoutError):
                 await asyncio.wait_for(rb.read(1), 0.05)
 
@@ -5794,7 +5794,9 @@ async def test_scoped_board_queued_task_stop_atomic_race_isolation_and_reopen(
 
             ch.flush()
             delta_q = await _next_sse(ra, bufa)
-            assert [q["task"] for q in delta_q["view"]["queued_stoppable"]] == [task_q2]
+            assert delta_q["changed"] is True and delta_q["seq"] == da.state.seq
+            det_q_after = json.loads((await http_get(port, "/api/drives/drive-a"))[1])
+            assert [q["task"] for q in det_q_after["queued_stoppable"]] == [task_q2]
             with pytest.raises(TimeoutError):
                 await asyncio.wait_for(rb.read(1), 0.05)
 
@@ -6404,7 +6406,7 @@ async def test_terminal_cli_drive_resolution_steer_reads_writes_collisions_and_s
         Task(id="old-task-9", wait=None, ask="ask-arch", lane="lane-arch", brief="old", outcome="stopped"),
     )
     with store.db:
-        store.persist("archive", State(), st_arch, {}, full=True)
+        store.of("archive").persist(State(), st_arch, {}, full=True)
         store.db.execute(log.DRIVE_META, ("archive", "inert", "true"))
 
     noop = lambda *_a, **_k: asyncio.sleep(0)
@@ -6572,16 +6574,14 @@ async def test_unanswered_owner_dm_falls_back_to_drive_root_lane_across_reopen(t
     db_path = tmp_path / "dm-fallback.db"
     now = [1_000.0]
     st0 = log.DriveLog(db_path)
-    st0.persist(
-        "archive",
+    st0.of("archive").persist(
         State(),
         State(seq=1).put(Lane(id=reduce.MAIN, wait=None, channel="C_ARCH", stopped="archived")),
         {},
         full=True,
     )
     st0.db.execute(log.DRIVE_META, ("archive", "inert", "true"))
-    st0.persist(
-        "ask-meta",
+    st0.of("ask-meta").persist(
         State(),
         State(seq=5).put(
             Lane(id=hosts.META, wait=None, channel="D_META", asks=frozenset({"ask-meta"})),

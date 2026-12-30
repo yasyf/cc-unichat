@@ -1193,16 +1193,11 @@ def started(state: State, event: Event) -> Result:
 @on("daemon.started")
 def daemon_started(state: State, event: Event) -> Result:
     live, d = [r for r in state.live(Run) if r.held is None and not task_stopped(state, r)], event.data
-    filled, seen, has_seen = d.get("answered_at", {}), set(d.get("following", ())), "following" in d
+    seen, has_seen = set(d.get("following", ())), "following" in d
     stopping = set(d.get("stopping", ()))
     stop_runs = [r for r in state.live(Run) if r.held is None and r.stream is not None and task_stopped(state, r)]
     updates: list[Subject] = [replace(r, lapses=0, wait=Wait(deadline=event.at + RUN_LEASE)) for r in live]
     updates += [replace(r, wait=Wait(deadline=event.at + CHECK_LEASE)) for r in stop_runs]
-    seqs = d.get("answer_seq", {})
-    fills = (state[id] for id in filled | seqs)
-    updates += [
-        replace(x, answered_at=filled.get(x.id, x.answered_at), answer_seq=seqs.get(x.id, x.answer_seq)) for x in fills
-    ]
     effects = [Effect("run.check", {"run": r.id}) for r in live if r.stream is not None]
     effects += [follow(r, 0) for r in live if r.stream is not None and has_seen and r.id not in seen]
     effects += [Effect("run.stop", {"run": r.id}) for r in stop_runs if r.id not in stopping]
@@ -1214,8 +1209,7 @@ def daemon_started(state: State, event: Event) -> Result:
             cards[p.about].append(p)
     for dec in stale:
         landed = (ch := getattr(dec, "change", None)) is not None and not state[ch].open
-        answered = filled.get(dec.id, dec.answered_at)
-        deadline = answered + UNDO_WINDOW if not landed and answered is not None else None
+        deadline = dec.answered_at + UNDO_WINDOW if not landed and dec.answered_at is not None else None
         wait = Wait(deadline=deadline) if deadline is not None and deadline > event.at else None
         updates.append(model.Undo(id=f"undo-{dec.id}", wait=wait, decision=dec.id))
         for p in () if wait or landed else cards[dec.id]:

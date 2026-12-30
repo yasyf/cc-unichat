@@ -21,7 +21,7 @@ from . import run as runner
 from .changes import Change
 from .effects import Executor, Refused
 from .log import DriveLog, DriveSlice, Log, Row
-from .model import Ask, Decision, Effect, Event, Hold, Lane, Run, State, Task
+from .model import Ask, Effect, Event, Hold, Lane, Run, State, Task
 
 Watcher = Callable[[State, State, Event], None]
 SLEPT, PUT_WAIT, START_PREP, COORD_RUNS = 60.0, 25.0, {"checkout": 2, "claim": 8}, 50
@@ -828,16 +828,10 @@ class Daemon:
 
     def started(self) -> State:
         pending = self.log.pending()
-        missing = [d.id for d in self.state.of(Decision) if d.answer is not None and d.answered_at is None]
-        answered_at = self.log.last_at("decision.answered", missing)
-        unbound = [d for d in self.state.of(Decision) if d.answer is not None and d.answer_seq is None]
-        answer_seq = self.log.seq_at("decision.answered", {d.id: answered_at.get(d.id, d.answered_at) for d in unbound})
         extra = {
             "titling": sorted({e.data["about"] for _, e in pending if e.kind == "title"}),
             "retitling": sum(1 for _, e in pending if e.kind == "title" and e.data.get("stale")),
-            "answered_at": answered_at,
             "stopping": sorted({e.data["run"] for _, e in pending if e.kind == "run.stop"}),
-            "answer_seq": answer_seq,
         }
         follow = sorted({e.data["run"] for _, e in pending if e.kind == "run.follow"})
         state = self.submit("daemon.started", "daemon", {"following": follow} | {k: v for k, v in extra.items() if v})
@@ -912,7 +906,7 @@ class Daemon:
                 return {"refused": "steer text is required"}
             if not isinstance(rid, str) or not rid.strip():
                 return {"refused": "request_id is required"}
-            if seen := self.log.steer_receipt(rid):
+            if seen := self.log.receipt("steer", rid):
                 return {"status": "queued", "seq": seen["seq"]} if seen.get("lane") == target and seen.get("text") == text else {"refused": f"request_id {rid} already used for a different steer"}
             if why := reduce.stopped_msg(self.state.subjects, target):
                 return {"refused": why}

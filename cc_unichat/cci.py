@@ -159,21 +159,18 @@ def take(daemon: Daemon, record: Mapping[str, Any], drives: Drives | None = None
         _emit(daemon, "cci:github", seq_n, rows)
 
 
-def follower(daemon: Daemon | Drives) -> Executor:
+def follower(daemon: Drives) -> Executor:
     async def follow(id: str, effect: Effect, state: State) -> Outcome:
         drive, attempt = effect.data["drive"], {"attempt": effect.data["attempt"]}
         subject = f"cci:{drive}"
         cur_dr = hosts.DRIVE.get()
-        if isinstance(daemon, Drives):
-            if cur_dr:
-                target: Daemon | None = daemon.daemons.get(cur_dr) if not daemon.store.paused(cur_dr) else None
-            else:
-                subs = [
-                    d for dr, d in daemon.daemons.items() if not daemon.store.paused(dr) and subject in d.state.subjects
-                ]
-                target = subs[0] if len(subs) == 1 else None
+        if cur_dr:
+            target: Daemon | None = daemon.daemons.get(cur_dr) if not daemon.store.paused(cur_dr) else None
         else:
-            target = daemon
+            subs = [
+                d for dr, d in daemon.daemons.items() if not daemon.store.paused(dr) and subject in d.state.subjects
+            ]
+            target = subs[0] if len(subs) == 1 else None
         if target is None:
             return None
         params = [f"drive={drive}", *(f"kind={kind}" for kind in DRIVES.get(drive, ()))]
@@ -190,7 +187,7 @@ def follower(daemon: Daemon | Drives) -> Executor:
             status = lines_h[0].split(b" ", 2)[1]
             if status != b"200":
                 return "cci.lost", subject, {**attempt, "error": f"answered {status.decode()}"}
-            if isinstance(daemon, Drives) and daemon.store.paused(target.drive):
+            if daemon.store.paused(target.drive):
                 return None
             up_data = dict(attempt)
             if not anchored:
@@ -203,12 +200,12 @@ def follower(daemon: Daemon | Drives) -> Executor:
             if drive == "github":
                 target.submit("github.missed", drive, {})
             async for line in reader:
-                if isinstance(daemon, Drives) and daemon.store.paused(target.drive):
+                if daemon.store.paused(target.drive):
                     return None
                 if not line.startswith(b"data: "):
                     continue
                 try:
-                    take(target, json.loads(line[6:]), daemon if isinstance(daemon, Drives) else None)
+                    take(target, json.loads(line[6:]), daemon)
                 except (ValueError, LookupError, TypeError, AttributeError) as error:
                     target.submit("cci.unread", subject, {"error": repr(error)})
             return "cci.lost", subject, {**attempt, "error": "the stream ended"}

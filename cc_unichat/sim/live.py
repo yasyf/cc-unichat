@@ -202,7 +202,7 @@ async def shot(decided: Mapping[str, Any], scratch: Path, page: str) -> Path:
         ("decide", "ask-1", {"doc": decided}),
     ]
     for kind, subject, data in said:
-        state, _ = store.append("ask-1", state, at, kind, subject, data)
+        state, _ = store.of("ask-1").append(state, at, kind, subject, data)
     running = Drives(store, {})
     channel = Web(running)
     pg = state.subjects.get(page)

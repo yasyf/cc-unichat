@@ -22,7 +22,7 @@ from pathlib import Path
 from types import MappingProxyType
 from typing import Any
 
-from . import clock, meta
+from . import meta
 from .model import (
     OWNER, Ask, Decision, Effect, Event, Hold, Lane, Post, Release, Ruling, Run,
     State, Subject, Task, Undo, Wait, live_post, ref_changes, ref_targets, until,
@@ -935,11 +935,6 @@ class Log:
         decoded = self.decode_rows(rows)
         return [s for sid, _, _ in rows if isinstance(s := decoded.get(sid), Run)]
 
-    def drive_work_rows(self) -> dict[str, Subject]:
-        on, d = self._on
-        q = f"select id, kind, data from subjects where {on}kind = 'Task' and json_valid(data) and json_extract(data, '$.needs.node') = 'work' group by json_extract(data, '$.ask')"
-        return self.decode_rows(_indexed(self.db, "subjects_work", q, d))
-
     def changes_by_num(self, pairs: Iterable[tuple[str, int]]) -> dict[str, Subject]:
         on, d = self._on
         rows: list[tuple[str, str, str]] = []
@@ -1004,22 +999,6 @@ class Log:
         query += f" search match ? and {ev_drive}search.rowid > ? and search.rowid < ? and ({where}) order by search.rowid desc"
         match = f'drive : "\x1f{dr.replace('"', '""')}\x1f" AND data : "{text.replace('"', '""')}"'
         return _events(reversed(self.db.execute(f"{query} limit ?", (match, *d, after, before, *params, limit)).fetchall()))
-
-    def last_at(self, kind: str, subjects: Sequence[str]) -> dict[str, float]:
-        if not subjects:
-            return {}
-        on, d = self._on
-        marks = ", ".join("?" * len(subjects))
-        query = f"select subject, at, max(seq) from events where {on}kind = ? and subject in ({marks}) group by subject"
-        return {subject: at for subject, at, _ in self.db.execute(query, (*d, kind, *subjects))}
-
-    def seq_at(self, kind: str, ats: Mapping[str, float | None]) -> dict[str, int]:
-        if not ats:
-            return {}
-        on, d = self._on
-        marks = ", ".join("?" * len(ats))
-        q = f"select subject, at, max(seq) from events where {on}kind = ? and subject in ({marks}) group by subject, at"
-        return {subject: seq for subject, at, seq in self.db.execute(q, (*d, kind, *ats)) if at == ats[subject]}
 
     def _sync_refs(
         self, drive: str, bsub: Mapping[str, Subject], asub: Mapping[str, Subject], ids: Sequence[str], full: bool
@@ -1330,9 +1309,6 @@ class Log:
         rows = self.db.execute(f"select value from state where {on}key >= ? and key < ?", (*d, f"{prefix}:", f"{prefix};")).fetchall()
         return [json.loads(r[0]) for r in rows]
 
-    def steer_receipt(self, request_id: str) -> dict[str, Any] | None:
-        return self.receipt("steer", request_id)
-
     def enqueue(self, kind: str, subject: str, data: Mapping[str, Any]) -> None:
         _, d = self._on
         cols, qs = ("drive, ", "?, ") if d else ("", "")
@@ -1584,15 +1560,6 @@ class DriveLog:
             raise StateError(f"drive {drive} is an inert archive and cannot be resumed")
         self._set_paused(drive, None)
 
-    def deadlines(self, drive: str) -> list[tuple[float, str]]:
-        return [] if self.paused(drive) else clock.deadlines(self.load(drive))
-
-    def owner(self, id: str) -> str:
-        match self.db.execute("select drive from subjects where id = ?", (id,)).fetchall():
-            case [(drive,)]:
-                return drive
-        raise KeyError(id)
-
     def run_drives(self, run_id: str) -> list[tuple[str, dict[str, Any]]]:
         q = "select drive, data from subjects where id = ? and kind = 'Run'"
         return [(dr, json.loads(raw)) for dr, raw in self.db.execute(q, (run_id,))]
@@ -1604,7 +1571,7 @@ class DriveLog:
         loaded, saved, current, _ = load_state(self.db, drive)
         if loaded is not None and saved != current and not self.readonly:
             with self._tx():
-                self.persist(drive, State(), loaded, {})
+                self.of(drive).persist(State(), loaded, {})
         return State() if loaded is None else loaded
 
     def receive_delivery(self, repo: str, guid: str, data: Mapping[str, Any]) -> None:
@@ -1649,16 +1616,6 @@ class DriveLog:
     def mark_unclaimed_sent(self, frame: str) -> None:
         with self._tx():
             self.db.execute("update unclaimed set sent = 1 where frame = ?", (frame,))
-
-    _DELEGATED = frozenset(
-        "events sent persist append enqueue queued replace_queued pending drop page search last_at seq_at "
-        "answer_request receipt receipts steer_receipt spend_total has_finished_runs finished_runs_page archived_citations".split()
-    )
-
-    def __getattr__(self, name: str) -> Any:
-        if name in self._DELEGATED:
-            return lambda drive, *a, **kw: getattr(self.of(drive), name)(*a, **kw)
-        raise AttributeError(name)
 
 
 def _fail(bad: object, msg: str) -> None:

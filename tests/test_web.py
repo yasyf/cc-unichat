@@ -239,36 +239,6 @@ def test_a_tapped_pr_leaves_approvals() -> None:
     assert detail["approvals"] == []
 
 
-def test_hotkeys_and_option_count_bounds() -> None:
-    state = board().state
-    merge = {"answer": "Merge", "source": "web", "head": H1}
-    assert web.pressed(state[APPROVAL], "a", H1) == ("decision.answered", APPROVAL, merge)
-    assert web.pressed(state["dec-9"], "2", None) == (
-        "decision.answered",
-        "dec-9",
-        {"answer": "No", "source": "web", "head": None},
-    )
-    with pytest.raises(web.WebError):
-        web.pressed(state["dec-9"], "a", None)
-    assert web.pressed(state["dec-9"], "u", None) == ("decision.undone", "dec-9", {"source": "web"})
-
-    story = board()
-    nine = [f"Option {i}" for i in range(1, 10)]
-    story("decide", "ask-1", doc={"title": "Nine?", "blocks": [{"kind": "options", "options": [{"label": o} for o in nine]}]})
-    dec9 = story.state[f"dec-{story.state.seq}"]
-    assert web.pressed(dec9, "1", None) == ("decision.answered", dec9.id, {"answer": "Option 1", "source": "web", "head": None})
-    assert web.pressed(dec9, "9", None) == ("decision.answered", dec9.id, {"answer": "Option 9", "source": "web", "head": None})
-
-    eleven = [f"Option {i}" for i in range(1, 12)]
-    story("decide", "ask-1", doc={"title": "Eleven?", "blocks": [{"kind": "options", "options": [{"label": o} for o in eleven]}]})
-    dec11 = story.state[f"dec-{story.state.seq}"]
-    for key in ("1", "0", "9", "10"):
-        with pytest.raises(web.WebError):
-            web.pressed(dec11, key, None)
-    story("decision.answered", dec11.id, answer="Option 10", source="web")
-    assert web.pressed(story.state[dec11.id], "u", None) == ("decision.undone", dec11.id, {"source": "web"})
-
-
 def test_a_question_on_an_item_reaches_that_items_lane_naming_it() -> None:
     story = board()
     effects = story("owner.said", "web/q1", text="why not friday?", about="dec-9")
@@ -324,31 +294,14 @@ def test_a_web_ask_on_a_slack_lane_posts_top_level_to_the_channel() -> None:
     assert (post.channel, post.to) == ("C1", None)
 
 
-def test_opening_a_pr_starts_one_review_run_per_head() -> None:
-    story = board()
-    daemon = type("D", (), {"state": story.state})()
-    heard = web.Web.heard(type("W", (), {})(), f"review:{PR}", "", daemon=daemon)
-    effects = story(*heard[:2], **heard[2])
-    assert [(e.kind, e.data["role"]) for e in effects if e.kind == "run.start"] == [("run.start", "side")]
-    assert story(*heard[:2], **heard[2]) == []
-
-
-def test_the_dashboard_answers_the_same_event_slack_does() -> None:
+def test_the_dashboard_heard_accepts_only_undo_and_refuses_retired_actions() -> None:
     daemon = type("D", (), {"state": board().state})()
     channel = type("W", (), {})()
-    assert web.Web.heard(channel, "answer:dec-9", "Yes", daemon=daemon) == (
-        "decision.answered",
-        "dec-9",
-        {"answer": "Yes", "source": "web", "head": None},
-    )
+    assert not hasattr(web, "pressed")
     assert web.Web.heard(channel, "undo:dec-9", "", daemon=daemon) == ("decision.undone", "dec-9", {"source": "web"})
-    assert web.Web.heard(channel, "ask:q2:dec-9", "why?", daemon=daemon) == (
-        "owner.said",
-        "web/q2",
-        {"text": "why?", "about": "dec-9"},
-    )
-    with pytest.raises(web.WebError):
-        web.Web.heard(channel, "say:ask-1", "{}", daemon=daemon)
+    for retired in ("answer:dec-9", "key:dec-9", f"review:{PR}", "stop:task-1", "ask:q2:dec-9", "say:ask-1"):
+        with pytest.raises(web.WebError):
+            web.Web.heard(channel, retired, "Yes", daemon=daemon)
 
 
 def test_history_reads_the_moments_from_the_log() -> None:
@@ -420,10 +373,11 @@ async def test_a_change_pushes_exactly_once_and_an_idle_stream_sends_nothing(
     server, reader, writer = await opened(channel, "drive-a")
     try:
         first = await frames(reader)
-        assert first["view"]["decisions"] == [] and first["history"] == []
+        assert first == {"seq": 0, "changed": False}
         daemon.submit("owner.said", "C1/1.0", {"text": "ship it", "channel": "C1"})
         pushed = await frames(reader)
-        assert pushed["view"]["name"] == "ship it" and pushed["moments"][0]["kind"] == "owner.said"
+        assert pushed["seq"] == daemon.state.seq and pushed["changed"] is True
+        assert pushed["moments"][0]["kind"] == "owner.said"
         daemon.submit("reacted", "C1/1.0", {"emoji": "eyes"})
         with pytest.raises(TimeoutError):
             await asyncio.wait_for(frames(reader), 0.3)
@@ -434,7 +388,7 @@ async def test_a_change_pushes_exactly_once_and_an_idle_stream_sends_nothing(
             if not channel.streams:
                 break
             await asyncio.sleep(0.01)
-        assert not channel.streams and not channel.digests and not channel.drives
+        assert not channel.streams and not channel.drives
     finally:
         writer.close()
         server.close()
@@ -468,13 +422,13 @@ async def test_a_tap_the_daemon_refuses_is_an_error_on_the_dashboard(tmp_path: P
     daemon.submit("change.graded", PR, {"head": H1, "read": H1, "kind": None, "verdict": "green"})
     channel = web.Web(drives)
     try:
-        status, reply = await channel.act(
-            {"drive": "drive-a", "action": f"answer:{APPROVAL}", "value": "Merge", "head": H2}, True, daemon
+        status, reply = await channel.approve_api(
+            "drive-a", "lane-a", APPROVAL, json.dumps({"action": "approve", "head": H2, "request_id": "app-bad"}).encode(), True
         )
         stale = json.loads(reply.partition(b"\r\n\r\n")[2])["error"]
         assert status == 409 and daemon.state[APPROVAL].open and "{" not in stale and "}" not in stale
-        status, _ = await channel.act(
-            {"drive": "drive-a", "action": f"answer:{APPROVAL}", "value": "Merge", "head": H1}, True, daemon
+        status, _ = await channel.approve_api(
+            "drive-a", "lane-a", APPROVAL, json.dumps({"action": "approve", "head": H1, "request_id": "app-ok"}).encode(), True
         )
         assert status == 200 and daemon.state[PR].approved == H1
     finally:
@@ -587,8 +541,24 @@ async def test_a_restarted_daemon_keeps_its_token_and_accepts_answers_from_an_op
     server = await asyncio.start_server(lambda r, w: second.handle(r, w, True), "127.0.0.1", 0)
     port = server.sockets[0].getsockname()[1]
     try:
-        answer = {"action": f"answer:{decision_id}", "value": "Yes"}
-        assert await posted(port, f"http://127.0.0.1:{port}", first.token, answer) == b"HTTP/1.1 200 OK"
+        dec = d2.state[decision_id]
+        yes_opt = next(o["id"] for o in web.decision_options(dec) if o["label"] == "Yes")
+        body = json.dumps({
+            "drive": "drive-a",
+            "id": decision_id,
+            "option_id": yes_opt,
+            "revision": web.decision_revision(dec),
+            "request_id": "restart-ans-1",
+        }).encode()
+        r, w = await asyncio.open_connection("127.0.0.1", port)
+        w.write(
+            f"POST /api/answers HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nOrigin: http://127.0.0.1:{port}\r\n"
+            f"X-Ccu-Token: {first.token}\r\nContent-Length: {len(body)}\r\n\r\n".encode()
+            + body
+        )
+        resp = await r.read()
+        w.close()
+        assert resp.split(b"\r\n")[0] == b"HTTP/1.1 200 OK"
         assert d2.state[decision_id].answer == "Yes" and not d2.state[decision_id].open
         other_dir = tmp_path / "other"
         other_dir.mkdir()
@@ -639,8 +609,10 @@ async def test_history_is_a_bounded_page_older_pages_come_by_cursor_and_a_reconn
     server, reader, writer = await opened(channel, "drive-a")
     try:
         first = await frames(reader)
-        assert [m["seq"] for m in first["history"]] == [5, 7] and first["more"] == 5 and first["since"] == 0
-        assert [m["seq"] for m in channel.page(before=first["more"], drive="drive-a")["history"]] == [1, 3]
+        assert first == {"seq": daemon.state.seq, "changed": False}
+        page0 = channel.page(drive="drive-a")
+        assert [m["seq"] for m in page0["history"]] == [5, 7] and page0["more"] == 5 and page0["since"] == 0
+        assert [m["seq"] for m in channel.page(before=page0["more"], drive="drive-a")["history"]] == [1, 3]
         for query in ("?drive=drive-a", "?drive=drive-a&before=", "?drive=drive-a&before=5"):
             r, w = await asyncio.open_connection("127.0.0.1", server.sockets[0].getsockname()[1])
             w.write(f"GET /history{query} HTTP/1.1\r\nHost: x\r\n\r\n".encode())
@@ -653,8 +625,13 @@ async def test_history_is_a_bounded_page_older_pages_come_by_cursor_and_a_reconn
         server.close()
     server, reader, writer = await opened(channel, "drive-a", last=6)
     try:
-        resumed = await frames(reader)
-        assert [m["seq"] for m in resumed["history"]] == [7] and resumed["since"] == 6 and resumed["more"] is None
+        assert await frames(reader) == {"seq": daemon.state.seq, "changed": True}
+    finally:
+        writer.close()
+        server.close()
+    server, reader, writer = await opened(channel, "drive-a", last=daemon.state.seq)
+    try:
+        assert await frames(reader) == {"seq": daemon.state.seq, "changed": False}
     finally:
         writer.close()
         server.close()
@@ -989,14 +966,14 @@ async def test_cross_drive_pr_report_refuses_cleanly_over_remote_web_thread_and_
         )
         assert res_b.exit_code == 1 and f"{PR} belongs to another drive" in res_b.output
         assert all(leak not in res_b.output for leak in ("drive-a", "lane-a", "ask-1", "owner-a hold", run_a, H1))
-        assert (da.state.seq, da.state[PR].head, da.state[PR].why, store.owner(PR)) == (
-            da_seq, H1, "owner-a hold", "drive-a"
+        assert (da.state.seq, da.state[PR].head, da.state[PR].why, store.subject_drives(PR)) == (
+            da_seq, H1, "owner-a hold", [("drive-a", "Change")]
         )
         assert PR not in db.state.subjects and (db.state.seq, len(db.log.events())) == (db_seq, db_evs)
         assert not store.db.in_transaction
 
         with pytest.raises(sqlite3.IntegrityError, match="another drive"), store.db:
-            store.persist("drive-b", db.state, db.state.put(da.state[PR]), {})
+            store.of("drive-b").persist(db.state, db.state.put(da.state[PR]), {})
         assert not store.db.in_transaction
 
         def fail_unrelated(*args: Any, **kwargs: Any) -> Any:
@@ -1013,8 +990,8 @@ async def test_cross_drive_pr_report_refuses_cleanly_over_remote_web_thread_and_
         assert res_ok.exit_code == 0, res_ok.output
         while pending := [t for t in db.running if not t.done()]:
             await asyncio.gather(*pending)
-        assert (db.state[pr_b].lane, db.state[pr_b].head, db.state[pr_b].why, store.owner(pr_b)) == (
-            "lane-b", H2, "drive-b own", "drive-b"
+        assert (db.state[pr_b].lane, db.state[pr_b].head, db.state[pr_b].why, store.subject_drives(pr_b)) == (
+            "lane-b", H2, "drive-b own", [("drive-b", "Change")]
         )
 
         monkeypatch.delenv("CCU_URL")
@@ -1855,54 +1832,6 @@ async def test_history_page_renders_each_candidate_once_and_dedupes_across_chunk
 
 
 @pytest.mark.anyio
-async def test_daemon_started_backfills_missing_decision_answered_at_once_from_the_log(tmp_path: Path) -> None:
-    now = [1_700_000_100.0]
-    store, drives, daemon = make_drives(tmp_path, now=lambda: now[0])
-    daemon.submit("owner.said", "web/1", {"text": "Choose deployment strategy"})
-    daemon.submit("judge.answered", "ask-1", {"question": "route", "lane": MAIN, "channel": None})
-    daemon.submit("decide", "ask-1", {"doc": QUESTION})
-    d1 = f"dec-{daemon.state.seq}"
-    daemon.submit("decide", "ask-1", {"doc": QUESTION})
-    d2 = f"dec-{daemon.state.seq}"
-    now[0] = 1_700_000_110.0
-    daemon.submit("decision.answered", d1, {"answer": "Yes", "source": "web"})
-    now[0] = 1_700_000_120.0
-    daemon.submit("decision.undone", d1, {"source": "web"})
-    now[0] = 1_700_000_130.0
-    daemon.submit("decision.answered", d1, {"answer": "No", "source": "web"})
-    now[0] = 1_700_000_140.0
-    daemon.submit("decision.answered", d2, {"answer": "Yes", "source": "web"})
-
-    for did in (d1, d2):
-        row = json.loads(
-            store.db.execute("select data from subjects where drive = 'drive-a' and id = ?", (did,)).fetchone()[0]
-        )
-        row["answered_at"] = None
-        store.db.execute("update subjects set data = ? where drive = 'drive-a' and id = ?", (json.dumps(row), did))
-    store.db.commit()
-    cleanup_drives(store, drives)
-
-    store2, drives2, restarted = make_drives(tmp_path, now=lambda: 1_700_000_150.0)
-    try:
-        assert (restarted.state[d1].answered_at, restarted.state[d2].answered_at) == (None, None)
-        restarted.started()
-        assert (restarted.state[d1].answered_at, restarted.state[d2].answered_at) == (1_700_000_130.0, 1_700_000_140.0)
-        started_events = [e for e in restarted.log.events() if e.kind == "daemon.started"]
-        assert started_events[-1].data["answered_at"] == {d1: 1_700_000_130.0, d2: 1_700_000_140.0}
-    finally:
-        cleanup_drives(store2, drives2)
-
-    store3, drives3, again = make_drives(tmp_path, now=lambda: 1_700_000_160.0)
-    try:
-        again.started()
-        started_events = [e for e in again.log.events() if e.kind == "daemon.started"]
-        assert "answered_at" not in started_events[-1].data
-        assert (again.state[d1].answered_at, again.state[d2].answered_at) == (1_700_000_130.0, 1_700_000_140.0)
-    finally:
-        cleanup_drives(store3, drives3)
-
-
-@pytest.mark.anyio
 async def test_undo_window_projects_undo_until_hides_after_deadline_and_refuses_late_act(tmp_path: Path) -> None:
     now = [1_700_000_000.0]
     store, drives, daemon = make_drives(tmp_path, now=lambda: now[0])
@@ -1919,10 +1848,8 @@ async def test_undo_window_projects_undo_until_hides_after_deadline_and_refuses_
         daemon.submit("inbox.read", "run-2", {"read": len(daemon.state["run-2"].inbox)})
         daemon.submit("run.ended", "run-2", {"outcome": "ok"})
 
-        status, _ = await channel.act({"drive": "drive-a", "action": "answer:dec-3", "value": "Yes"}, True, daemon)
-        assert status == 200
-        status, _ = await channel.act({"drive": "drive-a", "action": f"answer:{lane_dec}", "value": "No"}, True, daemon)
-        assert status == 200
+        daemon.submit("decision.answered", "dec-3", {"answer": "Yes", "source": "web"})
+        daemon.submit("decision.answered", lane_dec, {"answer": "No", "source": "web"})
 
         past = {
             d["id"]: d
@@ -1938,8 +1865,7 @@ async def test_undo_window_projects_undo_until_hides_after_deadline_and_refuses_
 
         now[0] = 1_700_000_100.0
         daemon.drift = now[0] - time.monotonic()
-        status, _ = await channel.act({"drive": "drive-a", "action": "answer:dec-3", "value": "No"}, True, daemon)
-        assert status == 200
+        daemon.submit("decision.answered", "dec-3", {"answer": "No", "source": "web"})
         past2 = {
             d["id"]: d
             for d in web.drive_detail("drive-a", daemon.state, now[0], {"history": [], "more": None})["past_decisions"]
@@ -1973,13 +1899,9 @@ async def test_undo_window_projects_undo_until_hides_after_deadline_and_refuses_
         assert after_past["dec-3"]["undo_until"] is None and after_past[lane_dec]["undo_until"] is None
 
         seq_before = daemon.state.seq
-        for body in (
-            {"drive": "drive-a", "action": "undo:dec-3"},
-            {"drive": "drive-a", "action": "key:dec-3", "value": "u"},
-        ):
-            status, reply = await channel.act(body, True, daemon)
-            assert status == 409
-            assert json.loads(reply.partition(b"\r\n\r\n")[2]) == {"error": reduce.UNDO_PASSED}
+        status, reply = await channel.act({"drive": "drive-a", "action": "undo:dec-3"}, True, daemon)
+        assert status == 409
+        assert json.loads(reply.partition(b"\r\n\r\n")[2]) == {"error": reduce.UNDO_PASSED}
         assert daemon.state.seq == seq_before and daemon.state.defects == {} and not daemon.state["dec-3"].open
     finally:
         cleanup_drives(store, drives)
@@ -2044,7 +1966,7 @@ async def test_a_delayed_undo_from_a_second_tab_never_erases_a_newer_answer(tmp_
         daemon.submit("decide", "ask-1", {"doc": QUESTION})
         daemon.submit("post.published", "post-3", {"ref": "C1/3.0", "drawn": "d3"})
 
-        assert (await channel.act({"drive": "drive-a", "action": "answer:dec-3", "value": "Yes"}, True, daemon))[0] == 200
+        daemon.submit("decision.answered", "dec-3", {"answer": "Yes", "source": "web"})
         seen = web.drive_detail("drive-a", daemon.state, daemon.now(), {"history": [], "more": None})["past_decisions"][0][
             "answer_seq"
         ]
@@ -2052,13 +1974,12 @@ async def test_a_delayed_undo_from_a_second_tab_never_erases_a_newer_answer(tmp_
         assert (
             await channel.act({"drive": "drive-a", "action": "undo:dec-3", "answer_seq": seen}, True, daemon)
         )[0] == 200
-        assert (await channel.act({"drive": "drive-a", "action": "answer:dec-3", "value": "Yes"}, True, daemon))[0] == 200
+        daemon.submit("decision.answered", "dec-3", {"answer": "Yes", "source": "web"})
         newer, before = daemon.state["dec-3"].answer_seq, daemon.state.seq
         assert newer > seen
 
         stale = [
             {"drive": "drive-a", "action": "undo:dec-3", "answer_seq": seen},
-            {"drive": "drive-a", "action": "key:dec-3", "value": "u", "answer_seq": seen},
             {"drive": "drive-a", "action": "undo:dec-3"},
             {"drive": "drive-a", "action": "undo:dec-3", "answer_seq": newer},
             {"drive": "drive-a", "action": "undo:dec-3", "answer_seq": newer},
@@ -2069,7 +1990,7 @@ async def test_a_delayed_undo_from_a_second_tab_never_erases_a_newer_answer(tmp_
         ]
         won = {"error": web.UNDONE, "answer": "Yes", "answer_seq": newer}
         none = {"error": web.UNDONE, "answer": None, "answer_seq": None}
-        assert got == [(409, won), (409, won), (409, won), (200, {"seq": daemon.state.seq}), (409, none)]
+        assert got == [(409, won), (409, won), (200, {"seq": daemon.state.seq}), (409, none)]
         assert [e.kind for e in daemon.log.events(after=before) if e.kind.startswith("decision.")] == ["decision.undone"]
         assert daemon.state["dec-3"].open
     finally:
@@ -2077,40 +1998,7 @@ async def test_a_delayed_undo_from_a_second_tab_never_erases_a_newer_answer(tmp_
 
 
 @pytest.mark.anyio
-async def test_an_undoable_answer_saved_without_answer_seq_binds_to_its_answering_event_on_restart(
-    tmp_path: Path,
-) -> None:
-    now = [1_700_000_000.0]
-    store, drives, daemon = make_drives(tmp_path, now=lambda: now[0])
-    daemon.submit("owner.said", "C1/1.0", {"text": "ship it", "channel": "C1"})
-    daemon.submit("judge.answered", "ask-1", {"question": "route", "lane": "lane-a", "channel": "C1"})
-    daemon.submit("decide", "ask-1", {"doc": QUESTION})
-    answering = daemon.submit("decision.answered", "dec-3", {"answer": "Yes", "source": "web"}).seq
-    now[0] += 1.0
-    daemon.submit("decision.answered", "dec-3", {"answer": "No", "source": "web"})
-    row = json.loads(store.db.execute("select data from subjects where drive = 'drive-a' and id = 'dec-3'").fetchone()[0])
-    del row["answer_seq"]
-    store.db.execute("update subjects set data = ? where drive = 'drive-a' and id = 'dec-3'", (json.dumps(row),))
-    store.db.commit()
-    cleanup_drives(store, drives)
-
-    store2, drives2, restarted = make_drives(tmp_path, now=lambda: now[0])
-    try:
-        assert restarted.state["dec-3"].answer_seq is None
-        restarted.started()
-        seen = web.drive_detail("drive-a", restarted.state, now[0], {"history": [], "more": None})["past_decisions"][0][
-            "answer_seq"
-        ]
-        status, _ = await web.Web(drives2).act(
-            {"drive": "drive-a", "action": "key:dec-3", "value": "u", "answer_seq": seen}, True, restarted
-        )
-        assert (seen, status, restarted.state["dec-3"].answer) == (answering, 200, None)
-    finally:
-        cleanup_drives(store2, drives2)
-
-
-@pytest.mark.anyio
-async def test_stream_sends_only_changed_keys_and_merges_pending_deltas(
+async def test_stream_sends_notify_frames_without_view_diffs(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setattr(web, "COALESCE", 0.01)
@@ -2120,25 +2008,21 @@ async def test_stream_sends_only_changed_keys_and_merges_pending_deltas(
     ask1 = f"ask-{daemon.state.seq}"
     daemon.submit("judge.answered", ask1, {"question": "route", "lane": "lane-a", "channel": "C1"})
     daemon.submit("decide", ask1, {"doc": QUESTION | {"title": "First choice?"}})
-    d1 = f"dec-{daemon.state.seq}"
 
     channel = web.Web(drives)
     server, reader, writer = await opened(channel, "drive-a")
     try:
         first = await frames(reader)
-        assert first["view"]["id"] == "drive-a" and [d["id"] for d in first["view"]["decisions"]] == [d1]
+        assert first == {"seq": daemon.state.seq, "changed": False} and "view" not in first
 
         daemon.submit("ask.title", ask1, {"title": "Renamed drive"})
         second = await frames(reader)
-        assert second["view"]["name"] == "Renamed drive"
-        assert "decisions" not in second["view"] and "waiting" not in second["view"] and "id" not in second["view"]
+        assert second == {"seq": daemon.state.seq, "changed": True}
 
         daemon.submit("decide", ask1, {"doc": QUESTION | {"title": "Second choice?"}})
-        d2 = f"dec-{daemon.state.seq}"
         third = await frames(reader)
-        assert set(third["view"]["decisions"]) == {d2}
-        assert d1 not in third["view"]["decisions"]
-        assert third["view"]["waiting"] == 2
+        assert third["seq"] == daemon.state.seq and third["changed"] is True and "view" not in third
+        assert [m["kind"] for m in third["moments"]] == ["decide"]
     finally:
         writer.close()
         server.close()
@@ -2175,17 +2059,18 @@ async def test_stream_gzip_decodes_frame_by_frame(tmp_path: Path) -> None:
 
         wire1, frame1 = await next_frame()
         assert wire1.startswith(b"\x1f\x8b")
-        assert "history" in frame1 and frame1["view"]["id"] == "drive-a"
+        assert frame1 == {"seq": 0, "changed": False}
 
         daemon.submit("owner.said", "C1/1.0", {"text": "first", "channel": "C1"})
         channel.flush()
         wire2, frame2 = await next_frame()
-        assert wire2 and "id" not in frame2["view"] and frame2["view"]["name"] == "first"
+        assert wire2 and frame2["seq"] == daemon.state.seq and frame2["changed"] is True
+        assert frame2["moments"][0]["kind"] == "owner.said"
 
         daemon.submit("ask.title", "ask-1", {"title": "second"})
         channel.flush()
         wire3, frame3 = await next_frame()
-        assert wire3 and "id" not in frame3["view"] and frame3["view"]["name"] == "second"
+        assert wire3 and frame3 == {"seq": daemon.state.seq, "changed": True}
     finally:
         writer.close()
         server.close()
@@ -2404,7 +2289,7 @@ async def test_web_changed_coalesces_bursts_per_drive_without_postponing_steady_
         r, w = await asyncio.open_connection("127.0.0.1", port)
         w.write(f"GET /stream?drive={drive} HTTP/1.1\r\nHost: x\r\n\r\n".encode())
         first = await frames(r)
-        assert first["view"]["id"] == drive
+        assert first["changed"] is False and isinstance(first["seq"], int)
         return r, w
 
     r1, w1 = await connect("drive-1")
@@ -2412,8 +2297,7 @@ async def test_web_changed_coalesces_bursts_per_drive_without_postponing_steady_
     r2, w2 = await connect("drive-2")
 
     projected: list[str] = []
-    diffed = 0
-    real_detail, real_diff = web._load_drive_detail, web.diff_view
+    real_detail = web._load_drive_detail
 
     def count_detail(
         ro: Any, drive_id: str, at: float, *, inert: bool = False, include_history: bool = True
@@ -2421,13 +2305,7 @@ async def test_web_changed_coalesces_bursts_per_drive_without_postponing_steady_
         projected.append(drive_id)
         return real_detail(ro, drive_id, at, inert=inert, include_history=include_history)
 
-    def count_diff(prev: Any, curr: Any, view: Any) -> dict[str, Any]:
-        nonlocal diffed
-        diffed += 1
-        return real_diff(prev, curr, view)
-
     monkeypatch.setattr(web, "_load_drive_detail", count_detail)
-    monkeypatch.setattr(web, "diff_view", count_diff)
     monkeypatch.setattr(web, "COALESCE", 0.08)
 
     try:
@@ -2440,14 +2318,13 @@ async def test_web_changed_coalesces_bursts_per_drive_without_postponing_steady_
         da.submit("ask.title", a1, {"title": "Final 1"})
         db.submit("ask.title", a2, {"title": "Final 2"})
 
-        assert projected == [] and diffed == 0
+        assert projected == []
 
         f1, f1b, f2 = await asyncio.wait_for(asyncio.gather(frames(r1), frames(r1b), frames(r2)), 1.0)
-        assert len(projected) == 2 and set(projected) == {"drive-1", "drive-2"} and diffed == 3
+        assert projected == []
         assert channel.timer is None
         assert f1["seq"] == f1b["seq"] == da.state.seq and f2["seq"] == db.state.seq
-        assert f1["view"]["name"] == "Final 1" and f1b["view"] == f1["view"]
-        assert f2["view"]["name"] == "Final 2"
+        assert f1 == f1b and f1["changed"] is True and f2 == {"seq": db.state.seq, "changed": True}
         assert [m["kind"] for m in f1["moments"]] == ["decide", "owner.said"]
 
         stop = asyncio.Event()
@@ -2464,7 +2341,7 @@ async def test_web_changed_coalesces_bursts_per_drive_without_postponing_steady_
         try:
             f_mid = await asyncio.wait_for(frames(r1), 1.0)
             assert not producer.done() and 1 <= sent < 50
-            assert f_mid["view"]["name"].startswith("Step ")
+            assert f_mid["changed"] is True and f_mid["seq"] > f1["seq"]
         finally:
             stop.set()
             await producer
@@ -2632,7 +2509,7 @@ async def test_first_open_defer_notify_stream_and_run_alive_delivery_for_decisio
         nr, nw, n0 = await open_sse(f"/stream?drive=drive-1&mode=notify&since={pos0}")
         fr, fw, f0 = await open_sse("/stream?drive=drive-1")
         writers.extend((nw, fw))
-        assert n0 == {"seq": pos0, "changed": False} and "view" in f0
+        assert n0 == {"seq": pos0, "changed": False} and f0 == {"seq": pos0, "changed": False}
 
         # Answer decision -> queued in run-dec-1.inbox after unrelated seq 999; receipt is Saved, not Delivered.
         now_t[0] += 5.0
@@ -2640,7 +2517,7 @@ async def test_first_open_defer_notify_stream_and_run_alive_delivery_for_decisio
         dec_ans_seq = da.state.seq
         assert web.delivered_at(da.state, da.state[dec_ids[2]]) is None
         assert (await asyncio.wait_for(frames(nr), 2.0))["changed"] is True
-        await asyncio.wait_for(frames(fr), 2.0)
+        assert (await asyncio.wait_for(frames(fr), 2.0))["changed"] is True
 
         # Plain heartbeat and out-of-order consumed (read stays 0) MUST NOT wake notify stream or mark Delivered.
         now_t[0] += 1.0
@@ -2656,18 +2533,17 @@ async def test_first_open_defer_notify_stream_and_run_alive_delivery_for_decisio
         assert web.delivered_at(da.state, da.state[dec_ids[2]]) is not None
         n_dec_deliv = await asyncio.wait_for(frames(nr), 2.0)
         assert n_dec_deliv == {"seq": dec_consume_seq, "changed": True}
-        f_dec_deliv = await asyncio.wait_for(frames(fr), 2.0)
-        assert f_dec_deliv["view"]["past_decisions"][dec_ids[2]]["delivered_at"] > 0
+        assert await asyncio.wait_for(frames(fr), 2.0) == {"seq": dec_consume_seq, "changed": True}
         det_after_dec = json.loads((await raw_get("/api/drives/drive-1", {"X-CCU-Defer": "history"}))[2])
         assert next(p for p in det_after_dec["past_decisions"] if p["id"] == dec_ids[2])["delivered_at"] > 0
 
-        # Approval answered -> plain run.alive stays silent -> one consuming run.alive wakes BOTH notify and full streams.
+        # Approval answered -> plain run.alive stays silent -> one consuming run.alive wakes notify streams.
         now_t[0] += 5.0
         da.submit("decision.answered", app_id, {"answer": "Approve", "source": "web", "head": H1, "lane": "lane-1"})
         app_ans_seq = da.state.seq
         assert web.delivered_at(da.state, da.state[app_id]) is None
         assert (await asyncio.wait_for(frames(nr), 2.0))["changed"] is True
-        await asyncio.wait_for(frames(fr), 2.0)
+        assert (await asyncio.wait_for(frames(fr), 2.0))["changed"] is True
 
         now_t[0] += 1.0
         da.submit("run.alive", "run-app-1", {"progress": "waiting"})
@@ -2681,8 +2557,9 @@ async def test_first_open_defer_notify_stream_and_run_alive_delivery_for_decisio
         assert web.delivered_at(da.state, da.state[app_id]) is not None
         n_app_deliv = await asyncio.wait_for(frames(nr), 2.0)
         assert n_app_deliv == {"seq": app_consume_seq, "changed": True}
-        f_app_deliv = await asyncio.wait_for(frames(fr), 2.0)
-        assert f_app_deliv["view"]["approval_delivery"][app_id]["delivered_at"] > 0
+        assert await asyncio.wait_for(frames(fr), 2.0) == {"seq": app_consume_seq, "changed": True}
+        det_after_app = json.loads((await raw_get("/api/drives/drive-1", {"X-CCU-Defer": "history"}))[2])
+        assert det_after_app["approval_delivery"][app_id]["delivered_at"] > 0
 
         # Reconnect Last-Event-ID proof (0 detail builds): stale seq -> changed True; current seq -> changed False.
         stats["detail"] = 0
@@ -2846,7 +2723,6 @@ async def test_scoped_drive_loaders_parity_ordering_closed_ancestors_and_plans(t
                 sl.task_counts()
                 sl.past_decisions(web.PAGE)
                 sl.lane_name_asks(("lane-1",))
-                sl.drive_work_rows()
                 prog_start = len(traced)
                 sl.drive_progress()
                 prog_sql = traced[prog_start:]
@@ -2922,7 +2798,7 @@ def test_fast_detail_aggregates_parity_reopen_and_bounded_work(tmp_path: Path) -
         after = replace(after, seq=before.seq + 1)
         store.db.execute("begin immediate")
         with store.db:
-            store.persist(drive, before, after, {})
+            store.of(drive).persist(before, after, {})
         return after
 
     try:
@@ -2952,7 +2828,7 @@ def test_fast_detail_aggregates_parity_reopen_and_bounded_work(tmp_path: Path) -
         store.db.execute("begin immediate")
         with store.db:
             store.db.execute("insert into events values(?,?,?,?,?,?)", (1, drive, now, "owner.said", "C1/1.0", json.dumps({"text": "root", "channel": "C1"})))
-            store.persist(drive, State(), st, {}, full=True)
+            store.of(drive).persist(State(), st, {}, full=True)
         check_parity(label="initial")
 
         # 1) Correction: duplicate check fails -> still proven via t_ck2; review passes -> all 3 proven
@@ -3127,8 +3003,8 @@ def test_spend_aggregates_precision_windows_corrections_rollback_isolation_upgra
             seq=10,
         )
         with store._tx():
-            store.persist(drive, State(), st0, {}, full=True)
-            store.persist(other_drive, State(), st_other, {}, full=True)
+            store.of(drive).persist(State(), st0, {}, full=True)
+            store.of(other_drive).persist(State(), st_other, {}, full=True)
         for at_t, tag in ((d1 + 60, "d1"), (d2_dst + 180, "d2-dst"), (d3, "d3")):
             assert_parity(db_path, at_t, label=f"init-{tag}")
         assert_parity(db_path, d2_dst + 180, target=other_drive, label="other-drive-isolated")
@@ -3138,12 +3014,12 @@ def test_spend_aggregates_precision_windows_corrections_rollback_isolation_upgra
         # Half-hour timezone window (Asia/Kolkata +5:30) and non-aligned fallback window
         st_kol = replace(st0.put(replace(st0[BUDGET], zone="Asia/Kolkata")), seq=11)
         with store._tx():
-            store.persist(drive, st0, st_kol, {})
+            store.of(drive).persist(st0, st_kol, {})
         assert_parity(db_path, d2_dst + 180, label="kolkata")
         assert slw.spend_finished(d1 + 1.5, d1 + 10.5) == Decimal("0.1")
         st0 = replace(st_kol.put(replace(st_kol[BUDGET], zone="America/Los_Angeles")), seq=12)
         with store._tx():
-            store.persist(drive, st_kol, st0, {})
+            store.of(drive).persist(st_kol, st0, {})
 
         # Corrections: late run.usage, dollar edit, held toggle, finished day move, reopen, delete, repeated & same-seq saves
         st_u, _ = slw.append(st0, d2_dst + 200, "run.usage", "run-d1-b", {"dollars": 0.35, "tokens": {"m/output": 90}, "scoped": True})
@@ -3158,12 +3034,12 @@ def test_spend_aggregates_precision_windows_corrections_rollback_isolation_upgra
             seq=st_u.seq + 1,
         )
         with store._tx():
-            store.persist(drive, st_u, st_c1, {})
-            store.persist(drive, st_u, st_c1, {})  # repeated identical save
+            store.of(drive).persist(st_u, st_c1, {})
+            store.of(drive).persist(st_u, st_c1, {})  # repeated identical save
         st_same = st_c1.put(replace(st_c1["run-d1-a"], dollars=0.25))
         with store._tx():
-            store.persist(drive, st_c1, st_same, {})
-            store.persist(drive, st_c1, st_same, {})  # repeated same-seq save
+            store.of(drive).persist(st_c1, st_same, {})
+            store.of(drive).persist(st_c1, st_same, {})  # repeated same-seq save
         st_cur = st_same
         assert_parity(db_path, d1 + 60, label="corrected-d1")
         assert_parity(db_path, d2_dst + 500, label="corrected-d2")
@@ -3219,7 +3095,7 @@ def test_spend_aggregates_precision_windows_corrections_rollback_isolation_upgra
                     fin = d1 - 86400 * ((i % 10) + 1) if i < n // 2 else d2_dst + 60 + (i % 4) * 900
                     subs_l.append(Run(id=f"run-s-{i}", wait=None, role="implement", about="task-w", lane="lane-1", outcome="ok", dollars=0.1, started=fin - 10, finished=fin))
                 with s._tx():
-                    s.persist(drive, State(), replace(State().put(*subs_l), seq=1), {}, full=True)
+                    s.of(drive).persist(State(), replace(State().put(*subs_l), seq=1), {}, full=True)
                 s.db.execute("pragma wal_checkpoint(truncate)")
             finally:
                 s.db.close()
@@ -3291,7 +3167,7 @@ def test_spend_aggregates_precision_windows_corrections_rollback_isolation_upgra
         car = DriveLog(car_path)
         try:
             with car._tx():
-                car.persist(drive, State(), car_st, {}, full=True)
+                car.of(drive).persist(State(), car_st, {}, full=True)
             assert car.of(drive)._spend_agg() == Decimal("1.3")
             assert car.of(drive).spend_total() == 1.3
             assert_parity(car_path, d2_dst + 60, label="post-persist")
@@ -3422,15 +3298,16 @@ async def test_running_step_progress_and_stepped_projection_redaction_and_same_s
         channel.flush()
         assert da.state["run-ci"].stepped == step0
 
-        # New step produced by #751 Translator -> summary updates stepped and emits a single notify SSE + full SSE update.
+        # New step produced by #751 Translator -> summary updates stepped and emits a single notify SSE update.
         now_t[0] += 30.0
         da.submit("run.alive", "run-ci", {"progress": retry_label})
         step_seq = da.state.seq
         assert da.state["run-ci"].stepped == now_t[0]
         assert await asyncio.wait_for(frames(nr), 2.0) == {"seq": step_seq, "changed": True}
-        f_delta = await asyncio.wait_for(frames(fr), 2.0)
-        assert f_delta["view"]["running"]["run-ci"]["progress"] == "Model retry 1 of 3"
-        assert f_delta["view"]["running"]["run-ci"]["stepped"] == now_t[0]
+        assert await asyncio.wait_for(frames(fr), 2.0) == {"seq": step_seq, "changed": True}
+        by_id_after = {r["id"]: r for r in (await raw_get("/api/drives/drive-1"))["running"]}
+        assert by_id_after["run-ci"]["progress"] == "Model retry 1 of 3"
+        assert by_id_after["run-ci"]["stepped"] == now_t[0]
     finally:
         for w in writers:
             w.close()

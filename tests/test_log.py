@@ -132,7 +132,7 @@ def test_writer_lock_across_processes_and_release_on_stop() -> None:
             (h / "config.toml").write_text('owner = "U1"\n')
         live, copy = home_old / "log.db", home_new / "log.db"
         with closing((store := log.DriveLog(live)).db):
-            store.append("ask-1", State(), 1.0, "lane.configured", "lane-a", {"channel": "C1"})
+            store.of("ask-1").append(State(), 1.0, "lane.configured", "lane-a", {"channel": "C1"})
 
         launcher = root / "entry.py"
         launcher.write_text(
@@ -197,7 +197,7 @@ def test_writer_lock_across_processes_and_release_on_stop() -> None:
                             store = log.DriveLog(copy_path)
                             try:
                                 state = store.load("ask-1")
-                                store.append("ask-1", state, time.time(), "owner.said", "C1/rebuilt", {"text": "rebuilt", "channel": "C1"})
+                                store.of("ask-1").append(state, time.time(), "owner.said", "C1/rebuilt", {"text": "rebuilt", "channel": "C1"})
                                 store.db.execute("delete from outbox where kind not in ('subscribe', 'cci.follow', 'hear', 'cci.reads')")
                                 print("READY", flush=True)
                                 sys.stdin.readline()
@@ -356,18 +356,18 @@ def test_writer_lock_across_processes_and_release_on_stop() -> None:
 def test_carry_back_interrupted_at_backup_boundary_is_atomic(tmp_path: Path) -> None:
     store_path, out, lock = tmp_path / "drives.db", tmp_path / "returned.db", tmp_path / "log.lock"
     with closing((store := log.DriveLog(store_path)).db):
-        st, _ = store.append("ask-1", State(), 1.0, "owner.said", "C1/1.0", {"text": "seed", "channel": "C1"})
-        st, _ = store.append("ask-1", st, 2.0, "judge.answered", "ask-1", {"question": "route", "lane": "lane-a"}, done="1.1")
+        st, _ = store.of("ask-1").append(State(), 1.0, "owner.said", "C1/1.0", {"text": "seed", "channel": "C1"})
+        st, _ = store.of("ask-1").append(st, 2.0, "judge.answered", "ask-1", {"question": "route", "lane": "lane-a"}, done="1.1")
         for r in list(st.live(Run)):
-            st, _ = store.append("ask-1", st, 2.5, "run.ended", r.id, {"outcome": "ok", "dollars": 0.0, "result": "", "consumed": list(r.inbox)})
+            st, _ = store.of("ask-1").append(st, 2.5, "run.ended", r.id, {"outcome": "ok", "dollars": 0.0, "result": "", "consumed": list(r.inbox)})
         base_seq = st.seq
         for idx in (3, 4):
-            st, _ = store.append("ask-1", st, float(idx), "owner.said", f"C1/ret-{idx}", {"text": "x" * 40000, "channel": "C1"})
+            st, _ = store.of("ask-1").append(st, float(idx), "owner.said", f"C1/ret-{idx}", {"text": "x" * 40000, "channel": "C1"})
             aid = f"ask-{st.seq}"
-            st, _ = store.append("ask-1", st, float(idx) + 0.1, "judge.answered", aid, {"question": "route", "lane": "lane-a"})
+            st, _ = store.of("ask-1").append(st, float(idx) + 0.1, "judge.answered", aid, {"question": "route", "lane": "lane-a"})
             while live_r := list(st.live(Run)):
                 for r in live_r:
-                    st, _ = store.append("ask-1", st, float(idx) + 0.5, "run.ended", r.id, {"outcome": "ok", "dollars": 0.0, "result": "", "consumed": list(r.inbox)})
+                    st, _ = store.of("ask-1").append(st, float(idx) + 0.5, "run.ended", r.id, {"outcome": "ok", "dollars": 0.0, "result": "", "consumed": list(r.inbox)})
         store.db.execute("delete from outbox")
         final_seq = st.seq
 
@@ -1051,7 +1051,7 @@ def test_unloadable_saved_state_refuses_to_start_without_refolding(
     assert len(err_lines) == 1 and "Traceback" not in result.stderr
     assert re.search(expected_pattern, err_lines[0])
     with closing((after := DriveLog(db_path)).db):
-        assert len(after.events("ask-2")) == before_events
+        assert len(after.of("ask-2").events()) == before_events
 
 
 def test_saved_state_without_schema_row_loads_cleanly_and_seeds_schema(
@@ -1936,16 +1936,13 @@ def test_events_secondary_indexes_are_idempotent_and_used_by_log_and_web_query_p
     run_plan = plan_of(lambda: daemon.log.page("kind='post.published' and subject=?", 0, 10, 1, ("post-3",)))
     assert run_plan == ["SEARCH events USING INDEX events_subject (subject=? AND rowid>? AND rowid<?)"]
 
-    last_plan = plan_of(lambda: daemon.log.last_at("decision.answered", ["dec-3"]))
-    assert any("USING INDEX events_" in step for step in last_plan)
-
     daemon.log.db.close()
 
     drives_path = tmp_path / "drives.db"
     dstore = log.DriveLog(drives_path)
     st_d = State()
     for _, ev_at, kind, subj, raw_d in rows:
-        st_d, _ = dstore.append("drive-a", st_d, ev_at, kind, subj, json.loads(raw_d))
+        st_d, _ = dstore.of("drive-a").append(st_d, ev_at, kind, subj, json.loads(raw_d))
     drives = Drives(dstore, {})
     channel = web.Web(drives)
     seen_writer: list[str] = []
@@ -2202,26 +2199,32 @@ async def test_cli_compare_two_builds_from_same_saved_state(
 
 def test_a_drive_log_reads_and_writes_only_the_named_drive(tmp_path: Path) -> None:
     store = log.DriveLog(tmp_path / "drives.db")
-    a, outbox = store.append("ask-a", State(), 1.0, "owner.said", "C1/1.0", {"text": "ship it", "channel": "C1"})
-    b, _ = store.append("ask-b", State(), 2.0, "ruling", "deploys", {"words": "staging first"})
-    store.enqueue("ask-b", "tap", "dec-9", {"frame": "f1"})
+    a, outbox = store.of("ask-a").append(State(), 1.0, "owner.said", "C1/1.0", {"text": "ship it", "channel": "C1"})
+    b, _ = store.of("ask-b").append(State(), 2.0, "ruling", "deploys", {"words": "staging first"})
+    store.of("ask-b").enqueue("tap", "dec-9", {"frame": "f1"})
     store.db.execute("begin immediate")
     with pytest.raises(sqlite3.IntegrityError, match="another drive"), store.db:
-        store.persist("ask-b", b, b.put(a["ask-1"]), {})
+        store.of("ask-b").persist(b, b.put(a["ask-1"]), {})
     reopened = log.DriveLog(tmp_path / "drives.db")
     assert reopened.drives() == ["ask-a", "ask-b"]
     assert (reopened.load("ask-a"), reopened.load("ask-b")) == (a, b)
-    assert (reopened.owner("ask-1"), reopened.owner("ruling-2")) == ("ask-a", "ask-b")
-    assert [e.kind for e in reopened.events("ask-a")] == ["owner.said"]
-    assert [id for id, _ in reopened.pending("ask-a")] == [id for id, _ in outbox]
-    assert reopened.pending("ask-b") == [] and reopened.queued("ask-a") == []
-    assert [kind for _, kind, _, _ in reopened.queued("ask-b")] == ["tap"]
+    assert (reopened.subject_drives("ask-1"), reopened.subject_drives("ruling-2")) == (
+        [("ask-a", "Ask")],
+        [("ask-b", "Ruling")],
+    )
+    assert [e.kind for e in reopened.of("ask-a").events()] == ["owner.said"]
+    assert [id for id, _ in reopened.of("ask-a").pending()] == [id for id, _ in outbox]
+    assert reopened.of("ask-b").pending() == [] and reopened.of("ask-a").queued() == []
+    assert [kind for _, kind, _, _ in reopened.of("ask-b").queued()] == ["tap"]
 
 
 def test_post_switch_cleanup_removes_forward_transfer_and_fill_while_keeping_reverse_compat(tmp_path: Path) -> None:
     for removed in ("carry", "CarryReport", "_cents", "_reconcile_cents", "read_state", "import_mail", "hand_over", "give_back"):
         assert not hasattr(log, removed)
-    assert not hasattr(Log, "fill") and not hasattr(log.DriveLog, "fill")
+    for removed_m in ("fill", "drive_work_rows", "steer_receipt", "last_at", "seq_at"):
+        assert not hasattr(Log, removed_m)
+    for removed_dm in ("fill", "deadlines", "owner", "__getattr__"):
+        assert not hasattr(log.DriveLog, removed_dm)
     assert "index" not in cli.main.commands
 
     legacy_path = tmp_path / "legacy.db"
@@ -2307,8 +2310,7 @@ async def test_carry_back_quiet_round_trip_manual_handoff_fence_and_old_reader(
 
     store_path = tmp_path / "drives.db"
     store = log.DriveLog(store_path)
-    store.persist(
-        "ask-10",
+    store.of("ask-10").persist(
         State(),
         State(seq=100).put(
             Lane(id="lane-a", wait=None, channel="Ca", asks=frozenset({"ask-10"}), context="org/docs:context/a"),
@@ -2324,8 +2326,7 @@ async def test_carry_back_quiet_round_trip_manual_handoff_fence_and_old_reader(
         {"lane-a": ("run-a1", {"lane": "lane-a"})},
         full=True,
     )
-    store.persist(
-        "ask-20",
+    store.of("ask-20").persist(
         State(),
         State(seq=100).put(
             Lane(id="lane-b", wait=None, channel="Cb", asks=frozenset({"ask-20"}), paused="paused"),
@@ -2338,8 +2339,7 @@ async def test_carry_back_quiet_round_trip_manual_handoff_fence_and_old_reader(
         {},
         full=True,
     )
-    store.persist(
-        "ask-40",
+    store.of("ask-40").persist(
         State(),
         State(seq=100, defects=MappingProxyType({"minor": 1, "effect.failed:publish": 2})).put(
             Lane(id=META, wait=None, channel="Cm", asks=frozenset({"ask-40"})),
@@ -2352,8 +2352,7 @@ async def test_carry_back_quiet_round_trip_manual_handoff_fence_and_old_reader(
         {},
         full=True,
     )
-    store.persist(
-        "archive",
+    store.of("archive").persist(
         State(),
         State(seq=100).put(
             Lane(id="lane-closed", wait=None, channel="Cx", stopped="done"),
@@ -2376,14 +2375,14 @@ async def test_carry_back_quiet_round_trip_manual_handoff_fence_and_old_reader(
         Follower(id="cci:ccu-ask-10", wait=None, attempt=1, up=at + 10, cursor=55),
         replace(st_a["ask-10"], mail_cursor=55),
     )
-    store.persist("ask-10", store.load("ask-10"), st_a, {})
+    store.of("ask-10").persist(store.load("ask-10"), st_a, {})
     st_b = store.load("ask-20")
-    store.persist("ask-20", st_b, st_b.put(replace(st_b[BUDGET], ceilings=dict(st_b[BUDGET].ceilings) | {"ask-20": 275.0})), {})
+    store.of("ask-20").persist(st_b, st_b.put(replace(st_b[BUDGET], ceilings=dict(st_b[BUDGET].ceilings) | {"ask-20": 275.0})), {})
     dm_a = Daemon(store.of("ask-10"), execs, now=lambda: at + 20, replay=lambda s: s.replay(), drive="ask-10")
     steer_res = dm_a.answer({"kind": "steer", "subject": "lane-a", "data": {"text": "focus on rollback", "request_id": "steer-req-1"}})
     assert steer_res["status"] == "queued"
     steer_seq = steer_res["seq"]
-    st_a, _ = store.append("ask-10", dm_a.state, at + 21, "decision.answered", "dec-10", {"answer": "Yes", "request_id": "ans-req-1"})
+    st_a, _ = store.of("ask-10").append(dm_a.state, at + 21, "decision.answered", "dec-10", {"answer": "Yes", "request_id": "ans-req-1"})
     store.receive_delivery("org/repo", "guid-1", {"guid": "guid-1", "event": "issue_comment", "numbers": [1], "comment": "ok"})
     assert store.fan_out_delivery(("ask-10",))
     dm_a.state = st_a
@@ -2397,7 +2396,7 @@ async def test_carry_back_quiet_round_trip_manual_handoff_fence_and_old_reader(
         {"seq": 9},
         {"seq": 10, "id": "rec-10", "lane": "operator", "kind": "note", "to": ["lane-a@ccu"], "text": "done a"},
     ):
-        st_a, _ = store.append("ask-10", st_a, at + 25, "cci.record", "cci:ccu", ev_d)
+        st_a, _ = store.of("ask-10").append(st_a, at + 25, "cci.record", "cci:ccu", ev_d)
 
     # Post-transfer work on a BRAND-NEW drive created after transfer (join-new-drive path).
     drives = Drives(store, execs, now=lambda: at + 30, budget_config=cfg | {"ceilings": {"0": 410.0, "1": 290.0, "2": 170.0}})
@@ -2412,8 +2411,8 @@ async def test_carry_back_quiet_round_trip_manual_handoff_fence_and_old_reader(
         Follower(id=f"cci:ccu-{new_ask_id}", wait=None, attempt=1, up=at + 35, cursor=88),
         replace(dm_new.state[new_ask_id], mail_cursor=88),
     )
-    store.persist("lane-new", dm_new.state, st_new, {})
-    st_m, _ = store.append("ask-40", store.load("ask-40"), at + 40, "cci.record", "cci:ccu", {"seq": 10})
+    store.of("lane-new").persist(dm_new.state, st_new, {})
+    st_m, _ = store.of("ask-40").append(store.load("ask-40"), at + 40, "cci.record", "cci:ccu", {"seq": 10})
     await stop_daemons(dm_a, *drives.daemons.values())
     store.db.execute("pragma wal_checkpoint(truncate)")
 
@@ -2438,10 +2437,10 @@ async def test_carry_back_quiet_round_trip_manual_handoff_fence_and_old_reader(
         while live_runs := list(cur_s.live(Run)):
             for r in live_runs:
                 out_k = "ok" if r.role == "owner" else "stopped"
-                cur_s, _ = store.append(dr, cur_s, at + 42, "run.ended", r.id, {"outcome": out_k, "result": out_k, "consumed": list(r.inbox)})
+                cur_s, _ = store.of(dr).append(cur_s, at + 42, "run.ended", r.id, {"outcome": out_k, "result": out_k, "consumed": list(r.inbox)})
         for u in list(cur_s.live(Undo)):
             cur_s = cur_s.put(replace(u, wait=None))
-        store.persist(dr, store.load(dr), cur_s, {})
+        store.of(dr).persist(store.load(dr), cur_s, {})
     store.db.execute("delete from outbox where kind not in ('subscribe', 'cci.follow', 'hear', 'cci.reads')")
     store.resume("ask-20")
     store.db.execute("pragma wal_checkpoint(truncate)")
@@ -2535,7 +2534,7 @@ async def test_carry_back_quiet_round_trip_manual_handoff_fence_and_old_reader(
     os.chmod(handoff_path, 0o600)
 
     # Rerun with verified manual handoff, authoritative mail source, and explicit OLD config succeeds and writes durable private handoff.
-    expected_sent = store.sent("ask-10") | store.sent("lane-new")
+    expected_sent = store.of("ask-10").sent() | store.of("lane-new").sent()
     assert set(expected_sent) == {"lane-a", "lane-new"}
     returned_seq = log.carry_back(store_path, dest, lock_path=lock, handoff=handoff_path, config_path=round_trip_cfg, mail_source=mail_src)
     assert dest.is_file() and (dest.stat().st_mode & 0o777) == 0o600
@@ -2549,7 +2548,7 @@ async def test_carry_back_quiet_round_trip_manual_handoff_fence_and_old_reader(
     with pytest.raises(StateError, match="fenced after carry_back"):
         log.DriveLog(store_path)
     with pytest.raises(sqlite3.IntegrityError, match="fenced after carry_back"):
-        store.enqueue("ask-10", "owner.said", "Ca/999", {"text": "late"})
+        store.of("ask-10").enqueue("owner.said", "Ca/999", {"text": "late"})
     with closing(sqlite3.connect(store_path, isolation_level=None)) as raw_w:
         with pytest.raises(sqlite3.IntegrityError, match="fenced after carry_back"):
             raw_w.execute("insert into events values(9999, 'ask-10', 1.0, 'problem', 'p', '{}')")
@@ -2585,7 +2584,7 @@ async def test_carry_back_quiet_round_trip_manual_handoff_fence_and_old_reader(
         assert set(pend) == {"return:transport", "return:cci:ccu", "return:cci:context"}
         assert ro_log.queued() == []
         assert ro_log.sent() == expected_sent
-        assert ro_log.steer_receipt("steer-req-1") == {"seq": steer_seq, "lane": "lane-a", "text": "focus on rollback"}
+        assert ro_log.receipt("steer", "steer-req-1") == {"seq": steer_seq, "lane": "lane-a", "text": "focus on rollback"}
         assert ro_log.answer_request("ans-req-1")[0] > 0
         assert ro_log.db.execute("select frame from heard").fetchall() == [("github:org/repo:guid-1",)]
 
@@ -2688,9 +2687,9 @@ def test_carry_back_refuses_nonquiet_blockers_conflicts_handoff_and_fence_failur
             Follower(id="cci:ccu", wait=None, attempt=1, cursor=cursors[1]),
             b_b,
         )
-        st.persist("ask-1", State(), s_a, {}, full=True)
-        st.persist("ask-2", State(), s_b, {}, full=True)
-        st.persist("archive", State(), State(seq=10), {}, full=True)
+        st.of("ask-1").persist(State(), s_a, {}, full=True)
+        st.of("ask-2").persist(State(), s_b, {}, full=True)
+        st.of("archive").persist(State(), State(seq=10), {}, full=True)
         st.db.execute(log.DRIVE_META, ("archive", "inert", "true"))
         st.db.close()
         return p
@@ -2723,8 +2722,8 @@ def test_carry_back_refuses_nonquiet_blockers_conflicts_handoff_and_fence_failur
         replace(st_all.load("ask-1")[META], run="run-dangling"),
     )
     s2 = st_all.load("ask-2").put(replace(st_all.load("ask-2")[BUDGET], drive=999.0))
-    st_all.persist("ask-1", st_all.load("ask-1"), s1, {})
-    st_all.persist("ask-2", st_all.load("ask-2"), s2, {})
+    st_all.of("ask-1").persist(st_all.load("ask-1"), s1, {})
+    st_all.of("ask-2").persist(st_all.load("ask-2"), s2, {})
     st_all.db.execute("insert into deliveries (repo, guid, data) values ('org/r', 'g1', '{}')")
     st_all.db.execute("insert into unclaimed values('f1', 'owner.said', 'C/1', '{}', 1.0, 0)")
     st_all.db.execute("insert into outbox values('ask-1', '5.0', 'deliver_answer', '{}')")
@@ -2774,7 +2773,7 @@ def test_carry_back_refuses_nonquiet_blockers_conflicts_handoff_and_fence_failur
 
     # If fencing source fails (e.g. read-only in-memory store), dest is NOT published and no temp file remains.
     ro_mem = log.DriveLog(":memory:")
-    ro_mem.persist("ask-1", State(), State(seq=1).put(Lane(id="lane-a", wait=None, channel="Ca")), {}, full=True)
+    ro_mem.of("ask-1").persist(State(), State(seq=1).put(Lane(id="lane-a", wait=None, channel="Ca")), {}, full=True)
     ro_mem.readonly = True
     ro_mem.path = Path(":memory:")
     fence_dest = tmp_path / "no-publish.db"
@@ -2821,13 +2820,13 @@ def test_carry_back_refuses_nonquiet_blockers_conflicts_handoff_and_fence_failur
 
     p_rank = make_store("rank-diff")
     st_r = log.DriveLog(p_rank)
-    st_r.persist("ask-2", st_r.load("ask-2"), st_r.load("ask-2").put(replace(st_r.load("ask-2")[BUDGET], ceilings={"0": 999.0, "1": 200.0, "2": 100.0})), {})
+    st_r.of("ask-2").persist(st_r.load("ask-2"), st_r.load("ask-2").put(replace(st_r.load("ask-2")[BUDGET], ceilings={"0": 999.0, "1": 200.0, "2": 100.0})), {})
     st_r.db.close()
     report_manual(p_rank, r"conflicting rank ceilings.*ask-1=.*ask-2=.*kept ask-1")
 
     p_meta = make_store("meta-leak")
     st_m = log.DriveLog(p_meta)
-    st_m.persist("ask-2", st_m.load("ask-2"), st_m.load("ask-2").put(replace(st_m.load("ask-2")[BUDGET], meta=0.1)), {})
+    st_m.of("ask-2").persist(st_m.load("ask-2"), st_m.load("ask-2").put(replace(st_m.load("ask-2")[BUDGET], meta=0.1)), {})
     st_m.db.close()
     report_manual(p_meta, "non-zero meta authority outside")
 
@@ -2989,8 +2988,7 @@ async def test_carry_back_quiet_return_old_startup_proof(
 
     store_path = tmp_path / "drives.db"
     store = log.DriveLog(store_path)
-    store.persist(
-        "ask-10",
+    store.of("ask-10").persist(
         State(),
         State(seq=100).put(
             Lane(id="lane-a", wait=None, channel="Ca", asks=frozenset({"ask-10"}), context="org/docs:context/a"),
@@ -3005,8 +3003,7 @@ async def test_carry_back_quiet_return_old_startup_proof(
         {"lane-a": ("run-a1", {"lane": "lane-a"})},
         full=True,
     )
-    store.persist(
-        "ask-20",
+    store.of("ask-20").persist(
         State(),
         State(seq=100).put(
             Lane(id="lane-b", wait=None, channel="Cb", asks=frozenset({"ask-20"}), paused="paused"),
@@ -3019,8 +3016,7 @@ async def test_carry_back_quiet_return_old_startup_proof(
         {},
         full=True,
     )
-    store.persist(
-        "ask-40",
+    store.of("ask-40").persist(
         State(),
         State(seq=100, defects=MappingProxyType({"minor": 1})).put(
             Lane(id=META, wait=None, channel="Cm", asks=frozenset({"ask-40"})),
@@ -3032,8 +3028,7 @@ async def test_carry_back_quiet_return_old_startup_proof(
         {},
         full=True,
     )
-    store.persist(
-        "archive",
+    store.of("archive").persist(
         State(),
         State(seq=100).put(
             Lane(id="lane-closed", wait=None, channel="Cx", stopped="done"),
@@ -3054,7 +3049,7 @@ async def test_carry_back_quiet_return_old_startup_proof(
         Follower(id="cci:ccu-ask-10", wait=None, attempt=1, up=at + 10, cursor=55),
         replace(st_a["ask-10"], mail_cursor=55),
     )
-    store.persist("ask-10", store.load("ask-10"), st_a, {})
+    store.of("ask-10").persist(store.load("ask-10"), st_a, {})
     dm_a = Daemon(store.of("ask-10"), execs, now=lambda: at + 20, replay=lambda lg: lg.replay(), drive="ask-10")
     steer_res = dm_a.answer({"kind": "steer", "subject": "lane-a", "data": {"text": "quiet return check", "request_id": "steer-req-1"}})
     assert steer_res["status"] == "queued" and dm_a.state["lane-a"].run is not None
@@ -3065,7 +3060,7 @@ async def test_carry_back_quiet_return_old_startup_proof(
     assert not store.has_deliveries()
     dm_a.submit("cci.record", "cci:ccu", {"seq": 10})
     st_b = store.load("ask-20")
-    store.persist("ask-20", st_b, st_b.put(replace(st_b[BUDGET], ceilings=dict(st_b[BUDGET].ceilings) | {"ask-20": 150.0})), {})
+    store.of("ask-20").persist(st_b, st_b.put(replace(st_b[BUDGET], ceilings=dict(st_b[BUDGET].ceilings) | {"ask-20": 150.0})), {})
     drives = Drives(store, execs, now=lambda: at + 30, budget_config=base_cfg)
     assert "refused" not in drives.answer({"kind": "lane.configured", "subject": "lane-new", "data": {"channel": "Cn"}})
     defn = {"deliverable": "Ship quiet new drive", "limits": {"workers": 3}, "items": [{"id": "step1", "worker": "builder", "brief": "complete new drive step"}]}
@@ -3078,8 +3073,8 @@ async def test_carry_back_quiet_return_old_startup_proof(
         Follower(id=f"cci:ccu-{new_ask_id}", wait=None, attempt=1, up=at + 35, cursor=88),
         *(replace(t, wait=None, title="Complete new drive step", title_digest=tdig) for t in st_new.of(Task)),
     ]
-    store.persist("lane-new", st_new, st_new.put(*updates_new), {})
-    store.append("ask-40", store.load("ask-40"), at + 40, "cci.record", "cci:ccu", {"seq": 10})
+    store.of("lane-new").persist(st_new, st_new.put(*updates_new), {})
+    store.of("ask-40").append(store.load("ask-40"), at + 40, "cci.record", "cci:ccu", {"seq": 10})
     await stop_daemons(dm_a, *drives.daemons.values())
 
     # Manually settle open runs/undos and non-listener outbox rows so return is strictly quiet.
@@ -3090,9 +3085,9 @@ async def test_carry_back_quiet_return_old_startup_proof(
                 out_k = "ok" if r.role == "owner" else "stopped"
                 usd = 25.0 if dr == "lane-new" and not charged else 0.0
                 charged = charged or usd > 0.0
-                cur_s, _ = store.append(dr, cur_s, at + 42, "run.ended", r.id, {"outcome": out_k, "dollars": usd, "result": "", "consumed": list(r.inbox)})
+                cur_s, _ = store.of(dr).append(cur_s, at + 42, "run.ended", r.id, {"outcome": out_k, "dollars": usd, "result": "", "consumed": list(r.inbox)})
         if closed := [replace(s, wait=None) for s in (*cur_s.live(Undo), *cur_s.live(Post))]:
-            store.persist(dr, cur_s, cur_s.put(*closed), {})
+            store.of(dr).persist(cur_s, cur_s.put(*closed), {})
     store.db.execute("delete from outbox where kind not in ('subscribe', 'cci.follow', 'hear', 'cci.reads')")
     store.resume("ask-20")
     store.db.execute("pragma wal_checkpoint(truncate)")
@@ -3412,8 +3407,8 @@ def test_carry_back_preflight_independent_mailboxes_and_spend_ceilings(tmp_path:
             Follower(id="cci:ccu", wait=None, attempt=1, cursor=shared[1]),
             b_b,
         )
-        st.persist("ask-1", State(), s_a, {}, full=True)
-        st.persist("ask-2", State(), s_b, {}, full=True)
+        st.of("ask-1").persist(State(), s_a, {}, full=True)
+        st.of("ask-2").persist(State(), s_b, {}, full=True)
         st.db.close()
         return p
 
@@ -3617,7 +3612,7 @@ async def test_carry_back_liveness_dead_local_passthrough_and_old_startup(
             b,
             *subs,
         )
-        st.persist("ask-1", State(), base, {}, full=True)
+        st.of("ask-1").persist(State(), base, {}, full=True)
         for dr, oid, kind, data in outbox:
             st.db.execute("insert into outbox values(?,?,?,?)", (dr, oid, kind, json.dumps(data)))
         st.db.close()
@@ -3844,16 +3839,16 @@ def test_carry_back_preserves_question_stop_and_steer_receipts_and_refuses_unsaf
         Follower(id="cci:ccu", wait=None, attempt=1, cursor=5),
         Budget(id=BUDGET, wait=None, ceilings={"0": 100.0, "1": 100.0, "2": 100.0}, meta=0.0, zone="UTC", drive=50.0, scoped=True),
     )
-    st.persist("ask-1", State(), sa, {}, full=True)
-    st.persist("ask-2", State(), sb, {}, full=True)
-    sa, _ = st.append("ask-1", st.load("ask-1"), 10.0, "owner.said", "web:q-1", {"text": "Why A?", "lane": "lane-a", "request_id": "q-1"})
-    sa, _ = st.append("ask-1", sa, 11.0, "task.stopped", "task-1.q", {"why": "skip", "expected_run": None, "request_id": "s-1"})
-    sa, _ = st.append("ask-1", sa, 12.0, "cci.record", "cci:ccu", {"seq": 5, "to": ["lane-a@ccu"], "text": "ping", "request_id": "r-1"})
+    st.of("ask-1").persist(State(), sa, {}, full=True)
+    st.of("ask-2").persist(State(), sb, {}, full=True)
+    sa, _ = st.of("ask-1").append(st.load("ask-1"), 10.0, "owner.said", "web:q-1", {"text": "Why A?", "lane": "lane-a", "request_id": "q-1"})
+    sa, _ = st.of("ask-1").append(sa, 11.0, "task.stopped", "task-1.q", {"why": "skip", "expected_run": None, "request_id": "s-1"})
+    sa, _ = st.of("ask-1").append(sa, 12.0, "cci.record", "cci:ccu", {"seq": 5, "to": ["lane-a@ccu"], "text": "ping", "request_id": "r-1"})
     # Settle any runs/outbox opened by owner.said/cci.record so return is quiet.
     cur = st.load("ask-1")
     while live_runs := list(cur.live(Run)):
         for r in live_runs:
-            cur, _ = st.append("ask-1", cur, 13.0, "run.ended", r.id, {"outcome": "ok", "dollars": 0.0, "result": "", "consumed": list(r.inbox)})
+            cur, _ = st.of("ask-1").append(cur, 13.0, "run.ended", r.id, {"outcome": "ok", "dollars": 0.0, "result": "", "consumed": list(r.inbox)})
     st.db.execute("delete from outbox")
     st.db.close()
 
@@ -3882,7 +3877,7 @@ def test_carry_back_preserves_question_stop_and_steer_receipts_and_refuses_unsaf
     with closing((ro := Log(dest, readonly=True)).db):
         assert ro.receipt("question", "q-1")["text"] == "Why A?"
         assert ro.receipt("stop", "s-1")["task"] == "task-1.q" and ro.receipt("stop", "s-1")["expected_run"] is None
-        assert ro.steer_receipt("r-1")["text"] == "ping"
+        assert ro.receipt("steer", "r-1")["text"] == "ping"
 
 
 def test_carry_back_permits_simultaneous_manual_differences_with_handoff_and_enforces_each_hard_stop(
@@ -3926,9 +3921,9 @@ def test_carry_back_permits_simultaneous_manual_differences_with_handoff_and_enf
         Alert(id="ccu-ask-2-al2", wait=None, category="fault", at=now_ts - 8.0, fields={"drive": "ask-2", "lane": "lane-b", "defect": "defect-2.0", "seen": 2, "seq": 10}),
         b_b,
     )
-    st.persist("ask-1", State(), s_a, {}, full=True)
-    st.persist("ask-2", State(), s_b, {}, full=True)
-    st.persist("archive", State(), State(seq=10), {}, full=True)
+    st.of("ask-1").persist(State(), s_a, {}, full=True)
+    st.of("ask-2").persist(State(), s_b, {}, full=True)
+    st.of("archive").persist(State(), State(seq=10), {}, full=True)
     st.db.execute(log.DRIVE_META, ("archive", "inert", "true"))
     st.db.execute("insert into carried values('archive', 'lane-b', 'split across ask-1 ask-2', '{}')")
     for idx, seq_n in enumerate((6, 7, 8), start=11):
@@ -4080,7 +4075,7 @@ def test_carry_back_permits_simultaneous_manual_differences_with_handoff_and_enf
     shutil.copy2(src, src_held)
     with closing((sh := log.DriveLog(src_held)).db):
         sa_h = sh.load("ask-1").put(Run(id="run-held-1", wait=Wait(deadline=now_ts + 9999.0), role="builder", about="ask-1", lane=META, held={"run": "run-held-1", "role": "builder", "about": "ask-1", "lane": META}))
-        sh.persist("ask-1", sh.load("ask-1"), sa_h, {})
+        sh.of("ask-1").persist(sh.load("ask-1"), sa_h, {})
     out_held = tmp_path / "hard-held-out.db"
     with pytest.raises(StateError, match=r"WOULD START: run=run-held-1.*\[held\]"):
         log.carry_back(src_held, out_held, lock_path=tmp_path / "lk-held", handoff=empty_ho, config_path=ok_cfg, mail_source=auth_src)
@@ -4093,8 +4088,8 @@ def test_carry_back_permits_simultaneous_manual_differences_with_handoff_and_enf
     with closing((sj := log.DriveLog(src_joint_def)).db):
         sa_j = replace(sj.load("ask-1"), defects=MappingProxyType({"effect.failed:publish": 1})).put(Defect(id="defect-1.0", wait=None, signatures=("effect.failed:publish",), tasked=0, ask=None))
         sb_j = replace(sj.load("ask-2"), defects=MappingProxyType({"effect.failed:publish": 1})).put(Defect(id="defect-2.0", wait=None, signatures=("effect.failed:publish",), tasked=0, ask=None))
-        sj.persist("ask-1", sj.load("ask-1"), sa_j, {})
-        sj.persist("ask-2", sj.load("ask-2"), sb_j, {})
+        sj.of("ask-1").persist(sj.load("ask-1"), sa_j, {})
+        sj.of("ask-2").persist(sj.load("ask-2"), sb_j, {})
     out_joint, ho_joint = tmp_path / "joint-defect-out.db", tmp_path / "joint-defect-ho.json"
     capsys.readouterr()
     log.carry_back(src_joint_def, out_joint, lock_path=tmp_path / "lk-joint", handoff=empty_ho, config_path=ok_cfg, mail_source=auth_src, report_path=ho_joint)
@@ -4116,8 +4111,8 @@ def test_carry_back_permits_simultaneous_manual_differences_with_handoff_and_enf
     with closing((sr := log.DriveLog(src_rep)).db):
         sa_r = replace(sr.load("ask-1"), defects=MappingProxyType({"effect.failed:publish": 2})).put(Defect(id="defect-1.0", wait=None, signatures=("effect.failed:publish",), tasked=0, ask=None))
         sb_r = replace(sr.load("ask-2"), defects=MappingProxyType({"effect.failed:publish": 1})).put(Defect(id="defect-2.0", wait=None, signatures=("effect.failed:publish",), tasked=0, ask=None))
-        sr.persist("ask-1", sr.load("ask-1"), sa_r, {})
-        sr.persist("ask-2", sr.load("ask-2"), sb_r, {})
+        sr.of("ask-1").persist(sr.load("ask-1"), sa_r, {})
+        sr.of("ask-2").persist(sr.load("ask-2"), sb_r, {})
     out_rep = tmp_path / "hard-dup-repair-out.db"
     with pytest.raises(StateError, match=r"WOULD START:.*defect-1\.0.*\[repair\]"):
         log.carry_back(src_rep, out_rep, lock_path=tmp_path / "lk-rep", handoff=empty_ho, config_path=ok_cfg, mail_source=auth_src)
@@ -4133,7 +4128,7 @@ def test_carry_back_permits_simultaneous_manual_differences_with_handoff_and_enf
             Follower(id="cci:ccu", wait=None, attempt=1, cursor=8),
             Budget(id=BUDGET, wait=None, ceilings={"0": 410.0, "1": 290.0, "2": 170.0}, meta=0.0, zone="UTC", drive=230.0, scoped=True),
         )
-        sp.persist("ask-paused", State(), s_paused, {}, full=True)
+        sp.of("ask-paused").persist(State(), s_paused, {}, full=True)
     out_paused = tmp_path / "hard-paused-out.db"
     with pytest.raises(StateError, match=r"WOULD START:.*role=builder lane=lane-paused-work about=task-paused-1 \[paused_drive,queued_schedule\]"):
         log.carry_back(src_paused_start, out_paused, lock_path=tmp_path / "lk-paused", handoff=empty_ho, config_path=ok_cfg, mail_source=auth_src)
@@ -4149,7 +4144,7 @@ def test_carry_back_permits_simultaneous_manual_differences_with_handoff_and_enf
             Follower(id="cci:ccu", wait=None, attempt=1, cursor=8),
             Budget(id=BUDGET, wait=None, ceilings={"0": 410.0, "1": 290.0, "2": 170.0}, meta=0.0, zone="UTC", drive=230.0, scoped=True),
         )
-        sn.persist("ask-stopped-news", State(), s_news, {}, full=True)
+        sn.of("ask-stopped-news").persist(State(), s_news, {}, full=True)
     out_news = tmp_path / "hard-stopped-news-out.db"
     with pytest.raises(StateError, match=r"WOULD START:.*role=owner lane=lane-stopped-news about=lane-stopped-news \[queued_news\]"):
         log.carry_back(src_stopped_news, out_news, lock_path=tmp_path / "lk-news", handoff=empty_ho, config_path=ok_cfg, mail_source=auth_src)
@@ -4162,7 +4157,7 @@ def test_carry_back_permits_simultaneous_manual_differences_with_handoff_and_enf
             Decision(id="dec-stale", wait=None, ask="ask-1", lane=META, doc={"title": "Stale", "blocks": []}, answer="Yes", answered_at=1.0),
             Post(id="post-stale", wait=None, about="dec-stale", channel="Cm", doc={"title": "Stale", "blocks": []}, at=1.0, ref="Cm/99"),
         )
-        sc.persist("ask-1", sc.load("ask-1"), sa_c, {})
+        sc.of("ask-1").persist(sc.load("ask-1"), sa_c, {})
     out_card = tmp_path / "hard-auto-card-out.db"
     with pytest.raises(StateError, match=r"WOULD PUBLISH: post=post-stale about=dec-stale \[auto_card_edit\]"):
         log.carry_back(src_auto_card, out_card, lock_path=tmp_path / "lk-card", handoff=empty_ho, config_path=ok_cfg, mail_source=auth_src)
@@ -4173,7 +4168,7 @@ def test_carry_back_permits_simultaneous_manual_differences_with_handoff_and_enf
     shutil.copy2(src, src_box)
     with closing((sb := log.DriveLog(src_box)).db):
         sa_b = sb.load("ask-1").put(Run(id="run-box-live", wait=Wait(deadline=999.0), role="builder", about="ask-1", lane=META, host="box-1", workspace="ws-live"))
-        sb.persist("ask-1", sb.load("ask-1"), sa_b, {})
+        sb.of("ask-1").persist(sb.load("ask-1"), sa_b, {})
     out_box = tmp_path / "hard-box-out.db"
     with pytest.raises(StateError, match="working remote box"):
         log.carry_back(src_box, out_box, lock_path=tmp_path / "lk-box", handoff=empty_ho, config_path=ok_cfg, mail_source=auth_src)
@@ -4203,8 +4198,8 @@ def test_carry_back_permits_simultaneous_manual_differences_with_handoff_and_enf
     # Clean store with exact shared skew handoff INCLUDING operator target has 0 manual items (and duplicate operator is reported).
     clean = tmp_path / "clean-shared-op.db"
     st_c = log.DriveLog(clean)
-    st_c.persist("ask-1", State(), State(seq=10).put(Lane(id=META, wait=None, channel="Cm"), Ask(id="ask-1", wait=OWNER, words="a", source="Cm/1", lane=META, operator="op-a"), Follower(id="cci:ccu", wait=None, attempt=1, cursor=8), b_a), {}, full=True)
-    st_c.persist("ask-2", State(), State(seq=10).put(Lane(id="lane-b", wait=None, channel="Cb"), Ask(id="ask-2", wait=OWNER, words="b", source="Cb/1", lane="lane-b", operator="op-b"), Follower(id="cci:ccu", wait=None, attempt=1, cursor=5), b_b), {}, full=True)
+    st_c.of("ask-1").persist(State(), State(seq=10).put(Lane(id=META, wait=None, channel="Cm"), Ask(id="ask-1", wait=OWNER, words="a", source="Cm/1", lane=META, operator="op-a"), Follower(id="cci:ccu", wait=None, attempt=1, cursor=8), b_a), {}, full=True)
+    st_c.of("ask-2").persist(State(), State(seq=10).put(Lane(id="lane-b", wait=None, channel="Cb"), Ask(id="ask-2", wait=OWNER, words="b", source="Cb/1", lane="lane-b", operator="op-b"), Follower(id="cci:ccu", wait=None, attempt=1, cursor=5), b_b), {}, full=True)
     st_c.db.close()
     good_cfg = tmp_path / "good-old.toml"
     good_cfg.write_text('owner = "U1"\n[budget]\nmeta = 0.25\nmeta_base = 65.0\nzone = "UTC"\ndrive = 230.0\n[budget.ceilings]\n0 = 410.0\n1 = 290.0\n2 = 170.0\nask-1 = 420.0\nask-2 = 150.0\n')
@@ -4262,7 +4257,7 @@ def test_carry_back_allows_finished_kept_boxes_and_exact_proven_live_follow_only
             bud,
             *extra,
         )
-        st.persist(drive_id, State(), base, {}, full=True)
+        st.of(drive_id).persist(State(), base, {}, full=True)
         for dr, oid, kind, data in outbox:
             st.db.execute("insert into outbox values (?, ?, ?, ?)", (dr, oid, kind, json.dumps(data)))
         st.db.commit()

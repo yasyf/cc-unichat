@@ -184,17 +184,8 @@ class _SharedTransport:
         return "transport.lost", TRANSPORT, {"attempt": att, "error": error}
 
 
-def subscriber(submit: Any, owner: str, socket: Path | None = None) -> Executor:
-    target = SOCKET if socket is None else socket
-    if hasattr(submit, "route_event") and hasattr(submit, "daemons"):
-        return _SharedTransport(submit, owner, target).subscribe
-
-    async def subscribe(id: str, effect: Effect, state: State) -> Outcome:
-        attempt = {"attempt": effect.data["attempt"]}
-        error = await connect(target, submit, owner, lambda: submit("transport.up", TRANSPORT, attempt))
-        return "transport.lost", TRANSPORT, {**attempt, "error": error}
-
-    return subscribe
+def subscriber(drives: Any, owner: str, socket: Path | None = None) -> Executor:
+    return _SharedTransport(drives, owner, SOCKET if socket is None else socket).subscribe
 
 
 def active_drives(state: State, *, paused: bool = False) -> dict[str, Ask]:

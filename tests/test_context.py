@@ -1164,10 +1164,10 @@ async def test_cci_context_drive_and_follower_turn_record_into_context_put(
     server, port = await served(lines)
     try:
         monkeypatch.setattr(cci, "ADDRESS", ("127.0.0.1", port))
+        from tests.test_cci import follow_as
+
         stream_rec = Recorder(State())
-        outcome = await cci.follower(stream_rec)(
-            "1.0", Effect("cci.follow", {"drive": "context", "attempt": 1}), stream_rec.state
-        )
+        outcome = await follow_as(stream_rec, "1.0", Effect("cci.follow", {"drive": "context", "attempt": 1}))
         assert outcome == ("cci.lost", "cci:context", {"attempt": 1, "error": "the stream ended"})
         assert [k for k, _, _ in stream_rec.submitted] == ["cci.up", "cci.unread", "context.put"]
         assert stream_rec.submitted[2] == ("context.put", "lane-store", {"name": "ruling.md", "text": body, "cci": 11})
@@ -2268,7 +2268,9 @@ async def test_a_context_record_files_once_and_a_reconnect_resumes_after_it(
     requests: list[str] = []
     server, port = await served([], requests)
     monkeypatch.setattr(cci, "ADDRESS", ("127.0.0.1", port))
-    await cci.follower(Recorder(state))("4.0", Effect("cci.follow", {"drive": "context", "attempt": 1}), state)
+    from tests.test_cci import follow_as
+
+    await follow_as(Recorder(state), "4.0", Effect("cci.follow", {"drive": "context", "attempt": 1}))
     server.close()
     await server.wait_closed()
     assert requests == ["GET /v1/stream?drive=context&kind=ccu.context&since=7 HTTP/1.0"]
