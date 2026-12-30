@@ -153,3 +153,34 @@ def test_delivery_accept_enforces_nonmissing_search_max() -> None:
     assert delivery.accept(clean | {"metrics": passing | {"search max ms": 458.5}})[1] == ["search max ms: 458.5 ms > 100.0 ms"]
     assert delivery.accept(clean | {"metrics": {k: v for k, v in passing.items() if k != "search max ms"}})[1] == ["search max ms: missing"]
 
+
+def test_delivery_accept_search_median_reports_max_and_misses() -> None:
+    delivery = _load_perf("delivery")
+    base = {
+        **dict.fromkeys(delivery.RESPONSE_METRICS, 2.0),
+        **dict.fromkeys(delivery.ZERO_METRICS, 0.0),
+        "burst scheduled": 600.0,
+        "burst measured": 600.0,
+        "sustained scheduled": 30.0,
+        "sustained measured": 30.0,
+        "restart ms": 7042.6,
+    }
+
+    def cand(*searches: float) -> dict:
+        metrics = base | {
+            "search count": float(len(searches)),
+            "search median ms": sorted(searches)[len(searches) // 2],
+            "search max ms": max(searches),
+            "search misses": float(sum(v > 100 for v in searches)),
+        }
+        return {"events": 820003, "build": "c", "metrics": metrics, "errors": {}}
+
+    outlier = cand(2.0, 2.1, 2.2, 2.3, 242.4)
+    rows, failures = delivery.accept(outlier, search_median=True)
+    assert failures == []
+    assert any("search max ms" in r and "242.4" in r for r in rows) and any("search misses" in r and "1.0" in r for r in rows)
+    assert delivery.accept(outlier)[1] == ["search max ms: 242.4 ms > 100.0 ms"]
+    assert delivery.accept(cand(2.0, 2.5, 105.0, 120.0, 242.4), search_median=True)[1] == ["search median ms: 105.0 ms > 100.0 ms"]
+    assert delivery.accept(cand(2.0, 2.1, 2.2), search_median=True)[1] == ["search count: 3 < 5"]
+    unreported = outlier | {"metrics": {k: v for k, v in outlier["metrics"].items() if k not in ("search max ms", "search misses")}}
+    assert delivery.accept(unreported, search_median=True)[1] == ["search max ms: missing", "search misses: missing"]

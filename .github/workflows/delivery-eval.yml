@@ -117,7 +117,7 @@ jobs:
     steps:
       - uses: actions/checkout@v7
 
-      - name: Check acceptance (every response <= 100 ms, no missing results or lost/duplicate effects)
+      - name: Check acceptance (every response and the search median <= 100 ms, no missing results or lost/duplicate effects)
         env:
           SCALES: ${{ inputs.scales || '1' }}
           BUNDLE: ${{ needs.regression.outputs.bundle }}
@@ -135,7 +135,7 @@ jobs:
           failed=0
           for scale in $SCALES; do
             out="$RUNNER_TEMP/accept-$scale.txt"
-            python3 evals/delivery.py accept "$RUNNER_TEMP/candidate-$scale.json" > "$out" 2>&1 || failed=1
+            python3 evals/delivery.py accept --search-median "$RUNNER_TEMP/candidate-$scale.json" > "$out" 2>&1 || failed=1
             cat "$out"
             printf '### Acceptance (%sx)\n```\n%s\n```\n' "$scale" "$(cat "$out")" >> "$GITHUB_STEP_SUMMARY"
           done

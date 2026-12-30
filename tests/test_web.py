@@ -1993,7 +1993,10 @@ async def test_a_delayed_undo_from_a_second_tab_never_erases_a_newer_answer(tmp_
 
 @pytest.mark.anyio
 async def test_stream_gzip_decodes_frame_by_frame(tmp_path: Path) -> None:
-    store, drives, daemon = make_drives(tmp_path)
+    async def hang(*_: Any) -> None:
+        await asyncio.Event().wait()
+
+    store, drives, daemon = make_drives(tmp_path, defaultdict(lambda: hang))
     channel = web.Web(drives)
     server = await asyncio.start_server(lambda r, w: channel.handle(r, w, True), "127.0.0.1", 0)
     port = server.sockets[0].getsockname()[1]
