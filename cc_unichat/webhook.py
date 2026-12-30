@@ -222,7 +222,7 @@ class Reconciler:
         _https(target_url)
         self.service, self.target_url = service, target_url.strip()
         self.events, self._now, self._lookback = tuple(sorted(set(events))), now, lookback
-        self._hooks, self._checked = dict[str, int](), dict[str, float]()
+        self._checked = dict[str, float]()
 
     async def _owned(self, repo: str) -> Hook | None:
         owned = [h for h in await self.service.list_hooks(repo) if owns(h, self.target_url)]
@@ -231,20 +231,18 @@ class Reconciler:
         return owned[0] if owned else None
 
     async def recover_repo(
-        self, repo: str, *, daemon: Daemon | Drives | None = None, hook_id: int | None = None, since: float | None = None
+        self, repo: str, *, daemon: Daemon | Drives | None = None, since: float | None = None
     ) -> None:
         repo = _repo(repo)
-        if hook_id is None:
-            if (owned := await self._owned(repo)) is None:
-                return
-            hook_id = owned.id
-        self._hooks[repo], started = hook_id, self._now()
+        if (owned := await self._owned(repo)) is None:
+            return
+        started = self._now()
         cut = self._checked.get(repo, started - self._lookback) if since is None else since
-        missed = _missed(await self.service.list_deliveries(repo, hook_id, since=cut), cut, frozenset(self.events))
+        missed = _missed(await self.service.list_deliveries(repo, owned.id, since=cut), cut, frozenset(self.events))
         seen = logged_guids(daemon, repo, [d.guid for d in missed if d.guid]) if missed else set()
         for d in missed:
             if d.guid and d.guid not in seen:
-                await self.service.redeliver(repo, hook_id, d.id)
+                await self.service.redeliver(repo, owned.id, d.id)
         self._checked[repo] = started
 
     async def recover(self, daemon: Daemon | Drives, *, since: float | None = None) -> None:
@@ -252,9 +250,8 @@ class Reconciler:
             if getattr(daemon, "_closing", False):
                 break
             try:
-                await self.recover_repo(repo, daemon=daemon, hook_id=self._hooks.get(repo), since=since)
+                await self.recover_repo(repo, daemon=daemon, since=since)
             except HookError as err:
-                self._hooks.pop(repo, None)
                 report_error(daemon, repo, err)
 
     def attach(self, daemon: Daemon | Drives, *, since: float | None = None) -> asyncio.Task[None]:

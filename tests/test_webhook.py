@@ -725,10 +725,16 @@ async def test_recovery_discovers_only_matching_hooks_without_mutations_and_rede
     await asyncio.gather(*list(daemon.running))
     assert fake.calls == [] and daemon.timer is None
     await reconciler.recover(daemon, since=1000.0)
+    assert ("list_hooks", "acme/drift") in fake.calls and ("list_deliveries", "acme/drift", 10, 1000.0) in fake.calls
     assert ("list_hooks", "acme/first") in fake.calls
     assert all(c[0] in ("list_hooks", "list_deliveries", "redeliver") for c in fake.calls)
     assert all(c[1] != "acme/first" or c[0] == "list_hooks" for c in fake.calls)
     assert daemon.state.defects == {"effect.failed:webhook.reconcile": 2}
+    fake.hooks["acme/drift"] = [unrelated, Hook(10, "web", "https://hooks.example.test/other")]
+    fake.calls.clear()
+    await reconciler.recover(daemon, since=1000.0)
+    assert ("list_hooks", "acme/drift") in fake.calls
+    assert all(c[1] != "acme/drift" or c[0] == "list_hooks" for c in fake.calls)
     with pytest.raises(ValueError, match="must not be empty"):
         await listen(daemon, b"", port=0)
     daemon.log.db.close()
@@ -986,6 +992,7 @@ async def test_joined_drives_webhook_reconciles_once_acks_100_stalled_and_dedups
     assert fake.calls == [
         ("list_hooks", "acme/app"),
         ("list_deliveries", "acme/app", 10, 50.0),
+        ("list_hooks", "acme/app"),
         ("list_deliveries", "acme/app", 10, 50.0),
         ("list_hooks", "acme/follow"),
     ]
@@ -1595,6 +1602,7 @@ async def test_startup_and_hourly_recovery_redelivers_only_absent_events_without
             plan = " ".join(r[3] for r in store.db.execute("explain query plan " + q))
             assert "SEARCH" in plan.upper() and "SCAN" not in plan.upper(), (q, plan)
         assert fake.calls == [
+            ("list_hooks", "acme/app"),
             ("list_deliveries", "acme/app", 10, 100000.0),
             ("redeliver", "acme/app", 10, 205),
         ]
