@@ -4116,10 +4116,14 @@ def _run_trial_compare_flow(browser, origin: str, store: SyntheticStore) -> None
     frame.locator('[data-diff-id="workload"][data-diff-val="bursty"]').click()
     assert frame.locator("[data-compare-root]").get_attribute("data-compared-id") == "write-through"
     assert "Write-through" in frame.locator("#cmp-status").inner_text()
+    page.wait_for_timeout(300)
     assert len(store.calls) == 0, f"Compare trial interaction must never submit answers: {store.calls}"
+    assert page.locator("#status-banner").is_hidden()
 
     # One-step real card answer outside the sandbox still submits cleanly
-    page.locator(".option-btn[data-option-id='opt-lru']").click()
+    opt_btn = page.locator(".option-btn[data-option-id='opt-lru']:not(:disabled)")
+    opt_btn.scroll_into_view_if_needed()
+    opt_btn.click()
     page.locator("#status-banner[data-kind='saved']").wait_for(state="visible", timeout=5000)
     assert len(store.calls) == 1 and store.calls[0]["id"] == "d-trial-compare" and store.calls[0]["option_id"] == "opt-lru"
     assert not bad_requests and not page_errors, (bad_requests, page_errors)
