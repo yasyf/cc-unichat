@@ -200,6 +200,23 @@ def test_a_run_tells_any_other_lane_through_cci_and_a_tell_cci_refuses_comes_bac
         assert refusal(story.state, lane) is None
 
 
+def test_an_operator_runs_tell_to_its_own_lane_is_mailed_as_the_operator() -> None:
+    story = Story()
+    story("owner.said", "C1/1.0", text="ship it", channel="C1")
+    story("judge.answered", "ask-1", question="route", lane="lane-a", channel="C1")
+    coordinator, mail = story.state["lane-a"].run, driven(story, "lane-a")
+    story("cci.record", f"cci:{mail}", kind="report", lane="lane-a", text="launch?", seq=1, to=[f"operator@{mail}"])
+    [run] = [r.id for r in story.state.live(Run) if r.role == "operator"]
+    line = {"about": run, "lane": "operator", "text": "hold", "to": f"lane-a@{mail}", "kind": "note", "mail": mail}
+    for to in ("lane-a", f"lane-a@{mail}"):
+        told = story("tell", run, run=run, text="hold", to=to)
+        assert told == [Effect("operator.tell", line | {"operator": f"operator@{mail}"})]
+    [told] = story("tell", run, run=run, text="hold", to="lane-a@ccu")
+    assert (told.data["lane"], told.data["to"]) == ("lane-a", "lane-a@ccu")
+    [told] = story("tell", coordinator, run=coordinator, text="hold", to="lane-a")
+    assert told.data["lane"] == "lane-a"
+
+
 @pytest.mark.anyio
 async def test_a_tell_to_a_lane_no_session_reads_comes_back_with_what_cci_said(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
