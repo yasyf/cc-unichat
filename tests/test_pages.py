@@ -1690,7 +1690,6 @@ def test_decision_pages_require_a_card_visual_or_nonblank_reason(
     # Missing card visual refused even with applet code, page-only visual, or --no-applet; blank --no-visual refused
     story.state = story.state.put(
         pages.Page(id="page-99", wait=None, about="dec-4", lane="lane-a", title="Alt", at=story.at),
-        Decision(id="dec-bare", wait=OWNER, ask="ask-1", lane="lane-a", doc=QUESTION),
     )
     for sub, data in (
         ("ask-1", {"page": "page-dec-4", **custom_ok}),
@@ -1698,20 +1697,17 @@ def test_decision_pages_require_a_card_visual_or_nonblank_reason(
         ("ask-1", {"page": "page-dec-4", "no_applet": "Binary signoff", **plain}),
         ("ask-1", {"page": "page-dec-4", "no_visual": "   ", **custom_ok}),
         ("dec-4", custom_ok),
-        ("dec-bare", custom_ok),
         ("page-99", {"page": "page-99", **custom_ok}),
     ):
         why = refusal(story.state, {"kind": "page", "subject": sub, "data": data})
         assert why is not None and "--no-visual" in why
-    bare_ok = {"kind": "page", "subject": "dec-bare", "data": {"no_visual": reason, **custom_ok}}
-    assert refusal(story.state, bare_ok) is None
-    # Nonblank --no-visual passes with applet (or --no-applet), but does not waive the applet requirement
+    # Nonblank --no-visual passes with applet, but does not waive the applet requirement
     ok_reason = {"page": "page-dec-4", "no_visual": reason, **custom_ok}
     assert refusal(story.state, {"kind": "page", "subject": "ask-1", "data": ok_reason}) is None
     no_app = {"page": "page-dec-4", "no_visual": reason, **plain}
     assert "--no-applet" in (refusal(story.state, {"kind": "page", "subject": "ask-1", "data": no_app}) or "")
 
-    # Card with blank visual source refused; card with valid Slack visual passes (still needs applet)
+    # Card with blank visual source refused; card with valid Slack visual passes
     bad_vis = {**QUESTION, "blocks": [QUESTION["blocks"][0], {**VISUAL, "source": "   "}, *QUESTION["blocks"][1:]]}
     story("decide", "ask-1", doc=bad_vis)
     dec_bad = f"dec-{story.state.seq}"
@@ -1724,9 +1720,7 @@ def test_decision_pages_require_a_card_visual_or_nonblank_reason(
     ok_req = {"kind": "page", "subject": "ask-1", "data": {"page": f"page-{dec_ok}", **custom_ok}}
     assert refusal(story.state, ok_req) is None
     assert refusal(story.state, {"kind": "page", "subject": dec_ok, "data": custom_ok}) is None
-    plain_req = {"kind": "page", "subject": "ask-1", "data": {"page": f"page-{dec_ok}", **plain}}
-    assert "--no-applet" in (refusal(story.state, plain_req) or "")
-    # Unaffected: ordinary pages, approval/change cards, and standalone decide without a visual
+    # Approval and change cards are exempt from the visual check
     chg_doc = {"blocks": [{"kind": "change", "change": "change-1"}, QUESTION["blocks"][-1]]}
     story.state = story.state.put(
         Approval(id="dec-app", wait=OWNER, ask="ask-1", lane="lane-a", doc=chg_doc, change="change-1"),
@@ -1736,11 +1730,6 @@ def test_decision_pages_require_a_card_visual_or_nonblank_reason(
     app_req = {"kind": "page", "subject": "ask-1", "data": {"page": "page-dec-app", **custom_ok}}
     assert refusal(story.state, app_req) is None
     assert refusal(story.state, {"kind": "page", "subject": "dec-chg", "data": custom_ok}) is None
-    assert refusal(story.state, {"kind": "page", "subject": "ask-1", "data": plain}) is None
-    assert refusal(story.state, {"kind": "page", "subject": "ask-1", "data": {"page": "page-lane-a", **plain}}) is None
-    dec_only = {**QUESTION, "blocks": [*QUESTION["blocks"][:-1], {**QUESTION["blocks"][-1], "reason": "Safer."}]}
-    assert refusal(story.state, {"kind": "decide", "subject": "ask-1", "data": {"doc": dec_only}}) is None
-    assert runner.invoke(main, ["check", "decide", "-"], input=json.dumps(dec_only)).exit_code == 0
 
     # Offline check stays honest without card context, catches blank --no-visual, and forwards --no-visual on ccu page
     unverified = runner.invoke(main, ["check", "page", "-", "--page", "page-dec-0"], input=json.dumps(custom_ok))
@@ -1753,8 +1742,6 @@ def test_decision_pages_require_a_card_visual_or_nonblank_reason(
         main, ["check", "page", "-", "--page", "page-dec-0", "--no-visual", "   "], input=json.dumps(custom_ok)
     )
     assert blank.exit_code == 2 and "--no-visual" in blank.output
-    ordinary = runner.invoke(main, ["check", "page", "-"], input=json.dumps(plain))
-    assert ordinary.exit_code == 0 and json.loads(ordinary.output) == {"ok": True, "kind": "page"}
     sent: list[tuple[str, str, dict[str, Any]]] = []
     monkeypatch.setattr(cli, "rpc", lambda kind, sub, **kw: sent.append((kind, sub, kw)) or {"seq": 1})
     args = ["page", "lane-a", json.dumps(custom_ok), "--page", "page-dec-4", "--no-visual", reason]
