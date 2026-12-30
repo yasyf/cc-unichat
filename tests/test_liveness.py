@@ -14,6 +14,7 @@ import time
 from contextlib import contextmanager, suppress
 from pathlib import Path
 from random import Random
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
@@ -977,14 +978,17 @@ async def test_local_exit_watch_rearms_guards_pid_reuse_preserves_output_and_han
     async def fake_ours(pid: int | None, _stream: Path) -> bool:
         return isinstance(pid, int) and pid in live_pids
 
+    fake_select = SimpleNamespace(
+        kqueue=FakeKqueue,
+        kevent=lambda *a: a,
+        KQ_FILTER_PROC=-5,
+        KQ_EV_ADD=1,
+        KQ_EV_ONESHOT=16,
+        KQ_NOTE_EXIT=0x80000000,
+    )
     monkeypatch.setattr(run, "watched", manual_watch)
     monkeypatch.setattr(run, "ours", fake_ours)
-    monkeypatch.setattr(select, "kqueue", FakeKqueue, raising=False)
-    monkeypatch.setattr(select, "kevent", lambda *a: a, raising=False)
-    monkeypatch.setattr(select, "KQ_FILTER_PROC", -5, raising=False)
-    monkeypatch.setattr(select, "KQ_EV_ADD", 1, raising=False)
-    monkeypatch.setattr(select, "KQ_EV_ONESHOT", 16, raising=False)
-    monkeypatch.setattr(select, "KQ_NOTE_EXIT", 0x80000000, raising=False)
+    monkeypatch.setattr(run, "select", fake_select)
 
     try:
         # 1. Silent death after daemon restart frees local slot before 600s timer, preserves final output & single end.
@@ -1076,7 +1080,7 @@ async def test_local_exit_watch_rearms_guards_pid_reuse_preserves_output_and_han
         assert d_reused["result"] == "lost: local process 4103 is gone" and len(closed_kqs) > before_c
 
         # 4. pidfd_open path when kqueue is absent, then safe unsupported-platform fallback (ENOSYS).
-        monkeypatch.delattr(select, "kqueue", raising=False)
+        monkeypatch.delattr(fake_select, "kqueue")
         pr, pw = os.pipe()
         pipes_to_close.append(pw)
         live_pids.add(4104)
