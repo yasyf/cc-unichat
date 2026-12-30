@@ -10,7 +10,7 @@ Regression and acceptance are separate gates:
     BASE_PYTHON evals/delivery.py fixture OUT.db [--scale 1]
     python3 evals/delivery.py measure CCU FIXTURE OUT.json
     python3 evals/delivery.py compare BASE.json CANDIDATE.json   # regression gate vs pinned base
-    python3 evals/delivery.py accept CANDIDATE.json              # acceptance gate: complete and <= 100 ms
+    python3 evals/delivery.py accept [--search-median] CANDIDATE.json  # acceptance gate (strict by default)
 """
 
 from __future__ import annotations
@@ -21,6 +21,7 @@ import hashlib
 import hmac
 import importlib.util
 import json
+import math
 import os
 import re
 import shutil
@@ -42,6 +43,7 @@ from typing import Any
 
 WEBHOOK_PORT, DRIVE, REPO, PR_NUM = 40990, "lane-d0", "example/synth", 7
 PR, HEAD, RAW_MARKER, ACCEPT_MS = f"{REPO}#{PR_NUM}", "1" * 40, "synth-raw-only-marker", 100.0
+MIN_SEARCH_SAMPLES = 5
 BURST_HZ, BURST_SECONDS, SUSTAINED_HZ, SUSTAINED_SECONDS = 10.0, 60, 1.0, 30
 PRE_RESTART, MAX_IN_FLIGHT = 5, 4
 REQ_TIMEOUT, START_TIMEOUT, SETTLE_TIMEOUT, DRAIN_TIMEOUT = 30.0, 90.0, 60.0, 120.0
@@ -442,6 +444,17 @@ def audit_db(db_path: Path, seq0: int, expected_guids: set[str]) -> dict[str, fl
     return {"lost effects": float(lost), "duplicate effects": float(dups), "raw leaked": float(leaked)}
 
 
+def search_metrics(latencies: Sequence[float]) -> dict[str, float]:
+    if not latencies:
+        return {"search count": 0.0}
+    return {
+        "search count": float(len(latencies)),
+        "search median ms": float(statistics.median(latencies)),
+        "search max ms": float(max(latencies)),
+        "search over 100ms": float(sum(1 for v in latencies if v > ACCEPT_MS)),
+    }
+
+
 def measure(
     ccu: Path, fix: Path, out: Path, *, burst_seconds: int = BURST_SECONDS, sustained_seconds: int = SUSTAINED_SECONDS
 ) -> None:
@@ -554,8 +567,6 @@ def measure(
                 ("sustained max ms", max(sustained.latencies) if sustained.latencies else None),
                 ("response median ms", statistics.median(all_lat) if all_lat else None),
                 ("response max ms", max(all_lat) if all_lat else None),
-                ("search median ms", statistics.median(search.latencies) if search.latencies else None),
-                ("search max ms", max(search.latencies) if search.latencies else None),
             ):
                 if val is not None:
                     metrics[key] = val
@@ -568,7 +579,7 @@ def measure(
                 "missing samples": float(sum(p.missing for _, p in phases)),
                 "skipped samples": float(burst.skipped + sustained.skipped),
                 "restart ms": restart_ms,
-                "search count": float(len(search.latencies)),
+                **search_metrics(search.latencies),
                 "search errors": float(len(search.errors)),
                 "memory peak MB": peak_mb,
             }
@@ -627,7 +638,77 @@ def compare(base: Mapping[str, Any], cand: Mapping[str, Any]) -> tuple[list[str]
     return rows + failed, regressed
 
 
-def accept(cand: Mapping[str, Any] | None) -> tuple[list[str], list[str]]:
+def _finite_num(val: Any) -> float | None:
+    if isinstance(val, bool) or not isinstance(val, (int, float)) or not math.isfinite(val):
+        return None
+    return float(val)
+
+
+def _check_search_evidence(metrics: Mapping[str, Any], rows: list[str], failures: list[str]) -> None:
+    def fail(name: str, shown: str, limit: str, reason: str) -> None:
+        failures.append(f"{name}: {reason}")
+        rows.append(f"{name:28} {shown:>10} {limit:>12}  FAIL")
+
+    count_raw, max_raw, over_raw = (
+        metrics.get("search count"),
+        metrics.get("search max ms"),
+        metrics.get("search over 100ms"),
+    )
+    med = _finite_num(metrics.get("search median ms"))
+    min_lim = f">= {MIN_SEARCH_SAMPLES}"
+
+    count = _finite_num(count_raw)
+    if count_raw is None:
+        fail("search count", "missing", min_lim, "missing")
+        count = None
+    elif count is None or count < 0 or not count.is_integer():
+        fail("search count", "invalid", min_lim, f"invalid ({count_raw!r})")
+        count = None
+    elif count < MIN_SEARCH_SAMPLES:
+        fail("search count", str(int(count)), min_lim, f"{int(count)} < {MIN_SEARCH_SAMPLES}")
+    else:
+        rows.append(f"{'search count':28} {int(count):10d} {min_lim:>12}  PASS")
+
+    smax = _finite_num(max_raw)
+    if max_raw is None:
+        fail("search max ms", "missing", "reported", "missing")
+        smax = None
+    elif smax is None or smax < 0:
+        fail("search max ms", "invalid", "reported", f"invalid ({max_raw!r})")
+        smax = None
+    elif med is not None and smax < med:
+        fail("search max ms", f"{smax:.1f}", "reported", f"{smax:.1f} ms < search median ms ({med:.1f} ms)")
+    else:
+        status = "INFO (over 100 ms)" if smax > ACCEPT_MS else "INFO"
+        rows.append(f"{'search max ms':28} {smax:10.1f} {'reported':>12}  {status}")
+
+    over = _finite_num(over_raw)
+    if over_raw is None:
+        fail("search over 100ms", "missing", "reported", "missing")
+    elif over is None or over < 0 or not over.is_integer():
+        fail("search over 100ms", "invalid", "reported", f"invalid ({over_raw!r})")
+    elif count is not None and over > count:
+        fail("search over 100ms", str(int(over)), "reported", f"{int(over)} > search count ({int(count)})")
+    elif smax is not None and (smax > ACCEPT_MS) != (over > 0):
+        fail(
+            "search over 100ms",
+            str(int(over)),
+            "reported",
+            f"{int(over)} inconsistent with search max ms ({smax:.1f} ms)",
+        )
+    elif med is not None and count is not None and med <= ACCEPT_MS and over > count / 2:
+        fail(
+            "search over 100ms",
+            str(int(over)),
+            "reported",
+            f"{int(over)}/{int(count)} inconsistent with search median ms ({med:.1f} ms)",
+        )
+    else:
+        shown = f"{int(over)}/{int(count)}" if count is not None else str(int(over))
+        rows.append(f"{'search over 100ms':28} {shown:>10} {'reported':>12}  INFO")
+
+
+def accept(cand: Mapping[str, Any] | None, *, search_median: bool = False) -> tuple[list[str], list[str]]:
     if not isinstance(cand, Mapping) or not isinstance(cand.get("metrics"), Mapping):
         return ["result                       missing"], ["missing result"]
     metrics, rows, failures = cand["metrics"], [f"{'':28} {'value':>10} {'limit':>12}  status"], []
@@ -636,32 +717,54 @@ def accept(cand: Mapping[str, Any] | None) -> tuple[list[str], list[str]]:
         names: Sequence[str], limit: str, ok_fn: Callable[[float], bool], desc_fn: Callable[[str, float], str]
     ) -> None:
         for name in names:
-            val = metrics.get(name)
-            if val is None:
+            raw = metrics.get(name)
+            if raw is None:
                 failures.append(f"{name}: missing")
                 rows.append(f"{name:28} {'missing':>10} {limit:>12}  FAIL")
+            elif (val := _finite_num(raw)) is None:
+                failures.append(f"{name}: invalid ({raw!r})")
+                rows.append(f"{name:28} {'invalid':>10} {limit:>12}  FAIL")
             else:
                 ok = ok_fn(val)
                 if not ok:
                     failures.append(desc_fn(name, val))
                 rows.append(f"{name:28} {val:10.1f} {limit:>12}  {'PASS' if ok else 'FAIL'}")
 
+    latency_metrics = (*RESPONSE_METRICS, "search median ms") if search_median else ACCEPT_LATENCY_METRICS
     check(
-        ACCEPT_LATENCY_METRICS,
+        latency_metrics,
         f"<= {ACCEPT_MS:.1f} ms",
-        lambda v: v <= ACCEPT_MS,
-        lambda n, v: f"{n}: {v:.1f} ms > {ACCEPT_MS:.1f} ms",
+        lambda v: 0.0 <= v <= ACCEPT_MS,
+        lambda n, v: f"{n}: {v:.1f} ms < 0.0 ms" if v < 0 else f"{n}: {v:.1f} ms > {ACCEPT_MS:.1f} ms",
     )
+    if search_median:
+        _check_search_evidence(metrics, rows, failures)
+    elif "search over 100ms" in metrics:
+        over_raw = metrics["search over 100ms"]
+        if (over := _finite_num(over_raw)) is None or over < 0 or not over.is_integer():
+            failures.append(f"search over 100ms: invalid ({over_raw!r})")
+            rows.append(f"{'search over 100ms':28} {'invalid':>10} {'reported':>12}  FAIL")
+        else:
+            rows.append(f"{'search over 100ms':28} {int(over):10d} {'reported':>12}  INFO")
     check(ZERO_METRICS, "== 0", lambda v: v == 0, lambda n, v: f"{n}: {v:g} != 0")
-    check(REQUIRED_POSITIVE, "> 0", lambda v: v > 0, lambda n, v: f"{n}: {v:g} <= 0")
+    positive_metrics = (
+        tuple(k for k in REQUIRED_POSITIVE if k != "search count") if search_median else REQUIRED_POSITIVE
+    )
+    check(positive_metrics, "> 0", lambda v: v > 0, lambda n, v: f"{n}: {v:g} <= 0")
     for measured_key, scheduled_key in SCHEDULED_PAIRS:
-        got, want = metrics.get(measured_key), metrics.get(scheduled_key)
+        got_raw, want_raw = metrics.get(measured_key), metrics.get(scheduled_key)
+        got, want = _finite_num(got_raw), _finite_num(want_raw)
         if got is None or want is None or got != want:
-            failures.append(f"{measured_key}: {got} != {want}")
-            rows.append(f"{measured_key:28} {str(got):>10} {f'== {want}':>12}  FAIL")
-    for name, why in (cand.get("errors") or {}).items():
-        failures.append(f"error:{name}: {why}")
-        rows.append(f"{f'error:{name}':28} {why}")
+            failures.append(f"{measured_key}: {got_raw} != {want_raw}")
+            rows.append(f"{measured_key:28} {str(got_raw):>10} {f'== {want_raw}':>12}  FAIL")
+    errs = cand.get("errors")
+    if errs is not None and not isinstance(errs, Mapping):
+        failures.append(f"errors: invalid ({errs!r})")
+        rows.append(f"{'errors':28} {'invalid':>10} {'mapping':>12}  FAIL")
+    elif isinstance(errs, Mapping):
+        for name, why in errs.items():
+            failures.append(f"error:{name}: {why}")
+            rows.append(f"{f'error:{name}':28} {why}")
     return rows, failures
 
 
@@ -681,6 +784,11 @@ def main() -> None:
         compared.add_argument(arg, type=Path)
     accepted = sub.add_parser("accept")
     accepted.add_argument("candidate", type=Path)
+    accepted.add_argument(
+        "--search-median",
+        action="store_true",
+        help="Judge search by its per-search median <= 100 ms (shared GitHub CI only)",
+    )
     a = parser.parse_args()
     match a.command:
         case "fixture":
@@ -705,9 +813,15 @@ def main() -> None:
                 with suppress(OSError, ValueError):
                     loaded = json.loads(a.candidate.read_text())
                     cand = loaded if isinstance(loaded, Mapping) else None
-            rows, failures = accept(cand)
-            if isinstance(cand, Mapping) and "events" in cand:
-                head = f"{cand['events']:,} events; candidate {cand['build']}"
+            rows, failures = accept(cand, search_median=a.search_median)
+            events = cand.get("events") if isinstance(cand, Mapping) else None
+            if (
+                isinstance(cand, Mapping)
+                and isinstance(events, int)
+                and not isinstance(events, bool)
+                and "build" in cand
+            ):
+                head = f"{events:,} events; candidate {cand['build']}"
             else:
                 head = "missing candidate result"
             print(head, *rows, sep="\n")

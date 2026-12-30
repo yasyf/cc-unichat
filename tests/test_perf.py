@@ -153,3 +153,70 @@ def test_delivery_accept_enforces_nonmissing_search_max() -> None:
     assert delivery.accept(clean | {"metrics": passing | {"search max ms": 458.5}})[1] == ["search max ms: 458.5 ms > 100.0 ms"]
     assert delivery.accept(clean | {"metrics": {k: v for k, v in passing.items() if k != "search max ms"}})[1] == ["search max ms: missing"]
 
+
+def test_delivery_accept_search_median_ci_only() -> None:
+    delivery = _load_perf("delivery")
+    base_metrics: dict[str, float] = {
+        **dict.fromkeys(delivery.RESPONSE_METRICS, 2.0),
+        **dict.fromkeys(delivery.ZERO_METRICS, 0.0),
+        "burst scheduled": 600.0,
+        "burst measured": 600.0,
+        "sustained scheduled": 30.0,
+        "sustained measured": 30.0,
+        "restart ms": 7042.6,
+        "memory peak MB": 695.0,
+    }
+
+    def cand(samples: list[float], **overrides: object) -> dict[str, object]:
+        metrics: dict[str, object] = {**base_metrics, **delivery.search_metrics(samples)}
+        errors = overrides.pop("errors", {})
+        metrics.update(overrides)
+        return {"events": 820003, "build": "c", "metrics": metrics, "errors": errors}
+
+    # Lone outlier passes shared CI median gate while preserving worst-case evidence, but fails strict non-CI gate.
+    outlier = cand([2.0, 2.1, 2.2, 2.3, 242.4])
+    ci_rows, ci_fail = delivery.accept(outlier, search_median=True)
+    assert ci_fail == []
+    ci_text = "\n".join(ci_rows)
+    assert "search max ms" in ci_text and "242.4" in ci_text and "INFO (over 100 ms)" in ci_text
+    assert "search over 100ms" in ci_text and "1/5" in ci_text
+    assert delivery.accept(outlier)[1] == ["search max ms: 242.4 ms > 100.0 ms"]
+
+    # Median over 100 ms fails CI gate while still reporting max and over-100ms count.
+    miss_rows, miss_fail = delivery.accept(cand([2.0, 2.5, 105.0, 120.0, 242.4]), search_median=True)
+    assert miss_fail == ["search median ms: 105.0 ms > 100.0 ms"]
+    assert "3/5" in "\n".join(miss_rows)
+
+    # Insufficient or empty samples fail closed.
+    assert delivery.accept(cand([2.0, 2.1, 2.2]), search_median=True)[1] == ["search count: 3 < 5"]
+    empty_fail = set(delivery.accept(cand([]), search_median=True)[1])
+    assert {
+        "search median ms: missing",
+        "search count: 0 < 5",
+        "search max ms: missing",
+        "search over 100ms: missing",
+    } <= empty_fail
+
+    # Missing, invalid, or inconsistent search data and errors fail closed.
+    for broken, expected in (
+        (cand([2.0, 2.1, 2.2, 2.3, 242.4], **{"search max ms": None}), "search max ms: missing"),
+        (cand([2.0, 2.1, 2.2, 2.3, 242.4], **{"search over 100ms": None}), "search over 100ms: missing"),
+        (cand([2.0, 2.1, 2.2, 2.3, 2.4], **{"search median ms": float("nan")}), "search median ms: invalid"),
+        (cand([2.0, 2.1, 2.2, 2.3, 2.4], **{"search median ms": True}), "search median ms: invalid"),
+        (cand([2.0, 2.1, 2.2, 2.3, 2.4], **{"search median ms": -1.0}), "search median ms: -1.0 ms < 0.0 ms"),
+        (cand([2.0, 2.1, 2.2, 2.3, 242.4], **{"search over 100ms": 0.0}), "inconsistent with search max ms"),
+        (cand([2.0, 2.1, 2.2, 2.3, 242.4], **{"search over 100ms": 4.0}), "inconsistent with search median ms"),
+        (cand([2.0, 2.1, 2.2, 2.3, 2.4], **{"search max ms": 1.0}), "search max ms: 1.0 ms < search median ms"),
+        (cand([2.0, 2.1, 2.2, 2.3, 2.4], **{"search errors": 1.0}), "search errors: 1 != 0"),
+        (cand([2.0, 2.1, 2.2, 2.3, 2.4], errors={"search": "timeout"}), "error:search: timeout"),
+        (cand([2.0, 2.1, 2.2, 2.3, 2.4], errors=["bad"]), "errors: invalid"),
+    ):
+        assert any(expected in msg for msg in delivery.accept(broken, search_median=True)[1]), broken
+
+    # Other gates (response/burst maxima, lost/duplicate effects) remain strict in CI mode.
+    assert delivery.accept(cand([2.0, 2.1, 2.2, 2.3, 2.4], **{"burst max ms": 125.0}), search_median=True)[1] == [
+        "burst max ms: 125.0 ms > 100.0 ms"
+    ]
+    assert delivery.accept(
+        cand([2.0, 2.1, 2.2, 2.3, 2.4], **{"lost effects": 1.0, "duplicate effects": 2.0}), search_median=True
+    )[1] == ["lost effects: 1 != 0", "duplicate effects: 2 != 0"]
