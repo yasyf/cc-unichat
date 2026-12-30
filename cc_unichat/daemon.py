@@ -712,24 +712,28 @@ class Daemon:
             self.publishing.pop(id, None)
             for var, tok in tokens:
                 var.reset(tok)
-        if self._is_paused():
-            return
-        if outcome is not None and outcome[0] == "run.ended" and not (run := self.state[outcome[1]]).open:
-            outcome = ("run.usage", run.id, paid) if (paid := spend.late_usage(run, outcome[2])) else None
-        if outcome is None:
-            self.log.drop(id)
-            return
-        kind, subject, data = outcome
-        if kind == "run.ended" and not (effect.kind == "run.start" and data.get("outcome") == "unstarted"):
-            data = {**data, **reduce.stopped_outcome(self.state, self.state[subject])}
-        elif kind == "run.alive" and "offset" not in data and effect.kind == "run.check":
-            if self.live_run(subject) and (stream := self.state[subject].stream):
-                if not any(e.data["run"] == subject for _, e in self.log.pending("run.follow")):
-                    data = {**data, "offset": p.stat().st_size if (p := Path(stream)).is_file() else 0}
-        elif kind == "titled" and effect.data.get("stale"):
-            queued = sorted({e.data["about"] for _, e in self.log.pending("title") if not e.data.get("stale")})
-            data = {**data, "stale": True} | ({"titling": queued} if queued else {})
-        self.submit(kind, subject, data, done=None if kind == "effect.failed" and effect.kind == "title" else id)
+        try:
+            if self._is_paused():
+                return
+            if outcome is not None and outcome[0] == "run.ended" and not (run := self.state[outcome[1]]).open:
+                outcome = ("run.usage", run.id, paid) if (paid := spend.late_usage(run, outcome[2])) else None
+            if outcome is None:
+                self.log.drop(id)
+                return
+            kind, subject, data = outcome
+            if kind == "run.ended" and not (effect.kind == "run.start" and data.get("outcome") == "unstarted"):
+                data = {**data, **reduce.stopped_outcome(self.state, self.state[subject])}
+            elif kind == "run.alive" and "offset" not in data and effect.kind == "run.check":
+                if self.live_run(subject) and (stream := self.state[subject].stream):
+                    if not any(e.data["run"] == subject for _, e in self.log.pending("run.follow")):
+                        data = {**data, "offset": p.stat().st_size if (p := Path(stream)).is_file() else 0}
+            elif kind == "titled" and effect.data.get("stale"):
+                queued = sorted({e.data["about"] for _, e in self.log.pending("title") if not e.data.get("stale")})
+                data = {**data, "stale": True} | ({"titling": queued} if queued else {})
+            self.submit(kind, subject, data, done=None if kind == "effect.failed" and effect.kind == "title" else id)
+        finally:
+            if effect.kind == "run.start":
+                runner.unreserve(effect.data["run"])
 
     def arm(self) -> None:
         if self.timer:

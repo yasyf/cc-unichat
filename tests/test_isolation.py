@@ -1441,7 +1441,7 @@ async def test_warm_box_release_carries_restarts_and_hands_off_within_drive_isol
     ask_a = f"ask-{st.seq}"
     st, _ = legacy.append(st, 11.0, "judge.answered", ask_a, {"question": "route", "lane": "lane-a", "channel": "C1"})
     st, _ = legacy.append(st, 12.0, "task", ask_a, {"brief": "first", "role": "implement", "repo": "o/r"})
-    r1 = f"run-{st.seq}"
+    t1, r1 = f"task-{st.seq}", f"run-{st.seq}"
     st, _ = legacy.append(
         st, 13.0, "run.started", r1, {"host": "bx_1", "workspace": "w-1", "stream": "/s/1.jsonl", "driver": pi.DRIVER}
     )
@@ -1475,7 +1475,7 @@ async def test_warm_box_release_carries_restarts_and_hands_off_within_drive_isol
         assert db.state[f"run-{tb_seq}"].workspace is None
         assert da.state[f"release-{r1}"].release_after == 20.0 + reduce.WARM_BOX
 
-        ta_seq = da.submit("task", ask_a, {"brief": "follow up", "role": "implement", "repo": "o/r"}).seq
+        ta_seq = da.submit("task", ask_a, {"brief": "follow up", "role": "implement", "repo": "o/r", "after": [t1]}).seq
         assert (da.state[f"run-{ta_seq}"].workspace, da.state[f"run-{ta_seq}"].session) == ("w-1", "pi-sess-1")
         assert f"release-{r1}" not in da.state.subjects
 
