@@ -59,7 +59,7 @@ NOSNIFF = {"X-Content-Type-Options": "nosniff"}
 BOARD_HTML_HDRS = {"Content-Security-Policy": DASHBOARD_CSP, "Referrer-Policy": "no-referrer", **NOSNIFF}
 PAGE_HTML_HDRS = {"Content-Security-Policy": PAGE_CSP, "Referrer-Policy": "no-referrer", **NOSNIFF}
 _SHELL_TOKEN = '    <meta name="ccu-token" content="{{token}}">\n'
-_SHELL_TITLE = "<title>Private preview — one-drive dashboard</title>"
+_SHELL_TITLE = "<title>ccu — one-drive dashboard</title>"
 _SHELL_SCRIPT = '<script type="module" src="app.js" fetchpriority="high"></script>'
 _SHELL_STYLE = '<link rel="stylesheet" href="styles.css" />'
 CARD_FIELDS = {

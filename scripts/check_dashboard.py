@@ -1069,10 +1069,12 @@ def _check_arch_story(page, host, story_id: str, expected: str) -> None:
 
 
 def _assert_layout_and_banner(page) -> None:
-    banner = page.get_by_text("Private preview — answers stay here")
-    banner.wait_for(state="visible", timeout=5000)
-    box = banner.bounding_box()
-    assert box is not None and box["y"] >= 0 and box["y"] + box["height"] <= 120, f"Banner out of top view: {box}"
+    body_text = page.locator("body").inner_text()
+    assert "Private preview" not in body_text and "answers stay here" not in body_text, (
+        f"Unexpected preview notice text on page: {body_text[:200]!r}"
+    )
+    assert "Private preview" not in page.title(), f"Unexpected preview title: {page.title()!r}"
+    assert page.locator(".preview-banner").count() == 0, "Preview banner element should not be rendered"
     overflow = page.evaluate("document.documentElement.scrollWidth > document.documentElement.clientWidth")
     assert not overflow, "Horizontal overflow detected"
 
@@ -1401,6 +1403,7 @@ def _run_phone_flow(browser, origin: str, store: SyntheticStore, shot_dir: Path 
     assert store.calls[0]["revision"] == "rev-o1"
     assert store.calls[0]["option_id"] == "opt-hold"
     saved_text = page.locator("#status-banner").inner_text()
+    assert "Saved for" in saved_text and "privately" not in saved_text.lower()
     assert "Pick staging region for synthetic rollout" in saved_text
     assert "Hold" in saved_text
     assert "receipt #1" in saved_text
@@ -1417,7 +1420,8 @@ def _run_phone_flow(browser, origin: str, store: SyntheticStore, shot_dir: Path 
     store.fail_next_post_status = 503
     page.locator(".option-btn[data-choice='Keep literal']").click()
     page.locator("#status-banner[data-kind='error']").wait_for(state="visible", timeout=5000)
-    assert "Saved privately" not in page.locator("#status-banner").inner_text()
+    err_text = page.locator("#status-banner").inner_text()
+    assert "Saved for" not in err_text and "private" not in err_text.lower()
     assert len(store.calls) == 2
     retry_req_id = store.calls[1]["request_id"]
 
