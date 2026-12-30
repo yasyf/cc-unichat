@@ -1708,8 +1708,7 @@ async def test_wal_durability_gates_external_effects_ordering_failure_and_recove
         ]
     }
     seed = DriveLog(db_path)
-    seed.persist(
-        "ask-1",
+    seed.of("ask-1").persist(
         State(),
         State().put(
             Lane(id="lane-a", wait=None, channel="C1", asks=frozenset({"ask-1"})),
@@ -1981,7 +1980,7 @@ async def test_in_flight_send_finishing_while_paused_saves_atomically_without_re
         Ask(id="ask-1", wait=OWNER, words="initial work", source=THREAD_LINK, lane="lane-a", mail="ccu-ask-1", operator="operator"),
     )
     with store1.db:
-        store1.persist("drive-a", State(), seed, {}, full=True)
+        store1.of("drive-a").persist(State(), seed, {}, full=True)
     drives1 = Drives(store1, execs, now=lambda: 100.0)
     try:
         dm = drives1.daemons["drive-a"]
@@ -2001,25 +2000,25 @@ async def test_in_flight_send_finishing_while_paused_saves_atomically_without_re
 
         assert "seq" in drives1.answer({"drive": "drive-a", "kind": "drive.paused", "subject": "ask-1", "data": {"why": "holding"}})
         await asyncio.sleep(0)
-        store1.enqueue("drive-a", "lane.asked", "lane-a", {"text": "queued while paused"})
+        store1.of("drive-a").enqueue("lane.asked", "lane-a", {"text": "queued while paused"})
         cci_oid = store1.db.execute("select id from outbox where drive = 'drive-a' and kind = 'cci.follow'").fetchone()[0]
         follow_oid = store1.db.execute("select id from outbox where drive = 'drive-a' and kind = 'run.follow'").fetchone()[0]
         with pytest.raises(StateError, match="paused"):
-            store1.append("drive-a", dm.state, 101.0, "lane.asked", "lane-a", {"text": "blocked"})
+            store1.of("drive-a").append(dm.state, 101.0, "lane.asked", "lane-a", {"text": "blocked"})
         with pytest.raises(StateError, match="paused"):
-            store1.append("drive-a", dm.state, 101.0, "post.published", post_id, {"ref": "x"}, done="missing")
+            store1.of("drive-a").append(dm.state, 101.0, "post.published", post_id, {"ref": "x"}, done="missing")
         with pytest.raises(StateError, match="paused"):
-            store1.append("drive-a", dm.state, 101.0, "cci.lost", "cci:ccu", {"attempt": 1, "error": "x"}, done=cci_oid)
+            store1.of("drive-a").append(dm.state, 101.0, "cci.lost", "cci:ccu", {"attempt": 1, "error": "x"}, done=cci_oid)
         with pytest.raises(StateError, match="paused"):
-            store1.append("drive-a", dm.state, 101.0, "effect.failed", follow_oid, {"kind": "run.follow", "error": "paused"}, done=follow_oid)
+            store1.of("drive-a").append(dm.state, 101.0, "effect.failed", follow_oid, {"kind": "run.follow", "error": "paused"}, done=follow_oid)
 
         release.set()
         await asyncio.wait_for(settle(dm), 5.0)
 
         saved = store1.load("drive-a")
         assert store1.paused("drive-a") and saved[post_id].ref == f"C1/{post_id}.0" and not saved[post_id].open
-        assert {e.kind for e in store1.events("drive-a")[-2:]} == {"post.published", "operator.told"}
-        assert not any(e.kind == "effect.failed" for e in store1.events("drive-a"))
+        assert {e.kind for e in store1.of("drive-a").events()[-2:]} == {"post.published", "operator.told"}
+        assert not any(e.kind == "effect.failed" for e in store1.of("drive-a").events())
         outbox_kinds = [k for (k,) in store1.db.execute("select kind from outbox where drive = 'drive-a'")]
         assert "publish" not in outbox_kinds and "operator.tell" not in outbox_kinds
         assert "cci.follow" in outbox_kinds and "run.follow" in outbox_kinds

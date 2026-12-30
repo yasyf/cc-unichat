@@ -777,7 +777,7 @@ async def test_operator_alert_kinds_post_supported_report_with_category_retry_an
         await asyncio.gather(*list(da.running), return_exceptions=True)
         if da.timer is not None:
             da.timer.cancel()
-        pending_before = st1.pending("drive-a", "operator.tell")
+        pending_before = st1.of("drive-a").pending("operator.tell")
         assert [e.data["kind"] for _, e in pending_before] == ["problem", "fault"]
         st1.save_unclaimed("f-99", "owner.said", "C99/1.0", {"channel": "C99", "text": "orphan msg"}, 101.0)
     finally:
@@ -790,7 +790,7 @@ async def test_operator_alert_kinds_post_supported_report_with_category_retry_an
         dr2.resume()
         while tasks := [*(t for d in dr2.daemons.values() for t in list(d.running)), *list(dr2.tasks)]:
             await asyncio.gather(*tasks)
-        assert st2.pending("drive-a", "operator.tell") == []
+        assert st2.of("drive-a").pending("operator.tell") == []
         assert st2.db.execute("select frame, sent from unclaimed").fetchall() == [("f-99", 1)]
         assert META not in dr2.daemons["drive-a"].state.subjects and started == []
     finally:
@@ -891,7 +891,7 @@ async def test_safe_alerts_refusal_isolation_restart_and_unclaimed_without_retry
         card = Decision(id="dec-1", wait=None, ask="drive-a", lane="lane-a", doc={"title": "Ship?"}, answer="Yes")
         ask_card = Ask(id="ask-card", wait=None, about="dec-1", lane="lane-a", words="follow-up", source="C1/1", mail="ccu-drive-a")
         da.state = da.state.put(card, ask_card)
-        st1.persist("drive-a", State(), da.state, {}, full=True)
+        st1.of("drive-a").persist(State(), da.state, {}, full=True)
         card_before = spend.answered_card(da.state, ask_card)
         spend_before = spend.summary(da.state, 210.0)
         assert card_before == card
@@ -912,7 +912,7 @@ async def test_safe_alerts_refusal_isolation_restart_and_unclaimed_without_retry
         for d in dr1.daemons.values():
             if d.timer is not None:
                 d.timer.cancel()
-        assert len(st1.pending("drive-a", "operator.tell")) == 2 and len(st1.pending("drive-b", "operator.tell")) == 1
+        assert len(st1.of("drive-a").pending("operator.tell")) == 2 and len(st1.of("drive-b").pending("operator.tell")) == 1
     finally:
         st1.db.close()
 
@@ -923,7 +923,7 @@ async def test_safe_alerts_refusal_isolation_restart_and_unclaimed_without_retry
         dr2.resume()
         while tasks := [*(t for d in dr2.daemons.values() for t in list(d.running)), *list(dr2.tasks)]:
             await asyncio.gather(*tasks)
-        assert st2.pending("drive-a", "operator.tell") == [] and st2.pending("drive-b", "operator.tell") == []
+        assert st2.of("drive-a").pending("operator.tell") == [] and st2.of("drive-b").pending("operator.tell") == []
         assert st2.pending_unclaimed() == []
         assert st2.db.execute("select frame, sent from unclaimed").fetchall() == [("f-refused", 1)]
         assert started == []
@@ -1019,7 +1019,7 @@ async def test_alert_launch_failure_records_same_undelivered_alert_without_retry
         while tasks := [t for d in dr1.daemons.values() for t in list(d.running)]:
             await asyncio.gather(*tasks)
         assert waits == []
-        assert st1.pending("drive-a", "operator.tell") == []
+        assert st1.of("drive-a").pending("operator.tell") == []
         assert not any(e.kind == "effect.failed" for e in st1.of("drive-a").events(after=0))
         det1 = web._load_drive_detail(st1.of("drive-a"), "drive-a", 305.0, include_history=False)
         assert {al["category"] for al in det1["alerts"]} == {"problem", "fault"}
@@ -1105,7 +1105,7 @@ async def test_operator_mail_stores_reports_notes_and_delivers_pending_context_o
                 Run(id=f"run-{did}", wait=OWNER, role="owner", about=lid, lane=lid),
                 spend.Budget(id=BUDGET, wait=None, ceilings={"0": 400.0, "1": 200.0, "2": 100.0}, meta=0.25, zone="UTC", scoped=True),
             )
-            store.persist(did, State(), dm.state, {}, full=True)
+            store.of(did).persist(State(), dm.state, {}, full=True)
 
         da, db, dm_meta = dr.daemons["ask-a"], dr.daemons["ask-b"], dr.daemons["ask-meta"]
 

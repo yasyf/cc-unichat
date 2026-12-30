@@ -993,7 +993,7 @@ async def test_missing_bun_tallies_defect_and_leaves_daemon_serving(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     store = DriveLog(tmp_path / "log.db")
-    store.append("ask-1", State(), 1.0, "lane.configured", "lane-a", {"channel": "C1"})
+    store.of("ask-1").append(State(), 1.0, "lane.configured", "lane-a", {"channel": "C1"})
     store.db.close()
     (tmp_path / "config.toml").write_text('owner = "U1"\n')
     site = tmp_path / "site"
@@ -1183,10 +1183,10 @@ async def test_slack_intake_acks_during_slow_replay_and_applies_once_in_order_wh
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     store = DriveLog(tmp_path / "log.db")
-    sa, _ = store.append("ask-a", State(), 1.0, "lane.configured", "lane-a", {"channel": "C1"})
-    store.append("ask-a", sa, 1.1, "transport.start", intake.TRANSPORT, {})
-    sb, _ = store.append("ask-b", State(), 1.2, "lane.configured", "lane-b", {"channel": "C2"})
-    store.append("ask-b", sb, 1.3, "transport.start", intake.TRANSPORT, {})
+    sa, _ = store.of("ask-a").append(State(), 1.0, "lane.configured", "lane-a", {"channel": "C1"})
+    store.of("ask-a").append(sa, 1.1, "transport.start", intake.TRANSPORT, {})
+    sb, _ = store.of("ask-b").append(State(), 1.2, "lane.configured", "lane-b", {"channel": "C2"})
+    store.of("ask-b").append(sb, 1.3, "transport.start", intake.TRANSPORT, {})
     store.db.close()
 
     (tmp_path / "config.toml").write_text('owner = "U1"\n')
@@ -1371,10 +1371,10 @@ async def test_slack_messages_acked_before_crash_mid_replay_survive_without_loss
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     store = DriveLog(tmp_path / "log.db")
-    sa, _ = store.append("ask-a", State(), 1.0, "lane.configured", "lane-a", {"channel": "C1"})
-    store.append("ask-a", sa, 1.1, "transport.start", intake.TRANSPORT, {})
-    sb, _ = store.append("ask-b", State(), 1.2, "lane.configured", "lane-b", {"channel": "C2"})
-    store.append("ask-b", sb, 1.3, "transport.start", intake.TRANSPORT, {})
+    sa, _ = store.of("ask-a").append(State(), 1.0, "lane.configured", "lane-a", {"channel": "C1"})
+    store.of("ask-a").append(sa, 1.1, "transport.start", intake.TRANSPORT, {})
+    sb, _ = store.of("ask-b").append(State(), 1.2, "lane.configured", "lane-b", {"channel": "C2"})
+    store.of("ask-b").append(sb, 1.3, "transport.start", intake.TRANSPORT, {})
     store.db.close()
 
     (tmp_path / "config.toml").write_text('owner = "U1"\n')
@@ -1472,7 +1472,7 @@ async def test_slack_messages_acked_before_crash_mid_replay_survive_without_loss
     # Verify durability: c-1 and c-2 are in ask-a's inbox on disk and not yet in events.
     probe = DriveLog(tmp_path / "log.db")
     assert [data["frame"] for *_, data in probe.of("ask-a").queued()] == ["c-1", "c-2"]
-    assert [e for e in probe.events("ask-a") if e.kind == "owner.said"] == []
+    assert [e for e in probe.of("ask-a").events() if e.kind == "owner.said"] == []
     probe.db.close()
 
     # Second run: simulate c-2 redelivered (unacked at crash) + new c-3; ask-a starts ready and drains once.
@@ -1794,7 +1794,7 @@ async def test_cli_startup_shallow_budget_merge_keeps_partial_ceilings_fallback_
     db = tmp_path / "log.db"
     seed = DriveLog(db)
     old_cfg = {"ceilings": {"2": 3500.0}, "meta": 0.15, "zone": "UTC", "caps": 10, "scoped": True}
-    seed.append("drive-old", State(), 100.0, "budget.configured", spend.BUDGET, old_cfg)
+    seed.of("drive-old").append(State(), 100.0, "budget.configured", spend.BUDGET, old_cfg)
     raw_row = json.loads(
         seed.db.execute("select data from subjects where drive = 'drive-old' and id = ?", (spend.BUDGET,)).fetchone()[0]
     )
@@ -2046,7 +2046,7 @@ async def test_local_cli_without_socket_and_dashboard_read_committed_state_while
                 probe_info["drive_name"] = get_json("/api/drives/drive-a")["name"]
                 probe_info["history_ok"] = isinstance(get_json("/history?drive=drive-a").get("history"), list)
                 snap = get_stream_snapshot()
-                probe_info["stream_name"] = snap["view"]["name"]
+                probe_info["stream_seq"] = snap["seq"]
                 probe_info["reads_end"] = time.perf_counter()
                 probe_info["loop_still_blocked"] = not loop_unblocked.is_set()
             except BaseException as exc:
@@ -2054,6 +2054,7 @@ async def test_local_cli_without_socket_and_dashboard_read_committed_state_while
             finally:
                 release_ev.set()
 
+        before_seq = daemon.state.seq
         holder = threading.Thread(target=hold_write_lock, daemon=True)
         probe = threading.Thread(target=probe_during_stall, daemon=True)
         holder.start()
@@ -2071,14 +2072,14 @@ async def test_local_cli_without_socket_and_dashboard_read_committed_state_while
         assert probe_info["cli_title"] == "Before paused writer"
         assert probe_info["drive_name"] == "Before paused writer"
         assert probe_info["history_ok"] is True
-        assert probe_info["stream_name"] == "Before paused writer"
+        assert probe_info["stream_seq"] == before_seq
 
         # Immediately after writer commits and releases, both CLI and dashboard see fresh committed state.
         after_cli = await asyncio.to_thread(run_cli, "show", ask_id)
         assert after_cli.returncode == 0 and json.loads(after_cli.stdout)["title"] == "After paused writer"
         assert (await asyncio.to_thread(get_json, "/api/drives/drive-a"))["name"] == "After paused writer"
         after_snap = await asyncio.to_thread(get_stream_snapshot)
-        assert after_snap["view"]["name"] == "After paused writer"
+        assert after_snap == {"seq": daemon.state.seq, "changed": False} and after_snap["seq"] > before_seq
     finally:
         await channel.close()
         for running_task in (pending := list(daemon.running)):

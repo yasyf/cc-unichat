@@ -885,20 +885,20 @@ async def test_joined_drives_webhook_reconciles_once_acks_100_stalled_and_dedups
     monkeypatch.setattr(webhook, "found", lambda: None)
 
     def seed_drive(store: DriveLog, dr: str, lane: str, pr_num: int, sha: str) -> None:
-        st, _ = store.append(dr, State(), 10.0, "lane.configured", lane, {"channel": f"C-{dr}"})
-        st, _ = store.append(dr, st, 11.0, "owner.said", f"C-{dr}/1.0", {"text": dr, "channel": f"C-{dr}"})
+        st, _ = store.of(dr).append(State(), 10.0, "lane.configured", lane, {"channel": f"C-{dr}"})
+        st, _ = store.of(dr).append(st, 11.0, "owner.said", f"C-{dr}/1.0", {"text": dr, "channel": f"C-{dr}"})
         ask_id = f"ask-{st.seq}"
-        st, _ = store.append(dr, st, 11.5, "judge.answered", ask_id, {"question": "route", "lane": lane, "channel": f"C-{dr}"})
-        st, _ = store.append(dr, st, 12.0, "task", ask_id, {"brief": "work", "role": "implement"})
+        st, _ = store.of(dr).append(st, 11.5, "judge.answered", ask_id, {"question": "route", "lane": lane, "channel": f"C-{dr}"})
+        st, _ = store.of(dr).append(st, 12.0, "task", ask_id, {"brief": "work", "role": "implement"})
         run_id = f"run-{st.seq}"
         pr_id = f"acme/app#{pr_num}"
-        st, _ = store.append(dr, st, 13.0, "change.reported", pr_id, {"run": run_id, "head": sha})
+        st, _ = store.of(dr).append(st, 13.0, "change.reported", pr_id, {"run": run_id, "head": sha})
         read = {
             "asked": sha, "head": sha, "title": dr, "body": "", "state": "open",
             "base": "main", "branch": dr, "files": ["a.py"], "comments": [], "checks": {},
         }
-        st, _ = store.append(dr, st, 14.0, "change.read", pr_id, read)
-        st, _ = store.append(dr, st, 15.0, "change.graded", pr_id, {"head": sha, "read": sha, "kind": None, "verdict": "pending"})
+        st, _ = store.of(dr).append(st, 14.0, "change.read", pr_id, read)
+        st, _ = store.of(dr).append(st, 15.0, "change.graded", pr_id, {"head": sha, "read": sha, "kind": None, "verdict": "pending"})
         assert pr_id in st.subjects and st.defects == {}
         store.db.execute("delete from outbox where drive = ?", (dr,))
         store.db.commit()
@@ -1057,8 +1057,8 @@ async def test_joined_drives_webhook_reconciles_once_acks_100_stalled_and_dedups
             assert st2.db.execute("select count(*) from deliveries").fetchone()[0] == 0
             assert st2.db.execute("select count(*) from inbox").fetchone()[0] == 0
         # Exact-once per owning drive, zero cross-drive leakage, zero raw payload anywhere.
-        gh_a = [e for e in st2.events("drive-a") if e.kind == "github"]
-        gh_b = [e for e in st2.events("drive-b") if e.kind == "github"]
+        gh_a = [e for e in st2.of("drive-a").events() if e.kind == "github"]
+        gh_b = [e for e in st2.of("drive-b").events() if e.kind == "github"]
         assert len(gh_a) == 51 and len({e.data["guid"] for e in gh_a}) == 51
         assert len(gh_b) == 50 and len({e.data["guid"] for e in gh_b}) == 50
         assert all(f"ci-a-{i:03d}" in dr2.daemons["drive-a"].state["acme/app#10"].checks for i in range(50))
@@ -1066,7 +1066,7 @@ async def test_joined_drives_webhook_reconciles_once_acks_100_stalled_and_dedups
         assert not any(k.startswith("ci-b-") for k in dr2.daemons["drive-a"].state["acme/app#10"].checks)
         assert not any(k.startswith("ci-a-") for k in dr2.daemons["drive-b"].state["acme/app#20"].checks)
         assert len(grades["drive-a"]) == 51 and len(grades["drive-b"]) == 50
-        assert raw_marker not in json.dumps([e.data for d in ("drive-a", "drive-b") for e in st2.events(d)])
+        assert raw_marker not in json.dumps([e.data for d in ("drive-a", "drive-b") for e in st2.of(d).events()])
         assert st2.db.execute("select count(*) from subjects where instr(data, ?) > 0", (raw_marker,)).fetchone()[0] == 0
     finally:
         try:
@@ -1087,16 +1087,16 @@ async def test_ordered_status_behind_queued_synchronize_preserves_attribution_ac
     monkeypatch.setattr(webhook, "found", lambda: None)
 
     def seed(store: DriveLog, dr: str, lane: str, num: int, sha: str) -> None:
-        st, _ = store.append(dr, State(), 10.0, "lane.configured", lane, {"channel": f"C-{dr}"})
-        st, _ = store.append(dr, st, 11.0, "owner.said", f"C-{dr}/1.0", {"text": dr, "channel": f"C-{dr}"})
+        st, _ = store.of(dr).append(State(), 10.0, "lane.configured", lane, {"channel": f"C-{dr}"})
+        st, _ = store.of(dr).append(st, 11.0, "owner.said", f"C-{dr}/1.0", {"text": dr, "channel": f"C-{dr}"})
         ask_id = f"ask-{st.seq}"
-        st, _ = store.append(dr, st, 11.5, "judge.answered", ask_id, {"question": "route", "lane": lane, "channel": f"C-{dr}"})
-        st, _ = store.append(dr, st, 12.0, "task", ask_id, {"brief": "work", "role": "implement"})
+        st, _ = store.of(dr).append(st, 11.5, "judge.answered", ask_id, {"question": "route", "lane": lane, "channel": f"C-{dr}"})
+        st, _ = store.of(dr).append(st, 12.0, "task", ask_id, {"brief": "work", "role": "implement"})
         pr_id = f"acme/app#{num}"
-        st, _ = store.append(dr, st, 13.0, "change.reported", pr_id, {"run": f"run-{st.seq}", "head": sha})
+        st, _ = store.of(dr).append(st, 13.0, "change.reported", pr_id, {"run": f"run-{st.seq}", "head": sha})
         read = {"asked": sha, "head": sha, "title": dr, "body": "", "state": "open", "base": "main", "branch": dr, "files": ["a.py"], "comments": [], "checks": {}}
-        st, _ = store.append(dr, st, 14.0, "change.read", pr_id, read)
-        st, _ = store.append(dr, st, 15.0, "change.graded", pr_id, {"head": sha, "read": sha, "kind": None, "verdict": "pending"})
+        st, _ = store.of(dr).append(st, 14.0, "change.read", pr_id, read)
+        st, _ = store.of(dr).append(st, 15.0, "change.graded", pr_id, {"head": sha, "read": sha, "kind": None, "verdict": "pending"})
         store.db.execute("delete from outbox where drive = ?", (dr,))
         store.db.commit()
 
@@ -1172,13 +1172,13 @@ async def test_ordered_status_behind_queued_synchronize_preserves_attribution_ac
         assert ch1.head == H2 and ch1.read == H1
         assert ch1.checks == {"buildkite": "success"}
         assert {"g-sync-1", "g-status-1"} <= ch1.heard
-        assert [e.data["guid"] for e in st1.events("drive-a") if e.kind == "github"] == ["g-sync-1", "g-status-1"]
+        assert [e.data["guid"] for e in st1.of("drive-a").events() if e.kind == "github"] == ["g-sync-1", "g-status-1"]
         assert reads == [H2] and dr1.daemons["drive-a"].state.defects == {}
-        assert not [e for e in st1.events("drive-b") if e.kind == "github"]
+        assert not [e for e in st1.of("drive-b").events() if e.kind == "github"]
         assert st1.db.execute("select count(*) from heard where drive = 'drive-b'").fetchone()[0] == 0
         for held in ("drive-paused", "drive-unready"):
             assert "g-status-1" in inbox_guids(st1, held)
-            assert not [e for e in st1.events(held) if e.kind == "github"]
+            assert not [e for e in st1.of(held).events() if e.kind == "github"]
 
         # Queue backlog ([g-comment, g-sync-2]) in drive-a inbox + status(H4) in deliveries, then reopen before drain.
         deliver_signed(dr1, "issue_comment", "g-comment", comment_body("ahead"))
@@ -1202,7 +1202,7 @@ async def test_ordered_status_behind_queued_synchronize_preserves_attribution_ac
         assert ch2.head == h4 and ch2.read == H1
         assert ch2.checks == {"ci-h4": "success"}
         assert set(want) <= ch2.heard
-        assert [e.data["guid"] for e in st2.events("drive-a") if e.kind == "github"] == want
+        assert [e.data["guid"] for e in st2.of("drive-a").events() if e.kind == "github"] == want
         assert reads == [H2, h4] and dr2.daemons["drive-a"].state.defects == {}
         assert st2.db.execute("select count(*) from heard where drive = 'drive-b'").fetchone()[0] == 0
 
@@ -1216,7 +1216,7 @@ async def test_ordered_status_behind_queued_synchronize_preserves_attribution_ac
             deliver_signed(dr2, ev, gid, body)
         dr2.wake_inbox()
         await drain(dr2, st2)
-        assert [e.data["guid"] for e in st2.events("drive-a") if e.kind == "github"] == want
+        assert [e.data["guid"] for e in st2.of("drive-a").events() if e.kind == "github"] == want
         assert reads == [H2, h4]
 
         # Caught-up drives fast-filter unrelated status(H5); paused and not-ready drives still queue it without applying.
@@ -1227,7 +1227,7 @@ async def test_ordered_status_behind_queued_synchronize_preserves_attribution_ac
             assert st2.db.execute("select 1 from heard where drive = ? and frame = ?", (active, "github:acme/app:g-other")).fetchone() is None
         for held in ("drive-paused", "drive-unready"):
             assert {"g-status-1", "g-status-2", "g-other"} <= inbox_guids(st2, held)
-            assert not [e for e in st2.events(held) if e.kind == "github"]
+            assert not [e for e in st2.of(held).events() if e.kind == "github"]
     finally:
         await close(dr2, st2)
 
@@ -1262,7 +1262,7 @@ async def test_drives_close_stops_pending_inbox_callbacks_late_wakes_and_preserv
             Ask(id="drive-a", wait=OWNER, words="drive-a", source="C-drive-a/1", lane="lane-a"),
             Change(id="acme/app#10", wait=OWNER, ask="drive-a", lane="lane-a", repo="acme/app", number=10, branch="feat", head=H1, read=H1, active=1.0),
         )
-        store.persist("drive-a", State(), s0, {}, full=True)
+        store.of("drive-a").persist(State(), s0, {}, full=True)
         store.db.execute("insert into events values(1, 'drive-a', 1.0, 'seed', 'drive-a', '{}')")
         store.db.commit()
 
@@ -1410,19 +1410,19 @@ async def test_drives_close_stops_pending_inbox_callbacks_late_wakes_and_preserv
         all_done = asyncio.Event()
 
         def check_done(_b: State, _a: State, ev: Any) -> None:
-            if ev.kind == "github" and want_guids <= {e.data["guid"] for e in st2.events("drive-a") if e.kind == "github"}:
+            if ev.kind == "github" and want_guids <= {e.data["guid"] for e in st2.of("drive-a").events() if e.kind == "github"}:
                 all_done.set()
 
         dm2.watchers.append(check_done)
         try:
             dr2.resume()
-            if not (want_guids <= {e.data["guid"] for e in st2.events("drive-a") if e.kind == "github"}):
+            if not (want_guids <= {e.data["guid"] for e in st2.of("drive-a").events() if e.kind == "github"}):
                 await asyncio.wait_for(all_done.wait(), 5.0)
             for _ in range(10):
                 if st2.db.execute("select count(*) from deliveries").fetchone()[0] == 0 and st2.db.execute("select count(*) from inbox").fetchone()[0] == 0:
                     break
                 await next_tick()
-            gh_guids = [e.data["guid"] for e in st2.events("drive-a") if e.kind == "github"]
+            gh_guids = [e.data["guid"] for e in st2.of("drive-a").events() if e.kind == "github"]
             assert set(gh_guids) == want_guids and len(gh_guids) == len(want_guids)
             assert dm2.state["acme/app#10"].checks == {
                 "ci-1": "success",

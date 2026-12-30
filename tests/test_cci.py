@@ -8,7 +8,8 @@ from pathlib import Path
 
 import pytest
 
-from cc_unichat import cci, intake, run, webhook
+from types import SimpleNamespace
+from cc_unichat import cci, hosts, intake, run, webhook
 from cc_unichat.changes import REPOS, Repo
 from cc_unichat.daemon import Daemon
 from cc_unichat.log import Log
@@ -130,6 +131,17 @@ async def served(lines: list[bytes], requests: list[str] | None = None) -> tuple
     return server, server.sockets[0].getsockname()[1]
 
 
+async def follow_as(daemon: Recorder, eid: str, effect: Effect) -> object:
+    drives = SimpleNamespace(
+        daemons={"drive-a": daemon}, store=SimpleNamespace(paused=lambda _: False, inert=lambda _: False)
+    )
+    tok = hosts.DRIVE.set("drive-a")
+    try:
+        return await cci.follower(drives)(eid, effect, daemon.state)
+    finally:
+        hosts.DRIVE.reset(tok)
+
+
 @pytest.mark.anyio
 async def test_a_malformed_record_is_tallied_and_skipped_and_the_streams_end_is_an_event(
     monkeypatch: pytest.MonkeyPatch,
@@ -139,14 +151,14 @@ async def test_a_malformed_record_is_tallied_and_skipped_and_the_streams_end_is_
     server, port = await served(lines)
     monkeypatch.setattr(cci, "ADDRESS", ("127.0.0.1", port))
     daemon = Recorder(built().state)
-    outcome = await cci.follower(daemon)("1.0", Effect("cci.follow", {"drive": "github", "attempt": 3}), daemon.state)
+    outcome = await follow_as(daemon, "1.0", Effect("cci.follow", {"drive": "github", "attempt": 3}))
     assert outcome == ("cci.lost", "cci:github", {"attempt": 3, "error": "the stream ended"})
     kinds = [kind for kind, _, _ in daemon.submitted]
     assert kinds == ["cci.up", "github.missed", "cci.unread", "cci.unread", "github"]
     assert len(daemon.submitted[-1][2]["body"]) == 100_000
     server.close()
     await server.wait_closed()
-    outcome = await cci.follower(daemon)("2.0", Effect("cci.follow", {"drive": "github", "attempt": 4}), daemon.state)
+    outcome = await follow_as(daemon, "2.0", Effect("cci.follow", {"drive": "github", "attempt": 4}))
     assert outcome[:2] == ("cci.lost", "cci:github") and outcome[2]["attempt"] == 4
 
 
@@ -166,7 +178,7 @@ async def test_a_start_and_each_cci_reconnect_read_the_live_changes_once(
     listening = await webhook.listen(daemon, webhook.secret(tmp_path), port=0)
     for attempt, reads in ((1, 1), (2, reconnected)):
         for drive in sorted(cci.drives()):
-            await cci.follower(daemon)("1.0", Effect("cci.follow", {"drive": drive, "attempt": attempt}), daemon.state)
+            await follow_as(daemon, "1.0", Effect("cci.follow", {"drive": drive, "attempt": attempt}))
         missed = [(kind, subject) for kind, subject, _ in daemon.submitted if kind == "github.missed"]
         assert missed == [("github.missed", "github")] * reads
     listening.close()
@@ -240,7 +252,7 @@ async def test_ccu_drive_delivers_any_kind_dedupes_by_cursor_and_reconnects_with
     server, port = await served(lines, first_requests)
     monkeypatch.setattr(cci, "ADDRESS", ("127.0.0.1", port))
     stream_daemon = Recorder(fresh.state)
-    await cci.follower(stream_daemon)("3.0", Effect("cci.follow", {"drive": "ccu", "attempt": 1}), stream_daemon.state)
+    await follow_as(stream_daemon, "3.0", Effect("cci.follow", {"drive": "ccu", "attempt": 1}))
     server.close()
     await server.wait_closed()
     assert first_requests == ["GET /v1/stream?drive=ccu HTTP/1.0"]
@@ -250,9 +262,7 @@ async def test_ccu_drive_delivers_any_kind_dedupes_by_cursor_and_reconnects_with
     server2, port2 = await served([], reconnect_requests)
     monkeypatch.setattr(cci, "ADDRESS", ("127.0.0.1", port2))
     reconnect_daemon = Recorder(story.state)
-    await cci.follower(reconnect_daemon)(
-        "4.0", Effect("cci.follow", {"drive": "ccu", "attempt": 2}), reconnect_daemon.state
-    )
+    await follow_as(reconnect_daemon, "4.0", Effect("cci.follow", {"drive": "ccu", "attempt": 2}))
     server2.close()
     await server2.wait_closed()
     assert reconnect_requests == ["GET /v1/stream?drive=ccu&since=43 HTTP/1.0"]
@@ -678,8 +688,7 @@ async def test_mail_and_provider_streams_share_durable_cursor_across_restarts(
 
     db_path = tmp_path / "drives.db"
     st0 = log_mod.DriveLog(db_path)
-    st0.persist(
-        "ask-old",
+    st0.of("ask-old").persist(
         State(),
         State(seq=10).put(
             Lane(id="lane-old", wait=OWNER, channel="C1", context="o/r:ctx"),
@@ -735,10 +744,10 @@ async def test_mail_and_provider_streams_share_durable_cursor_across_restarts(
         store.db.close()
 
     def texts(dr: Drives, drive: str) -> list[str]:
-        return [str(e.data["text"]) for e in dr.store.events(drive) if e.kind == "cci.record" and "text" in e.data]
+        return [str(e.data["text"]) for e in dr.store.of(drive).events() if e.kind == "cci.record" and "text" in e.data]
 
     def kinds(dr: Drives, drive: str, kind: str) -> list[object]:
-        return [e for e in dr.store.events(drive) if e.kind == kind]
+        return [e for e in dr.store.of(drive).events() if e.kind == kind]
 
     try:
         # 1. Existing zero-position mailbox (ask-old) anchors at inbox-wide X-CCI-Head=400 (NO since=0, NO old-own-50 replay);
@@ -795,16 +804,16 @@ async def test_mail_and_provider_streams_share_durable_cursor_across_restarts(
                     (f := d1.daemons["ask-old"].state.subjects.get(sid)) is not None and f.up is not None
                     for sid in ("cci:ccu", "cci:ccu-ask-old", "cci:github", "cci:trunk")
                 )
-                and not d1.store.pending("lane-new", "cci.reads")
-                and not d1.store.pending("ask-old", "cci.reads")
+                and not d1.store.of("lane-new").pending("cci.reads")
+                and not d1.store.of("ask-old").pending("cci.reads")
             )
             # Provably fresh own mailbox used since=0 through restart; existing ask-old used since=400!
             assert (own_mail, "0") in reqs and ("ccu-ask-old", "400") in reqs
             assert texts(d1, "lane-new") == ["preconnect-first-401"]
 
             # No unrelated saves: inherently ignored topics + unrelated GitHub PR + unrelated Trunk PR write ZERO events on either drive.
-            new_ev_before = len(d1.store.events("lane-new"))
-            old_ev_before = len(d1.store.events("ask-old"))
+            new_ev_before = len(d1.store.of("lane-new").events())
+            old_ev_before = len(d1.store.of("ask-old").events())
             push_rec({"drive": "github", "id": "gh-ign-405", "seq": 405, "topic": "issue_comment", "fields": {"attrs": {}, "outcome": "created", "commit": H1}, "refs": {"prs": [PR]}})
             push_rec({"drive": "github", "id": "gh-chk-406", "seq": 406, "topic": "check", "fields": {"attrs": {"check": "ci"}, "outcome": "completed", "commit": H2}, "refs": {"prs": [PR]}})
             push_rec(record("pull_request", "merged", {"base": "main", "branch": "other"}, prs=["other/repo#99"]) | {"id": "gh-other-407", "seq": 407})
@@ -817,8 +826,8 @@ async def test_mail_and_provider_streams_share_durable_cursor_across_restarts(
                 and d1.daemons["ask-old"].state["cci:trunk"].cursor == 411
             )
             # Zero events written on lane-new for any of 405..411; ask-old wrote ONLY github(410) + matched-unqueued trunk(411).
-            assert len(d1.store.events("lane-new")) == new_ev_before
-            assert len(d1.store.events("ask-old")) == old_ev_before + 2
+            assert len(d1.store.of("lane-new").events()) == new_ev_before
+            assert len(d1.store.of("ask-old").events()) == old_ev_before + 2
             assert len(kinds(d1, "ask-old", "github")) == 1
             assert not [e for e in kinds(d1, "ask-old", "cci.record") if e.subject == "cci:github"]
             assert [e.data["seq"] for e in kinds(d1, "ask-old", "cci.record") if e.subject == "cci:trunk"] == [411]
@@ -1503,7 +1512,7 @@ async def test_shared_ccu_late_peer_resume_after_dedup_expiry_does_not_replay(tm
                 Follower(id=f"cci:{mail}", wait=None, attempt=1, up=clock[0] - 10.0, cursor=600, anchored=True),
             )
             with store.db:
-                store.persist(did, State(), seed, {}, full=True)
+                store.of(did).persist(State(), seed, {}, full=True)
         drives = Drives(store, dict.fromkeys(effects.EXECUTORS, noop), now=lambda: clock[0])
         dm_b, dm_c = drives.daemons["ask-b"], drives.daemons["ask-c"]
         dm_b.ready = dm_c.ready = True
