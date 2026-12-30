@@ -2,8 +2,14 @@
   "name": "cc-unichat",
   "version": "0.1.0",
   "private": true,
+  "type": "module",
   "keywords": ["pi-package"],
+  "peerDependencies": {
+    "@earendil-works/pi-coding-agent": "*",
+    "@earendil-works/pi-tui": "*"
+  },
   "pi": {
+    "extensions": ["./pi/extensions/ccu.ts"],
     "skills": ["./cc_unichat/plugin/skills"]
   }
 }

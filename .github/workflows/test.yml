@@ -18,6 +18,27 @@ jobs:
         # Exit 1 lists each match; exit 2 means the check could not run. Either fails the job.
         run: python3 .github/denylist.py
 
+  pi:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: "24"
+      - name: Pi package manifest, formatting, typecheck, tests, and LOC budget
+        run: |
+          jq -e '.pi.extensions == ["./pi/extensions/ccu.ts"] and .pi.skills == ["./cc_unichat/plugin/skills"]' package.json
+          npm install --no-save --no-package-lock --no-audit --no-fund --ignore-scripts \
+            @earendil-works/pi-coding-agent@1.12.0 \
+            @earendil-works/pi-tui@1.12.0 \
+            typescript@5.9.3 \
+            @types/node@24 \
+            prettier@3.10.3
+          npx --no-install prettier --check --print-width 100 'pi/**/*.ts'
+          npx --no-install tsc --strict --noEmit --target es2024 --module nodenext --moduleResolution nodenext --allowImportingTsExtensions --erasableSyntaxOnly --verbatimModuleSyntax --skipLibCheck --types node pi/extensions/*.ts pi/test/*.test.ts
+          node --test pi/test/*.test.ts
+
   test:
     runs-on: ubuntu-latest
     strategy:
