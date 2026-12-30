@@ -31,7 +31,11 @@ type RpcRequest = {
 };
 
 type RunState = { open: boolean; entries: TranscriptEntry[]; next: number };
-type HeldWaiter = { req: RpcRequest; reply: (body: Record<string, unknown>) => void };
+type HeldWaiter = {
+  req: RpcRequest;
+  reply: (body: Record<string, unknown>) => void;
+  timer?: NodeJS.Timeout;
+};
 
 async function startFakeDaemon(
   t: TestContext,
@@ -41,6 +45,7 @@ async function startFakeDaemon(
     coordLane: string | null;
     coordRuns: string[];
     runs: Record<string, RunState>;
+    holdMs?: number;
     onSteer?: (req: RpcRequest) => Record<string, unknown>;
     onTaskAnswered?: (req: RpcRequest) => Record<string, unknown>;
     onTaskStopped?: (req: RpcRequest) => Record<string, unknown>;
@@ -59,6 +64,7 @@ async function startFakeDaemon(
   let coordLane = opts.coordLane;
   let coordRuns = [...opts.coordRuns];
   let coordStopped = false;
+  let timeouts = 0;
 
   const notify = () => {
     for (const fn of waiters.splice(0)) fn();
@@ -66,9 +72,16 @@ async function startFakeDaemon(
 
   const probeTranscript = (req: RpcRequest): Record<string, unknown> | undefined => {
     const subject = req.subject ?? "";
+    const after = req.after ?? 0;
+    if (subject === "" && req.wait && req.follow_turn) {
+      if (!coordLane) return { entries: [], next: after, ended: true };
+      if (coordRuns.length > 0) {
+        return { entries: [], next: after, ended: true, next_run: coordRuns[0] };
+      }
+      return coordStopped ? { entries: [], next: after, ended: true } : undefined;
+    }
     const run = runs.get(subject);
     if (!run) return { unknown: subject };
-    const after = req.after ?? 0;
     const fresh = run.entries.filter((e) => e.cursor > after);
     const next = Math.max(run.next, after);
     if (fresh.length > 0) return { entries: fresh, next, ended: !run.open };
@@ -88,6 +101,7 @@ async function startFakeDaemon(
     for (const item of [...held]) {
       const body = probeTranscript(item.req);
       if (body) {
+        clearTimeout(item.timer);
         held.delete(item);
         item.reply(body);
       }
@@ -103,7 +117,8 @@ async function startFakeDaemon(
     sock.on("close", () => {
       sockets.delete(sock);
       if (pending && held.delete(pending)) {
-        if (pending.req.subject) cancelledRuns.push(pending.req.subject);
+        clearTimeout(pending.timer);
+        if (pending.req.subject !== undefined) cancelledRuns.push(pending.req.subject);
         pending = undefined;
         notify();
       }
@@ -134,7 +149,19 @@ async function startFakeDaemon(
           send(body);
           return notify();
         }
-        pending = { req, reply: send };
+        const timer =
+          opts.holdMs && req.follow_turn
+            ? setTimeout(() => {
+                if (!pending || !held.delete(pending)) return;
+                const run = runs.get(req.subject ?? "");
+                const next = Math.max(run?.next ?? 0, req.after ?? 0);
+                pending = undefined;
+                timeouts++;
+                send({ entries: [], next, ended: true, waiting: true });
+                notify();
+              }, opts.holdMs).unref()
+            : undefined;
+        pending = { req, reply: send, timer };
         held.add(pending);
         return notify();
       }
@@ -157,6 +184,7 @@ async function startFakeDaemon(
 
   await new Promise<void>((r) => server.listen(socketPath, () => r()));
   t.after(async () => {
+    for (const item of held) clearTimeout(item.timer);
     for (const s of sockets) s.destroy();
     await new Promise<void>((r) => server.close(() => r()));
     rmSync(dir, { recursive: true, force: true });
@@ -176,6 +204,7 @@ async function startFakeDaemon(
     requests,
     cancelledRuns,
     heldRequests: () => [...held].map((h) => h.req),
+    timeoutCount: () => timeouts,
     setWorkers: (next: Worker[]) => {
       workers = next;
     },
@@ -908,4 +937,94 @@ test("refused workers refresh never retargets typing to coordinator and shows ac
   );
   assert.equal(daemon.requests.filter((r) => r.kind === "steer").length, 0);
   assert.ok(h.renderLines(100).some((l) => l.includes("steer refused: daemon busy")));
+});
+
+test("coordinator follow catches external turn 1 before any turn and survives idle follow_turn timeouts until stopped", async (t) => {
+  const daemon = await startFakeDaemon(t, {
+    drive: "alpha",
+    workers: [
+      { run: "run-w1", role: "implement", lane: "lane-a", about: "task-1", progress: "coding" },
+    ],
+    coordLane: "lane-a",
+    coordRuns: [],
+    runs: {
+      "run-w1": {
+        open: true,
+        entries: [{ cursor: 10, role: "tool", text: "worker output" }],
+        next: 10,
+      },
+    },
+    holdMs: 35,
+  });
+
+  withEnv(t, { CCU_SOCKET: daemon.socketPath, CCU_DRIVE: "alpha" });
+  const h = createHarness(t);
+  h.handlers.get("session_start")?.({}, h.ctx);
+
+  // Pre-turn-1 held wait starts without steer and survives realistic idle timeouts.
+  await daemon.waitUntil(
+    () =>
+      daemon.timeoutCount() >= 1 &&
+      daemon.heldRequests().length === 1 &&
+      daemon.heldRequests()[0].subject === "" &&
+      daemon.heldRequests()[0].follow_turn === true,
+  );
+  assert.equal(daemon.requests.filter((r) => r.kind === "steer").length, 0);
+
+  // External turn 1 wakes the pre-turn-1 held read and streams from cursor 0.
+  const onTurn1 = h.waitText("External turn 1");
+  daemon.startCoordRun("run-c1", [{ cursor: 20, role: "assistant", text: "External turn 1" }]);
+  let lines = await onTurn1;
+  assert.ok(lines.some((l) => l.includes("coordinator lane-a (run-c1)")));
+  await daemon.waitUntil(
+    () =>
+      daemon.heldRequests().length === 1 &&
+      daemon.heldRequests()[0].subject === "run-c1" &&
+      daemon.heldRequests()[0].after === 20,
+  );
+
+  // After turn 1 ends, follow_turn survives multiple idle timeouts and catches external turn 2.
+  const beforeIdle = daemon.timeoutCount();
+  daemon.endRun("run-c1");
+  await daemon.waitUntil(
+    () =>
+      daemon.timeoutCount() >= beforeIdle + 2 &&
+      daemon.heldRequests().length === 1 &&
+      daemon.heldRequests()[0].subject === "run-c1" &&
+      daemon.heldRequests()[0].follow_turn === true,
+  );
+  const onTurn2 = h.waitText("External turn 2");
+  daemon.startCoordRun("run-c2", [{ cursor: 15, role: "assistant", text: "External turn 2" }]);
+  lines = await onTurn2;
+  assert.ok(lines.some((l) => l.includes("coordinator lane-a (run-c2)")));
+  await daemon.waitUntil(
+    () =>
+      daemon.heldRequests().length === 1 &&
+      daemon.heldRequests()[0].subject === "run-c2" &&
+      daemon.heldRequests()[0].after === 15,
+  );
+
+  // Switching to worker cancels held read cleanly; real lane stop ends coordinator follow.
+  const onWorker = h.waitText("worker output");
+  await h.commands.get("workers")!.handler("run-w1", h.ctx);
+  await onWorker;
+  await daemon.waitUntil(
+    () =>
+      daemon.cancelledRuns.includes("run-c2") &&
+      daemon.heldRequests().length === 1 &&
+      daemon.heldRequests()[0].subject === "run-w1",
+  );
+
+  const onBack = h.waitText("External turn 2");
+  await h.commands.get("workers")!.handler("coordinator", h.ctx);
+  await onBack;
+  daemon.endRun("run-c2");
+  await daemon.waitUntil(
+    () =>
+      daemon.heldRequests().length === 1 &&
+      daemon.heldRequests()[0].subject === "run-c2" &&
+      daemon.heldRequests()[0].follow_turn === true,
+  );
+  daemon.stopCoordLane();
+  await daemon.waitUntil(() => daemon.heldRequests().length === 0);
 });

@@ -573,8 +573,22 @@ async def test_held_transcript_wait_follow_turn_partial_and_disconnect(
         ft_task = asyncio.create_task(unix_rpc(sock, {"drive": "drive-a", "kind": "transcript", "subject": t1, "after": t1_got["next"], "wait": True, "follow_turn": True}))
         await wait_until(lambda: len(channel._tx_waiters.get("drive-a", ())) == 1)
         assert active_watches[0] == 0
+        # Pre-turn-1 held wait on drive-b: non-follow_turn rejects "", idle timeout sets waiting:true, turn 1 wakes it.
+        assert await unix_rpc(sock, {"drive": "drive-b", "kind": "transcript", "subject": "", "after": 0, "wait": True}) == {"unknown": ""}
+        with monkeypatch.context() as mp:
+            mp.setattr(web, "HOLD_WAIT", 0.08)
+            assert await asyncio.wait_for(
+                unix_rpc(sock, {"drive": "drive-b", "kind": "transcript", "subject": "", "after": 0, "wait": True, "follow_turn": True}),
+                2.0,
+            ) == {"entries": [], "next": 0, "ended": True, "waiting": True}
+        pre_b = asyncio.create_task(
+            unix_rpc(sock, {"drive": "drive-b", "kind": "transcript", "subject": "", "after": 0, "wait": True, "follow_turn": True})
+        )
+        await wait_until(lambda: len(channel._tx_waiters.get("drive-b", ())) == 1)
         await unix_rpc(sock, {"drive": "drive-b", "kind": "steer", "subject": "lane-b", "data": {"text": "other drive", "request_id": "ht-b1"}})
         await settle_all()
+        tb1 = db.state["lane-b"].run
+        assert tb1 is not None and await asyncio.wait_for(pre_b, 2.0) == {"entries": [], "next": 0, "ended": True, "next_run": tb1}
         await asyncio.sleep(0.05)
         assert not ft_task.done()
         await unix_rpc(sock, {"drive": "drive-a", "kind": "steer", "subject": "lane-a", "data": {"text": "t2", "request_id": "ht-2"}})
@@ -606,6 +620,12 @@ async def test_held_transcript_wait_follow_turn_partial_and_disconnect(
         w_ft.close()
         await w_ft.wait_closed()
         await wait_until(lambda: not channel._tx_waiters)
+        with monkeypatch.context() as mp:
+            mp.setattr(web, "HOLD_WAIT", 0.08)
+            assert await asyncio.wait_for(
+                unix_rpc(sock, {"drive": "drive-a", "kind": "transcript", "subject": t2, "after": t2_got["next"], "wait": True, "follow_turn": True}),
+                2.0,
+            ) == {"entries": [], "next": t2_got["next"], "ended": True, "waiting": True}
         da.submit("lane.stopped", "lane-a", {"why": "done"})
         assert await unix_rpc(sock, {"drive": "drive-a", "kind": "transcript", "subject": t2, "after": t2_got["next"], "wait": True, "follow_turn": True}) == {"entries": [], "next": t2_got["next"], "ended": True}
     finally:

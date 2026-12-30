@@ -228,17 +228,17 @@ export default function ccuExtension(pi: ExtensionAPI): void {
 
   const followRun = async (run: string, isCoord: boolean, ac: AbortController) => {
     let after = 0;
-    let eof = false;
+    let eof = !run;
     try {
       while (!ac.signal.aborted) {
         const req: RpcBody = { kind: "transcript", subject: run, after, wait: true };
         if (isCoord && eof) req.follow_turn = true;
         const res = await rpc(req, ac.signal);
         if (ac.signal.aborted) return;
-        const { entries, next, ended, next_run } = (res.ok ? res.body : {}) as RpcBody;
+        const { entries, next, ended, next_run, waiting } = (res.ok ? res.body : {}) as RpcBody;
         if (!res.ok || !Array.isArray(entries) || typeof next !== "number") {
           const why = res.ok ? "invalid transcript response" : res.reason;
-          notice = { text: `transcript refused (${run}): ${why}`, error: true };
+          notice = { text: `transcript refused (${run || "coordinator"}): ${why}`, error: true };
           return syncWidget();
         }
         after = next;
@@ -253,7 +253,7 @@ export default function ccuExtension(pi: ExtensionAPI): void {
           syncWidget();
         } else if (ended !== true) eof = false;
         else if (!isCoord) return void loadWorkers();
-        else if (eof && !entries.length) return;
+        else if (eof && !entries.length && waiting !== true) return;
         else eof = true;
       }
     } finally {
@@ -266,9 +266,10 @@ export default function ccuExtension(pi: ExtensionAPI): void {
     target = next;
     txEntries = [];
     if (clearNotice) notice = undefined;
-    const run = typeof next === "object" ? next.run : next ? coordRun : undefined;
+    const coord = coordRun ?? (coordLane ? "" : undefined);
+    const run = typeof next === "object" ? next.run : next ? coord : undefined;
     syncWidget();
-    if (!run) return;
+    if (run === undefined) return;
     const ac = new AbortController();
     followAbort = ac;
     void followRun(run, next === "coordinator", ac);
@@ -339,7 +340,7 @@ export default function ccuExtension(pi: ExtensionAPI): void {
         const req = { kind: "steer", subject: coordLane, data };
         const ok = await sendWrite(ctx, `steer (${coordLane})`, req);
         if (ok && target === "coordinator" && !followAbort && !(await loadWorkers())) {
-          if (target === "coordinator" && !followAbort && coordRun) {
+          if (target === "coordinator" && !followAbort && (coordRun || coordLane)) {
             openTarget("coordinator", false);
           }
         }
