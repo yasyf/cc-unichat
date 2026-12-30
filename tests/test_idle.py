@@ -12,7 +12,7 @@ from cc_unichat.changes import Approval, Change, Repo
 from cc_unichat.daemon import Daemon
 from cc_unichat.effects import EXECUTORS, Outcome
 from cc_unichat.log import Log
-from cc_unichat.model import OWNER, Ask, Decision, Effect, Event, Lane, Post, Record, Run, State, Task, Wait, until
+from cc_unichat.model import OWNER, Ask, Decision, Effect, Event, Hold, Lane, Post, Record, Run, State, Task, Wait, until
 from cc_unichat.pages import IDLE_GRACE, Idle, ask_activity, stranded_targets
 from cc_unichat.sim.grade import dangling, stalled
 from cc_unichat.spend import BUDGET, DEFAULT
@@ -990,13 +990,23 @@ async def test_own_lane_coordinator_guard_preserves_sibling_alerts_handoffs_and_
     assert wake_a and wake_b and wake_c and tells == []
     assert all(d1.state[f"idle-{aid}"] == Idle(id=f"idle-{aid}", wait=None, target=aid, lane=ln, reported=True) for ln, aid in asks.items())
 
-    # lane-a wake ends with no own-lane coordinator running/queued while unrelated sibling worker is STILL active ->
-    # genuine stranded notice fires once and sibling worker stays untouched.
+    # lane-a wake ends while sibling worker is STILL running in the same lane ->
+    # lane-wide running work defers stranded alert; once sibling work finishes and the sibling-scoped
+    # coordinator turn ends leaving lane-a quiet, the deferred stranded alert fires once without being lost.
     now[0] += 5.0
     d1.submit("run.ended", wake_a, {"outcome": "ok"})
     await settle(d1)
+    assert tells == [] and not d1.state[f"idle-{ask_a}"].notified and d1.state[sib_run].open
+    now[0] += 5.0
+    d1.submit("run.ended", sib_run, {"outcome": "ok"})
+    await settle(d1)
+    c_after_sib = d1.state["lane-a"].run
+    assert c_after_sib is not None
+    now[0] += 5.0
+    d1.submit("run.ended", c_after_sib, {"outcome": "ok"})
+    await settle(d1)
     assert len(tells) == 1 and tells[0]["about"] == ask_a and tells[0]["lane"] == "lane-a"
-    assert d1.state[f"idle-{ask_a}"].notified and d1.state[sib_run].open
+    assert d1.state[f"idle-{ask_a}"].notified
 
     # Real ask-specific progress clears reported timer so a genuinely new wait later arms normally.
     d1.submit("decide", ask_a, {"doc": QUESTION})
@@ -1086,3 +1096,44 @@ async def test_own_lane_coordinator_guard_preserves_sibling_alerts_handoffs_and_
     assert Log(db_path).replay() == d2.state
     assert Log(db_path).replay(rebuild=True) == d2.state
     d2.log.db.close()
+
+
+def test_stranded_alert_waits_for_lane_queued_work_and_emits_once_per_drive_for_multiple_asks() -> None:
+    st = State(seq=10).put(
+        Lane(id="lane-a", wait=None, channel="C1"),
+        Ask(id="ask-1", wait=OWNER, words="drive", source="ask-1", lane="lane-a", deliverable="Ship A", mail="ccu-ask-1", operator="operator"),
+        Ask(id="ask-2", wait=OWNER, words="old ask", source="C1/2", lane="lane-a", deliverable="Ship B"),
+        Ask(id="ask-q", wait=OWNER, words="queued ask", source="C1/3", lane="lane-a"),
+        Idle(id="idle-ask-1", wait=None, target="ask-1", lane="lane-a", reported=True),
+        Idle(id="idle-ask-2", wait=None, target="ask-2", lane="lane-a", reported=True),
+        Hold(id="hold-cap", wait=OWNER, why="cap"),
+        Task(id="task-q", wait=Wait(until=frozenset({"hold-cap"})), ask="ask-q", lane="lane-a", brief="queued work", role="builder"),
+        Run(id="run-coord", wait=Wait(deadline=200.0), role="owner", about="lane-a", lane="lane-a", asks=frozenset({"ask-1", "ask-2"})),
+    )
+    ended = st.put(replace(st["run-coord"], wait=None, outcome="ok", finished=150.0))
+    ev = Event(11, 150.0, "run.ended", "run-coord", {"outcome": "ok"})
+    by_id = pages.stranded_for(ended, ("ask-1", "ask-2"))
+    assert by_id["idle-ask-1"][1] == "stranded" and by_id["idle-ask-2"][1] == "stranded"
+
+    # Queued task in the same lane suppresses stranded operator alert even when no worker is running.
+    assert pages.stranded_notices(st, ended, ev, by_id, set()) == ([], [])
+
+    # Once queued work is gone, two stranded asks in the same drive emit ONE alert covering both and mark both notified.
+    quiet = ended.put(replace(ended["task-q"], wait=None, outcome="ok"))
+    idles, notices = pages.stranded_notices(st, quiet, ev, pages.stranded_for(quiet, ("ask-1", "ask-2")), set())
+    assert {i.id for i in idles} == {"idle-ask-1", "idle-ask-2"} and all(i.notified for i in idles)
+    assert len(notices) == 1 and notices[0].kind == "operator.tell"
+    assert "ask-1, ask-2" in notices[0].data["text"] and notices[0].data["mail"] == "ccu-ask-1"
+
+    # A brand-new stranding incident later is NOT permanently suppressed by stale notified idles.
+    after_one = quiet.put(
+        *idles,
+        Ask(id="ask-3", wait=OWNER, words="third", source="C1/4", lane="lane-a", deliverable="Ship C"),
+        Idle(id="idle-ask-3", wait=None, target="ask-3", lane="lane-a", reported=True),
+        Run(id="run-coord-2", wait=None, role="owner", about="lane-a", lane="lane-a", outcome="ok", finished=160.0),
+    )
+    before_two = after_one.put(replace(after_one["run-coord-2"], wait=Wait(deadline=220.0), outcome=None, finished=None))
+    ev2 = Event(12, 160.0, "run.ended", "run-coord-2", {"outcome": "ok"})
+    idles2, notices2 = pages.stranded_notices(before_two, after_one, ev2, pages.stranded_for(after_one, ("ask-3",)), set())
+    assert len(idles2) == 1 and idles2[0].id == "idle-ask-3" and idles2[0].notified
+    assert len(notices2) == 1 and notices2[0].data["about"] == "ask-3"

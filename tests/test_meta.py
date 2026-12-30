@@ -200,6 +200,25 @@ def test_a_run_tells_any_other_lane_through_cci_and_a_tell_cci_refuses_comes_bac
         assert refusal(story.state, lane) is None
 
 
+def test_an_operator_runs_tell_to_its_own_lane_is_mailed_as_the_operator() -> None:
+    story = Story()
+    story("owner.said", "C1/1.0", text="ship it", channel="C1")
+    story("judge.answered", "ask-1", question="route", lane="lane-a", channel="C1")
+    coordinator, mail = story.state["lane-a"].run, driven(story, "lane-a")
+    story("cci.record", f"cci:{mail}", kind="blocker", lane="lane-a", text="launch?", seq=1, to=[f"operator@{mail}"])
+    [run] = [r.id for r in story.state.live(Run) if r.role == "operator"]
+    line = {"about": run, "lane": "operator", "text": "hold", "to": f"lane-a@{mail}", "kind": "note", "mail": mail}
+    for to in ("lane-a", f"lane-a@{mail}"):
+        told = story("tell", run, run=run, text="hold", to=to)
+        assert told == [Effect("operator.tell", line | {"operator": f"operator@{mail}"})]
+    [told] = story("tell", run, run=run, text="hold", to="lane-a@ccu")
+    assert (told.data["lane"], told.data["to"]) == ("lane-a", "lane-a@ccu")
+    story("task", "ask-1", run=coordinator, brief="check the Mac", role="operator")
+    [worker] = [r.id for r in story.state.live(Run) if r.role == "operator" and r.id != run]
+    [told] = story("tell", worker, run=worker, text="done", to="lane-a")
+    assert told.data["lane"] == "lane-a"
+
+
 @pytest.mark.anyio
 async def test_a_tell_to_a_lane_no_session_reads_comes_back_with_what_cci_said(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
@@ -471,15 +490,24 @@ async def test_drive_operator_mailbox_single_plan_bind_wake_pause_archive_reopen
         assert all(e.data["mail"] == mail_a and e.data["operator"] == f"operator@{mail_a}" for e in tells[-2:])
         assert not [e for e in starts if e.data["role"] == "operator"]
 
-        # Unbound Drive B wakes its operator role via normal lane work.
+        # Unbound Drive B ignores routine report tell for operator wake, then wakes on actionable blocker tell.
         assert "seq" in d1.answer(
-            {"kind": "tell", "subject": coord_b, "data": {"run": coord_b, "text": "need release", "operator": True}}
+            {"kind": "tell", "subject": coord_b, "data": {"run": coord_b, "text": "routine status", "operator": True}}
+        )
+        await settle_io()
+        assert not [e for e in starts if e.data["role"] == "operator"]
+        assert "seq" in d1.answer(
+            {
+                "kind": "tell",
+                "subject": coord_b,
+                "data": {"run": coord_b, "text": "need release", "operator": True, "kind": "blocker"},
+            }
         )
         await settle_io()
         op_b = [e for e in starts if e.data["role"] == "operator" and e.data["lane"] == "lane-b"]
         assert len(op_b) == 1
         op_b_task, op_b_run = op_b[0].data["about"], op_b[0].data["run"]
-        assert d1.state[op_b_task].ask == ask_b and d1.state[ask_b].mail_cursor == 1
+        assert d1.state[op_b_task].ask == ask_b and d1.state[ask_b].mail_cursor == 2
         assert not [e for e in starts if e.data["role"] == "operator" and e.data["lane"] == "lane-a"]
         # Replying to a drive's woken operator reaches its inbox without stopping it, and is refused cross-drive.
         assert "outside" in d1.answer(
@@ -546,7 +574,7 @@ async def test_drive_operator_mailbox_single_plan_bind_wake_pause_archive_reopen
         await settle_io()
         assert f"cci:{mail_b}" in d2b.state.subjects and f"operator@{mail_b}" in mailboxes(d2b.state)
         assert not [e for e in starts if e.data["role"] == "operator"]
-        d2b.submit("cci.record", f"cci:{mail_b}", {"seq": 100, "lane": "lane-b", "text": "resumed", "to": ["operator"]})
+        d2b.submit("cci.record", f"cci:{mail_b}", {"seq": 100, "kind": "ask", "lane": "lane-b", "text": "resumed", "to": ["operator"]})
         await settle_io()
         assert len([e for e in starts if e.data["role"] == "operator" and e.data["lane"] == "lane-b"]) == 1
 
@@ -593,7 +621,7 @@ async def test_drive_operator_mailbox_single_plan_bind_wake_pause_archive_reopen
         mail_imp = f"ccu-{ask_imp}"
         assert f"cci:{mail_imp}" in d3.state.subjects
         assert f"operator@{mail_imp}" in reads[-1] and f"lane-imp@{mail_imp}" in reads[-1]
-        d3.submit("cci.record", f"cci:{mail_imp}", {"seq": 1, "lane": "lane-imp", "text": "hi", "to": ["operator"]})
+        d3.submit("cci.record", f"cci:{mail_imp}", {"seq": 1, "kind": "ask", "lane": "lane-imp", "text": "hi", "to": ["operator"]})
         await settle_io()
         assert len([e for e in starts if e.data["role"] == "operator" and e.data["lane"] == "lane-imp"]) == 1
     finally:
@@ -1017,4 +1045,145 @@ async def test_alert_launch_failure_records_same_undelivered_alert_without_retry
             if d.timer is not None:
                 d.timer.cancel()
         st2.db.close()
+
+
+@pytest.mark.anyio
+async def test_operator_mail_stores_reports_notes_and_delivers_pending_context_on_actionable(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from click.testing import CliRunner
+    from cc_unichat import hosts, run as runner, spend
+    from cc_unichat.daemon import Drives
+    from cc_unichat.model import OWNER, Lane
+    from ccu import cli as ccu_cli
+
+    # CLI --blocker routes through tell with operator=True, kind="blocker".
+    cli_sent: list[tuple[Any, ...]] = []
+    monkeypatch.setattr(ccu_cli, "send", lambda *a, **kw: cli_sent.append((a, kw)))
+    monkeypatch.setenv("CCU_RUN", "run-cli-1")
+    res = CliRunner().invoke(ccu_cli.main, ["tell", "--operator", "--blocker", "need sudo"])
+    assert res.exit_code == 0 and cli_sent == [(("tell", "run-cli-1"), {"text": "need sudo", "operator": True, "kind": "blocker"})]
+
+    db_path = tmp_path / "op-gate.db"
+    starts: list[tuple[str, str, str]] = []
+    seqs: dict[str, int] = {}
+
+    async def noop(*_: Any) -> None:
+        return None
+
+    async def fake_start(_id: str, eff: Effect, _st: State) -> None:
+        starts.append((hosts.DRIVE.get(), eff.data["role"], eff.data["about"]))
+
+    async def fake_tell(_id: str, eff: Effect, _st: State) -> tuple[str, str, dict[str, Any]]:
+        d = eff.data
+        box = d["mail"]
+        seqs[box] = seqs.get(box, 0) + 1
+        rec = {
+            "seq": seqs[box],
+            "kind": d.get("kind") or "report",
+            "lane": d["lane"],
+            "text": d["text"],
+            "to": [d.get("to") or d["operator"]],
+        }
+        dr.daemons[hosts.DRIVE.get()].submit("cci.record", f"cci:{box}", rec)
+        return "operator.told", d["about"], {}
+
+    execs = dict.fromkeys(effects.EXECUTORS, noop) | {"run.start": fake_start, "operator.tell": fake_tell}
+    store = log.DriveLog(db_path)
+    dr = Drives(store, execs, now=lambda: 500.0)
+    try:
+        for did, lid, ch in (("ask-a", "lane-a", "C1"), ("ask-b", "lane-b", "C2"), ("ask-meta", META, "D_META")):
+            dm = dr.open(did)
+            dm.ready = True
+            dm.state = dm.state.put(
+                Lane(id=lid, wait=None, channel=ch),
+                Ask(id=did, wait=OWNER, words=did, source=did, lane=lid, mail=f"ccu-{did}", operator="operator"),
+                Run(id=f"run-{did}", wait=OWNER, role="owner", about=lid, lane=lid),
+                spend.Budget(id=BUDGET, wait=None, ceilings={"0": 400.0, "1": 200.0, "2": 100.0}, meta=0.25, zone="UTC", scoped=True),
+            )
+            store.persist(did, State(), dm.state, {}, full=True)
+
+        da, db, dm_meta = dr.daemons["ask-a"], dr.daemons["ask-b"], dr.daemons["ask-meta"]
+        # Actual tell --operator (report) and note stay stored, advance cursor, never start an operator run.
+        assert "seq" in da.answer({"kind": "tell", "subject": "run-ask-a", "data": {"text": "PR merged", "operator": True}})
+        assert "seq" in db.answer({"kind": "tell", "subject": "run-ask-b", "data": {"text": "other drive", "operator": True}})
+        for _ in range(5):
+            await asyncio.sleep(0)
+        seqs["ccu-ask-a"] += 1
+        da.submit("cci.record", "cci:ccu-ask-a", {"seq": seqs["ccu-ask-a"], "kind": "note", "lane": "lane-a", "text": "CI green", "to": ["operator@ccu-ask-a"]})
+        # Explicit coordinator steer still wakes coordinator normally and stays out of operator context.
+        seqs["ccu-ask-a"] += 1
+        da.submit("cci.record", "cci:ccu-ask-a", {"seq": seqs["ccu-ask-a"], "kind": "note", "lane": "operator", "text": "steer coord", "to": ["lane-a@ccu-ask-a"]})
+        await asyncio.sleep(0)
+        assert da.state["ask-a"].mail_cursor == 3
+        assert not any(role == "operator" for _, role, _ in starts)
+        assert any(did == "ask-a" and role == "owner" for did, role, _ in starts)
+
+        # Actual tell --operator --blocker wakes one operator run on ask-a and reads pending ask-a reports/notes + blocker.
+        assert "seq" in da.answer(
+            {"kind": "tell", "subject": "run-ask-a", "data": {"text": "need cap", "operator": True, "kind": "blocker"}}
+        )
+        for _ in range(5):
+            await asyncio.sleep(0)
+        op1 = [about for did, role, about in starts if did == "ask-a" and role == "operator"]
+        assert len(op1) == 1
+        op1_run = next(r.id for r in da.state.live(Run) if r.about == op1[0])
+        tok_l, tok_d = runner.LOG_PATH.set(db_path), hosts.DRIVE.set("ask-a")
+        try:
+            evs1, _, _ = runner.prompt_inputs(da.state, {"run": op1_run, "about": op1[0], "role": "operator"}, False)
+        finally:
+            hosts.DRIVE.reset(tok_d)
+            runner.LOG_PATH.reset(tok_l)
+        assert [e["data"]["text"] for e in evs1] == ["PR merged", "CI green", "need cap"]
+
+        # End op1 (dropping it from open child links); subsequent report stays quiet and next decide reads ONLY new pending context.
+        da.submit("run.ended", op1_run, {"outcome": "ok"})
+        assert not da.state[op1[0]].open
+        assert "seq" in da.answer({"kind": "tell", "subject": "run-ask-a", "data": {"text": "after op1", "operator": True}})
+        for _ in range(5):
+            await asyncio.sleep(0)
+        assert len([1 for _, role, _ in starts if role == "operator"]) == 1
+        seqs["ccu-ask-a"] += 1
+        da.submit("cci.record", "cci:ccu-ask-a", {"seq": seqs["ccu-ask-a"], "kind": "decide", "lane": "lane-a", "text": "pick A/B", "to": ["operator@ccu-ask-a"]})
+        await asyncio.sleep(0)
+        op2 = [about for did, role, about in starts if did == "ask-a" and role == "operator"]
+        assert len(op2) == 2
+        op2_run = next(r.id for r in da.state.live(Run) if r.about == op2[1])
+        tok_l, tok_d = runner.LOG_PATH.set(db_path), hosts.DRIVE.set("ask-a")
+        try:
+            evs2, _, _ = runner.prompt_inputs(da.state, {"run": op2_run, "about": op2[1], "role": "operator"}, False)
+        finally:
+            hosts.DRIVE.reset(tok_d)
+            runner.LOG_PATH.reset(tok_l)
+        assert [e["data"]["text"] for e in evs2] == ["after op1", "pick A/B"]
+        # Daemon alert prefixes ([problem], [fault], Stranded drive) also start operator even when cci kind is report.
+        seqs["ccu-ask-a"] += 1
+        da.submit("cci.record", "cci:ccu-ask-a", {"seq": seqs["ccu-ask-a"], "kind": "report", "lane": "lane-a", "text": "[problem] Problem reported (seq=9)", "to": ["operator@ccu-ask-a"]})
+        await asyncio.sleep(0)
+        assert len([1 for did, role, _ in starts if did == "ask-a" and role == "operator"]) == 3
+
+        # Explicit owner steering forwarded via meta.forwarded (kind="owner") wakes lane-meta's operator.
+        assert "seq" in dm_meta.answer({"kind": "tell", "subject": "run-ask-meta", "data": {"text": "meta update", "operator": True}})
+        for _ in range(5):
+            await asyncio.sleep(0)
+        assert not any(did == "ask-meta" and role == "operator" for did, role, _ in starts)
+        dm_meta.submit("owner.said", "https://acme.slack.com/archives/D_META/p9", {"text": "check daemon", "channel": "D_META"})
+        ask_m = f"ask-{dm_meta.state.seq}"
+        dm_meta.submit("judge.answered", ask_m, {"question": "route", "lane": META, "channel": "D_META"})
+        for _ in range(5):
+            await asyncio.sleep(0)
+        op_m = [about for did, role, about in starts if did == "ask-meta" and role == "operator"]
+        assert len(op_m) == 1
+        op_m_run = next(r.id for r in dm_meta.state.live(Run) if r.about == op_m[0])
+        tok_l, tok_d = runner.LOG_PATH.set(db_path), hosts.DRIVE.set("ask-meta")
+        try:
+            evs_m, _, _ = runner.prompt_inputs(dm_meta.state, {"run": op_m_run, "about": op_m[0], "role": "operator"}, False)
+        finally:
+            hosts.DRIVE.reset(tok_d)
+            runner.LOG_PATH.reset(tok_l)
+        assert len(evs_m) == 2 and evs_m[0]["data"]["text"] == "meta update" and evs_m[1]["data"]["kind"] == "owner"
+        assert not any(did == "ask-b" and role == "operator" for did, role, _ in starts)
+    finally:
+        await dr.close()
+        store.db.close()
 

@@ -14,8 +14,8 @@ from click.testing import CliRunner
 from cc_unichat import cli, picture, reduce
 from cc_unichat.daemon import START_PREP, STARTING, Daemon, Drives, start_prep
 from cc_unichat.effects import Outcome, Refused
-from cc_unichat.log import DriveLog, Log
-from cc_unichat.model import Ask, Effect, Post, Run, State
+from cc_unichat.log import DriveLog, Log, StateError
+from cc_unichat.model import OWNER, Ask, Effect, Lane, Post, Run, State
 from cc_unichat.pages import NO_PAGE
 from cc_unichat.reduce import JUDGE_LEASE
 from cc_unichat.slack import Slack
@@ -1688,3 +1688,138 @@ async def test_decide_field_correction_updates_only_named_field_in_place_and_ref
         if daemon.timer:
             daemon.timer.cancel()
         daemon.log.db.close()
+
+
+async def test_in_flight_send_finishing_while_paused_saves_atomically_without_replay_or_paused_starts(
+    tmp_path: Path,
+) -> None:
+    from cc_unichat import run as runner
+
+    db_path = tmp_path / "pause-send.db"
+    published, told, started, follows = list[str](), list[str](), list[str](), list[str]()
+    pub_in, tell_in, follow_in, release = asyncio.Event(), asyncio.Event(), asyncio.Event(), asyncio.Event()
+
+    async def publish(_id: str, effect: Effect, _state: State) -> Outcome:
+        published.append(effect.data["post"])
+        pub_in.set()
+        await release.wait()
+        return "post.published", effect.data["post"], {"ref": f"C1/{effect.data['post']}.0"}
+
+    async def tell_op(_id: str, effect: Effect, _state: State) -> Outcome:
+        told.append(effect.data["text"])
+        tell_in.set()
+        await release.wait()
+        return "operator.told", effect.data["about"], {}
+
+    async def start_run(_id: str, effect: Effect, _state: State) -> Outcome:
+        started.append(effect.data["run"])
+        return "run.started", effect.data["run"], {"host": "local", "stream": str(tmp_path / f"{effect.data['run']}.jsonl")}
+
+    async def follow_run(_id: str, effect: Effect, _state: State) -> Outcome | None:
+        rid = effect.data["run"]
+        follows.append(rid)
+        if len(follows) == 1:
+            follow_in.set()
+            await release.wait()
+            # Calling progress while paused raises StateError -> effect.failed; outbox MUST retain run.follow.
+            runner.PROGRESS.get()(rid, {"offset": 1})
+            return None
+        if len(follows) == 2:
+            return "run.ended", rid, {"outcome": "ok"}
+        return None
+
+    async def listen(_id: str, _effect: Effect, _state: State) -> Outcome | None:
+        await asyncio.Event().wait()
+        return None
+
+    async def noop(_id: str, _effect: Effect, _state: State) -> Outcome | None:
+        return None
+
+    execs = {
+        "publish": publish,
+        "operator.tell": tell_op,
+        "run.start": start_run,
+        "run.follow": follow_run,
+        "cci.follow": listen,
+        "subscribe": listen,
+        **dict.fromkeys(
+            ("react", "judge", "title", "status", "run.stop", "run.steer", "cci.reads", "hear", "host.release"),
+            noop,
+        ),
+    }
+
+    store1 = DriveLog(db_path)
+    seed = State().put(
+        Lane(id="lane-a", wait=OWNER, channel="C1"),
+        Ask(id="ask-1", wait=OWNER, words="initial work", source=THREAD_LINK, lane="lane-a", mail="ccu-ask-1", operator="operator"),
+    )
+    with store1.db:
+        store1.persist("drive-a", State(), seed, {}, full=True)
+    drives1 = Drives(store1, execs, now=lambda: 100.0)
+    try:
+        dm = drives1.daemons["drive-a"]
+        dm.submit("budget.configured", BUDGET, DEFAULT)
+        dm.submit("lane.asked", "lane-a", {"text": "kickoff"})
+        await asyncio.wait_for(follow_in.wait(), 5.0)
+        coord_run = dm.state["lane-a"].run
+        assert coord_run is not None and started == [coord_run] and follows == [coord_run]
+        dm.submit("cci.start", "cci:ccu", {})
+
+        say_res = dm.answer({"kind": "say", "subject": "ask-1", "data": {"run": coord_run, "doc": REPLY}})
+        post_id = f"post-{say_res['seq']}"
+        tell_res = dm.answer({"kind": "tell", "subject": coord_run, "data": {"text": "status line", "operator": True}})
+        assert "seq" in tell_res
+        await asyncio.wait_for(asyncio.gather(pub_in.wait(), tell_in.wait()), 5.0)
+        assert published == [post_id] and told == ["status line"]
+
+        assert "seq" in drives1.answer({"drive": "drive-a", "kind": "drive.paused", "subject": "ask-1", "data": {"why": "holding"}})
+        await asyncio.sleep(0)
+        store1.enqueue("drive-a", "lane.asked", "lane-a", {"text": "queued while paused"})
+        cci_oid = store1.db.execute("select id from outbox where drive = 'drive-a' and kind = 'cci.follow'").fetchone()[0]
+        follow_oid = store1.db.execute("select id from outbox where drive = 'drive-a' and kind = 'run.follow'").fetchone()[0]
+        with pytest.raises(StateError, match="paused"):
+            store1.append("drive-a", dm.state, 101.0, "lane.asked", "lane-a", {"text": "blocked"})
+        with pytest.raises(StateError, match="paused"):
+            store1.append("drive-a", dm.state, 101.0, "post.published", post_id, {"ref": "x"}, done="missing")
+        with pytest.raises(StateError, match="paused"):
+            store1.append("drive-a", dm.state, 101.0, "cci.lost", "cci:ccu", {"attempt": 1, "error": "x"}, done=cci_oid)
+        with pytest.raises(StateError, match="paused"):
+            store1.append("drive-a", dm.state, 101.0, "effect.failed", follow_oid, {"kind": "run.follow", "error": "paused"}, done=follow_oid)
+
+        release.set()
+        await asyncio.wait_for(settle(dm), 5.0)
+
+        saved = store1.load("drive-a")
+        assert store1.paused("drive-a") and saved[post_id].ref == f"C1/{post_id}.0" and not saved[post_id].open
+        assert {e.kind for e in store1.events("drive-a")[-2:]} == {"post.published", "operator.told"}
+        assert not any(e.kind == "effect.failed" for e in store1.events("drive-a"))
+        outbox_kinds = [k for (k,) in store1.db.execute("select kind from outbox where drive = 'drive-a'")]
+        assert "publish" not in outbox_kinds and "operator.tell" not in outbox_kinds
+        assert "cci.follow" in outbox_kinds and "run.follow" in outbox_kinds
+        assert started == [coord_run] and follows == [coord_run]
+        assert store1.db.execute("select count(*) from inbox where drive = 'drive-a'").fetchone()[0] == 1
+    finally:
+        await drives1.close()
+        store1.db.close()
+
+    store2 = DriveLog(db_path)
+    drives2 = Drives(store2, execs, now=lambda: 110.0)
+    try:
+        drives2.started()
+        drives2.resume()
+        await asyncio.sleep(0)
+        dm2 = drives2.daemons["drive-a"]
+        assert store2.paused("drive-a") and dm2.state[post_id].ref == f"C1/{post_id}.0"
+        assert published == [post_id] and told == ["status line"] and started == [coord_run] and follows == [coord_run]
+
+        assert "seq" in drives2.answer({"drive": "drive-a", "kind": "drive.resumed", "subject": "ask-1", "data": {}})
+        for _ in range(50):
+            if len(started) == 2 and not dm2.state[coord_run].open and any(a.words == "queued while paused" for a in dm2.state.of(Ask)):
+                break
+            await asyncio.sleep(0.01)
+        assert len(started) == 2 and dm2.state[coord_run].outcome == "ok"
+        assert any(a.words == "queued while paused" for a in dm2.state.of(Ask))
+        assert published == [post_id] and told == ["status line"] and follows[:2] == [coord_run, coord_run]
+    finally:
+        await drives2.close()
+        store2.db.close()

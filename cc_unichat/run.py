@@ -29,7 +29,7 @@ from typing import Any, BinaryIO
 
 from . import codex, config, context, drive, effects, hosts, pi, reduce, spend
 from .changes import CHANGE_ID, DRIVE_NOTES, HEX_ID_RE, NO_CLONE, PRE_PUSH, REPOS, Approval, Change, identities, push_guard, repo, spawned
-from .effects import HOME, Outcome, Refused, executor
+from .effects import HOME, Outcome, executor
 from .hosts import BOX, JOB, PROFILES, lane_caps, parse_json, seq
 from .log import DriveLog, Log, is_drive_log
 from .model import Ask, Decision, Effect, Event, Hold, Lane, Post, Record, Ruling, Run, State, Subject, Task
@@ -540,17 +540,31 @@ def returned(state: State, event: Event, log: Log | None = None) -> dict[str, An
     return {}
 
 
-def load_events(state: State, seqs: Sequence[int], *, drive: str | None = None) -> list[dict[str, Any]]:
+def load_events(
+    state: State, seqs: Sequence[int], *, drive: str | None = None, about: str | None = None
+) -> list[dict[str, Any]]:
     path = LOG_PATH.get() or (HOME / "log.db")
-    if not seqs or not path.is_file():
+    task = state.subjects.get(about or "")
+    op_mail = isinstance(task, Task) and task.role == "operator" and "mail" in task.needs
+    if not (seqs or op_mail) or not path.is_file():
         return []
     dr = drive if drive is not None else hosts.DRIVE.get()
     if not dr and is_drive_log(path):
         return []
     store = DriveLog(path, readonly=True) if dr else Log(path, readonly=True)
     with closing(store.db):
-        log = store.of(dr) if isinstance(store, DriveLog) else store
-        evs = log.events(list(seqs))
+        log, pick = (store.of(dr) if isinstance(store, DriveLog) else store), list(seqs)
+        if op_mail and isinstance(task, Task):
+            from .intake import _operator_wakes
+
+            drv, mail, cur_seq = state.subjects.get(task.ask), task.needs["mail"], hosts.seq(task.id)
+            op, box = drv.operator if isinstance(drv, Ask) and drv.operator else "operator", f"@{mail}"
+            evs = log.page("kind='cci.record' and subject=?", 0, cur_seq + 1, 50, (f"cci:{mail}",))
+            addr = [e for e in evs if any(isinstance(t, str) and ("@" not in t or t.endswith(box)) and t.removesuffix(box) == op for t in (e.data.get("to") or ()))]
+            prev = next((i for i in range(len(addr) - 1, -1, -1) if addr[i].seq < cur_seq and _operator_wakes(addr[i].data)), -1)
+            m = [e.seq for e in addr[prev + 1 :]]
+            pick = [*m, *(s for s in pick if s not in m)]
+        evs = log.events(pick)
         clean = [{k: v for k, v in e.data.items() if k not in DROP} if e.kind == "run.ended" else e.data for e in evs]
         return [asdict(e) | {"data": d} | returned(state, e, log) for e, d in zip(evs, clean)]
 
@@ -563,7 +577,7 @@ def prompt_inputs(
     run, raw = state[data["run"]], data.get("events", [])
     inbox = run.inbox[run.read : read_limit]
     seqs = [*raw, *(s for s in inbox if s not in raw)]
-    events = load_events(state, seqs)
+    events = load_events(state, seqs, about=data["about"])
     posting = config.text("voice/turn.md").strip() if data["role"] in ROLES else None
     side = (
         f"{told('side')}\n\n<usage>\n{usage(*PROFILES['role']['side']['verbs'])}\n</usage>"
@@ -2317,38 +2331,6 @@ class PiHost(Host):
         if lane_id:
             pi.meta_path(HOME, lane_id, dr).unlink(missing_ok=True)
 
-    async def steer_run(self, request: Mapping[str, Any], *, state: State | None = None) -> dict[str, Any]:
-        req = request if isinstance(request, Mapping) else {}
-        run_id = req.get("run") if isinstance(req.get("run"), str) else ""
-        drive_id = req.get("drive") if isinstance(req.get("drive"), str) else ""
-        text = req.get("text") if isinstance(req.get("text"), str) else ""
-        why = next((f"{k} is required" for k, v in (("drive", drive_id), ("run", run_id), ("text", text)) if not v.strip()), None)
-        run = state.subjects.get(run_id) if why is None and state is not None else None
-        if why is None and state is not None:
-            if not (isinstance(run, Run) and reduce.pi_steerable(run) and not reduce.task_stopped(state, run)):
-                why = f"{run_id} is not an active local pi worker run"
-            elif not (isinstance(t := state.subjects.get(run.about), Task) and t.open and t.role != "parent") or reduce.current_task_run(state.subjects, t) != run:
-                why = f"{run_id} is not the current active worker run"
-        if why is not None:
-            return {"run": run_id, "status": "refused", "reason": why}
-        if not (isinstance(run, Run) and run.stream):
-            return {"run": run_id, "status": "refused", "reason": f"{run_id} has no live stream"}
-        stream = Path(run.stream)
-        async with STEERING.setdefault(_steer_key(run_id, drive_id), asyncio.Lock()):
-            head, _, res, exited, _, _, _ = inspect_stream(stream)
-            is_res, out_file, pgid = self._target(stream, head)
-            if res is not None or exited is not None or head.get("driver") != pi.DRIVER or head.get("run") != run_id or is_res:
-                return {"run": run_id, "status": "refused", "reason": f"{run_id} is no longer live"}
-            if head.get("drive") and head["drive"] != drive_id:
-                return {"run": run_id, "status": "refused", "reason": f"{run_id} belongs to {head['drive']}, not {drive_id}"}
-            if not await ours(pgid, out_file):
-                return {"run": run_id, "status": "refused", "reason": f"{run_id} is no longer running"}
-            st = await pi_state(out_file, pgid=pgid)
-            if not st or not (st.get("isStreaming") or st.get("isCompacting")):
-                return {"run": run_id, "status": "refused", "reason": f"{run_id} is not streaming"}
-            resp = await pi_rpc(out_file, "steer", message=text, pgid=pgid)
-            return {"run": run_id, "status": "queued"} if resp.get("success") else {"run": run_id, "status": "refused", "reason": str(resp.get("error") or "pi steer failed")}
-
     async def settle(self, stream: Path, head: Mapping[str, Any]) -> None:
         is_res, out_file, pgid = self._target(stream, head)
         if not is_res and pgid is not None and await ours(pgid, out_file):
@@ -2617,11 +2599,6 @@ async def check(id: str, effect: Effect, state: State) -> Outcome:
 
 @executor("run.steer")
 async def steer_run(id: str, effect: Effect, state: State) -> Outcome | None:
-    if "text" in effect.data and "seqs" not in effect.data:
-        res = await PI_HOST.steer_run(effect.data, state=state)
-        if res.get("status") != "queued":
-            raise Refused(str(res.get("reason") or "steer refused"))
-        return None
     run = state.subjects.get(effect.data.get("run", ""))
     if not isinstance(run, Run) or not run.open or not run.stream or not reduce.can_steer(state, run):
         return None

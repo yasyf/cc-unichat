@@ -802,7 +802,12 @@ def steer(lane: str, text: str, **kw: Any) -> None:
     if cfg := lane_data(kw, auto_fresh=True):
         rpc("lane.configured", target, **cfg)
     note = ["--drive", box, "--lane", op, "--kind", "note", "--to", f"{target}@{box}", text]
-    _lazy("subprocess").run(["cci", "post", *note], check=True)
+    bound = (os.environ.get("CCI_DRIVE") or "").strip()
+    if (bound and bound != box) or os.environ.get("CCI_SESSION_ID"):
+        env = {k: v for k, v in os.environ.items() if k not in ("CCI_DRIVE", "CCI_SESSION_ID", "CCI_LANE")}
+        _lazy("subprocess").run(["cci", "post", *note], check=True, env=env)
+    else:
+        _lazy("subprocess").run(["cci", "post", *note], check=True)
 
 
 @main.command()
@@ -988,13 +993,14 @@ def show(subject: str, listed: bool, raw: bool, full: bool) -> None:
 @main.command()
 @click.argument("text")
 @click.option("--operator", is_flag=True, help="Send it to your drive's operator instead.")
+@click.option("--blocker", is_flag=True, help="Wake operator as a blocker.")
 @click.option("--to", "lane", help="Send it to this cci lane instead, as LANE or LANE@DRIVE, from your drive's mail.")
 @click.option("--done", help="The ask this line finishes, closed with no post to the owner.")
-def tell(text: str, operator: bool, lane: str | None, done: str | None) -> None:
-    """Pass a note to your lane's live coordinator, which reads it at its next tool call, to the operator, or to any
-    other lane, such as a background session's, whose reply comes back to your lane."""
-    to = {"operator": True} if operator else {"to": lane} if lane else {}
-    send("tell", current_run() or os.environ["CCU_RUN"], text=text, **to, **({"done": done} if done else {}))
+def tell(text: str, operator: bool, blocker: bool, lane: str | None, done: str | None) -> None:
+    """Pass a note to your lane's live coordinator (read at its next tool call), the operator, or another lane whose reply returns to yours."""
+    to = {"operator": True} if operator or blocker else {"to": lane} if lane else {}
+    extra = ({"kind": "blocker"} if blocker else {}) | ({"done": done} if done else {})
+    send("tell", current_run() or os.environ["CCU_RUN"], text=text, **to, **extra)
 
 
 @main.command()

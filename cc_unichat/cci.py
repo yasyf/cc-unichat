@@ -11,7 +11,7 @@ from . import hosts
 from .changes import REPOS, named, spawned
 from .daemon import Daemon, Drives
 from .effects import Executor, Outcome, executor
-from .intake import CCU, CONNECT, Follower
+from .intake import CCU, CONNECT, Follower, active_drives
 from .model import Effect, Lane, State
 from .reduce import HANDLERS
 from .webhook import deliveries
@@ -70,7 +70,37 @@ def _emit(
     daemon.submit_batch(rows)
 
 
-def take(daemon: Daemon, record: Mapping[str, Any]) -> None:
+def _forward(drives: Drives, sender: Daemon, drive: str, seq_n: int, record: Mapping[str, Any]) -> None:
+    box, raw_to, routed = f"@{drive}", record.get("to") or (), dict[str, tuple[Daemon, str, str]]()
+    for t in (x for x in raw_to if isinstance(x, str) and "@" in x and not x.endswith(box)):
+        lane, _, dest = t.partition("@")
+        if dest == "ccu":
+            continue
+        for dr, dm in drives.daemons.items():
+            if (dm is sender and drive != "ccu") or dr in routed or drives.store.inert(dr):
+                continue
+            if (ask := active_drives(dm.state, paused=True).get(f"cci:{dest}")) is not None and ask.lane == lane:
+                if drive != "ccu" or not any(x in (lane, f"{lane}@ccu") for x in raw_to):
+                    routed[dr] = (dm, f"cci:{dest}", f"{lane}@{dest}")
+                break
+    if not routed:
+        return
+    frame = f"cci:{drive}:{seq_n}"
+    base = {k: record[k] for k in CCU_FIELDS if k in record and k != "seq"} | {"frame": frame}
+    if path := (record.get("refs") or {}).get("path"):
+        base["text"] = Path(path).read_text()
+    if isinstance(raw := base.get("lane"), str) and raw and "@" not in raw:
+        base["lane"] = f"{raw}@{drive}"
+    for dr, (dm, sub, addr) in routed.items():
+        if f"heard:{frame}" not in dm.state.subjects:
+            payload = base | {"to": [addr]}
+            if dm.ready and not drives.store.paused(dr):
+                dm.submit("cci.record", sub, payload)
+            else:
+                dm.log.enqueue("cci.record", sub, payload)
+
+
+def take(daemon: Daemon, record: Mapping[str, Any], drives: Drives | None = None) -> None:
     if isinstance(drive := record.get("drive"), str) and (drive == "ccu" or drive.startswith("ccu-")):
         if isinstance(raw_seq := record["seq"], bool):
             raise TypeError("ccu record seq must be an int")
@@ -80,6 +110,8 @@ def take(daemon: Daemon, record: Mapping[str, Any]) -> None:
         if drive == "ccu" and daemon.drive:
             if _seen(daemon.state, CCU, seq_n):
                 return
+            if drives is not None:
+                _forward(drives, daemon, drive, seq_n, record)
             box = f"@{drive}"
             if not any(
                 isinstance(daemon.state.subjects.get(t.removesuffix(box)), Lane)
@@ -91,6 +123,8 @@ def take(daemon: Daemon, record: Mapping[str, Any]) -> None:
         data = {k: record[k] for k in CCU_FIELDS if k in record} | {"seq": seq_n}
         if path := (record.get("refs") or {}).get("path"):
             data["text"] = Path(path).read_text()
+        if drives is not None and drive != "ccu" and not _seen(daemon.state, f"cci:{drive}", seq_n):
+            _forward(drives, daemon, drive, seq_n, record)
         daemon.submit("cci.record", f"cci:{drive}", data)
     elif record.get("drive") == "context" or record.get("kind") in ("context", "ccu.context"):
         body, path = record["body"], (record.get("refs") or {}).get("path") or ""
@@ -172,7 +206,7 @@ def follower(daemon: Daemon | Drives) -> Executor:
                 if not line.startswith(b"data: "):
                     continue
                 try:
-                    take(target, json.loads(line[6:]))
+                    take(target, json.loads(line[6:]), daemon if isinstance(daemon, Drives) else None)
                 except (ValueError, LookupError, TypeError, AttributeError) as error:
                     target.submit("cci.unread", subject, {"error": repr(error)})
             return "cci.lost", subject, {**attempt, "error": "the stream ended"}
