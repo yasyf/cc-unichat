@@ -16,13 +16,16 @@ from click.testing import CliRunner
 
 from cc_unichat import cli, pages, picture
 from cc_unichat.cli import main
-from cc_unichat.doc import DocError
+from cc_unichat.doc import Doc, DocError
 from cc_unichat.reduce import RULES
 
 SKILL = Path(__file__).parent.parent / "cc_unichat" / "plugin" / "skills" / "authoring-decisions"
 EXAMPLE = SKILL / "examples" / "receipt"
 CARD = json.loads((EXAMPLE / "card.json").read_text())
 PAGE = json.loads((EXAMPLE / "page.json").read_text())
+PICTURE = SKILL / "examples" / "picture"
+PICTURE_CARD = json.loads((PICTURE / "card.json").read_text())
+PICTURE_PAGE = json.loads((PICTURE / "page.json").read_text())
 HIDDEN = '<button type="button" class="kit-btn" data-option="Wait for the check" aria-pressed="false">'
 TRIAL = """<!doctype html><html><head><meta charset="utf-8"></head><body>
 <cc-page id="page"></cc-page><script type="application/json" id="doc">DOC</script>
@@ -123,6 +126,12 @@ def test_shipped_skill_compare_example_passes_lint_unchanged() -> None:
                 "matters": "The pick trades extra delay for safer output.",
             },
             {
+                "kind": "visual",
+                "visual": "mermaid",
+                "source": "flowchart TD\n  a[Option A] --> checks[Checks] --> out[Output]\n  b[Option B] --> out",
+                "caption": "Where each mode runs its checks",
+            },
+            {
                 "kind": "table",
                 "columns": ["Option", "Mode", "Latency"],
                 "rows": [
@@ -168,6 +177,12 @@ def test_shipped_skill_compare_example_passes_lint_unchanged() -> None:
     }
     assert lint.check(card, page) == []
     pages.check(page)
+
+
+def test_the_picture_example_passes_pack_lint_and_schema() -> None:
+    Doc.of(PICTURE_CARD)
+    assert (lint.check(PICTURE_CARD, PICTURE_PAGE), pack.pack(PICTURE)) == ([], PICTURE_PAGE)
+    pages.check(PICTURE_PAGE)
 
 
 def test_a_fifth_option_passes_once_the_applet_holds_it_one_tap_away() -> None:
