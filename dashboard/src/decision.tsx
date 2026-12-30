@@ -1,7 +1,7 @@
 import * as React from "react";
 import { Badge, Button, Card } from "./ui";
 import {
-  archBlockKey, Blocks, foldCardArch, mergeCardAndPageBlocks, normalizeVisualBlock, RichText, stableJson, toCcPageDoc,
+  archBlockKey, Blocks, foldCardArch, mergeCardAndPageBlocks, normalizeVisualBlock, RichText, toCcPageDoc,
   type DecisionGlance, type LinkedPageData, type LinkMap, type PageBlock,
 } from "./cc-page";
 import { DecisionBlockers, getBlockingCount, type BlockerInput } from "./context";
@@ -153,11 +153,11 @@ function visualSig(b: PageBlock | null | undefined): string | null {
   const n = normVisual(b);
   if (!n) return null;
   const src = typeof n.source === "string" ? n.source.replace(/\s+/g, " ").trim() : "";
-  if (n.kind === "diagram") return isRecord(n.arch) ? `arch:${stableJson(n.arch)}` : `diagram:${n.format === "dot" ? "dot" : "mermaid"}:${src}`;
-  if (n.kind === "chart") return `chart:${stableJson(n.data ?? n.spec ?? "")}`;
-  if (n.kind === "compare") return `compare:${stableJson(n.options ?? [])}`;
+  if (n.kind === "diagram") return isRecord(n.arch) ? `arch:${JSON.stringify(n.arch)}` : `diagram:${n.format === "dot" ? "dot" : "mermaid"}:${src}`;
+  if (n.kind === "chart") return `chart:${JSON.stringify(n.data ?? n.spec ?? "")}`;
+  if (n.kind === "compare") return `compare:${JSON.stringify(n.options ?? [])}`;
   if (n.kind === "image") return `image:${nonEmptyText(n.src)}`;
-  return n.kind === "before_after" ? `ba:${stableJson([n.before, n.after])}` : null;
+  return n.kind === "before_after" ? `ba:${JSON.stringify([n.before, n.after])}` : null;
 }
 
 const visualCaption = (b: PageBlock | null | undefined): string => nonEmptyText(normVisual(b)?.caption);

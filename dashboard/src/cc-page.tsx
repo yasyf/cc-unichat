@@ -413,12 +413,6 @@ function convertBlock(
   }
 }
 
-export function stableJson(v: unknown): string {
-  if (Array.isArray(v)) return `[${v.map((x) => (x === undefined ? "null" : stableJson(x))).join(",")}]`;
-  if (isRecord(v)) return `{${Object.keys(v).sort().flatMap((k) => (v[k] === undefined ? [] : [`${JSON.stringify(k)}:${stableJson(v[k])}`])).join(",")}}`;
-  return JSON.stringify(v);
-}
-
 function blockDedupKey(raw: PageBlock): string | null {
   const b = normalizeVisualBlock(raw), norm = (v: unknown) => nonEmptyText(v).replace(/\s+/g, " ").toLowerCase();
   switch (b.kind) {
@@ -444,11 +438,11 @@ function blockDedupKey(raw: PageBlock): string | null {
       return rows.length ? `table:${norm(b.title)}:${JSON.stringify([cols, rows])}` : null;
     }
     case "diagram":
-      return isRecord(b.arch) ? `arch:${stableJson(b.arch)}` : `diagram:${b.format === "dot" ? "dot" : "mermaid"}:${norm(b.source)}`;
+      return isRecord(b.arch) ? `arch:${JSON.stringify(b.arch)}` : `diagram:${b.format === "dot" ? "dot" : "mermaid"}:${norm(b.source)}`;
     case "chart":
-      return `chart:${stableJson(b.data ?? b.spec ?? "")}`;
+      return `chart:${JSON.stringify(b.data ?? b.spec ?? "")}`;
     case "compare":
-      return `compare:${stableJson(b.options ?? [])}`;
+      return `compare:${JSON.stringify(b.options ?? [])}`;
     case "code":
       return `code:${norm(b.language)}:${norm(b.source)}`;
     case "change":
@@ -470,22 +464,15 @@ export function mergeCardAndPageBlocks(
   const card = Array.isArray(cardBlocks) ? cardBlocks.filter((b): b is PageBlock => Boolean(b && typeof b === "object" && typeof b.kind === "string")) : [];
   const page = Array.isArray(pageBlocks) ? pageBlocks.filter((b): b is PageBlock => Boolean(b && typeof b === "object" && typeof b.kind === "string")) : [];
   if (!card.length) return page;
-  const seen = new Set<string>(), skippedCaps = new Map<string, string>(), storyNorm = nonEmptyText(story).replace(/\s+/g, " ").toLowerCase();
+  const seen = new Set<string>(), storyNorm = nonEmptyText(story).replace(/\s+/g, " ").toLowerCase();
   if (storyNorm) seen.add(`text:${storyNorm}`);
-  const foldedPageKeys = new Set(page.filter((b) => b.fold === true).map(blockDedupKey).filter((k): k is string => k !== null));
-  const pageArchKeys = page.some((b) => b.fold === true && archBlockKey(b) !== null) ? new Set(page.map(archBlockKey).filter((k): k is string => k !== null)) : null;
+  const foldCard = page.some((b) => b.fold === true && archBlockKey(b) !== null);
   const out: PageBlock[] = [];
-  for (const [isCard, list] of [[true, card], [false, page]] as const) {
-    for (const b of list) {
-      const key = blockDedupKey(b), cap = key ? nonEmptyText(normalizeVisualBlock(b).caption) : "";
-      if (key && (seen.has(key) || (isCard && foldedPageKeys.has(key)))) {
-        if (isCard && foldedPageKeys.has(key) && cap && !skippedCaps.has(key)) skippedCaps.set(key, cap);
-        continue;
-      }
-      if (key) seen.add(key);
-      const carry = !isCard && key && !cap ? skippedCaps.get(key) : "";
-      out.push(carry ? { ...b, caption: carry } : isCard && pageArchKeys && !pageArchKeys.has(archBlockKey(b) ?? "") ? foldCardArch(b) : b);
-    }
+  for (const b of [...(foldCard ? card.map(foldCardArch) : card), ...page]) {
+    const key = blockDedupKey(b);
+    if (key && seen.has(key)) continue;
+    if (key) seen.add(key);
+    out.push(b);
   }
   return out;
 }
@@ -536,7 +523,7 @@ export function scheduleAfterPaint(task: () => void): () => void {
 
 export function archBlockKey(raw: PageBlock): string | null {
   const b = normalizeVisualBlock(raw);
-  return b.kind === "diagram" && isRecord(b.arch) ? stableJson(b.arch) : null;
+  return b.kind === "diagram" && isRecord(b.arch) ? JSON.stringify(b.arch) : null;
 }
 
 function patchCcPageShadow(host: HTMLElement): (() => void) | null {

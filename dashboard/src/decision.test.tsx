@@ -89,48 +89,6 @@ test("DecisionPanel keeps distinct card tables alongside compare/same-first-col 
   expect(afterTbl?.text).toBe("Post-cutover window.");
 });
 
-test("folded diagrams stay folded once in place even when card arch JSON keys differ, while distinct unfolded card visuals remain featured", () => {
-  const cardArch = { edges: [{ to: "db", from: "gw" }], nodes: [{ name: "Gateway", id: "gw" }, { name: "Store", id: "db" }] };
-  const pageArch = { nodes: [{ id: "gw", name: "Gateway" }, { id: "db", name: "Store" }], edges: [{ from: "gw", to: "db" }] };
-  const decision = {
-    id: "dec-folded-diag",
-    title: "Pick synthetic queue layout?",
-    options: [{ id: "opt-a", label: "Alpha" }],
-    card_blocks: [
-      { kind: "visual", visual: "arch", source: JSON.stringify(cardArch), caption: "Queue map" },
-      { kind: "visual", visual: "mermaid", source: "flowchart TD\n  In --> Out", caption: "Card summary flow" },
-    ],
-    page_blocks: [
-      { kind: "risk", text: "Burst spikes can still stall workers." },
-      { kind: "diagram", fold: true, title: "Detailed architecture map", arch: pageArch },
-    ],
-  };
-
-  const blocks = toCcPageDoc({ page_blocks: deriveDecisionView(decision).detailBlocks }).blocks;
-  expect(blocks.map((b) => [b.kind, Boolean(b.fold)])).toEqual([
-    ["diagram", false],
-    ["risk", false],
-    ["diagram", true],
-  ]);
-  expect(blocks[0]?.kind === "diagram" ? blocks[0].caption : "").toBe("Card summary flow");
-  expect(blocks[2]?.kind === "diagram" ? blocks[2].caption : "").toBe("Queue map");
-
-  const merged = toCcPageDoc({ page_blocks: mergeCardAndPageBlocks(decision.card_blocks, decision.page_blocks) }).blocks;
-  expect(merged.map((b) => [b.kind, Boolean(b.fold)])).toEqual([
-    ["diagram", false],
-    ["risk", false],
-    ["diagram", true],
-  ]);
-  expect(merged[2]?.kind === "diagram" ? merged[2].caption : "").toBe("Queue map");
-
-  const pageWithCaption = [
-    decision.page_blocks[0],
-    { ...decision.page_blocks[1], caption: "Page detailed queue caption" },
-  ];
-  const mergedWithPageCap = toCcPageDoc({ page_blocks: mergeCardAndPageBlocks(decision.card_blocks, pageWithCaption) }).blocks;
-  expect(mergedWithPageCap[2]?.kind === "diagram" ? mergedWithPageCap[2].caption : "").toBe("Page detailed queue caption");
-});
-
 test("distinct card arch with differing node count stays available but folded with meaningful label when page folds an arch, while staying open without a folded page arch", () => {
   const cardArch = {
     nodes: [{ id: "gw", name: "Gateway" }, { id: "db", name: "Store" }],
