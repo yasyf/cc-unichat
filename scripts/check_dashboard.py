@@ -4114,14 +4114,24 @@ def _run_trial_compare_flow(browser, origin: str, store: SyntheticStore) -> None
 
     # Interactive narrowing inside real cc-ui/compare switches compared alternative without submitting an answer
     frame.locator('[data-diff-id="workload"][data-diff-val="bursty"]').click()
-    assert frame.locator("[data-compare-root]").get_attribute("data-compared-id") == "write-through"
-    assert "Write-through" in frame.locator("#cmp-status").inner_text()
-    page.wait_for_timeout(300)
+    frame.locator("[data-compare-root][data-compared-id='write-through']").wait_for(state="visible", timeout=5000)
+    frame.locator("#cmp-status", has_text="Write-through").wait_for(state="visible", timeout=5000)
+    frame.locator("#compare").evaluate("() => new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)))")
+    want_h = frame.locator("#compare").evaluate(
+        "() => Math.max(260, Math.min(2400, Math.ceil(Math.max(document.body.scrollHeight, document.documentElement.getBoundingClientRect().height))))"
+    )
+    page.wait_for_function(
+        "(want) => Math.abs((document.querySelector('.decision-trial iframe.pb-custom-frame')?.getBoundingClientRect().height || 0) - want) <= 2",
+        arg=want_h,
+        timeout=5000,
+    )
+    page.evaluate("() => new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)))")
     assert len(store.calls) == 0, f"Compare trial interaction must never submit answers: {store.calls}"
     assert page.locator("#status-banner").is_hidden()
 
     # One-step real card answer outside the sandbox still submits cleanly
     opt_btn = page.locator(".option-btn[data-option-id='opt-lru']:not(:disabled)")
+    opt_btn.wait_for(state="visible", timeout=5000)
     opt_btn.scroll_into_view_if_needed()
     opt_btn.click()
     page.locator("#status-banner[data-kind='saved']").wait_for(state="visible", timeout=5000)
