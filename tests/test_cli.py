@@ -2631,6 +2631,78 @@ def test_cli_help_and_errors_defer_cc_unichat_imports() -> None:
 
 
 @pytest.mark.anyio
+async def test_thin_schedule_bypasses_click_and_preserves_cli_fallbacks(tmp_path: Path) -> None:
+    home = tmp_path / "cc-unichat"
+    home.mkdir()
+    seen: list[dict[str, Any]] = []
+
+    async def capture(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        seen.append(json.loads((await reader.readline()).decode()))
+        writer.write(b'{"seq": 7}\n')
+        await writer.drain()
+        writer.close()
+        await writer.wait_closed()
+
+    env = {k: v for k, v in os.environ.items() if not k.startswith("CCU_")} | {
+        "XDG_STATE_HOME": str(tmp_path),
+        "CCU_DRIVE": "ask-1",
+    }
+    guard = (
+        "import sys, ccu; ccu.main(); "
+        "bad = {'click', 'ccu.cli', 'ccu.ro'}; "
+        "hit = sorted((bad & sys.modules.keys()) | {m for m in sys.modules if m.startswith('cc_unichat')}); "
+        "sys.exit(f'unexpected imports: {hit}' if hit else 0)"
+    )
+    async with await asyncio.start_unix_server(capture, home / "ccu.sock"):
+        cases = (
+            (["schedule", "task-1", "--priority", "0"], {"drive": "ask-1", "priority": 0, "run": None}),
+            (
+                ["schedule", "task-1", "--priority", "-2", "--ledger", "note"],
+                {"drive": "ask-1", "ledger": "note", "priority": -2, "run": None},
+            ),
+            (
+                ["schedule", "task-1", "--after", "task-2", "--after", "task-5"],
+                {"after": ["task-2", "task-5"], "drive": "ask-1", "run": None},
+            ),
+            (["schedule", "task-1", "--clear-after"], {"after": [], "drive": "ask-1", "run": None}),
+        )
+        for argv, want_data in cases:
+            ran = await asyncio.to_thread(
+                subprocess.run,
+                [sys.executable, "-c", guard, *argv],
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=15.0,
+            )
+            assert ran.returncode == 0 and json.loads(ran.stdout) == {"seq": 7}, (argv, ran.stderr)
+            assert seen[-1] == {"drive": "ask-1", "kind": "task.updated", "subject": "task-1", "data": want_data}
+        eq = await asyncio.to_thread(
+            subprocess.run,
+            [sys.executable, "-c", "import ccu; ccu.main()", "schedule", "task-1", "--priority=4"],
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=15.0,
+        )
+        assert eq.returncode == 0 and json.loads(eq.stdout) == {"seq": 7} and seen[-1]["data"]["priority"] == 4
+        for bad_argv, want_rc in (
+            (["schedule", "task-1"], 2),
+            (["schedule", "task-1", "--after", "task-2", "--clear-after"], 2),
+            (["schedule", "--help"], 0),
+        ):
+            res = await asyncio.to_thread(
+                subprocess.run,
+                [sys.executable, "-c", "import ccu; ccu.main()", *bad_argv],
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=15.0,
+            )
+            assert res.returncode == want_rc, (bad_argv, res.stderr)
+
+
+@pytest.mark.anyio
 async def test_serve_event_driven_wal_checkpoint_and_shutdown(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
