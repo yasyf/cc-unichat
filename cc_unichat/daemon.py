@@ -138,7 +138,10 @@ def prepare(
         except drive.DriveError as error:
             return str(error)
         return {k: v for k, v in data.items() if k in ("run", "ledger") and v is not None} | {"plan": plan}
-    return why if (rule := reduce.RULES.get(kind)) and (why := rule(subjects, subject, data)) is not None else data
+    if (rule := reduce.RULES.get(kind)) and (why := rule(subjects, subject, data)) is not None:
+        return why
+    target = data.get("page") or subject
+    return (kind == "page" and pages.decision_applet_error(data, target, data.get("no_applet"))) or data
 
 
 async def draw_visuals(raw: Mapping[str, Any]) -> list[str]:

@@ -187,7 +187,7 @@ def test_the_page_tool_revises_only_a_page_that_exists_or_draws_a_lanes_own_page
             f"{bad} {pages.NO_PAGE}"
         )
     for ok in ("page-lane-a", "page-dec-4", None):
-        data = words if ok is None else {"page": ok, **words}
+        data = words | ({"page": ok} if ok else {}) | ({"no_applet": "Binary signoff"} if ok == "page-dec-4" else {})
         assert refusal(story.state, {"kind": "page", "subject": "ask-1", "data": data}) is None
     for bad in unknown:
         story("page", "ask-1", page=bad, **words)
@@ -1633,3 +1633,45 @@ def test_decision_page_defaults_to_canonical_and_listed_dedupes_by_decision_iden
         story("page", "dec-bare", title="Note", blocks=[{"kind": "text", "text": text}])
         assert story.state[f"page-{story.state.seq}"].blocks[0]["text"] == text
     assert "page-dec-bare" not in story.state.subjects
+
+
+def test_decision_pages_require_an_interactive_applet_or_nonblank_reason(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    runner, story = CliRunner(), asked()
+    nodes = [
+        {"id": "w", "kind": "worker", "name": "Worker", "role": "writes"},
+        {"id": "b", "kind": "store", "name": "Bucket", "role": "stores", "medium": "bucket"},
+    ]
+    stories = [
+        {"id": "a", "label": "Today", "steps": [{"from": "w", "to": "b", "say": "Direct"}]},
+        {"id": "b", "label": "Copy", "steps": [{"from": "w", "to": "b", "say": "Copies"}]},
+    ]
+    arch = {"arch": 1, "name": "logs", "title": "Log path", "nodes": nodes, "edges": [{"from": "w", "to": "b", "label": "copy"}], "stories": stories}
+    custom_ok = {"title": "Pick mode?", "blocks": [{"kind": "custom", "html": "<button>Try</button>", "code": "1;"}]}
+    arch_ok = {"title": "Pick path?", "blocks": [{"kind": "diagram", "arch": arch}]}
+    plain = {"title": "Pick mode?", "blocks": [{"kind": "text", "text": "Only prose."}]}
+    reason = "Binary policy signoff"
+
+    # Daemon admission: prose and blank reason refused; interactive blocks, stated reason, and lane page pass
+    for data in ({"page": "page-dec-4", **plain}, {"page": "page-dec-4", "no_applet": "   ", **plain}):
+        why = refusal(story.state, {"kind": "page", "subject": "ask-1", "data": data})
+        assert why is not None and "--no-applet" in why
+    assert refusal(story.state, {"kind": "page", "subject": "dec-4", "data": plain}) is not None
+    for data in (
+        {"page": "page-dec-4", **custom_ok},
+        {"page": "page-dec-4", **arch_ok},
+        {"page": "page-dec-4", "no_applet": reason, **plain},
+        {"page": "page-lane-a", **plain},
+    ):
+        assert refusal(story.state, {"kind": "page", "subject": "ask-1", "data": data}) is None
+
+    # Offline check parity and CLI forwarding
+    bad = runner.invoke(main, ["check", "page", "-", "--page", "page-dec-0"], input=json.dumps(plain))
+    assert bad.exit_code == 2 and "--no-applet" in bad.output
+    ok = runner.invoke(main, ["check", "page", "-", "--page", "page-dec-0", "--no-applet", reason], input=json.dumps(plain))
+    assert ok.exit_code == 0 and json.loads(ok.output)["ok"] is True
+    sent: list[tuple[str, str, dict[str, Any]]] = []
+    monkeypatch.setattr(cli, "rpc", lambda kind, sub, **kw: sent.append((kind, sub, kw)) or {"seq": 1})
+    assert runner.invoke(main, ["page", "lane-a", json.dumps(plain), "--page", "page-dec-4", "--no-applet", reason]).exit_code == 0
+    assert sent == [("page", "lane-a", plain | {"page": "page-dec-4", "no_applet": reason})]
