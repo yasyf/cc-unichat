@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import errno
 import json
 import os
 import select
@@ -10,7 +11,7 @@ import subprocess
 import sys
 import textwrap
 import time
-from contextlib import suppress
+from contextlib import contextmanager, suppress
 from pathlib import Path
 from random import Random
 from typing import Any
@@ -18,7 +19,7 @@ from typing import Any
 import pytest
 
 from cc_unichat import picture, run
-from cc_unichat.daemon import Daemon
+from cc_unichat.daemon import Daemon, PhysicalSlots
 from cc_unichat.effects import EXECUTORS, Outcome
 from cc_unichat.log import DriveLog, Log
 from cc_unichat.model import Effect, Event, Run, State, Task, Wait
@@ -930,3 +931,184 @@ def test_property_live_runs_never_stalls(seed: int) -> None:
         state, _ = reduce(state, Event(step, float(step), kind, subject, data))
         assert dangling(state) == [], (seed, step, kind)
         assert stalled(state) == [], (seed, step, kind)
+
+
+async def test_local_exit_watch_rearms_guards_pid_reuse_preserves_output_and_handles_unsupported_platforms(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    armed: list[tuple[int, int, int, int, int]] = []  # (pid, filter, fflags, w_fd, idx)
+    closed_kqs: list[int] = []
+    live_pids: set[int] = {4101, 4102}
+    pipes_to_close: list[int] = []
+    spool_wake = asyncio.Event()
+
+    @contextmanager
+    def manual_watch(_spool: Any) -> Any:
+        async def wake() -> None:
+            await spool_wake.wait()
+            spool_wake.clear()
+
+        yield wake
+
+    class FakeKqueue:
+        def __init__(self) -> None:
+            self.r_fd, self.w_fd = os.pipe()
+            pipes_to_close.append(self.w_fd)
+            self.idx = len(armed)
+            self._closed = False
+
+        def fileno(self) -> int:
+            return self.r_fd
+
+        def control(self, changelist: Any, max_events: int, timeout: float = 0) -> list[Any]:
+            if changelist is not None:
+                pid, flt, _flags, fflags = changelist[0]
+                armed.append((pid, flt, fflags, self.w_fd, self.idx))
+                return []
+            os.read(self.r_fd, 1)
+            return [True]
+
+        def close(self) -> None:
+            if not self._closed:
+                self._closed = True
+                closed_kqs.append(self.idx)
+                os.close(self.r_fd)
+
+    async def fake_ours(pid: int | None, _stream: Path) -> bool:
+        return isinstance(pid, int) and pid in live_pids
+
+    monkeypatch.setattr(run, "watched", manual_watch)
+    monkeypatch.setattr(run, "ours", fake_ours)
+    monkeypatch.setattr(select, "kqueue", FakeKqueue, raising=False)
+    monkeypatch.setattr(select, "kevent", lambda *a: a, raising=False)
+    monkeypatch.setattr(select, "KQ_FILTER_PROC", -5, raising=False)
+    monkeypatch.setattr(select, "KQ_EV_ADD", 1, raising=False)
+    monkeypatch.setattr(select, "KQ_EV_ONESHOT", 16, raising=False)
+    monkeypatch.setattr(select, "KQ_NOTE_EXIT", 0x80000000, raising=False)
+
+    try:
+        # 1. Silent death after daemon restart frees local slot before 600s timer, preserves final output & single end.
+        s1 = tmp_path / "r1.jsonl"
+        res_ev = {"type": "result", "subtype": "success", "is_error": False, "result": "partial final output"}
+        s1.write_text(json.dumps({"type": "ccu.start", "host": "local"}) + "\n" + json.dumps(res_ev) + "\n")
+        log_path = tmp_path / "watch.db"
+        lg = Log(log_path)
+        st = State()
+        for at, kind, sub, data in (
+            (0.0, "budget.configured", BUDGET, DEFAULT),
+            (1.0, "owner.said", "C1/1.0", {"text": "work", "channel": "C1"}),
+            (2.0, "judge.answered", "ask-2", {"question": "route", "lane": "lane-a", "channel": "C1"}),
+            (3.0, "run.ended", "run-3", {"outcome": "ok"}),
+            (4.0, "task", "ask-2", {"brief": "silent worker", "role": "operator"}),
+        ):
+            st, _ = lg.append(st, at, kind, sub, data)
+        r1 = next(r.id for r in st.live(Run) if r.role == "operator")
+        st, _ = lg.append(st, 5.0, "run.started", r1, {"host": "local", "stream": str(s1), "pid": 4101})
+        lg.db.execute("delete from outbox where kind != 'run.follow'")
+        lg.db.close()
+
+        async def stub_start(_id: str, effect: Effect, _st: State) -> Outcome:
+            return "run.ended", effect.data["run"], {"outcome": "ok"}
+
+        execs = {
+            **EXECUTORS,
+            "run.start": stub_start,
+            "judge": judge,
+            "react": react,
+            "publish": publish,
+            "title": title,
+        }
+        d1 = Daemon(Log(log_path), execs, now=lambda: 10.0, drive="d", slots=PhysicalSlots(local=1))
+        d1.resume()
+        await until_true(lambda: len(armed) == 1)
+        assert armed[0][:3] == (4101, -5, 0x80000000) and d1.state[r1].open
+        await d1.close()
+        d1.log.db.close()
+
+        freed_hits: list[int] = []
+        slots = PhysicalSlots(local=1)
+        d2 = Daemon(
+            Log(log_path), execs, now=lambda: 20.0, drive="d", slots=slots, on_slot_free=lambda: freed_hits.append(1)
+        )
+        slots.sync("d", d2.state, at=20.0)
+        assert slots.count("local") == 1
+        d2.resume()
+        d2.started()
+        await until_true(lambda: len(armed) >= 2 and not d2.log.pending("run.check"))
+        assert d2.state[r1].open
+        live_pids.discard(4101)
+        os.write(armed[-1][3], b"x")
+        await until_true(lambda: not d2.state[r1].open)
+        assert d2.state[r1].outcome == "lost" and d2.state[r1].result == "partial final output"
+        assert freed_hits
+        ended_rows = d2.log.db.execute(
+            "select count(*) from events where kind = 'run.ended' and subject = ?", (r1,)
+        ).fetchone()[0]
+        assert ended_rows == 1 and s1.read_text().count('"ccu.exit"') == 1
+        await d2.close()
+        d2.log.db.close()
+
+        # 2. Normal exit racing with exit notification still drains final output and ends as ok.
+        s2 = tmp_path / "r2.jsonl"
+        s2.write_text(json.dumps({"type": "ccu.start", "host": "local"}) + "\n")
+        r2 = Run(id="run-ok", wait=Wait(deadline=600.0), role="operator", about="t", stream=str(s2), pid=4102)
+        t2 = asyncio.create_task(run.follow("f2", Effect("run.follow", {"run": "run-ok", "stream": str(s2), "offset": 0}), State().put(r2)))
+        before = len(armed)
+        await until_true(lambda: len(armed) > before)
+        with s2.open("a") as out:
+            out.write(json.dumps({**res_ev, "result": "clean final output"}) + '\n{"type":"ccu.exit","code":0}\n')
+        os.write(armed[-1][3], b"x")
+        k2, _, d_ok = await asyncio.wait_for(t2, 2.0)
+        assert (k2, d_ok["outcome"], d_ok["result"]) == ("run.ended", "ok", "clean final output")
+
+        # 3. PID reuse: kernel watch succeeds on live unrelated PID, but ours() rejects it and closes watch immediately.
+        s3 = tmp_path / "r3.jsonl"
+        s3.write_text(json.dumps({"type": "ccu.start", "host": "local"}) + "\n")
+        r3 = Run(id="run-reused", wait=Wait(deadline=600.0), role="operator", about="t", stream=str(s3), pid=4103)
+        before_c = len(closed_kqs)
+        k3, _, d_reused = await asyncio.wait_for(
+            run.follow("f3", Effect("run.follow", {"run": "run-reused", "stream": str(s3), "offset": 0}), State().put(r3)),
+            2.0,
+        )
+        assert (k3, d_reused["outcome"]) == ("run.ended", "lost")
+        assert d_reused["result"] == "lost: local process 4103 is gone" and len(closed_kqs) > before_c
+
+        # 4. pidfd_open path when kqueue is absent, then safe unsupported-platform fallback (ENOSYS).
+        monkeypatch.delattr(select, "kqueue", raising=False)
+        pr, pw = os.pipe()
+        pipes_to_close.append(pw)
+        live_pids.add(4104)
+        pidfd_armed = False
+
+        def fake_pidfd(pid: int, _flags: int = 0) -> int:
+            nonlocal pidfd_armed
+            pidfd_armed = True
+            return pr
+
+        monkeypatch.setattr(os, "pidfd_open", fake_pidfd, raising=False)
+        s4 = tmp_path / "r4.jsonl"
+        s4.write_text(json.dumps({"type": "ccu.start", "host": "local"}) + "\n")
+        r4 = Run(id="run-pidfd", wait=Wait(deadline=600.0), role="operator", about="t", stream=str(s4), pid=4104)
+        t4 = asyncio.create_task(run.follow("f4", Effect("run.follow", {"run": "run-pidfd", "stream": str(s4), "offset": 0}), State().put(r4)))
+        await until_true(lambda: pidfd_armed)
+        os.write(pw, b"x")
+        k4, _, d4 = await asyncio.wait_for(t4, 2.0)
+        assert (k4, d4["outcome"]) == ("run.ended", "lost")
+
+        monkeypatch.setattr(os, "pidfd_open", lambda *_a: (_ for _ in ()).throw(OSError(errno.ENOSYS, "no pidfd")), raising=False)
+        s5 = tmp_path / "r5.jsonl"
+        s5.write_text(json.dumps({"type": "ccu.start", "host": "local"}) + "\n")
+        r5 = Run(id="run-unsup", wait=Wait(deadline=600.0), role="operator", about="t", stream=str(s5), pid=4105)
+        t5 = asyncio.create_task(run.follow("f5", Effect("run.follow", {"run": "run-unsup", "stream": str(s5), "offset": 0}), State().put(r5)))
+        await asyncio.sleep(0.05)
+        assert not t5.done()
+        with s5.open("a") as out:
+            out.write(json.dumps({**res_ev, "result": "unsupported ok"}) + '\n{"type":"ccu.exit","code":0}\n')
+        spool_wake.set()
+        k5, _, d5 = await asyncio.wait_for(t5, 2.0)
+        assert (k5, d5["outcome"], d5["result"]) == ("run.ended", "ok", "unsupported ok")
+        assert run.host_driver({"type": "ccu.start", "host": "bx", "step": "ccu-1-0"}) is run.BOX_HOST
+    finally:
+        for w_fd in pipes_to_close:
+            with suppress(OSError):
+                os.close(w_fd)

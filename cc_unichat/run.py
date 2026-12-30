@@ -16,8 +16,8 @@ import time
 import tomllib
 import uuid
 from collections import Counter, defaultdict
-from collections.abc import Awaitable, Callable, Collection, Iterable, Iterator, Mapping, Sequence
-from contextlib import closing, contextmanager, nullcontext, suppress
+from collections.abc import AsyncIterator, Awaitable, Callable, Collection, Iterable, Iterator, Mapping, Sequence
+from contextlib import asynccontextmanager, closing, contextmanager, nullcontext, suppress
 from contextvars import ContextVar
 from dataclasses import asdict
 from datetime import datetime
@@ -2169,15 +2169,24 @@ class Host:
         if await ours(pid, stream):
             out: dict[str, Any] = {"pid": pid} if pid != run.pid else {}
             return "run.alive", run.id, out | ({"progress": info[4]} if info[4] else {})
-        return ended_from(run, inspect_stream(stream), stream) or await self.missing(run, stream, info, id, pid, state)
+        return ended_from(run, fresh := inspect_stream(stream), stream) or await self.missing(run, stream, fresh, id, pid, state)
 
     async def missing(self, run: Run, stream: Path, info: Spool, id: str, pid: int | None, state: State) -> Outcome:
         why = f"lost: local process {pid} is gone" if pid else "lost: local process missing"
         return closed(stream, run.id, info[2], why=why, paid=info[5], head=info[0])
 
+    async def _follow(
+        self, run: Run, stream: Path, out: Path, head: dict[str, Any], offset: int, pid: int | None, state: State, start_at: int = 0
+    ) -> Outcome | None:
+        with out.open("rb") as spool, watched(spool) as wake:
+            async with exit_watch(pid, out) as gone:
+                res = await appended(spool, run, offset, wake, head=head, stream=stream, start_at=start_at, gone=gone)
+                if res is not None or gone is None or not gone.is_set():
+                    return res
+        return ended_from(run, fresh := inspect_stream(stream), stream) or await self.missing(run, stream, fresh, run.id, pid, state)
+
     async def follow(self, run: Run, stream: Path, head: dict[str, Any], offset: int, state: State) -> Outcome | None:
-        with open(stream, "rb") as spool, watched(spool) as wake:
-            return await appended(spool, run, offset, wake, head=head)
+        return await self._follow(run, stream, stream, head, offset, run.pid or read_pid(stream.with_suffix(".pid")), state)
 
     async def stop(self, run: Run, stream: Path, head: Mapping[str, Any], state: State) -> dict[str, Any] | None:
         if (pid := run.pid or read_pid(stream.with_suffix(".pid"))) is not None and await ours(pid, stream):
@@ -2355,15 +2364,17 @@ class PiHost(Host):
             with suppress(ProcessLookupError, PermissionError):
                 os.kill(pgid, signal.SIGUSR1)
 
+    async def missing(self, run: Run, stream: Path, info: Spool, id: str, pid: int | None, state: State) -> Outcome:
+        return closed(stream, run.id, info[2], why=f"lost: local pi for {run.lane or run.id} is gone", paid=info[5], head=info[0])
+
     async def follow(self, run: Run, stream: Path, head: dict[str, Any], offset: int, state: State) -> Outcome | None:
         if done := ended_from(run, info := inspect_stream(stream), stream):
             return done
-        is_res, out_file, _ = self._target(stream, head)
+        is_res, out_file, pgid = self._target(stream, head)
         if is_res and not out_file.is_file():
             return await self.probe(run, stream, info, run.id, state)
-        with out_file.open("rb") as spool, watched(spool) as wake:
-            start_at = int(head.get("offset", 0)) if is_res else 0
-            return await appended(spool, run, offset, wake, head=head, stream=stream, start_at=start_at)
+        start_at = int(head.get("offset", 0)) if is_res else 0
+        return await self._follow(run, stream, out_file, head, offset, pgid, state, start_at)
 
     async def probe(self, run: Run, stream: Path, info: Spool, id: str, state: State) -> Outcome:
         if done := ended_from(run, fresh := inspect_stream(stream), stream):
@@ -2446,6 +2457,58 @@ def watched(spool: BinaryIO) -> Iterator[Callable[[], Awaitable[None]]]:
         queue.close()
 
 
+@asynccontextmanager
+async def exit_watch(pid: int | None, target: Path) -> AsyncIterator[asyncio.Event | None]:
+    if not isinstance(pid, int) or pid <= 0:
+        yield None
+        return
+    loop, gone, armed, cleanup, handle = asyncio.get_running_loop(), asyncio.Event(), False, lambda: None, None
+
+    def fire() -> None:
+        with suppress(ChildProcessError):
+            os.waitpid(pid, os.WNOHANG)
+        gone.set()
+
+    try:
+        if all(hasattr(select, a) for a in ("kqueue", "KQ_FILTER_PROC", "KQ_NOTE_EXIT")):
+            handle = select.kqueue()
+            ev = select.kevent(pid, select.KQ_FILTER_PROC, select.KQ_EV_ADD | select.KQ_EV_ONESHOT, select.KQ_NOTE_EXIT)
+            handle.control([ev], 0)
+            fd = handle.fileno()
+            loop.add_reader(fd, lambda: handle.control(None, 1, 0) and (loop.remove_reader(fd), fire()))
+            cleanup, armed = lambda: (loop.remove_reader(fd), handle.close()), True
+        elif hasattr(os, "pidfd_open"):
+            handle = fd = os.pidfd_open(pid, 0)
+            loop.add_reader(fd, lambda: (loop.remove_reader(fd), fire()))
+            cleanup, armed = lambda: (loop.remove_reader(fd), os.close(fd)), True
+    except (OSError, NotImplementedError) as err:
+        os.close(handle) if isinstance(handle, int) else handle.close() if handle is not None else None
+        if isinstance(err, ProcessLookupError):
+            gone.set()
+    try:
+        if armed and not await ours(pid, target):
+            cleanup()
+            cleanup = lambda: None
+            gone.set()
+        yield gone if armed or gone.is_set() else None
+    finally:
+        cleanup()
+
+
+async def _wait_wake(wake: Callable[[], Awaitable[None]], gone: asyncio.Event | None) -> None:
+    if gone is None:
+        return await wake()
+    w, g = asyncio.ensure_future(wake()), asyncio.create_task(gone.wait())
+    try:
+        done, _ = await asyncio.wait((w, g), return_when=asyncio.FIRST_COMPLETED)
+    finally:
+        for t in (w, g):
+            t.cancel()
+        await asyncio.gather(w, g, return_exceptions=True)
+    if w in done and not w.cancelled() and (exc := w.exception()):
+        raise exc
+
+
 async def appended(
     spool: BinaryIO,
     run: Run,
@@ -2455,6 +2518,7 @@ async def appended(
     head: Mapping[str, Any] | None = None,
     stream: Path | None = None,
     start_at: int = 0,
+    gone: asyncio.Event | None = None,
 ) -> Outcome | None:
     is_pi = (h := head or {}).get("driver") == pi.DRIVER
     loop, tr, paid = asyncio.get_running_loop(), pi.Translator() if is_pi else codex.Translator(), {}
@@ -2500,6 +2564,8 @@ async def appended(
             ex = meta | exited | ({"consumed": sorted(consumed)} if consumed else {})
             if done := ended_from(run, (h, 0, result, ex, None, paid, pos), stream or Path(spool.name)):
                 return done
+        if gone is not None and gone.is_set():
+            return None
         fresh_consumed = consumed - sent_consumed
         dirty = bool(fresh_consumed) or (bool(progress) and progress != reported)
         window = min(STEP, ALIVE) if dirty else ALIVE
@@ -2507,7 +2573,7 @@ async def appended(
             idle_now = result or (pos <= start and not fresh_consumed)
             if (due := None if idle_now else since + window - loop.time()) is not None and due <= 0:
                 raise TimeoutError
-            await asyncio.wait_for(wake(), due)
+            await asyncio.wait_for(_wait_wake(wake, gone), due)
         except TimeoutError:
             step = ({"progress": progress} if progress and progress != reported else {}) | (
                 {"consumed": sorted(consumed)} if fresh_consumed else {}
