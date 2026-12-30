@@ -486,16 +486,9 @@ def drive_ask(state: State, drive: str = "") -> Ask | None:
 
 class Daemon:
     def __init__(
-        self,
-        log: Log,
-        executors: Mapping[str, Executor],
-        now: Callable[[], float] = time.time,
-        replay: Callable[[Log], State] = Log.replay,
-        *,
-        drive: str = "",
-        slots: PhysicalSlots | None = None,
-        prep: dict[str, asyncio.Semaphore] | None = None,
-        notify: Callable[[Collection[str]], None] | None = None,
+        self, log: Log, executors: Mapping[str, Executor], now: Callable[[], float] = time.time,
+        replay: Callable[[Log], State] = Log.replay, *, drive: str = "", slots: PhysicalSlots | None = None,
+        prep: dict[str, asyncio.Semaphore] | None = None, notify: Callable[[Collection[str]], None] | None = None,
         on_slot_free: Callable[[], None] | None = None,
     ) -> None:
         self.log, self.executors, self.now = log, executors, now
@@ -523,8 +516,7 @@ class Daemon:
     def finish(self, state: State) -> None:
         before, self.state, self.ready = self.state, state, True
         if state.subjects and (before.subjects or state.seq != self.log.saved_seq() or not self.log.saved_seq()):
-            self.log.db.execute("begin immediate")
-            with self.log.db:
+            with self.log._tx():
                 self.log.persist(before, state, {}, full=not before.subjects)
 
     def _is_paused(self) -> bool:
@@ -646,7 +638,7 @@ class Daemon:
             return
         if effect.kind == "publish":
             self.publishing[id] = effect.data["post"]
-        task = asyncio.create_task(self.execute(id, effect), name=id)
+        task = asyncio.create_task(self.execute(id, effect, self.log.wal_gen), name=id)
         self.running.add(task)
         if effect.kind in ("subscribe", "cci.follow"):
             self._listeners.add(task)
@@ -663,11 +655,13 @@ class Daemon:
         self.submit("run.alive", run_id, data)
         return self.live_run(run_id)
 
-    async def execute(self, id: str, effect: Effect) -> None:
-        if effect.kind == "run.follow" and not self.state[effect.data["run"]].open:
-            self.log.drop(id)
-            return
-        if effect.kind == "cci.follow" and f"cci:{effect.data['drive']}" not in self.state.subjects:
+    async def execute(self, id: str, effect: Effect, target: int | None = None) -> None:
+        def stale() -> bool:
+            return (effect.kind == "run.follow" and not self.state[effect.data["run"]].open) or (
+                effect.kind == "cci.follow" and f"cci:{effect.data['drive']}" not in self.state.subjects
+            )
+
+        if stale():
             self.log.drop(id)
             return
         pairs: list[tuple[Any, Any]] = [(hosts.DRIVE, self.drive), (runner.LOG_PATH, self.log.path)]
@@ -680,10 +674,19 @@ class Daemon:
             if self.slots:
                 pairs.append((hosts.SLOT_COUNTS, self.slots.view(self.drive)))
         tokens = [(var, var.set(val)) for var, val in pairs]
-        slotted, outcome = False, None
+        slotted, outcome, ready = False, None, True
         try:
             if effect.kind == "run.follow" and (me := asyncio.current_task()) is not None:
                 self.follows[id] = me
+            if effect.kind not in RETIRED:
+                ready = False
+                await self.log.wait_durable(self.log.wal_gen if target is None else target)
+                if self._closing or self._is_paused():
+                    return
+                if stale():
+                    self.log.drop(id)
+                    return
+                ready = True
             if self.slots and effect.kind == "run.start":
                 await self.slots.acquire(self.drive, effect.data["run"], self.state, effect.data)
                 slotted = True
@@ -691,12 +694,12 @@ class Daemon:
             async with self.prep.setdefault(key, asyncio.Semaphore(START_PREP[key])) if key else nullcontext():
                 outcome = None if effect.kind in RETIRED else await self.executors[effect.kind](id, effect, self.state)
         except asyncio.CancelledError:
-            if effect.kind == "run.follow" and not self.state[effect.data["run"]].open:
-                return
-            if effect.kind == "cci.follow" and f"cci:{effect.data['drive']}" not in self.state.subjects:
+            if stale():
                 return
             raise
         except Exception as error:
+            if not ready:
+                raise
             extra = {"refused": dict(effect.data)} if isinstance(error, Refused) else {}
             outcome = ("effect.failed", id, {"kind": effect.kind, "error": repr(error)} | extra)
         finally:
@@ -769,6 +772,8 @@ class Daemon:
     async def close(self) -> None:
         self._begin_close()
         await _drain_tasks((self.running,))
+        if not isinstance(self.log, DriveSlice):
+            await self.log._wal.close()
 
     def _apply_row(self, row_id: int, kind: str, subject: str, data: Mapping[str, Any]) -> None:
         if kind != "github.delivery":
@@ -1130,15 +1135,9 @@ class Drives:
     """One process, disk, socket and physical slot arbiter hosting strictly isolated per-drive Daemons."""
 
     def __init__(
-        self,
-        store: DriveLog,
-        executors: Mapping[str, Executor],
-        now: Callable[[], float] = time.time,
-        replay: Callable[[Log], State] = runner.replay_remembering_sent,
-        *,
-        slots: PhysicalSlots | None = None,
-        fault_mailbox: str | None = None,
-        budget_config: Mapping[str, Any] | None = None,
+        self, store: DriveLog, executors: Mapping[str, Executor], now: Callable[[], float] = time.time,
+        replay: Callable[[Log], State] = runner.replay_remembering_sent, *, slots: PhysicalSlots | None = None,
+        fault_mailbox: str | None = None, budget_config: Mapping[str, Any] | None = None,
     ) -> None:
         self.store, self.executors, self.now, self._replay = store, executors, now, replay
         self.slots = slots or PhysicalSlots()
@@ -1156,15 +1155,8 @@ class Drives:
             raise ValueError("drive id is required")
         if drive not in self.daemons:
             d = Daemon(
-                self.store.of(drive),
-                self.executors,
-                self.now,
-                self._replay,
-                drive=drive,
-                slots=self.slots,
-                prep=self.prep,
-                notify=self._wake,
-                on_slot_free=self._dispatch_slots,
+                self.store.of(drive), self.executors, self.now, self._replay, drive=drive,
+                slots=self.slots, prep=self.prep, notify=self._wake, on_slot_free=self._dispatch_slots,
             )
             d._closing = self._closing
             d.watchers.append(lambda b, a, e, dr=drive: [w(dr, b, a, e) for w in self.watchers])
@@ -1244,24 +1236,21 @@ class Drives:
                 continue
             self._unclaimed_busy.add(fid)
 
+            target = self.store.wal_gen
+
             async def send_one(
-                frame: str = fid, ev_kind: str = kind, ev_sub: str = subject, ev_data: Mapping[str, Any] = data
+                frame: str = fid, ev_kind: str = kind, ev_sub: str = subject, ev_data: Mapping[str, Any] = data, need: int = target
             ) -> None:
                 try:
+                    await self.store.wait_durable(need)
+                    if self._closing:
+                        return
                     box = mailbox.partition("@")[2] or "ccu"
                     ch = ev_data.get("channel") or ""
                     eff = Effect(
                         "operator.tell",
-                        {
-                            "about": f"unclaimed:{frame}",
-                            "lane": "daemon",
-                            "kind": "unclaimed",
-                            "mail": box,
-                            "operator": mailbox,
-                            "frame": frame,
-                            "channel": ch,
-                            "event_kind": ev_kind,
-                        },
+                        {"about": f"unclaimed:{frame}", "lane": "daemon", "kind": "unclaimed", "mail": box,
+                         "operator": mailbox, "frame": frame, "channel": ch, "event_kind": ev_kind},
                     )
                     await self.executors["operator.tell"](f"unclaimed-{frame}", eff, State())
                     self.store.mark_unclaimed_sent(frame)
@@ -1340,6 +1329,7 @@ class Drives:
         for d in self.daemons.values():
             d._begin_close()
         await _drain_tasks([self.tasks, *(d.running for d in self.daemons.values())])
+        await self.store._wal.close()
 
     def _wake(self, drives: Collection[str]) -> None:
         if self._closing:
@@ -1491,14 +1481,8 @@ class Drives:
             return {"refused": why or "drive id is required"}
         if self.store.inert(dr) and kind in ("show", "spend", "log"):
             return read_db(
-                self.store.db,
-                kind,
-                request.get("subject", ""),
-                request.get("data") or {},
-                now=self.now(),
-                local=local,
-                drive=dr,
-                prof=config.settings(),
+                self.store.db, kind, request.get("subject", ""), request.get("data") or {},
+                now=self.now(), local=local, drive=dr, prof=config.settings(),
             )
         if dr not in self.daemons:
             return {"refused": f"drive {dr} is inert" if self.store.inert(dr) else f"unknown drive {dr}"}
@@ -1515,15 +1499,8 @@ class Drives:
             (dr in self.daemons and self.daemons[dr].ready) or self.store.inert(dr)
         ):
             return await asyncio.to_thread(
-                read_request,
-                self.store.path,
-                request["kind"],
-                request.get("subject", ""),
-                request.get("data") or {},
-                now=self.now(),
-                local=local,
-                drive=dr,
-                prof=config.settings(),
+                read_request, self.store.path, request["kind"], request.get("subject", ""),
+                request.get("data") or {}, now=self.now(), local=local, drive=dr, prof=config.settings(),
             )
         if dr not in self.daemons:
             return {"refused": f"drive {dr} is inert" if self.store.inert(dr) else f"unknown drive {dr}"}

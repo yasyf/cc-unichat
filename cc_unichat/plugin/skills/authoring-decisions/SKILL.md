@@ -18,7 +18,39 @@ Order: `summary`, `glance`, custom applet, `risk`, folds (no `options`/choices t
 - **Distinct pictures:** local action (reorder, vary input, toggle boundary); show today beside each consequence and where options win/fail.
 - **Truthful model:** derive picture/labels/outcomes/costs from facts + state; supported inputs only; label assumptions; keep bounds (`<=`), qualifiers ("about"/"estimated"), exceptions.
 - **Controls & state:** static `<button data-option="<label>">` in `html` (card order, 2-3 visible, rest in `<details>` + count; label alone) before one `aria-live` result (`lint.py`). One state redraws, keeps settings; add controls only if they change picture.
-- **Shared UI (`kit.ui`):** frozen `cc-ui`/shadcn bundle (plain JS, no JSX): `mount(target, view)` (selector/`Element`, reuses root, returns unmount), `h`, `Fragment`, `use{State,Effect,Memo}`, `Button`, `Badge`, `Card{,Header,Title,Description,Action,Content,Footer}`, `Collapsible{,Trigger,Content}`, `{button,badge}Variants`. Mount `kit.ui.mount("#result", h(Card, null, ...))` keeping `data-option`/`aria-pressed`/`aria-live`; custom HTML/SVG for picture only, no `.kit-btn`/`.kit-card`.
+- **Shared UI (`kit.ui`):** frozen `cc-ui` bundle (plain JS, no JSX): `mount(target, view)` (selector/`Element`, reuses root, returns unmount), `h`, `Fragment`, `use{State,Effect,Memo}`, `Button`, `Badge`, `Card{,Header,Title,Description,Action,Content,Footer}`, `Collapsible{,Trigger,Content}`, `{button,badge}Variants`, and `compare` (`cc-ui/compare`: `mount(host, spec, opts)`, `validate`, `createState`, `narrow`, `resolveComparison`, `reduceState`, `getActiveDifferences`, `STYLES`). Mount `kit.ui.mount("#result", h(Card, null, ...))` keeping `data-option`/`aria-pressed`/`aria-live`; custom HTML/SVG for picture only, no `.kit-btn`/`.kit-card`.
+  - **Compare piece (`kit.ui.compare`):** keep top-level `<button data-option="<label>">` controls (card order) and one `aria-live` result directly before the compare host (Shadow DOM, non-submitting practice; answers happen on the card):
+    ```html
+    <button type="button" data-option="Option A" aria-pressed="true">Option A</button>
+    <button type="button" data-option="Option B" aria-pressed="false">Option B</button>
+    <p id="result" aria-live="polite"></p>
+    <div id="compare"></div>
+    ```
+    ```js
+    const options = [
+      { id: "opt-a", label: "Option A", traits: { mode: "safe" }, consequences: { latency: "20 ms" } },
+      { id: "opt-b", label: "Option B", traits: { mode: "fast" }, consequences: { latency: "8 ms" } },
+    ];
+    const out = document.getElementById("result");
+    const show = (opt) => {
+      out.textContent = `${opt.label}: ${opt.consequences.latency} latency`;
+      for (const b of document.querySelectorAll("[data-option]")) b.setAttribute("aria-pressed", String(b.dataset.option === opt.label));
+    };
+    const cmp = kit.ui.compare.mount(document.getElementById("compare"), {
+      recommendedId: "opt-a",
+      differences: [{ id: "mode", label: "Mode", values: [{ value: "safe", label: "Safe" }, { value: "fast", label: "Fast" }] }],
+      consequences: [{ id: "latency", label: "Latency" }],
+      options,
+    }, { onCompare: (res) => show(res.compared) });
+    for (const b of document.querySelectorAll("[data-option]")) b.addEventListener("click", () => {
+      const opt = options.find((o) => o.label === b.dataset.option);
+      if (!opt) return;
+      show(opt);
+      cmp.setState({ comparedId: opt.id });
+    });
+    show(options.find((o) => o.id === "opt-a"));
+    document.documentElement.dataset.openedMs = String(Math.round(performance.now()));
+    ```
 - **Layout & isolation:** `min-height` (no fixed `height` + `overflow:hidden`) fits unclipped at `390px`; draw on load, set `data-opened-ms`. No external imports/network/links/`fetch`/`import()` or host actions (`kit.{answer,answers,ask,open,model}`, `data-kit-answer`, `postMessage`).
 
 ## Say each thing once

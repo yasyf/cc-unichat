@@ -42,7 +42,7 @@ ok: 7 items, first-generation width 3, worker limit 10
 
 - **Deliverable.** A ruling for every open question, each with a record.
 - **Scout.** A reader lists the questions the requirements leave open and which answers change which other questions.
-- **Kind `research`.** Three criteria about evidence, all for the verifier: sources quoted, each number tied to its measurement, the evidence separating the pick from the runner-up.
+- **Kind `design`.** A `design` worker (`xhigh`, read-only) for design options and recommendations, with three criteria about evidence, all for the verifier: sources quoted, each number tied to its measurement, the evidence separating the pick from the runner-up.
 - **Kind `bench`.** A `job` in the design repository. `exp-cache` launches a tagged machine and ends by parsing its own output, because a job is graded by its exit status and is not reworked. It names `exp-cache-teardown`, which terminates the machine and exits 0 only when the provider lists none with the tag. The teardown item has no `after`; code adds the edge and runs it even when the experiment fails.
 - **Kind `card-draft`.** A worker writes the card from its research. Check `card` runs `ccu check decide` on the result file, so a malformed card returns to its worker before anyone reads it. `ccu check decide` and `ccu check page` test shape only, and a refusal names the fields a block takes: a card with no picture and no recommendation passes, so the kind's own check or criteria say what a card must carry. Verifier: a reader holding only the card can say what each option costs.
 - **Kind `fit-check`.** A `review` worker tests the storage and cache picks against each other.

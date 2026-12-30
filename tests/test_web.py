@@ -3316,6 +3316,8 @@ async def test_running_step_progress_and_stepped_projection_redaction_and_same_s
     da.submit("owner.said", "web/1", {"text": "Alpha drive"})
     a1 = f"ask-{da.state.seq}"
     da.submit("judge.answered", a1, {"question": "route", "lane": "lane-1", "channel": None})
+    while pending := [t for t in da.running if not t.done()]:
+        await asyncio.gather(*pending)
 
     r_ci = Run(
         id="run-ci",

@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { renderToStaticMarkup } from "react-dom/server";
 import { CUSTOM_CSP, TrialFrame, trialDocument, type TrialUiApi } from "./trial";
-import { Collapsible, CollapsibleContent, CollapsibleTrigger } from "./ui";
+import { Collapsible, CollapsibleContent, CollapsibleTrigger, compare } from "./ui";
 
 const DASHBOARD_DIR = join(import.meta.dir, "..");
 
@@ -186,4 +186,13 @@ test("trialDocument bundles local cc-ui/shadcn controls and CSS into opaque sand
   expect(collapsibleHtml).toContain('data-slot="collapsible"');
   expect(collapsibleHtml).toContain('data-slot="collapsible-trigger"');
   expect(collapsibleHtml).toContain('data-slot="collapsible-content"');
+
+  // Real cc-ui/compare piece is frozen on kit.ui and bundled once inside trial runtime
+  expect(Object.isFrozen(kit.ui.compare)).toBe(true);
+  expect(kit.ui.compare.STYLES).toBe(compare.STYLES);
+  for (const fn of ["mount", "validate", "createState", "narrow", "resolveComparison", "reduceState", "getActiveDifferences"] as const) {
+    expect(typeof kit.ui.compare[fn]).toBe("function");
+  }
+  const appJs = readFileSync(join(DASHBOARD_DIR, "dist/app.js"), "utf8");
+  expect(appJs.split("data-compare-root").length - 1).toBe(1);
 });

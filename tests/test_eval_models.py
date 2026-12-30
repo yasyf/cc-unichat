@@ -109,6 +109,25 @@ def test_runtime_profiles_and_codex_billing_support_astra_63_and_retain_62_histo
     }
 
 
+def test_eval_run_refuses_to_start_without_the_pinned_cc_ui(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    ev = load_eval_runner()
+    monkeypatch.setattr(ev.pages, "MODULES", tmp_path)
+
+    def started(*_: object) -> None:
+        raise AssertionError("a run started")
+
+    monkeypatch.setattr(ev, "load_role_prompt", started)
+    argv = ["run", "--cases", "status-at-a-glance", "--no-judge"]
+    with pytest.raises(SystemExit, match="No run started"):
+        ev.main(argv)
+
+    (tmp_path / "cc-ui").mkdir()
+    pin = json.loads((ev.pages.SITE / "package.json").read_text())["dependencies"]["cc-ui"].rpartition("#v")[2]
+    (tmp_path / "cc-ui" / "package.json").write_text(json.dumps({"version": pin}))
+    with pytest.raises(AssertionError, match="a run started"):
+        ev.main(argv)
+
+
 def test_eval_models_and_pricing_cover_astra_63_both_tiers_and_retain_62() -> None:
     ev = load_eval_runner()
     configs, _, _ = ev.load_models()

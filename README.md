@@ -7,7 +7,7 @@
 
 ## Hosts
 
-Each role in `cc_unichat/profiles.toml` picks its host. `local` runs on the local machine (`owner`, `side`, `operator`, `find`, `research`, `review`), and `remote` claims a remote box through `cc-remote` (`builder`, `rote`, `implement`).
+Each role in `cc_unichat/profiles.toml` picks its host. `local` runs on the local machine (`owner`, `side`, `operator`, `find`, `research`, `design`, `review`), and `remote` claims a remote box through `cc-remote` (`builder`, `rote`, `implement`).
 
 Remote boxes refresh their own credentials from a signed grant configured under `[remote]` in `~/.local/state/cc-unichat/config.toml`. Both `credential_url` and `credential_grant` are required before starting any remote run:
 
@@ -39,7 +39,7 @@ Install the `ccu` plugin from this repository's marketplace in Claude Code (depe
 /plugin install ccu@cc-unichat
 ```
 
-Installing `ccu@cc-unichat` adds the bundled `capt-hook` pack under `cc_unichat/plugin/capt-hook/` and the `ccu:starting-drives` and `ccu:authoring-decisions` skills under `cc_unichat/plugin/skills/`. Operator and research runs load the same plugin with `--plugin-dir`, and `captain-hook` loads its pack from there. A coordinator's guidance is `cc_unichat/roles/owner.md` alone on every model: it is given no skill, and `voice/rules.md` has it hand a decision's card draft to a `research` worker, which loads `ccu:authoring-decisions`.
+Installing `ccu@cc-unichat` adds the bundled `capt-hook` pack under `cc_unichat/plugin/capt-hook/` and the `ccu:starting-drives` and `ccu:authoring-decisions` skills under `cc_unichat/plugin/skills/`. Operator, research and design runs load the same plugin with `--plugin-dir`, and `captain-hook` loads its pack from there. A coordinator's guidance is `cc_unichat/roles/owner.md` alone on every model: it is given no skill, and `voice/rules.md` has it hand a decision's card draft to a `research` worker, which loads `ccu:authoring-decisions`.
 
 The pack has one hook, `run_inbox` (`PostToolUse`): in a `ccu` run (`HOOKS_CCU_RUN` set), it runs `ccu inbox` after each tool call and injects any new mail for the run as context.
 

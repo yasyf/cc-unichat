@@ -71,7 +71,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
-from cc_unichat import codex, picture
+from cc_unichat import codex, pages, picture
 
 EVALS_DIR = Path(__file__).resolve().parent
 REPO_ROOT = EVALS_DIR.parent
@@ -2322,6 +2322,12 @@ def cmd_run(args: argparse.Namespace) -> int:
     selected_cases = [c.strip() for c in args.cases.split(",") if c.strip()] if args.cases else None
     cases = load_cases(selected_cases)
     package = Path(args.package).resolve()
+    if not pages.installed(package / "cc_unichat" / "site"):
+        raise SystemExit(
+            f"No run started: the cc-ui version {package} pins is not in {pages.MODULES}, so every `ccu page` would be "
+            "refused. On a machine with no ccu daemon, install it from that checkout: uv run python -c "
+            "'import asyncio; from cc_unichat import pages; asyncio.run(pages.install())'"
+        )
     jobs = min(max(1, args.jobs), MAX_JOBS)
     repeat = max(1, args.repeat)
     stamp = args.stamp or datetime.now(UTC).strftime("%Y-%m-%dT%H-%M-%S")
