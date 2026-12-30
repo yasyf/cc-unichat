@@ -766,7 +766,8 @@ def heard(state: State, event: Event, change: Change) -> Result:
             seen = admin and change.read == change.head and all(change.checks.get(k) == "unrun" for k in fresh)
             if not seen:
                 chk_at = {**change.check_at, **{k: ts for k in fresh}} if ts is not None else change.check_at
-                change = replace(change, checks={**change.checks, **fresh}, check_at=chk_at, fresh=False)
+                held = {n: v for n, v in change.checks.items() if n != f"{scope} / #{rid}"}
+                change = replace(change, checks={**held, **fresh}, check_at=chk_at, fresh=False)
                 effects = [(read if admin or verify else grade)(change)] if change.read == change.head else []
         case "issue_comment":
             change = replace(change, comments=(*change.comments, data["comment"]))
@@ -1036,7 +1037,7 @@ def untapped(state: State, event: Event) -> Result:
 PULL = (
     "... on PullRequest { id repository { nameWithOwner } title body state updatedAt headRefOid baseRefName headRefName"
     " comments(first: 100) { nodes { body } } files(first: 100) { totalCount nodes { path } } commits(last: 1) {"
-    " nodes { commit { checkSuites(first: 100) { nodes { branch { name } workflowRun { databaseId"
+    " nodes { commit { checkSuites(first: 100) { nodes { status branch { name } workflowRun { databaseId"
     " workflow { name } } } } statusCheckRollup { contexts(first: 100) { nodes { ... on CheckRun { name conclusion"
     " status completedAt startedAt detailsUrl checkSuite { updatedAt branch { name } workflowRun {"
     " workflow { name } } } } ... on StatusContext { context state createdAt } } } } } } } }"
@@ -1083,6 +1084,9 @@ async def reading(id: str, effect: Effect, state: State) -> tuple[str, str, Mapp
         for s in commit["checkSuites"]["nodes"]
         if (wr := s.get("workflowRun")) and s.get("branch") in own and (wf := (wr.get("workflow") or {}).get("name"))
     }
+    begun = {m[1] for c in raw if (m := RUN_URL.match(c.get("detailsUrl") or ""))}
+    live = (s for s in commit["checkSuites"]["nodes"] if s.get("status") not in (None, "COMPLETED"))
+    unposted = {str(s["workflowRun"]["databaseId"]) for s in live if s.get("workflowRun")} & runs.keys() - begun
     zero, checks, check_at, admin = set(), {}, {}, setting(change.repo, "admin_merge", False)
     for run in sorted({job[0] for c in raw if (job := unrun(home, c))}) if admin else ():
         try:
@@ -1104,7 +1108,8 @@ async def reading(id: str, effect: Effect, state: State) -> tuple[str, str, Mapp
             raw_t = check.get("completedAt") or check.get("startedAt") or best[1] or check.get("createdAt")
             if (ct := iso_ts(raw_t)) is not None:
                 check_at[key] = ct
-    out |= {"checks": {n: r[-1] for n, r in checks.items()}, "runs": runs}
+    waiting = {f"{runs[r]} / #{r}": "queued" for r in unposted}
+    out |= {"checks": {n: r[-1] for n, r in checks.items()} | waiting, "runs": runs}
     out |= {"check_at": check_at} if check_at else {}
     return "change.read", change.id, out | extra
 
