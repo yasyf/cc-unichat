@@ -22,6 +22,7 @@ from contextvars import ContextVar
 from dataclasses import asdict
 from datetime import datetime
 from functools import partial
+from importlib.metadata import PackageNotFoundError, distribution
 from itertools import groupby
 from pathlib import Path
 from typing import Any, BinaryIO
@@ -819,6 +820,18 @@ def remote_config() -> dict[str, Any]:
     return tomllib.loads((HOME / "config.toml").read_text())["remote"]
 
 
+def remote_ccu() -> str:
+    if isinstance(spec := remote_config().get("ccu"), str) and (spec := spec.strip()):
+        return spec
+    with suppress(PackageNotFoundError, OSError, ValueError):
+        raw = distribution("cc-unichat").read_text("direct_url.json")
+        vcs = data.get("vcs_info") if raw and isinstance(data := json.loads(raw), dict) else None
+        sha = vcs.get("commit_id") if isinstance(vcs, dict) and vcs.get("vcs") == "git" else None
+        if isinstance(sha, str) and len(sha) == 40 and HEX_ID_RE.fullmatch(sha):
+            return f"{CCU}@{sha.lower()}"
+    return CCU
+
+
 def remote(*verb: str) -> list[str]:
     cc = remote_config()
     return [*cc["command"], *verb, *cc.get("flags", [])]
@@ -1077,8 +1090,7 @@ async def start_job(
         if not (step_gate.exists() or gate.exists()):
             write_private(stream, json.dumps(head) + "\n")
             await keyed(head["host"], data["run"], task.repo, only=JOB_KEYS)
-            spec = remote_config().get("ccu", CCU)
-            await output(*remote("step", head["host"]), "--", "uv", "tool", "install", "-q", "-p", "3.13", spec)
+            await output(*remote("step", head["host"]), "--", "uv", "tool", "install", "-q", "-p", "3.13", remote_ccu())
             args = [cmd, "check", *([prep] if prep else [])] if check else [box_script(cmd, ref=ref, repo=task.repo)]
             await detach_step(stream, head, ["python3", "-c", JOB_PY, *args], stdin if check else None)
     except Exception as error:
@@ -1444,7 +1456,7 @@ async def start(id: str, effect: Effect, state: State) -> Outcome:
                 tree, baked = box_tree(repo_name)
                 at = shell_path(tree) if tree else ""
                 if not head.get("kept"):
-                    spec = remote_config().get("ccu", CCU)
+                    spec = remote_ccu()
                     await output(*remote("step", head["host"]), "--", "uv", "tool", "install", "-q", "-p", "3.13", spec)
                     await output(*remote("step", head["host"]), "--", "sh", "-c", identities()[0])
                     if not baked or (ref and at):
