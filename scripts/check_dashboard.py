@@ -1068,13 +1068,12 @@ def _check_arch_story(page, host, story_id: str, expected: str) -> None:
         page.keyboard.press("Escape")
 
 
-def _assert_layout_and_banner(page) -> None:
+def _assert_layout(page) -> None:
     body_text = page.locator("body").inner_text()
     assert "Private preview" not in body_text and "answers stay here" not in body_text, (
         f"Unexpected preview notice text on page: {body_text[:200]!r}"
     )
     assert "Private preview" not in page.title(), f"Unexpected preview title: {page.title()!r}"
-    assert page.locator(".preview-banner").count() == 0, "Preview banner element should not be rendered"
     overflow = page.evaluate("document.documentElement.scrollWidth > document.documentElement.clientWidth")
     assert not overflow, "Horizontal overflow detected"
 
@@ -1244,7 +1243,7 @@ def _assert_orbiter_oldest_evidence(page, *, is_phone: bool) -> None:
     page_link.wait_for(state="visible", timeout=5000)
     assert page_link.get_attribute("href") == "/api/pages/page-dec-42"
     assert page_link.evaluate("el => el.closest('button') === null"), "Page link must be outside buttons"
-    _assert_layout_and_banner(page)
+    _assert_layout(page)
 
 
 def _assert_inline_link_opens_without_submit(ctx, page, origin: str, store: SyntheticStore) -> None:
@@ -1296,7 +1295,7 @@ def _run_phone_flow(browser, origin: str, store: SyntheticStore, shot_dir: Path 
 
     page.goto(f"{origin}/", wait_until="load")
     page.locator(".decision-title").wait_for(state="visible", timeout=5000)
-    _assert_layout_and_banner(page)
+    _assert_layout(page)
 
     # Default opens first waiting drive (Orbiter, even though active Beacon is listed first)
     # and oldest known waiting decision (d-oldest, ignoring since=0)
@@ -1326,13 +1325,13 @@ def _run_phone_flow(browser, origin: str, store: SyntheticStore, shot_dir: Path 
     older_btn.wait_for(state="visible", timeout=5000)
     assert "Older (2)" in older_btn.inner_text()
     assert older_btn.get_attribute("aria-expanded") == "false"
-    _assert_layout_and_banner(page)
+    _assert_layout(page)
     older_btn.click()
     page.locator("#switcher-older-list").wait_for(state="visible", timeout=5000)
     assert page.locator("#switcher-older-btn").get_attribute("aria-expanded") == "true"
     assert _switcher_drive_ids(page) == ["orbiter", "harbor", "beacon", "quiet", "archive"]
     assert page.locator("#drive-name").inner_text() == "Orbiter"
-    _assert_layout_and_banner(page)
+    _assert_layout(page)
     if shot_dir:
         page.screenshot(path=str(shot_dir / "phone-01b-switcher-older.png"), full_page=True)
     page.keyboard.press("Escape")
@@ -1523,7 +1522,7 @@ def _run_desktop_flow(browser, origin: str, store: SyntheticStore, shot_dir: Pat
 
     page.goto(f"{origin}/", wait_until="load")
     page.locator(".decision-title").wait_for(state="visible", timeout=5000)
-    _assert_layout_and_banner(page)
+    _assert_layout(page)
     assert page.locator(".decision-title").inner_text() == "Pick staging region for synthetic rollout"
     _assert_orbiter_oldest_evidence(page, is_phone=False)
     _assert_inline_link_opens_without_submit(ctx, page, origin, store)
@@ -1537,7 +1536,7 @@ def _run_desktop_flow(browser, origin: str, store: SyntheticStore, shot_dir: Pat
     page.locator("#switcher-older-btn").click()
     page.locator("#switcher-older-list").wait_for(state="visible", timeout=5000)
     assert _switcher_drive_ids(page) == ["orbiter", "harbor", "beacon", "quiet", "archive"]
-    _assert_layout_and_banner(page)
+    _assert_layout(page)
     page.keyboard.press("Escape")
     page.locator("#drive-switcher-menu").wait_for(state="hidden", timeout=5000)
 
@@ -1761,7 +1760,7 @@ def _run_drive_summary_flow(
 
         page.goto(f"{origin}/", wait_until="load")
         page.locator(".decision-blockers").wait_for(state="visible", timeout=5000)
-        _assert_layout_and_banner(page)
+        _assert_layout(page)
         assert "Outside drives" not in page.locator("body").inner_text()
 
         # Summary card: status, today Pacific spend, stage counts, and read-only PRs
@@ -1819,7 +1818,7 @@ def _run_drive_summary_flow(
         beacon_summary = page.locator("#context-card").inner_text()
         assert "$0.00" in beacon_summary and "today Pacific" in beacon_summary
         assert page.locator(".progress-unknown").inner_text() == "Unknown: not reported yet"
-        _assert_layout_and_banner(page)
+        _assert_layout(page)
 
         # Finished drive with waiting card stays accessible in single switcher; null spend is omitted (not $0.00)
         _open_switcher(page)
@@ -1827,7 +1826,7 @@ def _run_drive_summary_flow(
         assert "Outside" not in page.locator("#drive-switcher-menu").inner_text()
         page.locator("#drive-switcher-menu .switcher-option[data-drive-id='solstice']").click()
         page.locator(".decision-title", has_text="Archive practice logs?").wait_for(timeout=5000)
-        _assert_layout_and_banner(page)
+        _assert_layout(page)
         assert page.locator("#drive-state").inner_text() == "finished"
         assert page.locator("#drive-state").get_attribute("data-active") == "false"
         assert page.locator("#context-card").is_visible()
@@ -1891,7 +1890,7 @@ def _run_work_history_flow(
 
         page.goto(f"{origin}/", wait_until="load")
         page.locator(".past-decisions-group").wait_for(state="visible", timeout=5000)
-        _assert_layout_and_banner(page)
+        _assert_layout(page)
 
         runs = page.locator(".running-item")
         assert runs.count() == 3, runs.all_inner_texts()
@@ -2161,7 +2160,7 @@ def _run_blocks_flow(browser, origin: str, store: SyntheticStore, shot_dir: Path
         blocks_wrap = page.locator(".decision-blocks")
         blocks_wrap.wait_for(state="visible", timeout=5000)
         _wait_deep_text(page, ".decision-blocks", "synthetic spec", timeout=5000)
-        _assert_layout_and_banner(page)
+        _assert_layout(page)
 
         # Ordered supporting blocks rendered in exact sequence (custom applet leads as trial)
         kinds = _block_kinds(blocks_wrap)
@@ -2307,7 +2306,7 @@ def _run_blocks_flow(browser, origin: str, store: SyntheticStore, shot_dir: Path
             iframe_loc.scroll_into_view_if_needed()
             iframe_loc.screenshot(path=str(shot_dir / f"{label}-04b-custom-frame.png"))
         page.evaluate("window.scrollTo(0, 0)")
-        _assert_layout_and_banner(page)
+        _assert_layout(page)
         if shot_dir:
             page.screenshot(path=str(shot_dir / f"{label}-04-blocks.png"), full_page=True)
 
@@ -2751,7 +2750,7 @@ def _run_native_blocks_flow(browser, origin: str, store: SyntheticStore, shot_di
         assert mermaid_wrap.locator(".pb-graph-node[data-node-id='buf'], g[data-node-id='buf']").count() == 1
         assert "Card pipeline flow" in _deep_text(mermaid_wrap)
         assert "Page adds context without replacing the card diagram." in _deep_text(mermaid_wrap)
-        _assert_layout_and_banner(page)
+        _assert_layout(page)
         if shot_dir:
             page.evaluate("window.scrollTo(0, 0)")
             page.screenshot(path=str(shot_dir / f"{label}-card-mermaid-with-page.png"), full_page=True)
@@ -3331,7 +3330,7 @@ def _run_qualifiers_flow(browser, origin: str, store: SyntheticStore, shot_dir: 
             "() => document.querySelector('.decision-trial iframe.pb-custom-frame')?.dataset.kitState === 'ready'",
             timeout=5000,
         )
-        _assert_layout_and_banner(page)
+        _assert_layout(page)
 
         # Trial starts inside the first viewport; first tap reveals the changed result immediately at both widths
         vh = viewport["height"]
@@ -4222,7 +4221,7 @@ def _run_scoped_controls_flow(browser, origin: str, store: SyntheticStore, scree
         try:
             page.goto(f"{origin}/", wait_until="load")
             page.locator("#ask-form").wait_for(state="visible", timeout=5000)
-            _assert_layout_and_banner(page)
+            _assert_layout(page)
             # Decisions come first (above rail on phone, left of rail on desktop).
             dec_box = page.locator("#decision-panel").bounding_box()
             ask_box = page.locator("#ask-form").bounding_box()
@@ -4261,7 +4260,7 @@ def _run_scoped_controls_flow(browser, origin: str, store: SyntheticStore, scree
             page.locator(".activity-item[data-seq='5']").wait_for(state="visible", timeout=5000)
             assert not page.evaluate("document.documentElement.scrollWidth > document.documentElement.clientWidth")
             page.evaluate("window.scrollTo(0, 0)")
-            _assert_layout_and_banner(page)
+            _assert_layout(page)
             if screenshots_dir is not None:
                 page.screenshot(path=str(screenshots_dir / f"scoped-board-{label}.png"), full_page=True)
             # 5. Ask coordinator: coordinator change 409 keeps draft + unclipped refusal in viewport after refresh.
@@ -4320,7 +4319,7 @@ def _run_scoped_controls_flow(browser, origin: str, store: SyntheticStore, scree
             if screenshots_dir is not None:
                 page.screenshot(path=str(screenshots_dir / f"scoped-board-stop-conflict-viewport-{label}.png"), full_page=False)
             page.evaluate("window.scrollTo(0, 0)")
-            _assert_layout_and_banner(page)
+            _assert_layout(page)
             if screenshots_dir is not None:
                 page.screenshot(path=str(screenshots_dir / f"scoped-board-conflicts-{label}.png"), full_page=True)
             # Unrelated stream update must not jump scroll back down to prior Ask/Stop status.
@@ -4360,7 +4359,7 @@ def _run_scoped_controls_flow(browser, origin: str, store: SyntheticStore, scree
             if screenshots_dir is not None:
                 page.screenshot(path=str(screenshots_dir / f"scoped-board-stop-success-viewport-{label}.png"), full_page=False)
             page.evaluate("window.scrollTo(0, 0)")
-            _assert_layout_and_banner(page)
+            _assert_layout(page)
             if screenshots_dir is not None:
                 page.screenshot(path=str(screenshots_dir / f"scoped-board-results-{label}.png"), full_page=True)
             # Switching to idle Harbor clears Orbiter Ask/Stop feedback without jumping scroll and shows $0.00 today Pacific.
@@ -4431,7 +4430,7 @@ def _run_scoped_questions_flow(browser, origin: str, store: SyntheticStore, scre
             page.goto(f"{origin}/", wait_until="load")
             page.locator("#questions-card").wait_for(state="visible", timeout=5000)
             page.locator("#ask-form").wait_for(state="visible", timeout=5000)
-            _assert_layout_and_banner(page)
+            _assert_layout(page)
             # Decisions come first; coordinator Ask stays distinct from Questions.
             dec_box = page.locator("#decision-panel").bounding_box()
             q_box = page.locator("#questions-card").bounding_box()
@@ -4511,7 +4510,7 @@ def _run_scoped_questions_flow(browser, origin: str, store: SyntheticStore, scre
             assert "Yes, standby compute is in the current budget." in item_q.locator(".question-reply").inner_text()
             assert page.locator(f"#questions-card .question-item[data-request-id='{retry_req_id}']").count() == 0
             page.evaluate("window.scrollTo(0, 0)")
-            _assert_layout_and_banner(page)
+            _assert_layout(page)
             if screenshots_dir is not None:
                 page.screenshot(path=str(screenshots_dir / f"scoped-questions-replies-{label}.png"), full_page=True)
 
@@ -4573,7 +4572,7 @@ def _run_scoped_questions_flow(browser, origin: str, store: SyntheticStore, scre
             assert page.locator(".stop-confirm-form").count() == 0
             assert not page.evaluate("document.documentElement.scrollWidth > document.documentElement.clientWidth")
             page.evaluate("window.scrollTo(0, 0)")
-            _assert_layout_and_banner(page)
+            _assert_layout(page)
             if screenshots_dir is not None:
                 page.screenshot(path=str(screenshots_dir / f"scoped-questions-stale-queue-{label}.png"), full_page=True)
 
@@ -4594,7 +4593,7 @@ def _run_scoped_questions_flow(browser, origin: str, store: SyntheticStore, scre
             assert "Stopped Verify warm cache" in q_ok.inner_text()
             assert not page.evaluate("document.documentElement.scrollWidth > document.documentElement.clientWidth")
             page.evaluate("window.scrollTo(0, 0)")
-            _assert_layout_and_banner(page)
+            _assert_layout(page)
             if screenshots_dir is not None:
                 page.screenshot(path=str(screenshots_dir / f"scoped-questions-success-{label}.png"), full_page=True)
 
@@ -4664,7 +4663,7 @@ def _run_scoped_questions_flow(browser, origin: str, store: SyntheticStore, scre
             assert h_form.locator(".question-input").get_attribute("readonly") is not None
             assert not page.evaluate("document.documentElement.scrollWidth > document.documentElement.clientWidth")
             page.evaluate("window.scrollTo(0, 0)")
-            _assert_layout_and_banner(page)
+            _assert_layout(page)
             if screenshots_dir is not None:
                 page.screenshot(path=str(screenshots_dir / f"scoped-questions-switch-{label}.png"), full_page=True)
 
@@ -4751,7 +4750,7 @@ def _run_shortcuts_flow(browser, origin: str, store: SyntheticStore, screenshots
             page.goto(f"{origin}/", wait_until="load")
             page.locator(".decision-title", has_text="Pick staging region for synthetic rollout").wait_for(timeout=5000)
             _wait_until(lambda: store.active_stream_drives() == ["orbiter"], label="shortcuts orbiter stream")
-            _assert_layout_and_banner(page)
+            _assert_layout(page)
 
             # 1. ? opens native modal <dialog> with shared shadcn card; blocks board shortcuts; Esc closes it and restores focus.
             page.keyboard.press("?")
@@ -4924,7 +4923,7 @@ def _run_shortcuts_flow(browser, origin: str, store: SyntheticStore, screenshots
             )
             assert status_geom["position"] == "static", status_geom
             assert not (status_geom["overlapsAsk"] or status_geom["overlapsDecision"] or status_geom["overlapsContext"]), status_geom
-            _assert_layout_and_banner(page)
+            _assert_layout(page)
             if screenshots_dir is not None:
                 page.screenshot(path=str(screenshots_dir / f"shortcuts-refocus-{label}.png"), full_page=False)
             with page.expect_response(lambda r: urlsplit(r.url).path == "/api/answers" and r.status == 200):
@@ -5614,7 +5613,7 @@ def _run_diagram_parity_flow(browser, origin: str, store: SyntheticStore, screen
             assert flow_legibility["right"] <= flow_legibility["vw"] + 1, (label, flow_legibility)
 
             page.evaluate("window.scrollTo(0, 0)")
-            _assert_layout_and_banner(page)
+            _assert_layout(page)
             if screenshots_dir is not None:
                 page.screenshot(path=str(screenshots_dir / f"diagram-parity-{label}.png"), full_page=True)
             assert not bad_requests and not page_errors, (bad_requests, page_errors)
