@@ -42,7 +42,7 @@ DETACH_END = f'printf \'{EXIT}%s}}\\n\' "$rc"; exit "$rc"'
 SENT: dict[str, tuple[str, dict[str, Any]]] = {}
 REFRESHING: dict[Path, asyncio.Lock] = {}
 PI_PREP: dict[Path, asyncio.Lock] = {}
-STEP_TTL, WATCH_LIMIT, SETTLE_BASE, SETTLE_CAP = "24h", 16 * 1024 * 1024, 1.0, 30.0
+STEP_TTL, WATCH_LIMIT, SETTLE_BASE, SETTLE_CAP, FRESH_CONTEXT = "24h", 16 * 1024 * 1024, 1.0, 30.0, 60_000
 SIGNAL_WRAPPER = (
     'w=$(cat "$1" 2>/dev/null); case "$w" in ""|*[!0-9]*) exit 0;; esac; [ "$w" != "$$" ] '
     '&& case "$(ps -ww -o command= -p "$w" 2>/dev/null)" in *" $1 "*) kill -USR1 "$w" 2>/dev/null;; esac; :'
@@ -1237,6 +1237,7 @@ async def start_local_pi(
         last = max(finished, key=lambda r: r.finished, default=None)
         ran = max((r for r in finished if r.stream), key=lambda r: r.finished, default=None)
         curated_fresh = bool(last and (last.started or 0.0) < bound.curated or ran and ran.driver != pi.DRIVER)
+        curated_fresh |= bool(last and last.context >= FRESH_CONTEXT)
         meta = pi.read_meta(HOME, lane_id, drive_id)
         m_out, m_pgid = Path(p) if isinstance(p := meta.get("out"), str) and p else None, meta.get("pgid")
         if m_out and await ours(m_pgid, m_out):
@@ -1416,7 +1417,8 @@ async def start(id: str, effect: Effect, state: State) -> Outcome:
         drive_id = hosts.DRIVE.get()
         if owner and prior is not None:
             sent_run, prior_sent = _sent().get(data["about"], (None, {}))
-            events_only, sent, resume = (True, prior_sent, resume) if sent_run == prior.id else (False, None, None)
+            keep = sent_run == prior.id and prior.context < FRESH_CONTEXT
+            events_only, sent, resume = (True, prior_sent, resume) if keep else (False, None, None)
         current, body = await prepare_prompt(
             state, data, bound, events_only=events_only, prior_sent=sent, read_limit=read
         )
