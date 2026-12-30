@@ -144,7 +144,7 @@ const SafeLink = ({ href, label }: { href: string; label: string }) => {
 
 export function RichText({ text, links = null }: RichTextProps) {
   if (typeof text !== "string" || !text) return null;
-  const mapped = isRecord(links), re = new RegExp(`${(mapped ? REF_LINK_RE : PAGE_LINK_RE).source}|\\[([^\\]\\r\\n]+)\\]\\(([^\\s)\\r\\n]+)\\)`, "g"), out: React.ReactNode[] = [];
+  const mapped = isRecord(links), re = new RegExp(`${(mapped ? REF_LINK_RE : PAGE_LINK_RE).source}|\\[([^\\]\\r\\n]+)\\]\\(((?:\\([^)\\s]*\\)|[^\\s)\\r\\n])+)\\)`, "g"), out: React.ReactNode[] = [];
   let last = 0, m: RegExpExecArray | null;
   while ((m = re.exec(text)) !== null) {
     const label = (m[2] ?? m[3]).trim();
@@ -648,9 +648,10 @@ export function Blocks({ blocks, story = null, glance = null, links = null, chan
     if (!b || typeof b !== "object" || typeof b.kind !== "string") continue;
     if (b.kind === "custom") {
       flush();
-      const rendered = renderCustom ? renderCustom(b) : null;
+      const title = rewriteLinksForCcPage(b.title, links, { plainOnly: true });
+      const rendered = renderCustom ? renderCustom(title && title !== b.title ? { ...b, title } : b) : null;
       if (rendered !== null && rendered !== undefined && rendered !== false) {
-        const key = nonEmptyText(b.id) || `custom-${i}`, title = rewriteLinksForCcPage(b.title, links, { plainOnly: true }), text = nonEmptyText(b.text);
+        const key = nonEmptyText(b.id) || `custom-${i}`, text = nonEmptyText(b.text);
         const intro = text ? <p className="pb-block-text m-0 text-[0.84375rem] leading-[1.42] whitespace-pre-line break-words text-muted-foreground"><RichText text={text} links={links} /></p> : null;
         out.push(b.fold === true ? (
           <details key={key} className="pb-block pb-fold rounded-lg border border-border bg-card px-3 py-2" data-block-kind="custom">
