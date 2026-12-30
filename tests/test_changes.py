@@ -3359,6 +3359,37 @@ async def test_reversed_check_deliveries_same_id_rerun_and_stepless_unrun_read(
 
 
 @pytest.mark.anyio
+async def test_a_workflow_run_with_no_job_yet_holds_green(monkeypatch: pytest.MonkeyPatch) -> None:
+    # cc-unichat#801: Socket passed while the CI run GitHub already listed had posted no job.
+    t1, t2 = "2026-12-30T12:28:30Z", "2026-12-30T12:28:42Z"
+    ci = {"branch": {"name": "fix"}, "workflowRun": {"databaseId": 20, "workflow": {"name": "CI"}}}
+    socket = check_hook("Socket Security: Project Report", "completed", "success", completed_at=t1)
+    rollup_gh(monkeypatch, [], {}, suites=[ci | {"status": "QUEUED"}])
+    story = free_story()
+    story("change.reported", FREE, run="run-4", head=H1)
+    await read_and_grade(story)
+    story("github", "yasyf/cc-unichat", guid="s1", **socket)
+    await regrade(story)
+    assert story.state[FREE].checks == {"CI / #20": "queued", "Socket Security: Project Report": "success"}
+    assert story.state[FREE].verdict == "pending"
+
+    done = check_hook("test", "completed", "success", run_id=20, completed_at=t2)
+    story("github", "yasyf/cc-unichat", guid="c1", **done)
+    await regrade(story)
+    assert story.state[FREE].checks == {"Socket Security: Project Report": "success", "CI / test": "success"}
+    assert story.state[FREE].verdict == "green"
+
+    # A run that finished without a job, or already posted one, adds no wait of its own.
+    job = scoped_check("test", "CI", "SUCCESS", 20, 2, t2, completed=t2)
+    for rollup, status in (([], "COMPLETED"), ([job], "IN_PROGRESS")):
+        rollup_gh(monkeypatch, rollup, {}, suites=[ci | {"status": status}])
+        story = free_story()
+        story("change.reported", FREE, run="run-4", head=H1)
+        await read_and_grade(story)
+        assert "CI / #20" not in story.state[FREE].checks
+
+
+@pytest.mark.anyio
 async def test_filtered_repo_gate_ignores_unrequired_scoped_actions_checks(monkeypatch: pytest.MonkeyPatch) -> None:
     class FilteredRepo(Repo):
         def gate(self, change: Change) -> str:
