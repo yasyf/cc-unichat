@@ -121,6 +121,14 @@ test("folded diagrams stay folded once in place even when card arch JSON keys di
     ["risk", false],
     ["diagram", true],
   ]);
+  expect(merged[2]?.kind === "diagram" ? merged[2].caption : "").toBe("Queue map");
+
+  const pageWithCaption = [
+    decision.page_blocks[0],
+    { ...decision.page_blocks[1], caption: "Page detailed queue caption" },
+  ];
+  const mergedWithPageCap = toCcPageDoc({ page_blocks: mergeCardAndPageBlocks(decision.card_blocks, pageWithCaption) }).blocks;
+  expect(mergedWithPageCap[2]?.kind === "diagram" ? mergedWithPageCap[2].caption : "").toBe("Page detailed queue caption");
 });
 
 test("distinct card arch with differing node count stays available but folded with meaningful label when page folds an arch, while staying open without a folded page arch", () => {
