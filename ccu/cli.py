@@ -829,8 +829,7 @@ def page(about: str, doc: Any, page: str | None, no_applet: str | None) -> None:
     static tasks/progress/path with inline items; "fold": true folds one. `ccu check page DOC` validates, unpublished.
     Custom blocks do not fold.
     """
-    extra = ({"page": page} if page else {}) | ({"no_applet": no_applet.strip()} if no_applet is not None else {})
-    send("page", about, **doc, **extra)
+    send("page", about, **doc, **{k: v for k, v in {"page": page, "no_applet": no_applet}.items() if v})
 
 
 @main.command()

@@ -428,7 +428,7 @@ def decision_numbers(raw: Mapping[str, Any]) -> list[dict[str, Any]] | None:
 def decision_applet_error(raw: Mapping[str, Any], target: str | None, no_applet: str | None = None) -> str | None:
     if not (isinstance(target, str) and target.startswith(("page-dec-", "dec-"))):
         return None
-    return _decision_lint().applet_error(raw, raw.get("no_applet") if no_applet is None else no_applet)
+    return _decision_lint().applet_error(raw, no_applet)
 
 
 def check(
