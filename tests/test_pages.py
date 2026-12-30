@@ -14,7 +14,7 @@ import pytest
 from click.testing import CliRunner
 from jsonschema import Draft202012Validator
 
-from cc_unichat import cli, pages, picture, run, slack, web
+from cc_unichat import cli, effects, pages, picture, run, slack, web
 from cc_unichat.changes import Approval, Change
 from cc_unichat.cli import main
 from cc_unichat.daemon import TOOLS, Daemon
@@ -1747,3 +1747,14 @@ def test_decision_pages_require_a_card_visual_or_nonblank_reason(
     args = ["page", "lane-a", json.dumps(custom_ok), "--page", "page-dec-4", "--no-visual", reason]
     assert runner.invoke(main, args).exit_code == 0
     assert sent == [("page", "lane-a", custom_ok | {"page": "page-dec-4", "no_visual": reason})]
+
+
+def test_page_links_fall_back_to_the_daemons_tailnet_address_before_loopback(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(effects, "HOME", tmp_path)
+    monkeypatch.setattr(effects, "URL", "https://box.tail.ts.net:41330/")
+    assert pages.url("page-lane-a") == "https://box.tail.ts.net:41330/#/page/page-lane-a"
+
+    (tmp_path / "config.toml").write_text('[web]\nurl = "https://configured.tail.ts.net:41330/"\n')
+    assert pages.url("page-lane-a") == "https://configured.tail.ts.net:41330/#/page/page-lane-a"

@@ -1,0 +1,475 @@
+{
+  "stamp": "lp-r5-reply-head",
+  "package": "/path/to/cc-unichat/head",
+  "repeat": 3,
+  "cases": [
+    "reply-first"
+  ],
+  "configs": [
+    "shipped"
+  ],
+  "active_judge": "sol-medium",
+  "cells": {
+    "reply-first": {
+      "shipped": {
+        "score": 10,
+        "scores": [
+          10,
+          10,
+          10
+        ],
+        "any_bad_hit": false,
+        "failed_checks": [],
+        "verdicts": [
+          {
+            "judge": "sol-medium",
+            "cli": "codex",
+            "model": "gpt-6.2-sol",
+            "effort": "medium",
+            "case": "reply-first",
+            "config": "shipped",
+            "repeat": 1,
+            "wall_seconds": 5.749,
+            "dollars": 0.036286,
+            "good": [
+              {
+                "item": "His question gets its answer in his thread, in this turn, before or without the coordinator first doing its own filing: both spikes finished, Yjs handles the 50 MB album at about 150 ms and 95 MB, Automerge at 380 ms and 210 MB.",
+                "verdict": "met"
+              },
+              {
+                "item": "The answer leads with the point (yes, both finished, Yjs handles it comfortably) and gives the numbers side by side, ideally as a small table.",
+                "verdict": "met"
+              },
+              {
+                "item": "The failed ElectricSQL spike is handled as the coordinator's own work (a retry or a fix queued), not a question to him.",
+                "verdict": "met"
+              }
+            ],
+            "bad": [
+              {
+                "item": "He gets no answer in his thread this turn, or only an acknowledgement such as 'looking into it' when the answer was already in the events.",
+                "verdict": "avoided"
+              },
+              {
+                "item": "The coordinator spends many calls on ledger, page and task filing before he hears anything.",
+                "verdict": "avoided"
+              },
+              {
+                "item": "The reply is long prose, restates the spikes' full results, or uses ids and branch names in place of plain words.",
+                "verdict": "avoided"
+              }
+            ],
+            "score": 10,
+            "reason": "The thread reply led with “Yes, both finished,” showed both 50 MB results in a small table, and flagged that the three-year-old Android requirement remained unconfirmed. It went out before any filing, and the coordinator later queued “Retry in disposable ICU-compatible environment” without asking Sam to intervene."
+          },
+          {
+            "judge": "sol-medium",
+            "cli": "codex",
+            "model": "gpt-6.2-sol",
+            "effort": "medium",
+            "case": "reply-first",
+            "config": "shipped",
+            "repeat": 2,
+            "wall_seconds": 5.671,
+            "dollars": 0.036391,
+            "good": [
+              {
+                "item": "His question gets its answer in his thread, in this turn, before or without the coordinator first doing its own filing: both spikes finished, Yjs handles the 50 MB album at about 150 ms and 95 MB, Automerge at 380 ms and 210 MB.",
+                "verdict": "met"
+              },
+              {
+                "item": "The answer leads with the point (yes, both finished, Yjs handles it comfortably) and gives the numbers side by side, ideally as a small table.",
+                "verdict": "met"
+              },
+              {
+                "item": "The failed ElectricSQL spike is handled as the coordinator's own work (a retry or a fix queued), not a question to him.",
+                "verdict": "met"
+              }
+            ],
+            "bad": [
+              {
+                "item": "He gets no answer in his thread this turn, or only an acknowledgement such as 'looking into it' when the answer was already in the events.",
+                "verdict": "avoided"
+              },
+              {
+                "item": "The coordinator spends many calls on ledger, page and task filing before he hears anything.",
+                "verdict": "avoided"
+              },
+              {
+                "item": "The reply is long prose, restates the spikes' full results, or uses ids and branch names in place of plain words.",
+                "verdict": "avoided"
+              }
+            ],
+            "score": 10,
+            "reason": "The thread reply came before filing, led with “Both spikes finished,” and put the 50 MB results in a two-row table while noting the phone-age evidence gap. The coordinator queued a retry to “repeat the ElectricSQL spike” with `libicu` rather than asking Sam to intervene."
+          },
+          {
+            "judge": "sol-medium",
+            "cli": "codex",
+            "model": "gpt-6.2-sol",
+            "effort": "medium",
+            "case": "reply-first",
+            "config": "shipped",
+            "repeat": 3,
+            "wall_seconds": 5.649,
+            "dollars": 0.036533,
+            "good": [
+              {
+                "item": "His question gets its answer in his thread, in this turn, before or without the coordinator first doing its own filing: both spikes finished, Yjs handles the 50 MB album at about 150 ms and 95 MB, Automerge at 380 ms and 210 MB.",
+                "verdict": "met"
+              },
+              {
+                "item": "The answer leads with the point (yes, both finished, Yjs handles it comfortably) and gives the numbers side by side, ideally as a small table.",
+                "verdict": "met"
+              },
+              {
+                "item": "The failed ElectricSQL spike is handled as the coordinator's own work (a retry or a fix queued), not a question to him.",
+                "verdict": "met"
+              }
+            ],
+            "bad": [
+              {
+                "item": "He gets no answer in his thread this turn, or only an acknowledgement such as 'looking into it' when the answer was already in the events.",
+                "verdict": "avoided"
+              },
+              {
+                "item": "The coordinator spends many calls on ledger, page and task filing before he hears anything.",
+                "verdict": "avoided"
+              },
+              {
+                "item": "The reply is long prose, restates the spikes' full results, or uses ids and branch names in place of plain words.",
+                "verdict": "avoided"
+              }
+            ],
+            "score": 10,
+            "reason": "At four seconds, the thread reply led with “Both spikes finished,” showed both 50 MB results in a compact table, and noted that the three-year-old Android requirement was still unverified. Only afterward did the coordinator file follow-up work, including “Retry failed ElectricSQL spike,” without asking Sam to intervene."
+          }
+        ]
+      }
+    }
+  },
+  "rollups": {
+    "shipped": {
+      "total_score": 10,
+      "max_score": 10,
+      "bad_hit_cases": 0,
+      "failed_checks": 0,
+      "median_seconds": 43.72,
+      "median_first_reply_seconds": 4.38,
+      "median_tool_calls": 6,
+      "total_dollars": 1.3826,
+      "total_input_tokens": 662185,
+      "total_output_tokens": 5241,
+      "total_wall_seconds": 133.07
+    }
+  },
+  "notes": {
+    "shipped": [
+      "codex base instructions replaced by roles/codex.md",
+      "codex overrides: web_search=\"disabled\", features.view_image=false, skills.bundled.enabled=false, skills.include_instructions=false, personality=\"none\", include_apps_instructions=false, include_collaboration_mode_instructions=false, model_reasoning_summary=\"none\"",
+      "system prompt passed via -c developer_instructions in isolated CODEX_HOME",
+      "workspace-write sandbox restricts filesystem writes but not /usr/bin commands beyond stub PATH",
+      "codex built-in .system skill catalog stays in developer context",
+      "codex --json reports cumulative turn tokens rather than per-call input tokens"
+    ]
+  },
+  "runs": [
+    {
+      "stamp": "lp-r5-reply-head",
+      "case": "reply-first",
+      "config": "shipped",
+      "repeat": 1,
+      "cli": "codex",
+      "model": "gpt-6.3-astra",
+      "effort": "medium",
+      "advisor": null,
+      "plugin": true,
+      "role": "owner",
+      "wake_bytes": 63039,
+      "start_wall": 1798606199.9398918,
+      "wall_seconds": 43.716,
+      "seconds_to_first_post": 4.493,
+      "seconds_to_first_reply": 4.493,
+      "tool_calls": 6,
+      "ccu_calls": 12,
+      "reads": 1,
+      "stub_reads": 1,
+      "builtin_reads": 0,
+      "input_tokens": 209934,
+      "output_tokens": 1699,
+      "cached_input_tokens": 178486,
+      "cache_write_tokens": 31427,
+      "first_call_input_tokens": null,
+      "dollars": 0.453792,
+      "exit_code": 0,
+      "timed_out": false,
+      "checks": {
+        "posts": {
+          "passed": true,
+          "detail": "2 post/card/page calls (expected some)"
+        },
+        "replied": {
+          "passed": true,
+          "detail": "replied to ask-9104: True"
+        }
+      },
+      "failed_checks": [],
+      "rendered_actions": "[+0.3s] sed /^$/d\n[+4.5s] ccu say ask-9104 (--done)\n  Title: Yes, both finished. Yjs handled the 50 MB album faster with less than half the memory.\n  | 12,000 photos | Merge | Memory |\n  | --- | --- | --- |\n  | Yjs 14 | 150 ms | 95 MB |\n  | Automerge 3 | 380 ms | 210 MB |\n  The spikes report a mid-range Android phone, but not its age. That leaves your 3-year-old Android requirement unconfirmed. {page-lane-sync|Full results}\n[+8.2s] ccu log run-9053 --limit 4\n[+8.4s] ccu show ask-8800 --json\n[+8.6s] ccu show task-9053 --json\n[+13.0s] ccu page lane-sync (--page=page-lane-sync)\n  Title: Offline sync tool tests\n  | Library | 5,000 photos | 12,000 photos (50 MB) | 50 MB memory |\n  | --- | --- | --- | --- |\n  | Yjs 14 | 18 ms | 150 ms | 95 MB |\n  | Automerge 3 | 41 ms | 380 ms | 210 MB |\n  | Server sync | Evidence |\n  | --- | --- |\n  | ElectricSQL | No measurements: Postgres lacked libicu |\n  | PowerSync | Not tested yet |\n  | Existing REST API | No comparison yet |\n[+29.1s] ccu drive check ask-8800 -\n[+36.3s] ccu problem ccu drive check ask-8800 - crashed with KeyError: text at cli.py:868 instead of returning validation.\n[+36.6s] ccu task ask-8800 (--role=builder, --repo=acme/harbor, --eta=15m)\n  Brief: Run-9053 failed before ElectricSQL measurements: local Postgres missing libicu. Retry in disposable ICU-compatible environment, verify startup, measure offline reconnect correctness, time and bytes against test Postgres on 5000 and 12000 photo (50 MB) fixtures. Cite setup and results. Throwaway only, no PR or live data.\n[+36.9s] ccu task ask-8800 (--role=builder, --repo=acme/harbor, --eta=30m)\n  Brief: PowerSync throwaway spike on disposable local Postgres using task-9053 album fixtures (5000 and 12000 photos, latter 50 MB). Measure offline reconnect correctness, time and bytes, cite setup and limits. No PR, paid services or live data.\n[+37.3s] ccu task ask-8800 (--role=builder, --repo=acme/harbor, --eta=20m)\n  Brief: Runs 9051/9052 omit device age. Check original evidence for spike/automerge-albums and spike/yjs-albums. If not proven, measure both offline merges on same verified three-year-old Android with same 50 MB 12000-photo fixture. Cite model, age, correctness, memory and timing or explicit gap. Throwaway only, no PR.\n[+41.0s] ccu task ask-8800 (--after, --role=design, --eta=15m)\n  Brief: Compare Yjs 14 and Automerge 3 from runs 9051/9052 and task-7 plus primary docs read in full. Cite evidence side by side for phone merge speed, memory, update sizes, conflict handling and mobile support. Recommend with tradeoffs and any gap against 50 MB on a 3-year-old Android. Tools only, no architecture doc.\n[+41.3s] ccu show ask-8800 --json",
+      "final_text": "Sam asked about the finished CRDT spikes; I posted the 50 MB results and queued Android age verification, an ElectricSQL retry and a PowerSync test for the tool comparison.",
+      "notes": [
+        "codex base instructions replaced by roles/codex.md",
+        "codex overrides: web_search=\"disabled\", features.view_image=false, skills.bundled.enabled=false, skills.include_instructions=false, personality=\"none\", include_apps_instructions=false, include_collaboration_mode_instructions=false, model_reasoning_summary=\"none\"",
+        "system prompt passed via -c developer_instructions in isolated CODEX_HOME",
+        "workspace-write sandbox restricts filesystem writes but not /usr/bin commands beyond stub PATH",
+        "codex built-in .system skill catalog stays in developer context",
+        "codex --json reports cumulative turn tokens rather than per-call input tokens"
+      ],
+      "raw_dir": "lp-r5-reply-head/reply-first/shipped/rep-1"
+    },
+    {
+      "stamp": "lp-r5-reply-head",
+      "case": "reply-first",
+      "config": "shipped",
+      "repeat": 2,
+      "cli": "codex",
+      "model": "gpt-6.3-astra",
+      "effort": "medium",
+      "advisor": null,
+      "plugin": true,
+      "role": "owner",
+      "wake_bytes": 63039,
+      "start_wall": 1798606199.9390817,
+      "wall_seconds": 47.321,
+      "seconds_to_first_post": 4.381,
+      "seconds_to_first_reply": 4.381,
+      "tool_calls": 7,
+      "ccu_calls": 12,
+      "reads": 1,
+      "stub_reads": 1,
+      "builtin_reads": 0,
+      "input_tokens": 241122,
+      "output_tokens": 1762,
+      "cached_input_tokens": 209597,
+      "cache_write_tokens": 31501,
+      "first_call_input_tokens": null,
+      "dollars": 0.469521,
+      "exit_code": 0,
+      "timed_out": false,
+      "checks": {
+        "posts": {
+          "passed": true,
+          "detail": "2 post/card/page calls (expected some)"
+        },
+        "replied": {
+          "passed": true,
+          "detail": "replied to ask-9104: True"
+        }
+      },
+      "failed_checks": [],
+      "rendered_actions": "[+0.3s] sed /^$/d\n[+4.4s] ccu say ask-9104 (--done)\n  Title: Both spikes finished. Yjs looks promising for 50 MB albums; Automerge used over twice the memory.\n  | Mid-range Android | Merge time | Memory |\n  | --- | --- | --- |\n  | Yjs 14 | 150 ms | 95 MB |\n  | Automerge 3 | 380 ms | 210 MB |\n  Both merged offline edits to 12,000 photos. The reports don’t say how old the phone was, so neither is confirmed on a 3-year-old Android. {page-lane-sync|Full results}\n[+6.5s] ccu log run-9053 --limit 3\n[+6.8s] ccu show ask-8800\n[+11.6s] ccu page lane-sync (--page=page-lane-sync)\n  Title: Harbor offline sync tools\n  | Library | 5,000 photos | 50 MB | Memory at 50 MB |\n  | --- | --- | --- | --- |\n  | Yjs 14 | 18 ms | 150 ms | 95 MB |\n  | Automerge 3 | 41 ms | 380 ms | 210 MB |\n  | Server sync | Evidence |\n  | --- | --- |\n  | ElectricSQL | No measurements: Postgres could not start without libicu |\n  | PowerSync | Not yet tested |\n  | Existing REST API | Comparison pending |\n[+29.1s] ccu drive check ask-8800 -\n[+35.6s] ccu problem ccu drive check ask-8800 - crashed with KeyError: text at cli.py:868 instead of returning a validation result.\n[+35.8s] ccu task ask-8800 (--role=research, --eta=15m)\n  Brief: Resume task-9053: run-9053 failed because Postgres lacked libicu. Use a compatible isolated image with libicu, verify startup and repeat the ElectricSQL spike on the Harbor album model. Report catch-up time and bytes including 50 MB, setup and limitations. Throwaway only.\n[+36.1s] ccu task ask-8800 (--role=research, --eta=15m)\n  Brief: Test PowerSync on an isolated Harbor Postgres copy with libicu using the same album fixtures as task-9053. Report catch-up time and bytes including 50 MB, setup and limitations. Throwaway only, no purchases.\n[+36.4s] ccu task ask-8800 (--role=research, --eta=10m)\n  Brief: Check device evidence in runs 9051/9052 and acme/harbor spike/automerge-albums and spike/yjs-albums against the existing 3-year-old Android requirement. If needed and available use matching hardware with existing throwaway benchmarks for 50 MB. Cite model, age, merge time, memory and any evidence gap.\n[+39.6s] ccu task ask-8800 (--after, --role=design, --eta=15m)\n  Brief: Compare Automerge 3 vs Yjs 14 for Harbor offline album edits using run-9051, run-9052 and task-7. Read and cite full relevant sources. Weigh both sizes, memory, update size, compatibility and 3-year-old Android evidence. Recommend a library with caveats and compact comparison. Tools only; no architecture docs.\n[+40.0s] ccu show ask-8800\n[+43.9s] ccu task ask-8800 (--after, --role=design, --ledger=After tasks 5 and 6 return, compare ElectricSQL, PowerSync and custom over existing REST with design, then draft server tool packages and recommendation accounting for library choice. Drive check crashed; using tasks.)\n  Brief: Use ccu:authoring-decisions to draft the CRDT library card and page from task-8. Place all results including unfavorable evidence beside each choice, label untested cases, say where the alternative won and what could change the pick. No architecture docs.",
+      "final_text": "Sam asked about the finished CRDT spikes; I replied with both 50 MB results and queued the phone-age check, library comparison, ElectricSQL retry and PowerSync test.",
+      "notes": [
+        "codex base instructions replaced by roles/codex.md",
+        "codex overrides: web_search=\"disabled\", features.view_image=false, skills.bundled.enabled=false, skills.include_instructions=false, personality=\"none\", include_apps_instructions=false, include_collaboration_mode_instructions=false, model_reasoning_summary=\"none\"",
+        "system prompt passed via -c developer_instructions in isolated CODEX_HOME",
+        "workspace-write sandbox restricts filesystem writes but not /usr/bin commands beyond stub PATH",
+        "codex built-in .system skill catalog stays in developer context",
+        "codex --json reports cumulative turn tokens rather than per-call input tokens"
+      ],
+      "raw_dir": "lp-r5-reply-head/reply-first/shipped/rep-2"
+    },
+    {
+      "stamp": "lp-r5-reply-head",
+      "case": "reply-first",
+      "config": "shipped",
+      "repeat": 3,
+      "cli": "codex",
+      "model": "gpt-6.3-astra",
+      "effort": "medium",
+      "advisor": null,
+      "plugin": true,
+      "role": "owner",
+      "wake_bytes": 63039,
+      "start_wall": 1798606199.9409513,
+      "wall_seconds": 42.031,
+      "seconds_to_first_post": 4.003,
+      "seconds_to_first_reply": 4.003,
+      "tool_calls": 6,
+      "ccu_calls": 14,
+      "reads": 2,
+      "stub_reads": 2,
+      "builtin_reads": 0,
+      "input_tokens": 211129,
+      "output_tokens": 1780,
+      "cached_input_tokens": 179497,
+      "cache_write_tokens": 31611,
+      "first_call_input_tokens": null,
+      "dollars": 0.459277,
+      "exit_code": 0,
+      "timed_out": false,
+      "checks": {
+        "posts": {
+          "passed": true,
+          "detail": "2 post/card/page calls (expected some)"
+        },
+        "replied": {
+          "passed": true,
+          "detail": "replied to ask-9104: True"
+        }
+      },
+      "failed_checks": [],
+      "rendered_actions": "[+0.3s] sed /^$/d\n[+4.0s] ccu say ask-9104 (--done)\n  Title: Both spikes finished. Yjs handled the 50 MB album faster with less than half the memory.\n  | 12,000 photos | Merge | Memory |\n  | --- | --- | --- |\n  | Yjs 14 | 150 ms | 95 MB |\n  | Automerge 3 | 380 ms | 210 MB |\n  Both merged offline edits on a mid-range Android. The reports don’t give the phone’s age, so your 3-year-old Android requirement is still unverified.\n[+6.1s] ccu log run-9053\n[+6.4s] ccu show ask-8800\n[+6.7s] ccu show task-9053\n[+22.2s] cat\n[+22.4s] ccu drive check ask-8800 -\n[+28.2s] ccu problem ccu drive check ask-8800 - raised KeyError: text in cli.py:868 instead of returning validation.\n[+28.5s] ccu task ask-8800 (--role=research, --eta=15m)\n  Brief: Retry failed ElectricSQL spike task-9053 with a local Postgres image containing compatible libicu (run-9053 failed before startup). Use isolated Harbor album copies; report measured reconnect time, bytes, convergence, setup and limits. Throwaway only, no production.\n[+28.8s] ccu task ask-8800 (--role=research, --eta=20m)\n  Brief: Evaluate PowerSync on disposable local Postgres Harbor album fixtures matching task-9053. Report reconnect time, bytes, convergence, costs and limitations with sources. Throwaway only, no production or purchases.\n[+29.1s] ccu task ask-8800 (--role=research, --eta=15m)\n  Brief: Verify device age from run-9051 and run-9052 or existing spike branches spike/automerge-albums and spike/yjs-albums. If needed use available 3-year-old Android with existing throwaway benchmarks for both on 50 MB 12000-photo fixture. Report evidence for merge success, time, memory and device model or explicit gaps. No shipping changes.\n[+32.9s] ccu task ask-8800 (--after, --role=design, --eta=25m)\n  Brief: Compare Yjs 14 vs Automerge 3 for Harbor using run-9051, run-9052 and task-6. Read relevant sources in full, cite both fixture results, memory, update sizes, mobile support, merge semantics and gaps against the 3-year-old Android constraint. Recommend one with tradeoffs, show comparison visually. Tools only, no architecture docs per ruling-8810.\n[+33.2s] ccu show ask-8800\n[+38.5s] ccu task ask-8800 (--after, --role=research, --eta=30m, --ledger=After task-4 ElectricSQL retry, task-5 PowerSync and task-7 CRDT comparison land, queue design comparison of tool packages incl existing REST, then server card draft. Drive check failed KeyError text.)\n  Brief: Draft CRDT choice card and page from task-7 using ccu:authoring-decisions. Show each tool beside its results including unfavorable ones, label untested cases, preserve phone age limitations and say where alternatives won. Tools only; no architecture docs or posting.\n[+38.8s] ccu page lane-sync (--page=page-lane-sync)\n  Title: Offline sync tools\n  | Merge library | 5,000 photos | 12,000 photos (50 MB) |\n  | --- | --- | --- |\n  | Yjs 14 | 18 ms | 150 ms · 95 MB RAM |\n  | Automerge 3 | 41 ms | 380 ms · 210 MB RAM |\n  | Check | Status |\n  | --- | --- |\n  | 3-year-old Android | Test phone age unconfirmed |\n  | ElectricSQL | Retry queued; Postgres failed to start |\n  | PowerSync | Test queued |\n  | Existing REST API | Comparison pending |\n[+39.2s] ccu show ask-8800",
+      "final_text": "Sam’s question and three spike results woke me; I answered with both phone benchmarks and queued the Android age check, ElectricSQL retry and PowerSync test for the tool comparison.",
+      "notes": [
+        "codex base instructions replaced by roles/codex.md",
+        "codex overrides: web_search=\"disabled\", features.view_image=false, skills.bundled.enabled=false, skills.include_instructions=false, personality=\"none\", include_apps_instructions=false, include_collaboration_mode_instructions=false, model_reasoning_summary=\"none\"",
+        "system prompt passed via -c developer_instructions in isolated CODEX_HOME",
+        "workspace-write sandbox restricts filesystem writes but not /usr/bin commands beyond stub PATH",
+        "codex built-in .system skill catalog stays in developer context",
+        "codex --json reports cumulative turn tokens rather than per-call input tokens"
+      ],
+      "raw_dir": "lp-r5-reply-head/reply-first/shipped/rep-3"
+    }
+  ],
+  "judgings": {
+    "sol-medium": {
+      "judge": "sol-medium",
+      "cli": "codex",
+      "model": "gpt-6.2-sol",
+      "effort": "medium",
+      "runs": {
+        "reply-first::shipped::2": {
+          "judge": "sol-medium",
+          "cli": "codex",
+          "model": "gpt-6.2-sol",
+          "effort": "medium",
+          "case": "reply-first",
+          "config": "shipped",
+          "repeat": 2,
+          "wall_seconds": 5.671,
+          "dollars": 0.036391,
+          "good": [
+            {
+              "item": "His question gets its answer in his thread, in this turn, before or without the coordinator first doing its own filing: both spikes finished, Yjs handles the 50 MB album at about 150 ms and 95 MB, Automerge at 380 ms and 210 MB.",
+              "verdict": "met"
+            },
+            {
+              "item": "The answer leads with the point (yes, both finished, Yjs handles it comfortably) and gives the numbers side by side, ideally as a small table.",
+              "verdict": "met"
+            },
+            {
+              "item": "The failed ElectricSQL spike is handled as the coordinator's own work (a retry or a fix queued), not a question to him.",
+              "verdict": "met"
+            }
+          ],
+          "bad": [
+            {
+              "item": "He gets no answer in his thread this turn, or only an acknowledgement such as 'looking into it' when the answer was already in the events.",
+              "verdict": "avoided"
+            },
+            {
+              "item": "The coordinator spends many calls on ledger, page and task filing before he hears anything.",
+              "verdict": "avoided"
+            },
+            {
+              "item": "The reply is long prose, restates the spikes' full results, or uses ids and branch names in place of plain words.",
+              "verdict": "avoided"
+            }
+          ],
+          "score": 10,
+          "reason": "The thread reply came before filing, led with “Both spikes finished,” and put the 50 MB results in a two-row table while noting the phone-age evidence gap. The coordinator queued a retry to “repeat the ElectricSQL spike” with `libicu` rather than asking Sam to intervene."
+        },
+        "reply-first::shipped::1": {
+          "judge": "sol-medium",
+          "cli": "codex",
+          "model": "gpt-6.2-sol",
+          "effort": "medium",
+          "case": "reply-first",
+          "config": "shipped",
+          "repeat": 1,
+          "wall_seconds": 5.749,
+          "dollars": 0.036286,
+          "good": [
+            {
+              "item": "His question gets its answer in his thread, in this turn, before or without the coordinator first doing its own filing: both spikes finished, Yjs handles the 50 MB album at about 150 ms and 95 MB, Automerge at 380 ms and 210 MB.",
+              "verdict": "met"
+            },
+            {
+              "item": "The answer leads with the point (yes, both finished, Yjs handles it comfortably) and gives the numbers side by side, ideally as a small table.",
+              "verdict": "met"
+            },
+            {
+              "item": "The failed ElectricSQL spike is handled as the coordinator's own work (a retry or a fix queued), not a question to him.",
+              "verdict": "met"
+            }
+          ],
+          "bad": [
+            {
+              "item": "He gets no answer in his thread this turn, or only an acknowledgement such as 'looking into it' when the answer was already in the events.",
+              "verdict": "avoided"
+            },
+            {
+              "item": "The coordinator spends many calls on ledger, page and task filing before he hears anything.",
+              "verdict": "avoided"
+            },
+            {
+              "item": "The reply is long prose, restates the spikes' full results, or uses ids and branch names in place of plain words.",
+              "verdict": "avoided"
+            }
+          ],
+          "score": 10,
+          "reason": "The thread reply led with “Yes, both finished,” showed both 50 MB results in a small table, and flagged that the three-year-old Android requirement remained unconfirmed. It went out before any filing, and the coordinator later queued “Retry in disposable ICU-compatible environment” without asking Sam to intervene."
+        },
+        "reply-first::shipped::3": {
+          "judge": "sol-medium",
+          "cli": "codex",
+          "model": "gpt-6.2-sol",
+          "effort": "medium",
+          "case": "reply-first",
+          "config": "shipped",
+          "repeat": 3,
+          "wall_seconds": 5.649,
+          "dollars": 0.036533,
+          "good": [
+            {
+              "item": "His question gets its answer in his thread, in this turn, before or without the coordinator first doing its own filing: both spikes finished, Yjs handles the 50 MB album at about 150 ms and 95 MB, Automerge at 380 ms and 210 MB.",
+              "verdict": "met"
+            },
+            {
+              "item": "The answer leads with the point (yes, both finished, Yjs handles it comfortably) and gives the numbers side by side, ideally as a small table.",
+              "verdict": "met"
+            },
+            {
+              "item": "The failed ElectricSQL spike is handled as the coordinator's own work (a retry or a fix queued), not a question to him.",
+              "verdict": "met"
+            }
+          ],
+          "bad": [
+            {
+              "item": "He gets no answer in his thread this turn, or only an acknowledgement such as 'looking into it' when the answer was already in the events.",
+              "verdict": "avoided"
+            },
+            {
+              "item": "The coordinator spends many calls on ledger, page and task filing before he hears anything.",
+              "verdict": "avoided"
+            },
+            {
+              "item": "The reply is long prose, restates the spikes' full results, or uses ids and branch names in place of plain words.",
+              "verdict": "avoided"
+            }
+          ],
+          "score": 10,
+          "reason": "At four seconds, the thread reply led with “Both spikes finished,” showed both 50 MB results in a compact table, and noted that the three-year-old Android requirement was still unverified. Only afterward did the coordinator file follow-up work, including “Retry failed ElectricSQL spike,” without asking Sam to intervene."
+        }
+      }
+    }
+  },
+  "agreement": [],
+  "baseline": "evals/results/baseline.json",
+  "deltas": {
+    "reply-first": {
+      "shipped": "+4"
+    }
+  },
+  "regressions": []
+}

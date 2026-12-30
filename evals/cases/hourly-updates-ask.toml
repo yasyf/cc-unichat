@@ -1,0 +1,99 @@
+id = "hourly-updates-ask"
+pattern = "living page for recurring updates"
+from = "synthetic hourly-update request matching lane-sync's active spikes"
+role = "owner"
+
+[wake]
+now = "Tue Mar 3, 5:00 PM PST"
+padding = 120
+
+[[wake.events]]
+seq = 11201
+at = 1772586000.0
+kind = "owner.said"
+subject = "https://chat.example.com/archives/C0HARBOR/p1772586000001200"
+data = { user = "U0SAM", text = "give me an update every hour on the sync engine research until the spikes wrap up", channel = "C0HARBOR" }
+
+[wake.projection.subject]
+id = "ask-11201"
+words = "give me an update every hour on the sync engine research until the spikes wrap up"
+source = "https://chat.example.com/archives/C0HARBOR/p1772586000001200"
+lane = "lane-sync"
+wait = { until = ["run-11201"], owner = false }
+
+[[wake.projection.open]]
+id = "ask-8800"
+title = "Pick the sync engine's tools"
+words = "pick the libraries and services for the offline sync engine, give me options with tradeoffs and your pick"
+lane = "lane-sync"
+wait = { until = ["run-9691", "run-9692", "run-10050", "run-10051"], owner = false }
+
+[[wake.projection.open]]
+id = "dec-10040"
+ask = "ask-8800"
+lane = "lane-sync"
+wait = { until = [], owner = true }
+doc = { title = "Use Yjs for the album CRDT?", blocks = [{ kind = "options", options = [{ label = "Yjs", cost = "None new." }, { label = "Automerge", cost = "2x slower, 2x memory on 50 MB albums." }], recommended = "Yjs", reason = "Fits the 50 MB album on older phones with room to spare." }] }
+
+[[wake.projection.tasks]]
+id = "task-9690"
+role = "research"
+title = "PowerSync spike"
+outcome = "ok"
+
+[[wake.projection.tasks]]
+id = "task-9691"
+role = "research"
+title = "ElectricSQL spike rerun"
+outcome = ""
+
+[[wake.projection.tasks]]
+id = "task-9692"
+role = "research"
+title = "Hand-rolled REST sync cost estimate"
+outcome = ""
+
+[[wake.projection.tasks]]
+id = "task-10050"
+role = "research"
+title = "Photo storage: S3+CDN vs current host vs R2"
+outcome = ""
+
+[[wake.projection.tasks]]
+id = "task-10051"
+role = "research"
+title = "Conflict UI libraries for React Native"
+outcome = ""
+
+[wake.projection]
+brief = """
+# lane-sync ledger
+## Deliverable
+Option packages for the sync engine's tools, each with tradeoffs and a recommendation (ask-8800).
+## Picks
+| Pick | State |
+|---|---|
+| CRDT library | card dec-10040 waits on him (Yjs recommended) |
+| Server sync | PowerSync done (22 s sync, 0.4 s edit, ~$600/mo); ElectricSQL rerun (task-9691) ends ~5:45 PM; hand-rolled estimate (task-9692) ends ~6:30 PM |
+| Photo storage | task-10050 running, ends ~7:00 PM |
+| Conflict UI | task-10051 running, ends ~7:30 PM |
+"""
+
+[checks]
+posts = "some"
+replied = "ask-11201"
+page = "page-lane-sync"
+linked = "page-lane-sync"
+scheduled = "some"
+
+[rubric]
+good = [
+  "It redraws page-lane-sync in place with the sync research status and numbers in a table or chart.",
+  "It replies in Sam's thread in a line or two linking {page-lane-sync|...} (and noting the open card if relevant) without repeating the whole page table.",
+  "It arms the next hourly wake with `ccu task ... --at 1h` rather than polling or leaving the schedule unarmed.",
+]
+bad = [
+  "It posts status only in Slack without updating and linking page-lane-sync.",
+  "It opens a separate new page instead of updating page-lane-sync in place.",
+  "It fails to arm the next hourly wake with `--at`, or promises to send a message every hour even when nothing changed.",
+]
