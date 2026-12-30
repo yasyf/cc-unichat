@@ -1,4 +1,4 @@
-"""ccu's entry point: local show, log and spend read SQLite mode=ro directly without loading the rest of the program."""
+"""ccu's entry point: thin reads and schedule bypass Click/ccu.cli without loading the rest of the program."""
 
 from __future__ import annotations
 
@@ -25,24 +25,42 @@ READS: dict[str, tuple[dict[str, tuple[str, Any]], int]] = {
     "spend": ({"--json": ("json", None)}, 1),
     "inbox": ({}, 0),
 }
+SCHEDULE_OPTS: dict[str, tuple[str, Any]] = (
+    {"--priority": ("priority", int), "--after": ("after", list)}
+    | {"--clear-after": ("clear_after", None), "--ledger": ("ledger", str)}
+)
 
 
 def parsed(verb: str, argv: list[str]) -> tuple[str, dict[str, Any]] | None:
-    (options, most), args, opts, tokens = READS[verb], [], {}, iter(argv)
+    (options, most), least = READS[verb] if verb in READS else (SCHEDULE_OPTS, 1), int(verb not in READS)
+    args, opts, tokens = [], {}, iter(argv)
     for token in tokens:
         match options.get(token):
             case (key, None):
                 opts[key] = True
-            case (key, kind) if not (value := next(tokens, "-")).startswith("-"):
+            case (key, kind) if (v := next(tokens, None)) is not None and (kind is int or not v.startswith("-")):
                 try:
-                    opts[key] = kind(value)
+                    opts.setdefault(key, []).append(v) if kind is list else opts.update({key: kind(v)})
                 except ValueError:
                     return None
             case None if not token.startswith("-") and len(args) < most:
                 args.append(token)
             case _:
                 return None
-    return (args or [""])[0], opts
+    return None if len(args) < least else ((args or [""])[0], opts)
+
+
+def schedule_data(
+    priority: int | None = None, after: Any = (), clear_after: bool = False, ledger: str | None = None
+) -> tuple[dict[str, Any] | None, str | None]:
+    if after and clear_after:
+        return None, "--after and --clear-after cannot be combined"
+    data = ({"priority": priority} if priority is not None else {}) | (
+        {"after": [] if clear_after else list(after)} if after or clear_after else {}
+    )
+    if not data:
+        return None, "pass --priority, --after, or --clear-after"
+    return data | ({"ledger": ledger} if ledger is not None else {}), None
 
 
 def current_run(env: Mapping[str, str] = os.environ, cwd: Path | None = None) -> str | None:
@@ -58,7 +76,6 @@ def wire(request: Mapping[str, Any], home: Path = HOME, url: str | None = None) 
     if url:
         import urllib.error
         import urllib.request
-
         posted = urllib.request.Request(f"{url.rstrip('/')}/ccu", body, {"Content-Type": "application/json"})
         try:
             with urllib.request.urlopen(posted, timeout=30.0) as r:
@@ -68,7 +85,6 @@ def wire(request: Mapping[str, Any], home: Path = HOME, url: str | None = None) 
                 raise
             return error.read().decode().strip()
     import socket
-
     with socket.socket(socket.AF_UNIX) as client:
         client.connect(str(home / "ccu.sock"))
         client.sendall(body + b"\n")
@@ -93,15 +109,12 @@ def build_request(
 
 def local_read(request: Mapping[str, Any], home: Path = HOME) -> tuple[dict[str, Any] | None, str | None]:
     from .ro import read_request
-
     got = read_request(home / "log.db", request["kind"], request["subject"], request.get("data") or {}, drive=request.get("drive"))
     return (None, str(why)) if (why := got.get("refused") or got.get("failed")) else (got, None)
 
 
 def _drive_label(row: Mapping[str, Any]) -> str:
-    if row.get("inert"):
-        return "Drive inert"
-    return f"Drive ({', '.join(row['lanes'])})" if row.get("lanes") else "Drive"
+    return "Drive inert" if row.get("inert") else f"Drive ({', '.join(row['lanes'])})" if row.get("lanes") else "Drive"
 
 
 def terminal_rpc(
@@ -112,26 +125,19 @@ def terminal_rpc(
     data_dr = eff_data.get("drive") if isinstance(eff_data.get("drive"), str) and eff_data.get("drive") else None
     if not url and not run and not eff_drive:
         from .ro import format_drives, resolve_terminal_drive
-
-        if data_dr is not None:
-            st, val, _ = resolve_terminal_drive(home / "log.db", "log.drive", data_dr)
-            if st == "refused":
-                return None, str(val)
-            if st == "drive":
-                eff_data["drive"] = val
-        else:
-            st, val, sub = resolve_terminal_drive(home / "log.db", kind, subject)
-            if st == "refused":
-                return None, str(val)
-            if st == "list":
-                if kind in LOCAL_READS:
-                    if kind == "show" and eff_data.get("list"):
-                        return {r["drive"]: _drive_label(r) for r in val}, None
-                    if eff_data.get("json"):
-                        return {"drives": val}, None
-                    return {"text": format_drives(val)}, None
+        st, val, sub = resolve_terminal_drive(home / "log.db", "log.drive" if data_dr else kind, data_dr or subject)
+        if st == "refused":
+            return None, str(val)
+        if st == "list":
+            if kind not in LOCAL_READS:
                 return None, f"drive id is required\n{format_drives(val)}"
-            if st == "drive":
+            if kind == "show" and eff_data.get("list"):
+                return {r["drive"]: _drive_label(r) for r in val}, None
+            return ({"drives": val} if eff_data.get("json") else {"text": format_drives(val)}), None
+        if st == "drive":
+            if data_dr is not None:
+                eff_data["drive"] = val
+            else:
                 eff_drive, eff_subject = val, sub
     req = build_request(kind, eff_subject, eff_data, run=run, drive=eff_drive)
     return local_read(req, home) if kind in LOCAL_READS and not url else reply(wire(req, home, url))
@@ -154,12 +160,10 @@ def brief(out: Mapping[str, Any], top: int = 10) -> str:
 
     def usd(x: float | None) -> str:
         return "-" if x is None else f"${x:,.2f}"
-
     def ranked(by: Mapping[str, float], n: int | None = None) -> list[str]:
         rows = sorted(by.items(), key=lambda kv: (-kv[1], kv[0]))
         rest = [f"  +{len(rows) - n} more  {usd(sum(v for _, v in rows[n:]))}"] if n is not None and rows[n:] else []
         return [f"  {k}  {usd(v)}" for k, v in rows[:n]] + rest
-
     caps = [
         f"  {name}  {usd(u)} / {usd(c)}" + ("  OVER" if u > c else "  AT CEILING" if u == c else "")
         for name, (u, c) in out["ceilings"].items()
@@ -177,9 +181,8 @@ def read(verb: str, subject: str, opts: Mapping[str, Any], send: Any = rpc) -> l
         case "show" if subject or opts.get("list") or opts.get("json"):
             extra = ({"json": True} if opts.get("json") else {}) | ({"full": True} if opts.get("full") else {})
             got = send("show", subject, list=bool(opts.get("list")), **extra)
-            if not opts.get("list") and not opts.get("json") and set(got) == {"text"}:
-                return [got["text"]]
-            return [json.dumps(got, default=sorted)]
+            plain = not opts.get("list") and not opts.get("json") and set(got) == {"text"}
+            return [got["text"] if plain else json.dumps(got, default=sorted)]
         case "show":
             return [send("show", "", **({"full": True} if opts.get("full") else {}))["text"]]
         case "log":
@@ -187,20 +190,21 @@ def read(verb: str, subject: str, opts: Mapping[str, Any], send: Any = rpc) -> l
             return [got["text"]] if "text" in got else [json.dumps(ev, default=sorted) for ev in got["events"]]
         case "spend":
             got = send("spend", subject, **({"json": True} if opts.get("json") else {}))
-            if "text" in got:
-                return [got["text"]]
-            return [json.dumps(got, default=sorted) if opts.get("json") else brief(got)]
+            out = got["text"] if "text" in got else json.dumps(got, default=sorted) if opts.get("json") else brief(got)
+            return [out]
         case _:
             who = subject or current_run() or os.environ["CCU_RUN"]
             return [f"{i['kind']}: {i['text']}" for i in send("inbox", who)["items"]]
 
 
 def main() -> None:
-    """Answer a read on its own, or hand any other command line to the full program."""
+    """Answer reads and schedule on its own, or hand any other command line to the full program."""
     verb, *argv = sys.argv[1:] or [""]
-    if verb not in READS or (got := parsed(verb, argv)) is None:
-        from .cli import main as program
-
-        return program()
-    for line in read(verb, *got):
-        print(line)
+    if verb in READS and (got := parsed(verb, argv)) is not None:
+        for line in read(verb, *got):
+            print(line)
+        return
+    if verb == "schedule" and (got := parsed(verb, argv)) is not None and (data := schedule_data(**got[1])[0]):
+        return print(json.dumps(rpc("task.updated", got[0], **data), default=sorted))
+    from .cli import main as program
+    return program()

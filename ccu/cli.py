@@ -668,13 +668,10 @@ def task(ask: str, brief: str, **kw: Any) -> None:
 @click.option("--ledger", metavar="LINE", help="Append one line to the lane's ledger.")
 def schedule(task: str, priority: int | None, after: tuple[str, ...], clear_after: bool, ledger: str | None) -> None:
     """Reprioritize or update dependencies of an open task without interrupting running work."""
-    if after and clear_after:
-        raise click.UsageError("--after and --clear-after cannot be combined")
-    data: dict[str, Any] = {"priority": priority} if priority is not None else {}
-    data |= {"after": [] if clear_after else list(after)} if after or clear_after else {}
-    if not data:
-        raise click.UsageError("pass --priority, --after, or --clear-after")
-    send("task.updated", task, **data, **({"ledger": ledger} if ledger is not None else {}))
+    data, err = ccu.schedule_data(priority, after, clear_after, ledger)
+    if err is not None:
+        raise click.UsageError(err)
+    send("task.updated", task, **(data or {}))
 
 
 @main.command()
