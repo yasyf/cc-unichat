@@ -329,3 +329,28 @@ def test_sourced_decision_page_passes_and_unsourced_is_refused_before_send(
         assert chk.exit_code == 2 and expected in chk.output
         assert snd.exit_code == 2 and expected in snd.output
 
+
+def test_lint_allows_interactive_arch_and_explicit_no_applet_while_preserving_custom_checks() -> None:
+    prose = {"title": CARD["title"], "blocks": [{"kind": "text", "text": "Only one path applies here."}]}
+    arch = {
+        "arch": 1,
+        "name": "flow",
+        "title": "Upload flow",
+        "nodes": [
+            {"id": "a", "kind": "worker", "name": "Phone", "role": "sends"},
+            {"id": "b", "kind": "store", "name": "Queue", "role": "holds", "medium": "disk"},
+        ],
+        "edges": [{"from": "a", "to": "b", "label": "upload"}],
+        "stories": [
+            {"id": "s1", "label": "Today", "steps": [{"from": "a", "to": "b", "say": "Waits"}]},
+            {"id": "s2", "label": "Early", "steps": [{"from": "a", "to": "b", "say": "Shows now"}]},
+        ],
+    }
+    assert lint.check(CARD, {"title": CARD["title"], "blocks": [{"kind": "diagram", "arch": arch}]}) == []
+    assert any("interactive applet" in p for p in lint.check(CARD, {"title": CARD["title"], "blocks": [{"kind": "diagram", "fold": True, "arch": arch}]}))
+    assert any("--no-applet" in p for p in lint.check(CARD, prose))
+    assert any("--no-applet" in p for p in lint.check(CARD, prose, no_applet="  "))
+    assert lint.check(CARD, prose, no_applet="Binary policy signoff") == []
+    bad_custom = {"title": CARD["title"], "blocks": [{"kind": "custom", "html": "<p>Static</p>", "code": "  "}]}
+    errs = lint.check(CARD, bad_custom)
+    assert any("interactive applet" in p for p in errs) and any("must be every card label" in p for p in errs)

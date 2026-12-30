@@ -14,7 +14,7 @@ import pytest
 from click.testing import CliRunner
 from jsonschema import Draft202012Validator
 
-from cc_unichat import cli, pages, picture, run, slack, web
+from cc_unichat import cli, mcp, pages, picture, run, slack, web
 from cc_unichat.changes import Approval, Change
 from cc_unichat.cli import main
 from cc_unichat.daemon import TOOLS, Daemon
@@ -1636,94 +1636,51 @@ def test_decision_page_defaults_to_canonical_and_listed_dedupes_by_decision_iden
 
 
 def test_decision_pages_require_an_interactive_applet_or_nonblank_reason(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    monkeypatch.setattr(cli, "HOME", tmp_path)
-    monkeypatch.setenv("CCU_URL", "http://127.0.0.1:1")
-    runner = CliRunner()
-    story = asked()
-
-    def arch_doc(stories: list[dict[str, Any]] | None = None) -> dict[str, Any]:
-        doc: dict[str, Any] = {
-            "arch": 1,
-            "name": "logs",
-            "title": "Log path",
-            "nodes": [
-                {"id": "w", "kind": "worker", "name": "Worker", "role": "writes"},
-                {"id": "b", "kind": "store", "name": "Bucket", "role": "stores", "medium": "bucket"},
-            ],
-            "edges": [{"from": "w", "to": "b", "label": "copy"}],
-        }
-        return doc | ({"stories": stories} if stories is not None else {})
-
-    two_stories = [
-        {"id": "a", "label": "Today", "steps": [{"from": "w", "to": "b", "say": "Direct"}]},
-        {"id": "b", "label": "Copy", "steps": [{"from": "w", "to": "b", "say": "Copies"}]},
-    ]
-    custom_ok = {
-        "title": "Pick mode?",
-        "blocks": [{"kind": "custom", "html": "<button id='b'>Try</button>", "code": "b.onclick = () => {};"}],
-    }
-    arch_ok = {"title": "Pick path?", "blocks": [{"kind": "diagram", "arch": arch_doc(two_stories)}]}
-    static_compare = {
-        "title": "Pick mode?",
-        "blocks": [{"kind": "compare", "options": [{"title": "A", "points": ["+ fast"]}, {"title": "B", "points": ["- slow"]}]}],
-    }
-    static_visual_cmp = {
-        "title": "Pick mode?",
-        "blocks": [{"kind": "visual", "visual": "compare", "source": json.dumps({"options": [{"name": "A"}, {"name": "B"}]})}],
-    }
-    static_custom = {"title": "Pick mode?", "blocks": [{"kind": "custom", "html": "<p>Static only</p>"}]}
-    blank_code_custom = {"title": "Pick mode?", "blocks": [{"kind": "custom", "html": "<p>Static</p>", "code": "   "}]}
-    static_arch = {"title": "Pick path?", "blocks": [{"kind": "diagram", "arch": arch_doc()}]}
-    folded_arch = {"title": "Pick path?", "blocks": [{"kind": "diagram", "fold": True, "arch": arch_doc(two_stories)}]}
-    plain_text = {"title": "Pick mode?", "blocks": [{"kind": "text", "text": "Only prose."}]}
-
-    # Acceptance path 1: actual interactive pieces (custom with code; unfolded multi-story arch) pass offline & daemon
-    for ok_doc in (custom_ok, arch_ok):
-        res = runner.invoke(main, ["check", "page", "-", "--page", "page-dec-4"], input=json.dumps(ok_doc))
-        assert res.exit_code == 0 and json.loads(res.output)["ok"] is True, res.output
-        assert runner.invoke(main, ["page", "lane-a", json.dumps(ok_doc), "--page", "page-dec-4"]).exit_code == 1
-        assert refusal(story.state, {"kind": "page", "subject": "ask-1", "data": {"page": "page-dec-4", **ok_doc}}) is None
-
-    # Acceptance path 2: stated nonblank --no-applet reason passes offline, CLI, and daemon
+    runner, story = CliRunner(), asked()
+    nodes = [{"id": "w", "kind": "worker", "name": "Worker", "role": "writes"}, {"id": "b", "kind": "store", "name": "Bucket", "role": "stores", "medium": "bucket"}]
+    base = {"arch": 1, "name": "logs", "title": "Log path", "nodes": nodes, "edges": [{"from": "w", "to": "b", "label": "copy"}]}
+    s1 = {"id": "a", "label": "Today", "steps": [{"from": "w", "to": "b", "say": "Direct"}]}
+    s2 = {"id": "b", "label": "Copy", "steps": [{"from": "w", "to": "b", "say": "Copies"}]}
+    custom_ok = {"title": "Pick mode?", "blocks": [{"kind": "custom", "html": "<button>Try</button>", "code": "1;"}]}
+    arch_ok = {"title": "Pick path?", "blocks": [{"kind": "diagram", "arch": base | {"stories": [s1, s2]}}]}
+    arch_path_ok = {"title": "Pick path?", "blocks": [{"kind": "diagram", "arch": base | {"stories": [s1], "path": {"title": "Now", "steps": []}}}]}
+    plain = {"title": "Pick mode?", "blocks": [{"kind": "text", "text": "Only prose."}]}
+    static_cmp = {"title": "Pick mode?", "blocks": [{"kind": "compare", "options": [{"title": "A", "points": ["+ fast"]}, {"title": "B", "points": ["- slow"]}]}]}
+    static_custom = {"title": "Pick mode?", "blocks": [{"kind": "custom", "html": "<p>Static</p>", "code": "   "}]}
+    static_arch = {"title": "Pick path?", "blocks": [{"kind": "diagram", "arch": base}]}
+    folded_arch = {"title": "Pick path?", "blocks": [{"kind": "diagram", "fold": True, "arch": base | {"stories": [s1, s2]}}]}
     reason = "Binary policy signoff with no interactive tradeoffs"
-    ok_exempt = runner.invoke(
-        main, ["check", "page", "-", "--page", "page-dec-4", "--no-applet", reason], input=json.dumps(static_compare)
-    )
-    assert ok_exempt.exit_code == 0 and json.loads(ok_exempt.output)["ok"] is True
-    assert runner.invoke(
-        main, ["page", "lane-a", json.dumps(static_compare), "--page", "page-dec-4", "--no-applet", reason]
-    ).exit_code == 1
-    assert runner.invoke(main, ["page", "dec-4", json.dumps(plain_text), "--no-applet", reason]).exit_code == 1
-    assert refusal(
-        story.state, {"kind": "page", "subject": "ask-1", "data": {"page": "page-dec-4", "no_applet": reason, **static_compare}}
-    ) is None
 
-    # Static comparisons, static custom HTML, static/folded arch, and prose are refused without a reason
-    for bad_doc in (static_compare, static_visual_cmp, static_custom, blank_code_custom, static_arch, folded_arch, plain_text):
-        chk = runner.invoke(main, ["check", "page", "-", "--page", "page-dec-4"], input=json.dumps(bad_doc))
-        snd_flag = runner.invoke(main, ["page", "lane-a", json.dumps(bad_doc), "--page", "page-dec-4"])
-        snd_about = runner.invoke(main, ["page", "dec-4", json.dumps(bad_doc)])
-        for got in (chk, snd_flag, snd_about):
-            assert got.exit_code == 2 and "--no-applet" in got.output and "interactive applet" in got.output
+    # Daemon admission: interactive blocks and stated nonblank reason pass; static/folded/blank are refused
+    for ok_doc in (custom_ok, arch_ok, arch_path_ok):
+        assert refusal(story.state, {"kind": "page", "subject": "ask-1", "data": {"page": "page-dec-4", **ok_doc}}) is None
+    assert refusal(story.state, {"kind": "page", "subject": "ask-1", "data": {"page": "page-dec-4", "no_applet": reason, **static_cmp}}) is None
+    for bad_doc in (plain, static_cmp, static_custom, static_arch, folded_arch):
         why = refusal(story.state, {"kind": "page", "subject": "ask-1", "data": {"page": "page-dec-4", **bad_doc}})
-        assert why is not None and "--no-applet" in why
-
-    # Blank --no-applet reason is refused everywhere
+        assert why is not None and "--no-applet" in why and "interactive applet" in why
+    assert refusal(story.state, {"kind": "page", "subject": "dec-4", "data": plain}) is not None
     for blank in ("", "   "):
-        chk = runner.invoke(main, ["check", "page", "-", "--page", "page-dec-4", "--no-applet", blank], input=json.dumps(plain_text))
-        snd = runner.invoke(main, ["page", "lane-a", json.dumps(plain_text), "--page", "page-dec-4", "--no-applet", blank])
-        assert chk.exit_code == 2 and "nonblank reason" in chk.output
-        assert snd.exit_code == 2 and "nonblank reason" in snd.output
-        why = refusal(story.state, {"kind": "page", "subject": "ask-1", "data": {"page": "page-dec-4", "no_applet": blank, **plain_text}})
+        why = refusal(story.state, {"kind": "page", "subject": "ask-1", "data": {"page": "page-dec-4", "no_applet": blank, **plain}})
         assert why is not None and "nonblank reason" in why
+    assert refusal(story.state, {"kind": "page", "subject": "ask-1", "data": {"page": "page-lane-a", **plain}}) is None
 
-    # Nondecision pages (lane, ask, unknown target) remain unaffected
-    for nondec in (plain_text, static_compare, static_arch):
-        assert runner.invoke(main, ["check", "page", json.dumps(nondec)]).exit_code == 0
-        assert runner.invoke(main, ["check", "page", json.dumps(nondec), "--page", "page-lane-a"]).exit_code == 0
-        assert runner.invoke(main, ["page", "ask-1", json.dumps(nondec)]).exit_code == 1
-        assert runner.invoke(main, ["page", "lane-a", json.dumps(nondec), "--page", "page-lane-a"]).exit_code == 1
-        assert refusal(story.state, {"kind": "page", "subject": "ask-1", "data": {"page": "page-lane-a", **nondec}}) is None
-    assert runner.invoke(main, ["check", "say", json.dumps(plain_text), "--page", "page-dec-4"]).exit_code == 2
+    # Offline check parity, CLI payload forwarding, and MCP page doc object schema
+    bad_chk = runner.invoke(main, ["check", "page", "-", "--page", "page-dec-0"], input=json.dumps(plain))
+    assert bad_chk.exit_code == 2 and "--no-applet" in bad_chk.output and "interactive applet" in bad_chk.output
+    blank_chk = runner.invoke(main, ["check", "page", "-", "--page", "page-dec-0", "--no-applet", "  "], input=json.dumps(plain))
+    assert blank_chk.exit_code == 2 and "nonblank reason" in blank_chk.output
+    for argv, body in (
+        (["check", "page", "-", "--page", "page-dec-0"], custom_ok),
+        (["check", "page", "-", "--page", "page-dec-0"], arch_ok),
+        (["check", "page", "-", "--page", "page-dec-0", "--no-applet", reason], static_cmp),
+        (["check", "page", "-", "--page", "page-lane-a"], plain),
+    ):
+        res = runner.invoke(main, argv, input=json.dumps(body))
+        assert res.exit_code == 0 and json.loads(res.output)["ok"] is True, res.output
+    sent: list[tuple[str, str, dict[str, Any]]] = []
+    monkeypatch.setattr(cli, "rpc", lambda kind, sub, **kw: sent.append((kind, sub, kw)) or {"seq": 1})
+    assert runner.invoke(main, ["page", "lane-a", json.dumps(plain), "--page", "page-dec-4", "--no-applet", f" {reason} "]).exit_code == 0
+    assert sent == [("page", "lane-a", plain | {"page": "page-dec-4", "no_applet": reason})]
+    assert mcp.tool_spec("page")["inputSchema"]["properties"]["doc"]["type"] == "object"

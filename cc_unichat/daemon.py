@@ -113,11 +113,7 @@ def prepare(
                 doc.check_options(raw, reasons=True)
             except doc.DocError as error:
                 return str(error)
-    if kind == "page" and (
-        why := pages.live_list_error(data)
-        or reduce.RULES["page"](subjects, subject, data)
-        or pages.decision_applet_error(data, about=subject, page=data.get("page"), no_applet=data.get("no_applet"), subjects=subjects)
-    ):
+    if kind == "page" and (why := pages.live_list_error(data)):
         return why
     if kind == "change.reported":
         return data if (why := changes.report_refusal(state, *normalize_change(subject, data))) is None else why
@@ -142,7 +138,9 @@ def prepare(
         except drive.DriveError as error:
             return str(error)
         return {k: v for k, v in data.items() if k in ("run", "ledger") and v is not None} | {"plan": plan}
-    return why if (rule := reduce.RULES.get(kind)) and (why := rule(subjects, subject, data)) is not None else data
+    if (rule := reduce.RULES.get(kind)) and (why := rule(subjects, subject, data)) is not None:
+        return why
+    return (kind == "page" and pages.decision_applet_error(data, data.get("page") or subject)) or data
 
 
 async def draw_visuals(raw: Mapping[str, Any]) -> list[str]:

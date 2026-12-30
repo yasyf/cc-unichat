@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import argparse
 import json
 import re
 import sys
@@ -253,7 +254,26 @@ def applet_problems(applet: dict[str, Json], labels: list[str]) -> Iterator[str]
         yield f"applet's top level runs {parsed.top}; put its controls first and one aria-live result directly after"
 
 
-def check(card: dict[str, Json], page: dict[str, Json]) -> list[str]:
+def applet_error(page: Mapping[str, Any], no_applet: Any = None) -> str | None:
+    if isinstance(no_applet, str) and no_applet.strip():
+        return None
+    for b in page.get("blocks") or ():
+        if not isinstance(b, Mapping):
+            continue
+        if b.get("kind") == "custom" and isinstance(code := b.get("code"), str) and code.strip():
+            return None
+        arch = None if b.get("fold") or b.get("kind") != "diagram" else b.get("arch")
+        st = arch.get("stories") if isinstance(arch, Mapping) else None
+        if isinstance(st, list | tuple) and (len(st) >= 2 or (len(st) == 1 and isinstance(arch.get("path"), Mapping))):
+            return None
+    return (
+        "decision pages require an interactive applet (a custom block with nonblank code, or an unfolded arch "
+        "diagram with multiple stories; static compare/before_after/tables do not count), or pass --no-applet "
+        "REASON with a nonblank reason why none applies"
+    )
+
+
+def check(card: dict[str, Json], page: dict[str, Json], *, no_applet: str | None = None) -> list[str]:
     picks = [b for b in card.get("blocks", []) if b.get("kind") == "options"]
     if len(picks) != 1:
         return ["card needs exactly one options block"]
@@ -269,9 +289,9 @@ def check(card: dict[str, Json], page: dict[str, Json]) -> list[str]:
     for compare in (b for b in blocks if b.get("kind") == "compare"):
         if (titles := [o.get("title") for o in compare.get("options", [])]) != labels:
             problems.append(f"compare titles {titles} must be the card labels, in card order")
-    if not (applets := [b for b in blocks if b.get("kind") == "custom"]):
-        problems.append("page needs a custom applet that lets him try each option")
-    problems += [p for applet in applets for p in applet_problems(applet, labels)]
+    if err := applet_error(page, no_applet):
+        problems.append(err)
+    problems += [p for b in blocks if b.get("kind") == "custom" for p in applet_problems(b, labels)]
     problems += number_audit(page)[1]
     seen: dict[str, str] = {}
     for where, doc in (("card", card), ("page", page)):
@@ -288,4 +308,8 @@ def check(card: dict[str, Json], page: dict[str, Json]) -> list[str]:
 
 
 if __name__ == "__main__":
-    sys.exit("\n".join(check(*(json.loads(Path(p).read_text()) for p in sys.argv[1:3]))) or None)
+    ap = argparse.ArgumentParser()
+    ap.add_argument("files", nargs=2, type=Path)
+    ap.add_argument("--no-applet")
+    ns = ap.parse_args()
+    sys.exit("\n".join(check(*(json.loads(f.read_text()) for f in ns.files), no_applet=ns.no_applet)) or None)
