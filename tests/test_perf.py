@@ -196,23 +196,36 @@ def test_delivery_accept_enforces_reply_median_and_p99_while_reporting_max() -> 
     base: dict[str, float] = {
         **dict.fromkeys(delivery.RESPONSE_METRICS, 2.0),
         **dict.fromkeys(delivery.ZERO_METRICS, 0.0),
+        "response misses": 0.0,
         "search count": 10.0, "search median ms": 2.8, "search max ms": 18.4, "search misses": 0.0,
         "burst scheduled": 600.0, "burst measured": 600.0,
         "sustained scheduled": 30.0, "sustained measured": 30.0, "restart ms": 7042.6,
     }
     cand = lambda **over: {"events": 820003, "build": "c", "metrics": base | over, "errors": {}}
 
-    rare = cand(**{"response median ms": 0.7, "response p99 ms": 2.5, "sustained max ms": 171.6, "response max ms": 171.6})
+    rare = cand(**{
+        "response median ms": 0.7, "response p99 ms": 2.5, "sustained max ms": 171.6,
+        "response max ms": 171.6, "response misses": 5.0,
+    })
     rows, failures = delivery.accept(rare, search_median=True)
     assert failures == [] and delivery.accept(rare)[1] == []
     assert any("sustained max ms" in r and "171.6" in r and "reported" in r for r in rows)
     assert any("response max ms" in r and "171.6" in r and "reported" in r for r in rows)
+    assert any("response misses" in r and "5.0" in r and "reported" in r for r in rows)
 
-    assert delivery.accept(cand(**{"response median ms": 100.0, "response p99 ms": 100.0}))[1] == []
+    assert delivery.accept(cand(**{
+        "pre-restart median ms": 100.0, "redelivery median ms": 100.0,
+        "response median ms": 100.0, "response p99 ms": 100.0, "response misses": 120.0,
+    }))[1] == []
     assert delivery.accept(cand(**{"response median ms": 0.7, "response p99 ms": 100.1}))[1] == ["response p99 ms: 100.1 ms > 100.0 ms"]
     assert delivery.accept(cand(**{"response median ms": 100.1, "response p99 ms": 50.0}))[1] == ["response median ms: 100.1 ms > 100.0 ms"]
-    assert delivery.accept(cand(**{"sustained median ms": 100.1}))[1] == ["sustained median ms: 100.1 ms > 100.0 ms"]
+    for phase in ("burst median ms", "pre-restart median ms", "redelivery median ms", "sustained median ms"):
+        assert delivery.accept(cand(**{phase: 100.1}))[1] == [f"{phase}: 100.1 ms > 100.0 ms"]
     assert delivery.accept(cand(**{"lost effects": 1.0}))[1] == ["lost effects: 1 != 0"]
-    for drop in ("response max ms", "response p99 ms"):
+    for drop in (
+        "pre-restart median ms", "redelivery median ms", "response max ms", "response p99 ms", "response misses",
+    ):
         trimmed = rare | {"metrics": {k: v for k, v in rare["metrics"].items() if k != drop}}
         assert delivery.accept(trimmed, search_median=True)[1] == [f"{drop}: missing"]
+    cmp_rows, regressed = delivery.compare(rare, cand(**{"response misses": 120.0}))
+    assert regressed == [] and not any("response misses" in r and "over 100 ms" in r for r in cmp_rows)

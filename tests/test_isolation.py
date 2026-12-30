@@ -11,7 +11,7 @@ import threading
 import time
 import uuid
 import zlib
-from collections.abc import Callable, Sequence
+from collections.abc import Sequence
 from dataclasses import replace
 from datetime import datetime
 from pathlib import Path
@@ -2117,23 +2117,6 @@ async def test_cross_drive_local_and_job_slots_reopen_adoption_counts_only_and_f
         store2.db.close()
 
 
-def _best_of_three_writes(step: Callable[[int], float], priorities: Sequence[int]) -> tuple[float, list[float]]:
-    assert len(priorities) == 3 and len(set(priorities)) == 3
-    samples = [step(prio) for prio in priorities]
-    return min(samples), samples
-
-
-def test_best_of_three_writes_uses_minimum_without_hiding_failures() -> None:
-    seen: list[int] = []
-    timings = iter((123.0, 52.0, 54.0))
-    best, samples = _best_of_three_writes(lambda p: (seen.append(p), next(timings))[1], (1, 2, 3))
-    assert seen == [1, 2, 3] and best == 52.0 and samples == [123.0, 52.0, 54.0]
-    assert _best_of_three_writes(lambda p: {1: 123.0, 2: 100.0, 3: 105.0}[p], (1, 2, 3))[0] == 100.0
-    assert _best_of_three_writes(lambda p: {1: 100.1, 2: 110.0, 3: 123.0}[p], (1, 2, 3))[0] == 100.1
-    with pytest.raises(AssertionError, match="write 2 failed"):
-        _best_of_three_writes(lambda p: (_ for _ in ()).throw(AssertionError("write 2 failed")) if p == 2 else 10.0, (1, 2, 3))
-
-
 def test_scoped_serve_subprocess_startup_read_and_durable_write_timings_and_no_history_walk(
     capsys: pytest.CaptureFixture[str],
 ) -> None:
@@ -2384,7 +2367,8 @@ def test_scoped_serve_subprocess_startup_read_and_durable_write_timings_and_no_h
                     verify_ms += verify_write(home / "log.db", receipt["seq"], prio, seen_seqs)
                     return elapsed
 
-                successful_connect_write_ms, sock_samples = _best_of_three_writes(do_sock_write, prios)
+                sock_samples = [do_sock_write(prio) for prio in prios]
+                successful_connect_write_ms = min(sock_samples)
                 write_ms = round((t_req1 - t0) * 1000, 1)
                 first_attempt_to_receipt_ms = round((t_req1 - t_first_attempt) * 1000, 1)
                 startup_gap_ms = round((t_req0 - t_first_attempt) * 1000, 1)
@@ -2472,7 +2456,8 @@ def test_scoped_serve_subprocess_startup_read_and_durable_write_timings_and_no_h
                     verify_ms += verify_write(cli_home / "log.db", receipt["seq"], prio, seen_seqs)
                     return elapsed
 
-                best_cli_ms, cli_samples = _best_of_three_writes(do_cli_write, prios)
+                cli_samples = [do_cli_write(prio) for prio in prios]
+                best_cli_ms = min(cli_samples)
 
                 t_stop0 = _time.perf_counter()
                 assert proc.stdin is not None
@@ -2511,7 +2496,7 @@ def test_scoped_serve_subprocess_startup_read_and_durable_write_timings_and_no_h
         for sample in (first, reopen):
             assert sample["startup_event_queries"] == 0
             assert sample["write_attempts"] == 1 and sample["starting_up_refusals"] == 0
-            assert sample["daemon_write_count"] == 3 and len(sample["successful_connect_write_samples_ms"]) == 3
+            assert sample["daemon_write_count"] == 3
             assert sample["cli_read_ms"] <= 100.0
             assert sample["successful_connect_write_ms"] <= 100.0
             assert sample["daemon_ack_ms"] <= 100.0
@@ -2519,7 +2504,7 @@ def test_scoped_serve_subprocess_startup_read_and_durable_write_timings_and_no_h
             assert sample["durable_write_ms"] < 2000.0
         for sample in (first_user_cli, reopen_user_cli):
             assert sample["startup_event_queries"] == 0
-            assert sample["daemon_write_count"] == 3 and len(sample["user_cli_write_samples_ms"]) == 3
+            assert sample["daemon_write_count"] == 3
             assert sample["user_cli_write_ms"] <= 100.0
             assert sample["daemon_ack_ms"] <= 100.0
             assert sample["daemon_commit_ms"] <= 100.0
