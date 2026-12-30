@@ -26,7 +26,7 @@ from cc_unichat.model import OWNER, Ask, Decision, Effect, Event, Lane, Post, Ru
 from cc_unichat.reduce import MAIN, PUBLISH_LEASE, PUBLISH_TRIES, reduce
 from cc_unichat.spend import BUDGET, DEFAULT, summary
 from tests import schema
-from tests.cases import QUESTION
+from tests.cases import QUESTION, VISUAL
 from tests.test_reduce import Story, refusal, routed
 
 BOARD = {"title": "The claims rollout", "blocks": [{"kind": "cards", "items": ["dec-4"]}, {"kind": "cost"}]}
@@ -187,7 +187,8 @@ def test_the_page_tool_revises_only_a_page_that_exists_or_draws_a_lanes_own_page
             f"{bad} {pages.NO_PAGE}"
         )
     for ok in ("page-lane-a", "page-dec-4", None):
-        data = words | ({"page": ok} if ok else {}) | ({"no_applet": "Binary signoff"} if ok == "page-dec-4" else {})
+        extra = {"no_applet": "Binary signoff", "no_visual": "Text-only pick"} if ok == "page-dec-4" else {}
+        data = words | ({"page": ok} if ok else {}) | extra
         assert refusal(story.state, {"kind": "page", "subject": "ask-1", "data": data}) is None
     for bad in unknown:
         story("page", "ask-1", page=bad, **words)
@@ -1659,9 +1660,9 @@ def test_decision_pages_require_an_interactive_applet_or_nonblank_reason(
         assert why is not None and "--no-applet" in why
     assert refusal(story.state, {"kind": "page", "subject": "dec-4", "data": plain}) is not None
     for data in (
-        {"page": "page-dec-4", **custom_ok},
-        {"page": "page-dec-4", **arch_ok},
-        {"page": "page-dec-4", "no_applet": reason, **plain},
+        {"page": "page-dec-4", "no_visual": reason, **custom_ok},
+        {"page": "page-dec-4", "no_visual": reason, **arch_ok},
+        {"page": "page-dec-4", "no_applet": reason, "no_visual": reason, **plain},
         {"page": "page-lane-a", **plain},
     ):
         assert refusal(story.state, {"kind": "page", "subject": "ask-1", "data": data}) is None
@@ -1675,3 +1676,74 @@ def test_decision_pages_require_an_interactive_applet_or_nonblank_reason(
     monkeypatch.setattr(cli, "rpc", lambda kind, sub, **kw: sent.append((kind, sub, kw)) or {"seq": 1})
     assert runner.invoke(main, ["page", "lane-a", json.dumps(plain), "--page", "page-dec-4", "--no-applet", reason]).exit_code == 0
     assert sent == [("page", "lane-a", plain | {"page": "page-dec-4", "no_applet": reason})]
+
+
+def test_decision_pages_require_a_card_visual_or_nonblank_reason(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    runner, story = CliRunner(), asked()
+    custom_ok = {"title": "Pick mode?", "blocks": [{"kind": "custom", "html": "<button>Try</button>", "code": "1;"}]}
+    page_vis = {"title": "Pick mode?", "blocks": [VISUAL, custom_ok["blocks"][0]]}
+    plain = {"title": "Pick mode?", "blocks": [{"kind": "text", "text": "Only prose."}]}
+    reason = "Text-only policy pick"
+
+    # Missing card visual refused even with applet code, page-only visual, or --no-applet; blank --no-visual refused
+    story.state = story.state.put(
+        pages.Page(id="page-99", wait=None, about="dec-4", lane="lane-a", title="Alt", at=story.at)
+    )
+    for sub, data in (
+        ("ask-1", {"page": "page-dec-4", **custom_ok}),
+        ("ask-1", {"page": "page-dec-4", **page_vis}),
+        ("ask-1", {"page": "page-dec-4", "no_applet": "Binary signoff", **plain}),
+        ("ask-1", {"page": "page-dec-4", "no_visual": "   ", **custom_ok}),
+        ("dec-4", custom_ok),
+        ("page-99", {"page": "page-99", **custom_ok}),
+    ):
+        why = refusal(story.state, {"kind": "page", "subject": sub, "data": data})
+        assert why is not None and "--no-visual" in why
+    # Nonblank --no-visual passes with applet (or --no-applet), but does not waive the applet requirement
+    ok_reason = {"page": "page-dec-4", "no_visual": reason, **custom_ok}
+    assert refusal(story.state, {"kind": "page", "subject": "ask-1", "data": ok_reason}) is None
+    no_app = {"page": "page-dec-4", "no_visual": reason, **plain}
+    assert "--no-applet" in (refusal(story.state, {"kind": "page", "subject": "ask-1", "data": no_app}) or "")
+
+    # Card with blank visual source refused; card with valid Slack visual passes (still needs applet)
+    bad_vis = {**QUESTION, "blocks": [QUESTION["blocks"][0], {**VISUAL, "source": "   "}, *QUESTION["blocks"][1:]]}
+    story("decide", "ask-1", doc=bad_vis)
+    dec_bad = f"dec-{story.state.seq}"
+    bad_req = {"kind": "page", "subject": "ask-1", "data": {"page": f"page-{dec_bad}", **custom_ok}}
+    assert "--no-visual" in (refusal(story.state, bad_req) or "")
+
+    with_vis = {**QUESTION, "blocks": [QUESTION["blocks"][0], VISUAL, *QUESTION["blocks"][1:]]}
+    story("decide", "ask-1", doc=with_vis)
+    dec_ok = f"dec-{story.state.seq}"
+    ok_req = {"kind": "page", "subject": "ask-1", "data": {"page": f"page-{dec_ok}", **custom_ok}}
+    assert refusal(story.state, ok_req) is None
+    assert refusal(story.state, {"kind": "page", "subject": dec_ok, "data": custom_ok}) is None
+    plain_req = {"kind": "page", "subject": "ask-1", "data": {"page": f"page-{dec_ok}", **plain}}
+    assert "--no-applet" in (refusal(story.state, plain_req) or "")
+    # Unaffected: ordinary pages and standalone decide without a visual
+    assert refusal(story.state, {"kind": "page", "subject": "ask-1", "data": plain}) is None
+    assert refusal(story.state, {"kind": "page", "subject": "ask-1", "data": {"page": "page-lane-a", **plain}}) is None
+    dec_only = {**QUESTION, "blocks": [*QUESTION["blocks"][:-1], {**QUESTION["blocks"][-1], "reason": "Safer."}]}
+    assert refusal(story.state, {"kind": "decide", "subject": "ask-1", "data": {"doc": dec_only}}) is None
+    assert runner.invoke(main, ["check", "decide", "-"], input=json.dumps(dec_only)).exit_code == 0
+
+    # Offline check stays honest without card context, catches blank --no-visual, and forwards --no-visual on ccu page
+    unverified = runner.invoke(main, ["check", "page", "-", "--page", "page-dec-0"], input=json.dumps(custom_ok))
+    assert unverified.exit_code == 0 and "card visual" in " ".join(json.loads(unverified.output).get("unchecked", ()))
+    with_reason = runner.invoke(
+        main, ["check", "page", "-", "--page", "page-dec-0", "--no-visual", reason], input=json.dumps(custom_ok)
+    )
+    assert with_reason.exit_code == 0 and "unchecked" not in json.loads(with_reason.output)
+    blank = runner.invoke(
+        main, ["check", "page", "-", "--page", "page-dec-0", "--no-visual", "   "], input=json.dumps(custom_ok)
+    )
+    assert blank.exit_code == 2 and "--no-visual" in blank.output
+    ordinary = runner.invoke(main, ["check", "page", "-"], input=json.dumps(plain))
+    assert ordinary.exit_code == 0 and json.loads(ordinary.output) == {"ok": True, "kind": "page"}
+    sent: list[tuple[str, str, dict[str, Any]]] = []
+    monkeypatch.setattr(cli, "rpc", lambda kind, sub, **kw: sent.append((kind, sub, kw)) or {"seq": 1})
+    args = ["page", "lane-a", json.dumps(custom_ok), "--page", "page-dec-4", "--no-visual", reason]
+    assert runner.invoke(main, args).exit_code == 0
+    assert sent == [("page", "lane-a", custom_ok | {"page": "page-dec-4", "no_visual": reason})]
