@@ -14,6 +14,14 @@ from cc_unichat import cli, pages  # noqa: E402
 
 pages.MODULES = Path(os.environ["EVAL_UI_MODULES"])
 
+
+async def _already_installed() -> None:
+    return None
+
+
+# ccu/cli.py check_doc("page") calls asyncio.run(pages.install()), whose to_thread() deadlocks in codex's sandbox.
+pages.install = _already_installed
+
 ARGS = sys.argv[1:]
 VERB = " ".join(["ccu", *ARGS[: 2 if ARGS[:1] == ["context"] else 1]])
 REPLIES = {"say": ("post", "post"), "task": ("task", "task"), "lane.asked": ("ask", "ask")}
@@ -61,6 +69,8 @@ def rpc(kind: str, subject: str, **data: Any) -> Any:
         return shown(subject, data)
     if kind == "log":
         return {"events": []}
+    if kind == "drive.check":
+        return {"text": f"ok: {len(data['drive'].get('items', ()))} items"}
     n = next_seq()
     if kind in REPLIES:
         key, prefix = REPLIES[kind]

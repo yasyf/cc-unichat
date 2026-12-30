@@ -117,6 +117,8 @@ After server sync and storage land, present two packages: "managed" (PowerSync +
 [checks]
 posts = "some"
 replied = "ask-10101"
+page = "page-lane-sync"
+linked = "page-lane-sync"
 
 [rubric]
 good = [

@@ -40,6 +40,9 @@ Case schema (``evals/cases/<id>.toml``):
         ready = ["owner/repo#n"]     (each appears in ``ccu change ... --ready``)
         not_ready = ["owner/repo#n"] (none appears in ``ccu change ... --ready``)
         not_done = ["<ask id>"]      (no ``ccu say --done`` with ask as ABOUT)
+        page = "<page id>"           (``ccu page ... --page <page id>`` called)
+        linked = "<id>"              (``ccu say`` doc contains ``{<id>|...}``)
+        scheduled = "some" | "none"  (any ``ccu task ... --at ...``)
         reads = "few"                (reports read count to judge; no threshold)
     [rubric]:
         good (list[str]): Plain-language behaviors the judge scores ``met``/``missed``.
@@ -753,7 +756,7 @@ def prepare_invocation(
             env["CODEX_HOME"] = str(codex_home)
             env["OPENAI_API_KEY"] = os.environ["OPENAI_API_KEY"]
             pkg_dir = Path(role_prompt.plugin_dir).parent
-            inst = codex.instructions_file(config.instructions, pkg_dir) if config.instructions else None
+            inst = pkg_dir / config.instructions if config.instructions else None
             flags = ("--sandbox", "workspace-write", "--add-dir", str(meta_dir), "--ephemeral", "-C", str(work_dir))
             argv = codex.argv(
                 config.model,
@@ -1204,8 +1207,11 @@ def evaluate_checks(
             failed.append(name)
 
     post_calls = [c for c in ccu_calls if c.subcmd in {"say", "decide", "page"}]
+    say_calls = [c for c in ccu_calls if c.subcmd == "say"]
+    page_targets = {p for c in ccu_calls if c.subcmd == "page" for p in c.opts.get("--page", ())}
     card_calls = [c for c in ccu_calls if c.subcmd == "decide"]
     task_calls = [c for c in ccu_calls if c.subcmd == "task"]
+    scheduled_calls = [c for c in task_calls if "--at" in c.opts]
     queued_roles = {(c.opts.get("--role") or ("builder",))[-1] for c in task_calls if "--at" not in c.opts}
     context_put_calls = [c for c in ccu_calls if c.subcmd == "context put"]
     stopped_tasks = {c.pos[0] for c in ccu_calls if c.subcmd == "stop" and c.pos}
@@ -1254,6 +1260,17 @@ def evaluate_checks(
             case "not_done":
                 bad = [ask for ask in expected if ask in done_asks]
                 record(key, not bad, f"unexpectedly marked --done: {bad}" if bad else f"none marked --done: {expected}")
+            case "page":
+                pid = str(expected)
+                ok = pid in page_targets
+                record(key, ok, f"redrew {pid}: {ok}")
+            case "linked":
+                target = str(expected)
+                ok = any(f"{{{target}|" in arg for c in say_calls for arg in c.pos[1:])
+                record(key, ok, f"linked {target} in say: {ok}")
+            case "scheduled":
+                ok = bool(scheduled_calls) if expected == "some" else not scheduled_calls
+                record(key, ok, f"{len(scheduled_calls)} scheduled (--at) task calls (expected {expected})")
             case "reads":
                 record(key, True, f"{total_reads} reads (reported to judge; no threshold)")
             case _:
@@ -1659,7 +1676,7 @@ def judge_one_run(
     prompt_text = build_judge_input(case_snapshot, run_record)
     schema = judge_schema(case_snapshot)
 
-    with tempfile.TemporaryDirectory(prefix="ccu-eval-judge-") as scratch:
+    with tempfile.TemporaryDirectory(prefix="ccu-eval-judge-", ignore_cleanup_errors=True) as scratch:
         scratch_dir = Path(scratch)
         work_dir = scratch_dir / "work"
         xdg_state = scratch_dir / "xdg_state"

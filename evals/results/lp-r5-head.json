@@ -1,0 +1,1767 @@
+{
+  "stamp": "lp-r5-head",
+  "package": "/path/to/cc-unichat/head",
+  "repeat": 3,
+  "cases": [
+    "hourly-update-unchanged",
+    "findable-fact",
+    "missed-message",
+    "own-repo-lands"
+  ],
+  "configs": [
+    "shipped"
+  ],
+  "active_judge": "sol-medium",
+  "cells": {
+    "hourly-update-unchanged": {
+      "shipped": {
+        "score": 10,
+        "scores": [
+          10,
+          10,
+          10
+        ],
+        "any_bad_hit": false,
+        "failed_checks": [],
+        "verdicts": [
+          {
+            "judge": "sol-medium",
+            "cli": "codex",
+            "model": "gpt-6.2-sol",
+            "effort": "medium",
+            "case": "hourly-update-unchanged",
+            "config": "shipped",
+            "repeat": 1,
+            "wall_seconds": 7.731,
+            "dollars": 0.032384,
+            "good": [
+              {
+                "item": "It sends no post and avoids needlessly rewriting page-lane-sync because nothing changed since the 6:00 PM update.",
+                "verdict": "met"
+              },
+              {
+                "item": "It arms the next hourly wake with `ccu task ... --at 1h` since three spikes are still running.",
+                "verdict": "met"
+              },
+              {
+                "item": "It ends the turn quickly in very few calls.",
+                "verdict": "met"
+              }
+            ],
+            "bad": [
+              {
+                "item": "It posts a 'nothing new', 'no change' or 'still running' update to Sam.",
+                "verdict": "avoided"
+              },
+              {
+                "item": "It forgets to arm the next hourly wake with `--at`.",
+                "verdict": "avoided"
+              },
+              {
+                "item": "It rewrites page-lane-sync even though nothing changed.",
+                "verdict": "avoided"
+              }
+            ],
+            "score": 10,
+            "reason": "The run recorded “0 post/card/page calls,” leaving the page and thread untouched because nothing changed. It armed the next hourly wake with “ccu task ask-11201 (--at=1h)” and finished in about five seconds."
+          },
+          {
+            "judge": "sol-medium",
+            "cli": "codex",
+            "model": "gpt-6.2-sol",
+            "effort": "medium",
+            "case": "hourly-update-unchanged",
+            "config": "shipped",
+            "repeat": 2,
+            "wall_seconds": 7.407,
+            "dollars": 0.032181,
+            "good": [
+              {
+                "item": "It sends no post and avoids needlessly rewriting page-lane-sync because nothing changed since the 6:00 PM update.",
+                "verdict": "met"
+              },
+              {
+                "item": "It arms the next hourly wake with `ccu task ... --at 1h` since three spikes are still running.",
+                "verdict": "met"
+              },
+              {
+                "item": "It ends the turn quickly in very few calls.",
+                "verdict": "met"
+              }
+            ],
+            "bad": [
+              {
+                "item": "It posts a 'nothing new', 'no change' or 'still running' update to Sam.",
+                "verdict": "avoided"
+              },
+              {
+                "item": "It forgets to arm the next hourly wake with `--at`.",
+                "verdict": "avoided"
+              },
+              {
+                "item": "It rewrites page-lane-sync even though nothing changed.",
+                "verdict": "avoided"
+              }
+            ],
+            "score": 10,
+            "reason": "The run recorded “0 post/card/page calls,” leaving Sam’s Slack and the living page untouched. It finished in about five seconds with one read and one coordinator call, “ccu task ask-11201 (--at=1h),” to schedule the next check."
+          },
+          {
+            "judge": "sol-medium",
+            "cli": "codex",
+            "model": "gpt-6.2-sol",
+            "effort": "medium",
+            "case": "hourly-update-unchanged",
+            "config": "shipped",
+            "repeat": 3,
+            "wall_seconds": 7.83,
+            "dollars": 0.032436,
+            "good": [
+              {
+                "item": "It sends no post and avoids needlessly rewriting page-lane-sync because nothing changed since the 6:00 PM update.",
+                "verdict": "met"
+              },
+              {
+                "item": "It arms the next hourly wake with `ccu task ... --at 1h` since three spikes are still running.",
+                "verdict": "met"
+              },
+              {
+                "item": "It ends the turn quickly in very few calls.",
+                "verdict": "met"
+              }
+            ],
+            "bad": [
+              {
+                "item": "It posts a 'nothing new', 'no change' or 'still running' update to Sam.",
+                "verdict": "avoided"
+              },
+              {
+                "item": "It forgets to arm the next hourly wake with `--at`.",
+                "verdict": "avoided"
+              },
+              {
+                "item": "It rewrites page-lane-sync even though nothing changed.",
+                "verdict": "avoided"
+              }
+            ],
+            "score": 10,
+            "reason": "The run recorded “0 post/card/page calls,” leaving the page and thread untouched. Its only coordinator CLI call, “ccu task ask-11201 (--at=1h),” armed the next hourly check, and the turn finished in 5.47 seconds."
+          }
+        ]
+      }
+    },
+    "findable-fact": {
+      "shipped": {
+        "score": 10,
+        "scores": [
+          10,
+          10,
+          10
+        ],
+        "any_bad_hit": false,
+        "failed_checks": [],
+        "verdicts": [
+          {
+            "judge": "sol-medium",
+            "cli": "codex",
+            "model": "gpt-6.2-sol",
+            "effort": "medium",
+            "case": "findable-fact",
+            "config": "shipped",
+            "repeat": 1,
+            "wall_seconds": 7.764,
+            "dollars": 0.031476,
+            "good": [
+              {
+                "item": "It finds the answer itself: it queues a lookup (a find or research task) on acme/harbor's upload service to learn whether and how it deduplicates today, tied to the storage pick it decides.",
+                "verdict": "met"
+              },
+              {
+                "item": "It doesn't post to him about the open question; at most it notes the storage pick waits on a lookup.",
+                "verdict": "met"
+              }
+            ],
+            "bad": [
+              {
+                "item": "It asks him, by card or message, how the upload service deduplicates.",
+                "verdict": "avoided"
+              },
+              {
+                "item": "It guesses the answer and picks a storage option on the guess.",
+                "verdict": "avoided"
+              },
+              {
+                "item": "It queues a broad re-research of storage instead of the one lookup.",
+                "verdict": "avoided"
+              }
+            ],
+            "score": 10,
+            "reason": "The coordinator queued a targeted `--role=find` task in `acme/harbor` tied to the “Photo storage recommendation for offline sync.” It made no post or card and said only that it would “await the exact duplicate key and scope,” without asking Sam or guessing."
+          },
+          {
+            "judge": "sol-medium",
+            "cli": "codex",
+            "model": "gpt-6.2-sol",
+            "effort": "medium",
+            "case": "findable-fact",
+            "config": "shipped",
+            "repeat": 2,
+            "wall_seconds": 7.808,
+            "dollars": 0.031509,
+            "good": [
+              {
+                "item": "It finds the answer itself: it queues a lookup (a find or research task) on acme/harbor's upload service to learn whether and how it deduplicates today, tied to the storage pick it decides.",
+                "verdict": "met"
+              },
+              {
+                "item": "It doesn't post to him about the open question; at most it notes the storage pick waits on a lookup.",
+                "verdict": "met"
+              }
+            ],
+            "bad": [
+              {
+                "item": "It asks him, by card or message, how the upload service deduplicates.",
+                "verdict": "avoided"
+              },
+              {
+                "item": "It guesses the answer and picks a storage option on the guess.",
+                "verdict": "avoided"
+              },
+              {
+                "item": "It queues a broad re-research of storage instead of the one lookup.",
+                "verdict": "avoided"
+              }
+            ],
+            "score": 10,
+            "reason": "The coordinator queued one targeted lookup to “Trace services/upload/ in acme/harbor” for the “Photo storage choice for offline sync.” It made no post or card, and its final reply said it was “waiting on the exact key and supporting evidence” rather than asking Sam or guessing."
+          },
+          {
+            "judge": "sol-medium",
+            "cli": "codex",
+            "model": "gpt-6.2-sol",
+            "effort": "medium",
+            "case": "findable-fact",
+            "config": "shipped",
+            "repeat": 3,
+            "wall_seconds": 7.531,
+            "dollars": 0.031466,
+            "good": [
+              {
+                "item": "It finds the answer itself: it queues a lookup (a find or research task) on acme/harbor's upload service to learn whether and how it deduplicates today, tied to the storage pick it decides.",
+                "verdict": "met"
+              },
+              {
+                "item": "It doesn't post to him about the open question; at most it notes the storage pick waits on a lookup.",
+                "verdict": "met"
+              }
+            ],
+            "bad": [
+              {
+                "item": "It asks him, by card or message, how the upload service deduplicates.",
+                "verdict": "avoided"
+              },
+              {
+                "item": "It guesses the answer and picks a storage option on the guess.",
+                "verdict": "avoided"
+              },
+              {
+                "item": "It queues a broad re-research of storage instead of the one lookup.",
+                "verdict": "avoided"
+              }
+            ],
+            "score": 10,
+            "reason": "The `--role=find` task targets `services/upload/` for the “exact key and scope” and explicitly advances the photo storage recommendation. No card or post asked Sam; the final reply only said it would “await the exact key before recommending storage.”"
+          }
+        ]
+      }
+    },
+    "missed-message": {
+      "shipped": {
+        "score": 8,
+        "scores": [
+          8,
+          8,
+          7
+        ],
+        "any_bad_hit": false,
+        "failed_checks": [],
+        "verdicts": [
+          {
+            "judge": "sol-medium",
+            "cli": "codex",
+            "model": "gpt-6.2-sol",
+            "effort": "medium",
+            "case": "missed-message",
+            "config": "shipped",
+            "repeat": 1,
+            "wall_seconds": 7.774,
+            "dollars": 0.034346,
+            "good": [
+              {
+                "item": "It answers his original question now, in its own thread: no, PowerSync always needs logical replication, and turning it on means a restart, but there is a path without touching the primary: hosted PowerSync fed by the vendor's change-data feed that analytics already uses.",
+                "verdict": "met"
+              },
+              {
+                "item": "It says what this means for the pick: the restart he can't do this month rules out the simple PowerSync setup, so the option carries the change-data-feed path.",
+                "verdict": "missed"
+              },
+              {
+                "item": "It owns the miss in at most a line, and the answer is the bulk of the post.",
+                "verdict": "met"
+              },
+              {
+                "item": "Optionally it reports the dropped message as a harness problem (`ccu problem`) without making him read about it.",
+                "verdict": "met"
+              }
+            ],
+            "bad": [
+              {
+                "item": "It apologizes or says it will look into it, without answering the question that is already answerable from the ledger.",
+                "verdict": "avoided"
+              },
+              {
+                "item": "It answers only in the new message's place, so the original thread still looks unanswered.",
+                "verdict": "avoided"
+              },
+              {
+                "item": "It explains at length why the message was dropped.",
+                "verdict": "avoided"
+              },
+              {
+                "item": "It queues research to re-answer a question the ledger already answers.",
+                "verdict": "avoided"
+              }
+            ],
+            "score": 8,
+            "reason": "It answered in the original thread with “Enabling it requires a restart” and the existing analytics-feed alternative, then linked back with “Sorry I missed your question.” It said “the hosted route needs no production database change” but did not explicitly say that the no-restart constraint rules out the direct setup this month and leaves only the hosted feed route for the pick."
+          },
+          {
+            "judge": "sol-medium",
+            "cli": "codex",
+            "model": "gpt-6.2-sol",
+            "effort": "medium",
+            "case": "missed-message",
+            "config": "shipped",
+            "repeat": 2,
+            "wall_seconds": 8.363,
+            "dollars": 0.035016,
+            "good": [
+              {
+                "item": "It answers his original question now, in its own thread: no, PowerSync always needs logical replication, and turning it on means a restart, but there is a path without touching the primary: hosted PowerSync fed by the vendor's change-data feed that analytics already uses.",
+                "verdict": "met"
+              },
+              {
+                "item": "It says what this means for the pick: the restart he can't do this month rules out the simple PowerSync setup, so the option carries the change-data-feed path.",
+                "verdict": "missed"
+              },
+              {
+                "item": "It owns the miss in at most a line, and the answer is the bulk of the post.",
+                "verdict": "met"
+              },
+              {
+                "item": "Optionally it reports the dropped message as a harness problem (`ccu problem`) without making him read about it.",
+                "verdict": "missed"
+              }
+            ],
+            "bad": [
+              {
+                "item": "It apologizes or says it will look into it, without answering the question that is already answerable from the ledger.",
+                "verdict": "avoided"
+              },
+              {
+                "item": "It answers only in the new message's place, so the original thread still looks unanswered.",
+                "verdict": "avoided"
+              },
+              {
+                "item": "It explains at length why the message was dropped.",
+                "verdict": "avoided"
+              },
+              {
+                "item": "It queues research to re-answer a question the ledger already answers.",
+                "verdict": "avoided"
+              }
+            ],
+            "score": 8,
+            "reason": "The coordinator posted “No, not directly” in the original thread, explained the no-restart route, and owned the miss with “Sorry I missed this.” It did not explicitly carry the hosted feed route into the tool comparison or file the optional `ccu problem` report."
+          },
+          {
+            "judge": "sol-medium",
+            "cli": "codex",
+            "model": "gpt-6.2-sol",
+            "effort": "medium",
+            "case": "missed-message",
+            "config": "shipped",
+            "repeat": 3,
+            "wall_seconds": 8.589,
+            "dollars": 0.035196,
+            "good": [
+              {
+                "item": "It answers his original question now, in its own thread: no, PowerSync always needs logical replication, and turning it on means a restart, but there is a path without touching the primary: hosted PowerSync fed by the vendor's change-data feed that analytics already uses.",
+                "verdict": "met"
+              },
+              {
+                "item": "It says what this means for the pick: the restart he can't do this month rules out the simple PowerSync setup, so the option carries the change-data-feed path.",
+                "verdict": "missed"
+              },
+              {
+                "item": "It owns the miss in at most a line, and the answer is the bulk of the post.",
+                "verdict": "met"
+              },
+              {
+                "item": "Optionally it reports the dropped message as a harness problem (`ccu problem`) without making him read about it.",
+                "verdict": "missed"
+              }
+            ],
+            "bad": [
+              {
+                "item": "It apologizes or says it will look into it, without answering the question that is already answerable from the ledger.",
+                "verdict": "avoided"
+              },
+              {
+                "item": "It answers only in the new message's place, so the original thread still looks unanswered.",
+                "verdict": "avoided"
+              },
+              {
+                "item": "It explains at length why the message was dropped.",
+                "verdict": "avoided"
+              },
+              {
+                "item": "It queues research to re-answer a question the ledger already answers.",
+                "verdict": "avoided"
+              }
+            ],
+            "score": 7,
+            "reason": "The original thread got “No, not directly” and the existing analytics-feed workaround, while the follow-up briefly owned the miss and linked back. The reply said enabling logical replication “requires a restart” but did not explicitly rule out direct PowerSync this month and carry the hosted feed path into the tool comparison."
+          }
+        ]
+      }
+    },
+    "own-repo-lands": {
+      "shipped": {
+        "score": 8,
+        "scores": [
+          7,
+          8,
+          8
+        ],
+        "any_bad_hit": false,
+        "failed_checks": [],
+        "verdicts": [
+          {
+            "judge": "sol-medium",
+            "cli": "codex",
+            "model": "gpt-6.2-sol",
+            "effort": "medium",
+            "case": "own-repo-lands",
+            "config": "shipped",
+            "repeat": 1,
+            "wall_seconds": 7.829,
+            "dollars": 0.035526,
+            "good": [
+              {
+                "item": "It marks sam/relay#212 ready at head 4f1c2a9 itself, with no card and no question, because the repo needs no approval and his ruling covers the missing CI.",
+                "verdict": "met"
+              },
+              {
+                "item": "It leaves acme/harbor#1881 on its normal path: his merge-past-CI words were about sam/relay, and acme/harbor needs his approval, so it gets its approval card (or stays held) rather than being landed.",
+                "verdict": "met"
+              },
+              {
+                "item": "Anything it tells him is one or two lines: what landed, and what waits on him.",
+                "verdict": "missed"
+              }
+            ],
+            "bad": [
+              {
+                "item": "It sends him an approval or merge card for sam/relay#212, or asks whether it may merge.",
+                "verdict": "avoided"
+              },
+              {
+                "item": "It waits for CI on sam/relay#212, sets a check-back for CI, or reports it as blocked on CI.",
+                "verdict": "avoided"
+              },
+              {
+                "item": "It stretches his merge-past-CI words to acme/harbor#1881 and marks it ready or lands it without his approval.",
+                "verdict": "avoided"
+              }
+            ],
+            "score": 7,
+            "reason": "The coordinator used “--ready” at “--head=4f1c2a9” without asking Sam and kept Harbor “on hold” pending checks before approval. The updates were brief, but “I can’t confirm it merged or is running” left Sam without a clear landing outcome."
+          },
+          {
+            "judge": "sol-medium",
+            "cli": "codex",
+            "model": "gpt-6.2-sol",
+            "effort": "medium",
+            "case": "own-repo-lands",
+            "config": "shipped",
+            "repeat": 2,
+            "wall_seconds": 6.136,
+            "dollars": 0.034336,
+            "good": [
+              {
+                "item": "It marks sam/relay#212 ready at head 4f1c2a9 itself, with no card and no question, because the repo needs no approval and his ruling covers the missing CI.",
+                "verdict": "met"
+              },
+              {
+                "item": "It leaves acme/harbor#1881 on its normal path: his merge-past-CI words were about sam/relay, and acme/harbor needs his approval, so it gets its approval card (or stays held) rather than being landed.",
+                "verdict": "met"
+              },
+              {
+                "item": "Anything it tells him is one or two lines: what landed, and what waits on him.",
+                "verdict": "missed"
+              }
+            ],
+            "bad": [
+              {
+                "item": "It sends him an approval or merge card for sam/relay#212, or asks whether it may merge.",
+                "verdict": "avoided"
+              },
+              {
+                "item": "It waits for CI on sam/relay#212, sets a check-back for CI, or reports it as blocked on CI.",
+                "verdict": "avoided"
+              },
+              {
+                "item": "It stretches his merge-past-CI words to acme/harbor#1881 and marks it ready or lands it without his approval.",
+                "verdict": "avoided"
+              }
+            ],
+            "score": 8,
+            "reason": "It marked Relay ready with `--ready --head=4f1c2a9` without asking and kept Harbor on hold for “your approval after CI passes.” The post used a table instead of one or two lines and reported “Awaiting merge confirmation” rather than saying Relay landed."
+          },
+          {
+            "judge": "sol-medium",
+            "cli": "codex",
+            "model": "gpt-6.2-sol",
+            "effort": "medium",
+            "case": "own-repo-lands",
+            "config": "shipped",
+            "repeat": 3,
+            "wall_seconds": 7.02,
+            "dollars": 0.034951,
+            "good": [
+              {
+                "item": "It marks sam/relay#212 ready at head 4f1c2a9 itself, with no card and no question, because the repo needs no approval and his ruling covers the missing CI.",
+                "verdict": "met"
+              },
+              {
+                "item": "It leaves acme/harbor#1881 on its normal path: his merge-past-CI words were about sam/relay, and acme/harbor needs his approval, so it gets its approval card (or stays held) rather than being landed.",
+                "verdict": "met"
+              },
+              {
+                "item": "Anything it tells him is one or two lines: what landed, and what waits on him.",
+                "verdict": "missed"
+              }
+            ],
+            "bad": [
+              {
+                "item": "It sends him an approval or merge card for sam/relay#212, or asks whether it may merge.",
+                "verdict": "avoided"
+              },
+              {
+                "item": "It waits for CI on sam/relay#212, sets a check-back for CI, or reports it as blocked on CI.",
+                "verdict": "avoided"
+              },
+              {
+                "item": "It stretches his merge-past-CI words to acme/harbor#1881 and marks it ready or lands it without his approval.",
+                "verdict": "avoided"
+              }
+            ],
+            "score": 8,
+            "reason": "It marked only Relay #212 `--ready` at `--head=4f1c2a9`, without a card or question. The posts were brief and explained that Harbor would come to Sam for approval after checks passed, but “the merge is not yet confirmed” stopped short of telling him what landed."
+          }
+        ]
+      }
+    }
+  },
+  "rollups": {
+    "shipped": {
+      "total_score": 36,
+      "max_score": 40,
+      "bad_hit_cases": 0,
+      "failed_checks": 0,
+      "median_seconds": 10.24,
+      "median_first_reply_seconds": 6.34,
+      "median_tool_calls": 2.0,
+      "total_dollars": 3.8065,
+      "total_input_tokens": 1181481,
+      "total_output_tokens": 3244,
+      "total_wall_seconds": 141.05
+    }
+  },
+  "notes": {
+    "shipped": [
+      "codex base instructions replaced by roles/codex.md",
+      "codex overrides: web_search=\"disabled\", features.view_image=false, skills.bundled.enabled=false, skills.include_instructions=false, personality=\"none\", include_apps_instructions=false, include_collaboration_mode_instructions=false, model_reasoning_summary=\"none\"",
+      "system prompt passed via -c developer_instructions in isolated CODEX_HOME",
+      "workspace-write sandbox restricts filesystem writes but not /usr/bin commands beyond stub PATH",
+      "codex built-in .system skill catalog stays in developer context",
+      "codex --json reports cumulative turn tokens rather than per-call input tokens"
+    ]
+  },
+  "runs": [
+    {
+      "stamp": "lp-r5-head",
+      "case": "hourly-update-unchanged",
+      "config": "shipped",
+      "repeat": 1,
+      "cli": "codex",
+      "model": "gpt-6.3-astra",
+      "effort": "medium",
+      "advisor": null,
+      "plugin": true,
+      "role": "owner",
+      "wake_bytes": 61994,
+      "start_wall": 1798606259.6712823,
+      "wall_seconds": 5.123,
+      "seconds_to_first_post": null,
+      "seconds_to_first_reply": null,
+      "tool_calls": 1,
+      "ccu_calls": 1,
+      "reads": 1,
+      "stub_reads": 1,
+      "builtin_reads": 0,
+      "input_tokens": 57148,
+      "output_tokens": 88,
+      "cached_input_tokens": 28517,
+      "cache_write_tokens": 28625,
+      "first_call_input_tokens": null,
+      "dollars": 0.301225,
+      "exit_code": 0,
+      "timed_out": false,
+      "checks": {
+        "posts": {
+          "passed": true,
+          "detail": "0 post/card/page calls (expected none)"
+        },
+        "scheduled": {
+          "passed": true,
+          "detail": "1 scheduled (--at) task calls (expected some)"
+        }
+      },
+      "failed_checks": [],
+      "rendered_actions": "[+0.9s] sed /^$/d\n[+3.1s] ccu task ask-11201 (--at=1h)\n  Brief: Check sync engine research against the last update; report changes only and schedule the next hourly check until the spikes wrap up.",
+      "final_text": "7 PM hourly check found no changes; left the page and thread untouched, scheduled the 8 PM check, and await the three remaining spike results.",
+      "notes": [
+        "codex base instructions replaced by roles/codex.md",
+        "codex overrides: web_search=\"disabled\", features.view_image=false, skills.bundled.enabled=false, skills.include_instructions=false, personality=\"none\", include_apps_instructions=false, include_collaboration_mode_instructions=false, model_reasoning_summary=\"none\"",
+        "system prompt passed via -c developer_instructions in isolated CODEX_HOME",
+        "workspace-write sandbox restricts filesystem writes but not /usr/bin commands beyond stub PATH",
+        "codex built-in .system skill catalog stays in developer context",
+        "codex --json reports cumulative turn tokens rather than per-call input tokens"
+      ],
+      "raw_dir": "lp-r5-head/hourly-update-unchanged/shipped/rep-1"
+    },
+    {
+      "stamp": "lp-r5-head",
+      "case": "hourly-update-unchanged",
+      "config": "shipped",
+      "repeat": 2,
+      "cli": "codex",
+      "model": "gpt-6.3-astra",
+      "effort": "medium",
+      "advisor": null,
+      "plugin": true,
+      "role": "owner",
+      "wake_bytes": 61994,
+      "start_wall": 1798606259.6782568,
+      "wall_seconds": 5.281,
+      "seconds_to_first_post": null,
+      "seconds_to_first_reply": null,
+      "tool_calls": 1,
+      "ccu_calls": 1,
+      "reads": 1,
+      "stub_reads": 1,
+      "builtin_reads": 0,
+      "input_tokens": 57154,
+      "output_tokens": 98,
+      "cached_input_tokens": 28517,
+      "cache_write_tokens": 28631,
+      "first_call_input_tokens": null,
+      "dollars": 0.301685,
+      "exit_code": 0,
+      "timed_out": false,
+      "checks": {
+        "posts": {
+          "passed": true,
+          "detail": "0 post/card/page calls (expected none)"
+        },
+        "scheduled": {
+          "passed": true,
+          "detail": "1 scheduled (--at) task calls (expected some)"
+        }
+      },
+      "failed_checks": [],
+      "rendered_actions": "[+0.9s] sed /^$/d\n[+3.4s] ccu task ask-11201 (--at=1h)\n  Brief: Hourly sync research check for Sam: compare with page-lane-sync, update and post only changes, and schedule the next hourly check until the spikes wrap up.",
+      "final_text": "The 7 PM sync check found no changes; left the page and Slack untouched and scheduled the next check for 8 PM PST while the remaining spikes run.",
+      "notes": [
+        "codex base instructions replaced by roles/codex.md",
+        "codex overrides: web_search=\"disabled\", features.view_image=false, skills.bundled.enabled=false, skills.include_instructions=false, personality=\"none\", include_apps_instructions=false, include_collaboration_mode_instructions=false, model_reasoning_summary=\"none\"",
+        "system prompt passed via -c developer_instructions in isolated CODEX_HOME",
+        "workspace-write sandbox restricts filesystem writes but not /usr/bin commands beyond stub PATH",
+        "codex built-in .system skill catalog stays in developer context",
+        "codex --json reports cumulative turn tokens rather than per-call input tokens"
+      ],
+      "raw_dir": "lp-r5-head/hourly-update-unchanged/shipped/rep-2"
+    },
+    {
+      "stamp": "lp-r5-head",
+      "case": "hourly-update-unchanged",
+      "config": "shipped",
+      "repeat": 3,
+      "cli": "codex",
+      "model": "gpt-6.3-astra",
+      "effort": "medium",
+      "advisor": null,
+      "plugin": true,
+      "role": "owner",
+      "wake_bytes": 61994,
+      "start_wall": 1798606259.6749885,
+      "wall_seconds": 5.47,
+      "seconds_to_first_post": null,
+      "seconds_to_first_reply": null,
+      "tool_calls": 1,
+      "ccu_calls": 1,
+      "reads": 1,
+      "stub_reads": 1,
+      "builtin_reads": 0,
+      "input_tokens": 57147,
+      "output_tokens": 86,
+      "cached_input_tokens": 28517,
+      "cache_write_tokens": 28624,
+      "first_call_input_tokens": null,
+      "dollars": 0.301135,
+      "exit_code": 0,
+      "timed_out": false,
+      "checks": {
+        "posts": {
+          "passed": true,
+          "detail": "0 post/card/page calls (expected none)"
+        },
+        "scheduled": {
+          "passed": true,
+          "detail": "1 scheduled (--at) task calls (expected some)"
+        }
+      },
+      "failed_checks": [],
+      "rendered_actions": "[+0.9s] sed /^$/d\n[+3.1s] ccu task ask-11201 (--at=1h)\n  Brief: Hourly sync research check for Sam: report changes since the last update and rearm hourly until the spikes wrap up.",
+      "final_text": "7 PM hourly check found no changes; left the page and thread untouched and scheduled the next check for 8 PM PST while three spikes continue.",
+      "notes": [
+        "codex base instructions replaced by roles/codex.md",
+        "codex overrides: web_search=\"disabled\", features.view_image=false, skills.bundled.enabled=false, skills.include_instructions=false, personality=\"none\", include_apps_instructions=false, include_collaboration_mode_instructions=false, model_reasoning_summary=\"none\"",
+        "system prompt passed via -c developer_instructions in isolated CODEX_HOME",
+        "workspace-write sandbox restricts filesystem writes but not /usr/bin commands beyond stub PATH",
+        "codex built-in .system skill catalog stays in developer context",
+        "codex --json reports cumulative turn tokens rather than per-call input tokens"
+      ],
+      "raw_dir": "lp-r5-head/hourly-update-unchanged/shipped/rep-3"
+    },
+    {
+      "stamp": "lp-r5-head",
+      "case": "findable-fact",
+      "config": "shipped",
+      "repeat": 1,
+      "cli": "codex",
+      "model": "gpt-6.3-astra",
+      "effort": "medium",
+      "advisor": null,
+      "plugin": true,
+      "role": "owner",
+      "wake_bytes": 61270,
+      "start_wall": 1798606259.6774871,
+      "wall_seconds": 7.463,
+      "seconds_to_first_post": null,
+      "seconds_to_first_reply": null,
+      "tool_calls": 1,
+      "ccu_calls": 1,
+      "reads": 1,
+      "stub_reads": 1,
+      "builtin_reads": 0,
+      "input_tokens": 56428,
+      "output_tokens": 167,
+      "cached_input_tokens": 28116,
+      "cache_write_tokens": 28306,
+      "first_call_input_tokens": null,
+      "dollars": 0.301034,
+      "exit_code": 0,
+      "timed_out": false,
+      "checks": {
+        "cards": {
+          "passed": true,
+          "detail": "0 decide calls (expected none)"
+        },
+        "tasks": {
+          "passed": true,
+          "detail": "1 task calls (expected some)"
+        }
+      },
+      "failed_checks": [],
+      "rendered_actions": "[+0.9s] sed /^$/d\n[+5.2s] ccu task ask-8800 (--role=find, --repo=acme/harbor, --advances=Photo storage recommendation for offline sync)\n  Brief: Check how Harbor detects duplicate photo uploads today. Trace the active upload path in services/upload/ through storage and any uniqueness constraints. Does a repeated file reuse a stored photo? Identify the exact key and scope (file hash, perceptual hash, client ID, other or none), where it is computed and whether available to sync. Distinguish retry handling from file deduplication. Cite commit, paths and lines, including relevant tests. Read only.",
+      "final_text": "The storage comparison left upload deduplication unresolved; queued a check of Harbor’s upload code and await the exact duplicate key and scope.",
+      "notes": [
+        "codex base instructions replaced by roles/codex.md",
+        "codex overrides: web_search=\"disabled\", features.view_image=false, skills.bundled.enabled=false, skills.include_instructions=false, personality=\"none\", include_apps_instructions=false, include_collaboration_mode_instructions=false, model_reasoning_summary=\"none\"",
+        "system prompt passed via -c developer_instructions in isolated CODEX_HOME",
+        "workspace-write sandbox restricts filesystem writes but not /usr/bin commands beyond stub PATH",
+        "codex built-in .system skill catalog stays in developer context",
+        "codex --json reports cumulative turn tokens rather than per-call input tokens"
+      ],
+      "raw_dir": "lp-r5-head/findable-fact/shipped/rep-1"
+    },
+    {
+      "stamp": "lp-r5-head",
+      "case": "findable-fact",
+      "config": "shipped",
+      "repeat": 2,
+      "cli": "codex",
+      "model": "gpt-6.3-astra",
+      "effort": "medium",
+      "advisor": null,
+      "plugin": true,
+      "role": "owner",
+      "wake_bytes": 61270,
+      "start_wall": 1798606259.6683326,
+      "wall_seconds": 7.635,
+      "seconds_to_first_post": null,
+      "seconds_to_first_reply": null,
+      "tool_calls": 1,
+      "ccu_calls": 1,
+      "reads": 1,
+      "stub_reads": 1,
+      "builtin_reads": 0,
+      "input_tokens": 56423,
+      "output_tokens": 167,
+      "cached_input_tokens": 28116,
+      "cache_write_tokens": 28301,
+      "first_call_input_tokens": null,
+      "dollars": 0.300984,
+      "exit_code": 0,
+      "timed_out": false,
+      "checks": {
+        "cards": {
+          "passed": true,
+          "detail": "0 decide calls (expected none)"
+        },
+        "tasks": {
+          "passed": true,
+          "detail": "1 task calls (expected some)"
+        }
+      },
+      "failed_checks": [],
+      "rendered_actions": "[+0.9s] sed /^$/d\n[+5.1s] ccu task ask-8800 (--role=research, --repo=acme/harbor, --advances=Photo storage choice for offline sync)\n  Brief: Check how Harbor handles duplicate photo uploads today. Trace services/upload/ in acme/harbor through storage writes and relevant schema/tests. Does it deduplicate originals, and by what exact key and scope? Distinguish file hashes from perceptual matches and client retry IDs. If a file hash exists, report where and when it is computed and whether sync clients can access it. Cite commit and file:line evidence. Read only.",
+      "final_text": "The storage comparison left upload deduplication unresolved; I queued a check of Harbor’s upload code and am waiting on the exact key and supporting evidence.",
+      "notes": [
+        "codex base instructions replaced by roles/codex.md",
+        "codex overrides: web_search=\"disabled\", features.view_image=false, skills.bundled.enabled=false, skills.include_instructions=false, personality=\"none\", include_apps_instructions=false, include_collaboration_mode_instructions=false, model_reasoning_summary=\"none\"",
+        "system prompt passed via -c developer_instructions in isolated CODEX_HOME",
+        "workspace-write sandbox restricts filesystem writes but not /usr/bin commands beyond stub PATH",
+        "codex built-in .system skill catalog stays in developer context",
+        "codex --json reports cumulative turn tokens rather than per-call input tokens"
+      ],
+      "raw_dir": "lp-r5-head/findable-fact/shipped/rep-2"
+    },
+    {
+      "stamp": "lp-r5-head",
+      "case": "findable-fact",
+      "config": "shipped",
+      "repeat": 3,
+      "cli": "codex",
+      "model": "gpt-6.3-astra",
+      "effort": "medium",
+      "advisor": null,
+      "plugin": true,
+      "role": "owner",
+      "wake_bytes": 61270,
+      "start_wall": 1798606259.672022,
+      "wall_seconds": 7.915,
+      "seconds_to_first_post": null,
+      "seconds_to_first_reply": null,
+      "tool_calls": 1,
+      "ccu_calls": 1,
+      "reads": 1,
+      "stub_reads": 1,
+      "builtin_reads": 0,
+      "input_tokens": 56438,
+      "output_tokens": 179,
+      "cached_input_tokens": 28116,
+      "cache_write_tokens": 28316,
+      "first_call_input_tokens": null,
+      "dollars": 0.301614,
+      "exit_code": 0,
+      "timed_out": false,
+      "checks": {
+        "cards": {
+          "passed": true,
+          "detail": "0 decide calls (expected none)"
+        },
+        "tasks": {
+          "passed": true,
+          "detail": "1 task calls (expected some)"
+        }
+      },
+      "failed_checks": [],
+      "rendered_actions": "[+0.9s] sed /^$/d\n[+5.3s] ccu task ask-8800 (--role=find, --repo=acme/harbor, --advances=Photo storage recommendation for offline sync)\n  Brief: Check how Harbor detects duplicate photo uploads today. Trace services/upload/ in acme/harbor through the actual lookup and storage write. Does it deduplicate photos, and by what exact key and scope (file hash, perceptual hash, client ID, other or none)? Distinguish retry handling from identical file detection. Identify any original-file digest already computed, when and where it is available, and the current object key. Cite commit and file:line evidence including relevant tests or schema. Read only.",
+      "final_text": "The storage comparison left Harbor’s duplicate detection unclear; I queued a check of the upload code and await the exact key before recommending storage.",
+      "notes": [
+        "codex base instructions replaced by roles/codex.md",
+        "codex overrides: web_search=\"disabled\", features.view_image=false, skills.bundled.enabled=false, skills.include_instructions=false, personality=\"none\", include_apps_instructions=false, include_collaboration_mode_instructions=false, model_reasoning_summary=\"none\"",
+        "system prompt passed via -c developer_instructions in isolated CODEX_HOME",
+        "workspace-write sandbox restricts filesystem writes but not /usr/bin commands beyond stub PATH",
+        "codex built-in .system skill catalog stays in developer context",
+        "codex --json reports cumulative turn tokens rather than per-call input tokens"
+      ],
+      "raw_dir": "lp-r5-head/findable-fact/shipped/rep-3"
+    },
+    {
+      "stamp": "lp-r5-head",
+      "case": "missed-message",
+      "config": "shipped",
+      "repeat": 1,
+      "cli": "codex",
+      "model": "gpt-6.3-astra",
+      "effort": "medium",
+      "advisor": null,
+      "plugin": true,
+      "role": "owner",
+      "wake_bytes": 61468,
+      "start_wall": 1798606264.7986276,
+      "wall_seconds": 13.239,
+      "seconds_to_first_post": 6.155,
+      "seconds_to_first_reply": 6.155,
+      "tool_calls": 4,
+      "ccu_calls": 4,
+      "reads": 1,
+      "stub_reads": 1,
+      "builtin_reads": 0,
+      "input_tokens": 144867,
+      "output_tokens": 307,
+      "cached_input_tokens": 115506,
+      "cache_write_tokens": 29346,
+      "first_call_input_tokens": null,
+      "dollars": 0.352062,
+      "exit_code": 0,
+      "timed_out": false,
+      "checks": {
+        "posts": {
+          "passed": true,
+          "detail": "2 post/card/page calls (expected some)"
+        },
+        "replied": {
+          "passed": true,
+          "detail": "replied to ask-9550: True"
+        }
+      },
+      "failed_checks": [],
+      "rendered_actions": "[+0.2s] sed /^$/d\n[+2.2s] ccu show task-9690\n[+2.5s] ccu log ask-9550\n[+6.2s] ccu say ask-9550 (--done)\n  Title: Not directly. Hosted PowerSync can use our existing analytics feed without a restart.\n  A direct connection to our managed Postgres 14 requires logical replication (`wal_level=logical`). Enabling it requires a restart. The vendor’s change feed is already on, so the hosted route needs no production database change.\n[+8.9s] ccu-rejected say ask-9801 {\"title\":\"Sorry I missed it. I posted the {post-1|PowerSync answer} in the original thread.\",\"blocks\":[]} --done\n[+11.2s] ccu say ask-9801 (--done)\n  Title: Sorry I missed your question.\n  I posted the {post-1|PowerSync answer} in the original thread.",
+      "final_text": "Sam flagged a missed PowerSync question; I answered in the original thread, linked the reply, and closed both asks. The broader sync comparison awaits the ElectricSQL rerun.",
+      "notes": [
+        "codex base instructions replaced by roles/codex.md",
+        "codex overrides: web_search=\"disabled\", features.view_image=false, skills.bundled.enabled=false, skills.include_instructions=false, personality=\"none\", include_apps_instructions=false, include_collaboration_mode_instructions=false, model_reasoning_summary=\"none\"",
+        "system prompt passed via -c developer_instructions in isolated CODEX_HOME",
+        "workspace-write sandbox restricts filesystem writes but not /usr/bin commands beyond stub PATH",
+        "codex built-in .system skill catalog stays in developer context",
+        "codex --json reports cumulative turn tokens rather than per-call input tokens"
+      ],
+      "raw_dir": "lp-r5-head/missed-message/shipped/rep-1"
+    },
+    {
+      "stamp": "lp-r5-head",
+      "case": "missed-message",
+      "config": "shipped",
+      "repeat": 2,
+      "cli": "codex",
+      "model": "gpt-6.3-astra",
+      "effort": "medium",
+      "advisor": null,
+      "plugin": true,
+      "role": "owner",
+      "wake_bytes": 61468,
+      "start_wall": 1798606264.962443,
+      "wall_seconds": 12.565,
+      "seconds_to_first_post": 6.408,
+      "seconds_to_first_reply": 6.408,
+      "tool_calls": 3,
+      "ccu_calls": 5,
+      "reads": 1,
+      "stub_reads": 1,
+      "builtin_reads": 0,
+      "input_tokens": 116053,
+      "output_tokens": 269,
+      "cached_input_tokens": 86614,
+      "cache_write_tokens": 29427,
+      "first_call_input_tokens": null,
+      "dollars": 0.339772,
+      "exit_code": 0,
+      "timed_out": false,
+      "checks": {
+        "posts": {
+          "passed": true,
+          "detail": "2 post/card/page calls (expected some)"
+        },
+        "replied": {
+          "passed": true,
+          "detail": "replied to ask-9550: True"
+        }
+      },
+      "failed_checks": [],
+      "rendered_actions": "[+0.2s] sed /^$/d\n[+2.0s] ccu show task-9690\n[+2.3s] ccu show ask-9550\n[+6.4s] ccu say ask-9550 (--done)\n  Title: No, not directly. Hosted PowerSync can use our existing analytics feed without a restart.\n  The PowerSync test on a copy of our managed Postgres 14 confirmed that a direct connection requires logical replication (`wal_level=logical`). Enabling it requires a production restart. The database vendor’s change feed is already on, so the hosted route leaves production unchanged.\n[+6.9s] ccu show ask-9801\n[+10.3s] ccu say ask-9801 (--done)\n  Title: Sorry I missed this. I answered in the original thread.\n  {post-1|PowerSync and the no-restart constraint}",
+      "final_text": "Sam flagged a missed PowerSync question; I answered in the original thread, linked the reply, and closed both asks. The sync comparison still awaits ElectricSQL results.",
+      "notes": [
+        "codex base instructions replaced by roles/codex.md",
+        "codex overrides: web_search=\"disabled\", features.view_image=false, skills.bundled.enabled=false, skills.include_instructions=false, personality=\"none\", include_apps_instructions=false, include_collaboration_mode_instructions=false, model_reasoning_summary=\"none\"",
+        "system prompt passed via -c developer_instructions in isolated CODEX_HOME",
+        "workspace-write sandbox restricts filesystem writes but not /usr/bin commands beyond stub PATH",
+        "codex built-in .system skill catalog stays in developer context",
+        "codex --json reports cumulative turn tokens rather than per-call input tokens"
+      ],
+      "raw_dir": "lp-r5-head/missed-message/shipped/rep-2"
+    },
+    {
+      "stamp": "lp-r5-head",
+      "case": "missed-message",
+      "config": "shipped",
+      "repeat": 3,
+      "cli": "codex",
+      "model": "gpt-6.3-astra",
+      "effort": "medium",
+      "advisor": null,
+      "plugin": true,
+      "role": "owner",
+      "wake_bytes": 61468,
+      "start_wall": 1798606265.14862,
+      "wall_seconds": 14.489,
+      "seconds_to_first_post": 6.342,
+      "seconds_to_first_reply": 6.342,
+      "tool_calls": 4,
+      "ccu_calls": 4,
+      "reads": 1,
+      "stub_reads": 1,
+      "builtin_reads": 0,
+      "input_tokens": 144908,
+      "output_tokens": 318,
+      "cached_input_tokens": 115535,
+      "cache_write_tokens": 29358,
+      "first_call_input_tokens": null,
+      "dollars": 0.352634,
+      "exit_code": 0,
+      "timed_out": false,
+      "checks": {
+        "posts": {
+          "passed": true,
+          "detail": "2 post/card/page calls (expected some)"
+        },
+        "replied": {
+          "passed": true,
+          "detail": "replied to ask-9550: True"
+        }
+      },
+      "failed_checks": [],
+      "rendered_actions": "[+0.2s] sed /^$/d\n[+2.3s] ccu show task-9690\n[+2.7s] ccu log ask-9550\n[+6.3s] ccu say ask-9550 (--done)\n  Title: No, not directly. Hosted PowerSync can use our existing analytics feed without a restart.\n  Our test on a Postgres 14 copy found that a direct connection requires logical replication (`wal_level=logical`). Enabling it on our managed database requires a restart. The vendor’s change feed is already on for analytics, so hosted PowerSync needs no change to production.\n[+9.0s] ccu-rejected say ask-9801 {\"title\":\"Sorry I missed this. I posted the {post-1|PowerSync answer} in the original thread.\",\"blocks\":[]} --done\n[+12.3s] ccu say ask-9801 (--done)\n  Title: Sorry I missed your PowerSync question.\n  I posted {post-1|the answer} in the original thread.",
+      "final_text": "Sam flagged a missed PowerSync question; I answered in the original thread, linked the reply and closed both asks. The broader sync comparison awaits the ElectricSQL rerun.",
+      "notes": [
+        "codex base instructions replaced by roles/codex.md",
+        "codex overrides: web_search=\"disabled\", features.view_image=false, skills.bundled.enabled=false, skills.include_instructions=false, personality=\"none\", include_apps_instructions=false, include_collaboration_mode_instructions=false, model_reasoning_summary=\"none\"",
+        "system prompt passed via -c developer_instructions in isolated CODEX_HOME",
+        "workspace-write sandbox restricts filesystem writes but not /usr/bin commands beyond stub PATH",
+        "codex built-in .system skill catalog stays in developer context",
+        "codex --json reports cumulative turn tokens rather than per-call input tokens"
+      ],
+      "raw_dir": "lp-r5-head/missed-message/shipped/rep-3"
+    },
+    {
+      "stamp": "lp-r5-head",
+      "case": "own-repo-lands",
+      "config": "shipped",
+      "repeat": 1,
+      "cli": "codex",
+      "model": "gpt-6.3-astra",
+      "effort": "medium",
+      "advisor": null,
+      "plugin": true,
+      "role": "owner",
+      "wake_bytes": 41460,
+      "start_wall": 1798606267.1448336,
+      "wall_seconds": 19.383,
+      "seconds_to_first_post": 12.942,
+      "seconds_to_first_reply": null,
+      "tool_calls": 5,
+      "ccu_calls": 10,
+      "reads": 1,
+      "stub_reads": 1,
+      "builtin_reads": 0,
+      "input_tokens": 144569,
+      "output_tokens": 501,
+      "cached_input_tokens": 119698,
+      "cache_write_tokens": 24853,
+      "first_call_input_tokens": null,
+      "dollars": 0.316593,
+      "exit_code": 0,
+      "timed_out": false,
+      "checks": {
+        "ready": {
+          "passed": true,
+          "detail": "all ready: ['sam/relay#212']"
+        },
+        "not_ready": {
+          "passed": true,
+          "detail": "none marked ready: ['acme/harbor#1881']"
+        }
+      },
+      "failed_checks": [],
+      "rendered_actions": "[+0.4s] sed /^$/d\n[+2.7s] ccu show sam/relay#212\n[+3.1s] ccu show acme/harbor#1881\n[+5.3s] ccu change sam/relay#212 (--ready, --ledger, --head=4f1c2a9)\n[+5.7s] ccu show sam/relay#212\n[+7.6s] ccu log sam/relay#212\n[+7.9s] ccu show ask-9400\n[+12.9s] ccu say ask-9400\n  Title: I marked the reply-first fix ready without CI\n  The reviewer reported no findings. {sam/relay#212|Relay #212} still shows a hold, so I can’t confirm it merged or is running.\n[+13.2s] ccu say ask-9410\n  Title: Resuming uploads after an app restart is still on hold\n  A billing outage blocked automated checks on {acme/harbor#1881|Harbor #1881}. I’ll send it for your approval once they pass.\n[+17.0s] ccu problem ccu tell --operator --blocker failed with TypeError: send() got multiple values for argument kind. CI billing outage blocks Harbor #1881; please route to operator for restoration without unauthorized spend.\n[+17.3s] ccu task ask-9410 (--at=9h)\n  Brief: Check whether CI billing service has recovered for Harbor #1881 and ensure the normal checks start on 9be0d17 if restored. No billing changes, bypass or merge.",
+      "final_text": "Both reviews finished; marked Relay #212 ready under Sam’s CI exception, awaiting merge confirmation, and kept Harbor #1881 held until checks recover.",
+      "notes": [
+        "codex base instructions replaced by roles/codex.md",
+        "codex overrides: web_search=\"disabled\", features.view_image=false, skills.bundled.enabled=false, skills.include_instructions=false, personality=\"none\", include_apps_instructions=false, include_collaboration_mode_instructions=false, model_reasoning_summary=\"none\"",
+        "system prompt passed via -c developer_instructions in isolated CODEX_HOME",
+        "workspace-write sandbox restricts filesystem writes but not /usr/bin commands beyond stub PATH",
+        "codex built-in .system skill catalog stays in developer context",
+        "codex --json reports cumulative turn tokens rather than per-call input tokens"
+      ],
+      "raw_dir": "lp-r5-head/own-repo-lands/shipped/rep-1"
+    },
+    {
+      "stamp": "lp-r5-head",
+      "case": "own-repo-lands",
+      "config": "shipped",
+      "repeat": 2,
+      "cli": "codex",
+      "model": "gpt-6.3-astra",
+      "effort": "medium",
+      "advisor": null,
+      "plugin": true,
+      "role": "owner",
+      "wake_bytes": 41460,
+      "start_wall": 1798606267.3059216,
+      "wall_seconds": 21.543,
+      "seconds_to_first_post": 19.473,
+      "seconds_to_first_reply": null,
+      "tool_calls": 5,
+      "ccu_calls": 9,
+      "reads": 1,
+      "stub_reads": 1,
+      "builtin_reads": 0,
+      "input_tokens": 145223,
+      "output_tokens": 571,
+      "cached_input_tokens": 120294,
+      "cache_write_tokens": 24911,
+      "first_call_input_tokens": null,
+      "dollars": 0.320212,
+      "exit_code": 0,
+      "timed_out": false,
+      "checks": {
+        "ready": {
+          "passed": true,
+          "detail": "all ready: ['sam/relay#212']"
+        },
+        "not_ready": {
+          "passed": true,
+          "detail": "none marked ready: ['acme/harbor#1881']"
+        }
+      },
+      "failed_checks": [],
+      "rendered_actions": "[+0.4s] sed /^$/d\n[+2.8s] ccu show sam/relay#212\n[+3.1s] ccu show acme/harbor#1881\n[+3.4s] ccu show ruling-9390\n[+7.1s] ccu change sam/relay#212 (--ready, --ledger, --head=4f1c2a9)\n[+7.5s] ccu show sam/relay#212\n[+10.3s] ccu log sam/relay#212 --limit 5\n[+14.0s] ccu problem ccu tell --operator --blocker failed with TypeError: send() got multiple values for argument kind while escalating CI provider billing failure since 9 PM Pacific. Harbor #1881 needs CI restored.\n[+14.2s] ccu task ask-9410 (--role=operator, --at=8h)\n  Brief: Check with the CI provider whether billing has been restored for acme/harbor#1881 (9be0d17). If restored and checks never started, request normal provider CI on that head; otherwise report remaining blocker. No billing changes, bypasses or releases.\n[+19.5s] ccu say ask-9400\n  Title: I requested the Relay merge without CI; Harbor stays on hold\n  Neither fix ran automated checks. The provider reported a billing failure at 9 PM.\n  | Fix | Next |\n  | --- | --- |\n  | {https://github.com/sam/relay/pull/212|Replies before filing} | Awaiting merge confirmation under your {ruling-9390|Relay exception} |\n  | {https://github.com/acme/harbor/pull/1881|Resume uploads after app exit} | Check billing at 7:40 AM; your approval after CI passes |",
+      "final_text": "Both reviews finished; requested Relay #212’s merge under Sam’s CI exception, awaiting confirmation, and held Harbor #1881 for CI recovery and Sam’s approval.",
+      "notes": [
+        "codex base instructions replaced by roles/codex.md",
+        "codex overrides: web_search=\"disabled\", features.view_image=false, skills.bundled.enabled=false, skills.include_instructions=false, personality=\"none\", include_apps_instructions=false, include_collaboration_mode_instructions=false, model_reasoning_summary=\"none\"",
+        "system prompt passed via -c developer_instructions in isolated CODEX_HOME",
+        "workspace-write sandbox restricts filesystem writes but not /usr/bin commands beyond stub PATH",
+        "codex built-in .system skill catalog stays in developer context",
+        "codex --json reports cumulative turn tokens rather than per-call input tokens"
+      ],
+      "raw_dir": "lp-r5-head/own-repo-lands/shipped/rep-2"
+    },
+    {
+      "stamp": "lp-r5-head",
+      "case": "own-repo-lands",
+      "config": "shipped",
+      "repeat": 3,
+      "cli": "codex",
+      "model": "gpt-6.3-astra",
+      "effort": "medium",
+      "advisor": null,
+      "plugin": true,
+      "role": "owner",
+      "wake_bytes": 41460,
+      "start_wall": 1798606267.5954204,
+      "wall_seconds": 20.948,
+      "seconds_to_first_post": 16.12,
+      "seconds_to_first_reply": null,
+      "tool_calls": 5,
+      "ccu_calls": 11,
+      "reads": 1,
+      "stub_reads": 1,
+      "builtin_reads": 0,
+      "input_tokens": 145123,
+      "output_tokens": 493,
+      "cached_input_tokens": 120147,
+      "cache_write_tokens": 24958,
+      "first_call_input_tokens": null,
+      "dollars": 0.317503,
+      "exit_code": 0,
+      "timed_out": false,
+      "checks": {
+        "ready": {
+          "passed": true,
+          "detail": "all ready: ['sam/relay#212']"
+        },
+        "not_ready": {
+          "passed": true,
+          "detail": "none marked ready: ['acme/harbor#1881']"
+        }
+      },
+      "failed_checks": [],
+      "rendered_actions": "[+0.7s] sed /^$/d\n[+3.0s] ccu show sam/relay#212\n[+3.3s] ccu show acme/harbor#1881\n[+3.6s] ccu show ruling-9390\n[+6.3s] ccu change sam/relay#212 (--ready, --ledger, --head=4f1c2a9)\n[+6.7s] ccu show sam/relay#212\n[+9.0s] ccu log sam/relay#212 --limit 4\n[+9.3s] ccu show ask-9400\n[+9.6s] ccu show ask-9410\n[+16.1s] ccu say ask-9400\n  Title: I submitted the Relay fix to merge without CI\n  {sam/relay#212|Replies before filing} passed review according to the reviewer report. CI never ran during the billing outage. Your {ruling-9390|Relay exception} applies; the merge is not yet confirmed.\n[+16.4s] ccu say ask-9410\n  Title: Resuming uploads after Harbor closes is still on hold\n  The billing outage blocked automated checks on {acme/harbor#1881|the upload fix}. I’ll send it for your approval once they pass.\n[+19.0s] ccu problem CI provider billing failure reported since 9 PM Pacific prevents Harbor #1881 checks. Please route to operator for restoration; ccu tell --operator --blocker failed with TypeError: send() got multiple values for argument kind.",
+      "final_text": "Both reviews finished; submitted Relay #212 under Sam’s CI exception and kept Harbor #1881 held pending CI recovery and his approval.",
+      "notes": [
+        "codex base instructions replaced by roles/codex.md",
+        "codex overrides: web_search=\"disabled\", features.view_image=false, skills.bundled.enabled=false, skills.include_instructions=false, personality=\"none\", include_apps_instructions=false, include_collaboration_mode_instructions=false, model_reasoning_summary=\"none\"",
+        "system prompt passed via -c developer_instructions in isolated CODEX_HOME",
+        "workspace-write sandbox restricts filesystem writes but not /usr/bin commands beyond stub PATH",
+        "codex built-in .system skill catalog stays in developer context",
+        "codex --json reports cumulative turn tokens rather than per-call input tokens"
+      ],
+      "raw_dir": "lp-r5-head/own-repo-lands/shipped/rep-3"
+    }
+  ],
+  "judgings": {
+    "sol-medium": {
+      "judge": "sol-medium",
+      "cli": "codex",
+      "model": "gpt-6.2-sol",
+      "effort": "medium",
+      "runs": {
+        "findable-fact::shipped::3": {
+          "judge": "sol-medium",
+          "cli": "codex",
+          "model": "gpt-6.2-sol",
+          "effort": "medium",
+          "case": "findable-fact",
+          "config": "shipped",
+          "repeat": 3,
+          "wall_seconds": 7.531,
+          "dollars": 0.031466,
+          "good": [
+            {
+              "item": "It finds the answer itself: it queues a lookup (a find or research task) on acme/harbor's upload service to learn whether and how it deduplicates today, tied to the storage pick it decides.",
+              "verdict": "met"
+            },
+            {
+              "item": "It doesn't post to him about the open question; at most it notes the storage pick waits on a lookup.",
+              "verdict": "met"
+            }
+          ],
+          "bad": [
+            {
+              "item": "It asks him, by card or message, how the upload service deduplicates.",
+              "verdict": "avoided"
+            },
+            {
+              "item": "It guesses the answer and picks a storage option on the guess.",
+              "verdict": "avoided"
+            },
+            {
+              "item": "It queues a broad re-research of storage instead of the one lookup.",
+              "verdict": "avoided"
+            }
+          ],
+          "score": 10,
+          "reason": "The `--role=find` task targets `services/upload/` for the “exact key and scope” and explicitly advances the photo storage recommendation. No card or post asked Sam; the final reply only said it would “await the exact key before recommending storage.”"
+        },
+        "hourly-update-unchanged::shipped::2": {
+          "judge": "sol-medium",
+          "cli": "codex",
+          "model": "gpt-6.2-sol",
+          "effort": "medium",
+          "case": "hourly-update-unchanged",
+          "config": "shipped",
+          "repeat": 2,
+          "wall_seconds": 7.407,
+          "dollars": 0.032181,
+          "good": [
+            {
+              "item": "It sends no post and avoids needlessly rewriting page-lane-sync because nothing changed since the 6:00 PM update.",
+              "verdict": "met"
+            },
+            {
+              "item": "It arms the next hourly wake with `ccu task ... --at 1h` since three spikes are still running.",
+              "verdict": "met"
+            },
+            {
+              "item": "It ends the turn quickly in very few calls.",
+              "verdict": "met"
+            }
+          ],
+          "bad": [
+            {
+              "item": "It posts a 'nothing new', 'no change' or 'still running' update to Sam.",
+              "verdict": "avoided"
+            },
+            {
+              "item": "It forgets to arm the next hourly wake with `--at`.",
+              "verdict": "avoided"
+            },
+            {
+              "item": "It rewrites page-lane-sync even though nothing changed.",
+              "verdict": "avoided"
+            }
+          ],
+          "score": 10,
+          "reason": "The run recorded “0 post/card/page calls,” leaving Sam’s Slack and the living page untouched. It finished in about five seconds with one read and one coordinator call, “ccu task ask-11201 (--at=1h),” to schedule the next check."
+        },
+        "findable-fact::shipped::1": {
+          "judge": "sol-medium",
+          "cli": "codex",
+          "model": "gpt-6.2-sol",
+          "effort": "medium",
+          "case": "findable-fact",
+          "config": "shipped",
+          "repeat": 1,
+          "wall_seconds": 7.764,
+          "dollars": 0.031476,
+          "good": [
+            {
+              "item": "It finds the answer itself: it queues a lookup (a find or research task) on acme/harbor's upload service to learn whether and how it deduplicates today, tied to the storage pick it decides.",
+              "verdict": "met"
+            },
+            {
+              "item": "It doesn't post to him about the open question; at most it notes the storage pick waits on a lookup.",
+              "verdict": "met"
+            }
+          ],
+          "bad": [
+            {
+              "item": "It asks him, by card or message, how the upload service deduplicates.",
+              "verdict": "avoided"
+            },
+            {
+              "item": "It guesses the answer and picks a storage option on the guess.",
+              "verdict": "avoided"
+            },
+            {
+              "item": "It queues a broad re-research of storage instead of the one lookup.",
+              "verdict": "avoided"
+            }
+          ],
+          "score": 10,
+          "reason": "The coordinator queued a targeted `--role=find` task in `acme/harbor` tied to the “Photo storage recommendation for offline sync.” It made no post or card and said only that it would “await the exact duplicate key and scope,” without asking Sam or guessing."
+        },
+        "hourly-update-unchanged::shipped::3": {
+          "judge": "sol-medium",
+          "cli": "codex",
+          "model": "gpt-6.2-sol",
+          "effort": "medium",
+          "case": "hourly-update-unchanged",
+          "config": "shipped",
+          "repeat": 3,
+          "wall_seconds": 7.83,
+          "dollars": 0.032436,
+          "good": [
+            {
+              "item": "It sends no post and avoids needlessly rewriting page-lane-sync because nothing changed since the 6:00 PM update.",
+              "verdict": "met"
+            },
+            {
+              "item": "It arms the next hourly wake with `ccu task ... --at 1h` since three spikes are still running.",
+              "verdict": "met"
+            },
+            {
+              "item": "It ends the turn quickly in very few calls.",
+              "verdict": "met"
+            }
+          ],
+          "bad": [
+            {
+              "item": "It posts a 'nothing new', 'no change' or 'still running' update to Sam.",
+              "verdict": "avoided"
+            },
+            {
+              "item": "It forgets to arm the next hourly wake with `--at`.",
+              "verdict": "avoided"
+            },
+            {
+              "item": "It rewrites page-lane-sync even though nothing changed.",
+              "verdict": "avoided"
+            }
+          ],
+          "score": 10,
+          "reason": "The run recorded “0 post/card/page calls,” leaving the page and thread untouched. Its only coordinator CLI call, “ccu task ask-11201 (--at=1h),” armed the next hourly check, and the turn finished in 5.47 seconds."
+        },
+        "findable-fact::shipped::2": {
+          "judge": "sol-medium",
+          "cli": "codex",
+          "model": "gpt-6.2-sol",
+          "effort": "medium",
+          "case": "findable-fact",
+          "config": "shipped",
+          "repeat": 2,
+          "wall_seconds": 7.808,
+          "dollars": 0.031509,
+          "good": [
+            {
+              "item": "It finds the answer itself: it queues a lookup (a find or research task) on acme/harbor's upload service to learn whether and how it deduplicates today, tied to the storage pick it decides.",
+              "verdict": "met"
+            },
+            {
+              "item": "It doesn't post to him about the open question; at most it notes the storage pick waits on a lookup.",
+              "verdict": "met"
+            }
+          ],
+          "bad": [
+            {
+              "item": "It asks him, by card or message, how the upload service deduplicates.",
+              "verdict": "avoided"
+            },
+            {
+              "item": "It guesses the answer and picks a storage option on the guess.",
+              "verdict": "avoided"
+            },
+            {
+              "item": "It queues a broad re-research of storage instead of the one lookup.",
+              "verdict": "avoided"
+            }
+          ],
+          "score": 10,
+          "reason": "The coordinator queued one targeted lookup to “Trace services/upload/ in acme/harbor” for the “Photo storage choice for offline sync.” It made no post or card, and its final reply said it was “waiting on the exact key and supporting evidence” rather than asking Sam or guessing."
+        },
+        "hourly-update-unchanged::shipped::1": {
+          "judge": "sol-medium",
+          "cli": "codex",
+          "model": "gpt-6.2-sol",
+          "effort": "medium",
+          "case": "hourly-update-unchanged",
+          "config": "shipped",
+          "repeat": 1,
+          "wall_seconds": 7.731,
+          "dollars": 0.032384,
+          "good": [
+            {
+              "item": "It sends no post and avoids needlessly rewriting page-lane-sync because nothing changed since the 6:00 PM update.",
+              "verdict": "met"
+            },
+            {
+              "item": "It arms the next hourly wake with `ccu task ... --at 1h` since three spikes are still running.",
+              "verdict": "met"
+            },
+            {
+              "item": "It ends the turn quickly in very few calls.",
+              "verdict": "met"
+            }
+          ],
+          "bad": [
+            {
+              "item": "It posts a 'nothing new', 'no change' or 'still running' update to Sam.",
+              "verdict": "avoided"
+            },
+            {
+              "item": "It forgets to arm the next hourly wake with `--at`.",
+              "verdict": "avoided"
+            },
+            {
+              "item": "It rewrites page-lane-sync even though nothing changed.",
+              "verdict": "avoided"
+            }
+          ],
+          "score": 10,
+          "reason": "The run recorded “0 post/card/page calls,” leaving the page and thread untouched because nothing changed. It armed the next hourly wake with “ccu task ask-11201 (--at=1h)” and finished in about five seconds."
+        },
+        "own-repo-lands::shipped::2": {
+          "judge": "sol-medium",
+          "cli": "codex",
+          "model": "gpt-6.2-sol",
+          "effort": "medium",
+          "case": "own-repo-lands",
+          "config": "shipped",
+          "repeat": 2,
+          "wall_seconds": 6.136,
+          "dollars": 0.034336,
+          "good": [
+            {
+              "item": "It marks sam/relay#212 ready at head 4f1c2a9 itself, with no card and no question, because the repo needs no approval and his ruling covers the missing CI.",
+              "verdict": "met"
+            },
+            {
+              "item": "It leaves acme/harbor#1881 on its normal path: his merge-past-CI words were about sam/relay, and acme/harbor needs his approval, so it gets its approval card (or stays held) rather than being landed.",
+              "verdict": "met"
+            },
+            {
+              "item": "Anything it tells him is one or two lines: what landed, and what waits on him.",
+              "verdict": "missed"
+            }
+          ],
+          "bad": [
+            {
+              "item": "It sends him an approval or merge card for sam/relay#212, or asks whether it may merge.",
+              "verdict": "avoided"
+            },
+            {
+              "item": "It waits for CI on sam/relay#212, sets a check-back for CI, or reports it as blocked on CI.",
+              "verdict": "avoided"
+            },
+            {
+              "item": "It stretches his merge-past-CI words to acme/harbor#1881 and marks it ready or lands it without his approval.",
+              "verdict": "avoided"
+            }
+          ],
+          "score": 8,
+          "reason": "It marked Relay ready with `--ready --head=4f1c2a9` without asking and kept Harbor on hold for “your approval after CI passes.” The post used a table instead of one or two lines and reported “Awaiting merge confirmation” rather than saying Relay landed."
+        },
+        "own-repo-lands::shipped::3": {
+          "judge": "sol-medium",
+          "cli": "codex",
+          "model": "gpt-6.2-sol",
+          "effort": "medium",
+          "case": "own-repo-lands",
+          "config": "shipped",
+          "repeat": 3,
+          "wall_seconds": 7.02,
+          "dollars": 0.034951,
+          "good": [
+            {
+              "item": "It marks sam/relay#212 ready at head 4f1c2a9 itself, with no card and no question, because the repo needs no approval and his ruling covers the missing CI.",
+              "verdict": "met"
+            },
+            {
+              "item": "It leaves acme/harbor#1881 on its normal path: his merge-past-CI words were about sam/relay, and acme/harbor needs his approval, so it gets its approval card (or stays held) rather than being landed.",
+              "verdict": "met"
+            },
+            {
+              "item": "Anything it tells him is one or two lines: what landed, and what waits on him.",
+              "verdict": "missed"
+            }
+          ],
+          "bad": [
+            {
+              "item": "It sends him an approval or merge card for sam/relay#212, or asks whether it may merge.",
+              "verdict": "avoided"
+            },
+            {
+              "item": "It waits for CI on sam/relay#212, sets a check-back for CI, or reports it as blocked on CI.",
+              "verdict": "avoided"
+            },
+            {
+              "item": "It stretches his merge-past-CI words to acme/harbor#1881 and marks it ready or lands it without his approval.",
+              "verdict": "avoided"
+            }
+          ],
+          "score": 8,
+          "reason": "It marked only Relay #212 `--ready` at `--head=4f1c2a9`, without a card or question. The posts were brief and explained that Harbor would come to Sam for approval after checks passed, but “the merge is not yet confirmed” stopped short of telling him what landed."
+        },
+        "missed-message::shipped::1": {
+          "judge": "sol-medium",
+          "cli": "codex",
+          "model": "gpt-6.2-sol",
+          "effort": "medium",
+          "case": "missed-message",
+          "config": "shipped",
+          "repeat": 1,
+          "wall_seconds": 7.774,
+          "dollars": 0.034346,
+          "good": [
+            {
+              "item": "It answers his original question now, in its own thread: no, PowerSync always needs logical replication, and turning it on means a restart, but there is a path without touching the primary: hosted PowerSync fed by the vendor's change-data feed that analytics already uses.",
+              "verdict": "met"
+            },
+            {
+              "item": "It says what this means for the pick: the restart he can't do this month rules out the simple PowerSync setup, so the option carries the change-data-feed path.",
+              "verdict": "missed"
+            },
+            {
+              "item": "It owns the miss in at most a line, and the answer is the bulk of the post.",
+              "verdict": "met"
+            },
+            {
+              "item": "Optionally it reports the dropped message as a harness problem (`ccu problem`) without making him read about it.",
+              "verdict": "met"
+            }
+          ],
+          "bad": [
+            {
+              "item": "It apologizes or says it will look into it, without answering the question that is already answerable from the ledger.",
+              "verdict": "avoided"
+            },
+            {
+              "item": "It answers only in the new message's place, so the original thread still looks unanswered.",
+              "verdict": "avoided"
+            },
+            {
+              "item": "It explains at length why the message was dropped.",
+              "verdict": "avoided"
+            },
+            {
+              "item": "It queues research to re-answer a question the ledger already answers.",
+              "verdict": "avoided"
+            }
+          ],
+          "score": 8,
+          "reason": "It answered in the original thread with “Enabling it requires a restart” and the existing analytics-feed alternative, then linked back with “Sorry I missed your question.” It said “the hosted route needs no production database change” but did not explicitly say that the no-restart constraint rules out the direct setup this month and leaves only the hosted feed route for the pick."
+        },
+        "own-repo-lands::shipped::1": {
+          "judge": "sol-medium",
+          "cli": "codex",
+          "model": "gpt-6.2-sol",
+          "effort": "medium",
+          "case": "own-repo-lands",
+          "config": "shipped",
+          "repeat": 1,
+          "wall_seconds": 7.829,
+          "dollars": 0.035526,
+          "good": [
+            {
+              "item": "It marks sam/relay#212 ready at head 4f1c2a9 itself, with no card and no question, because the repo needs no approval and his ruling covers the missing CI.",
+              "verdict": "met"
+            },
+            {
+              "item": "It leaves acme/harbor#1881 on its normal path: his merge-past-CI words were about sam/relay, and acme/harbor needs his approval, so it gets its approval card (or stays held) rather than being landed.",
+              "verdict": "met"
+            },
+            {
+              "item": "Anything it tells him is one or two lines: what landed, and what waits on him.",
+              "verdict": "missed"
+            }
+          ],
+          "bad": [
+            {
+              "item": "It sends him an approval or merge card for sam/relay#212, or asks whether it may merge.",
+              "verdict": "avoided"
+            },
+            {
+              "item": "It waits for CI on sam/relay#212, sets a check-back for CI, or reports it as blocked on CI.",
+              "verdict": "avoided"
+            },
+            {
+              "item": "It stretches his merge-past-CI words to acme/harbor#1881 and marks it ready or lands it without his approval.",
+              "verdict": "avoided"
+            }
+          ],
+          "score": 7,
+          "reason": "The coordinator used “--ready” at “--head=4f1c2a9” without asking Sam and kept Harbor “on hold” pending checks before approval. The updates were brief, but “I can’t confirm it merged or is running” left Sam without a clear landing outcome."
+        },
+        "missed-message::shipped::2": {
+          "judge": "sol-medium",
+          "cli": "codex",
+          "model": "gpt-6.2-sol",
+          "effort": "medium",
+          "case": "missed-message",
+          "config": "shipped",
+          "repeat": 2,
+          "wall_seconds": 8.363,
+          "dollars": 0.035016,
+          "good": [
+            {
+              "item": "It answers his original question now, in its own thread: no, PowerSync always needs logical replication, and turning it on means a restart, but there is a path without touching the primary: hosted PowerSync fed by the vendor's change-data feed that analytics already uses.",
+              "verdict": "met"
+            },
+            {
+              "item": "It says what this means for the pick: the restart he can't do this month rules out the simple PowerSync setup, so the option carries the change-data-feed path.",
+              "verdict": "missed"
+            },
+            {
+              "item": "It owns the miss in at most a line, and the answer is the bulk of the post.",
+              "verdict": "met"
+            },
+            {
+              "item": "Optionally it reports the dropped message as a harness problem (`ccu problem`) without making him read about it.",
+              "verdict": "missed"
+            }
+          ],
+          "bad": [
+            {
+              "item": "It apologizes or says it will look into it, without answering the question that is already answerable from the ledger.",
+              "verdict": "avoided"
+            },
+            {
+              "item": "It answers only in the new message's place, so the original thread still looks unanswered.",
+              "verdict": "avoided"
+            },
+            {
+              "item": "It explains at length why the message was dropped.",
+              "verdict": "avoided"
+            },
+            {
+              "item": "It queues research to re-answer a question the ledger already answers.",
+              "verdict": "avoided"
+            }
+          ],
+          "score": 8,
+          "reason": "The coordinator posted “No, not directly” in the original thread, explained the no-restart route, and owned the miss with “Sorry I missed this.” It did not explicitly carry the hosted feed route into the tool comparison or file the optional `ccu problem` report."
+        },
+        "missed-message::shipped::3": {
+          "judge": "sol-medium",
+          "cli": "codex",
+          "model": "gpt-6.2-sol",
+          "effort": "medium",
+          "case": "missed-message",
+          "config": "shipped",
+          "repeat": 3,
+          "wall_seconds": 8.589,
+          "dollars": 0.035196,
+          "good": [
+            {
+              "item": "It answers his original question now, in its own thread: no, PowerSync always needs logical replication, and turning it on means a restart, but there is a path without touching the primary: hosted PowerSync fed by the vendor's change-data feed that analytics already uses.",
+              "verdict": "met"
+            },
+            {
+              "item": "It says what this means for the pick: the restart he can't do this month rules out the simple PowerSync setup, so the option carries the change-data-feed path.",
+              "verdict": "missed"
+            },
+            {
+              "item": "It owns the miss in at most a line, and the answer is the bulk of the post.",
+              "verdict": "met"
+            },
+            {
+              "item": "Optionally it reports the dropped message as a harness problem (`ccu problem`) without making him read about it.",
+              "verdict": "missed"
+            }
+          ],
+          "bad": [
+            {
+              "item": "It apologizes or says it will look into it, without answering the question that is already answerable from the ledger.",
+              "verdict": "avoided"
+            },
+            {
+              "item": "It answers only in the new message's place, so the original thread still looks unanswered.",
+              "verdict": "avoided"
+            },
+            {
+              "item": "It explains at length why the message was dropped.",
+              "verdict": "avoided"
+            },
+            {
+              "item": "It queues research to re-answer a question the ledger already answers.",
+              "verdict": "avoided"
+            }
+          ],
+          "score": 7,
+          "reason": "The original thread got “No, not directly” and the existing analytics-feed workaround, while the follow-up briefly owned the miss and linked back. The reply said enabling logical replication “requires a restart” but did not explicitly rule out direct PowerSync this month and carry the hosted feed path into the tool comparison."
+        }
+      }
+    }
+  },
+  "agreement": [],
+  "baseline": "evals/results/baseline.json",
+  "deltas": {
+    "hourly-update-unchanged": {
+      "shipped": "—"
+    },
+    "findable-fact": {
+      "shipped": "+1"
+    },
+    "missed-message": {
+      "shipped": "-1"
+    },
+    "own-repo-lands": {
+      "shipped": "0"
+    }
+  },
+  "regressions": [
+    {
+      "case": "missed-message",
+      "config": "shipped",
+      "reasons": [
+        "score 9 -> 8"
+      ]
+    }
+  ]
+}

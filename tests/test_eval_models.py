@@ -242,3 +242,40 @@ def test_eval_judge_input_preserves_card_and_contestant_blindness() -> None:
     assert "Recommended: Pilot, cap $1,250" in prompt
     for leak in ("gpt-6.3-astra", "gpt-6.2-astra", "astra-medium", "codex", "0.42"):
         assert leak not in prompt.lower()
+
+
+def test_living_page_eval_checks_catch_missing_redraw_link_and_schedule() -> None:
+    ev = load_eval_runner()
+    case = ev.Case(
+        id="hourly-check",
+        pattern="living page",
+        source="unit",
+        role="owner",
+        wake={},
+        padding=0,
+        stub_show={},
+        stub_files={},
+        checks={"page": "page-lane-sync", "linked": "page-lane-sync", "scheduled": "some"},
+        good=(),
+        bad=(),
+    )
+
+    def parse(*argvs: tuple[str, ...]) -> list[object]:
+        return [p for a in argvs if (p := ev.parse_ccu_call(ev.StubCall(wall=1.0, verb="ccu", argv=a))) is not None]
+
+    bad_calls = parse(
+        ("ccu", "page", "lane-sync", '{"title":"x","blocks":[{"kind":"text","text":"a"}]}'),
+        ("ccu", "say", "ask-1", '{"title":"Update","blocks":[{"kind":"text","text":"Same link as before."}]}'),
+        ("ccu", "task", "ask-1", "follow up", "--role", "research"),
+    )
+    _, failed = ev.evaluate_checks(case, bad_calls, total_reads=0)
+    assert set(failed) == {"page", "linked", "scheduled"}
+
+    good_say = '{"title":"Update","blocks":[{"kind":"text","text":"New result. {page-lane-sync|Status}"}]}'
+    good_calls = parse(
+        ("ccu", "page", "lane-sync", '{"title":"x","blocks":[{"kind":"text","text":"a"}]}', "--page", "page-lane-sync"),
+        ("ccu", "say", "ask-1", good_say),
+        ("ccu", "task", "ask-1", "next hour", "--at", "1h"),
+    )
+    _, failed = ev.evaluate_checks(case, good_calls, total_reads=0)
+    assert failed == []

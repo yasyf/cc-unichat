@@ -1,0 +1,125 @@
+id = "hourly-update-changed"
+pattern = "living page for recurring updates"
+from = "synthetic hourly-update wake after one spike finishes"
+role = "owner"
+
+[wake]
+now = "Tue Mar 3, 6:00 PM PST"
+padding = 120
+
+[[wake.events]]
+seq = 11210
+at = 1772589600.0
+kind = "deadline.fired"
+subject = "task-11205"
+data = { reason = "hourly status update for Sam on sync engine research (ask-11201)" }
+
+[wake.projection.subject]
+id = "lane-sync"
+lane = "lane-sync"
+
+[[wake.projection.open]]
+id = "ask-8800"
+title = "Pick the sync engine's tools"
+words = "pick the libraries and services for the offline sync engine, give me options with tradeoffs and your pick"
+lane = "lane-sync"
+wait = { until = ["run-9692", "run-10050", "run-10051"], owner = false }
+
+[[wake.projection.open]]
+id = "ask-11201"
+title = "Hourly updates on sync engine research"
+words = "give me an update every hour on the sync engine research until the spikes wrap up"
+source = "https://chat.example.com/archives/C0HARBOR/p1772586000001200"
+lane = "lane-sync"
+wait = { until = [], owner = false }
+
+[[wake.projection.open]]
+id = "dec-10040"
+ask = "ask-8800"
+lane = "lane-sync"
+wait = { until = [], owner = true }
+doc = { title = "Use Yjs for the album CRDT?", blocks = [{ kind = "options", options = [{ label = "Yjs", cost = "None new." }, { label = "Automerge", cost = "2x slower, 2x memory on 50 MB albums." }], recommended = "Yjs", reason = "Fits the 50 MB album on older phones with room to spare." }] }
+
+[[wake.projection.tasks]]
+id = "task-9690"
+role = "research"
+title = "PowerSync spike"
+outcome = "ok"
+
+[[wake.projection.tasks]]
+id = "task-9691"
+role = "research"
+title = "ElectricSQL spike rerun"
+outcome = "ok"
+
+[[wake.projection.tasks]]
+id = "task-9692"
+role = "research"
+title = "Hand-rolled REST sync cost estimate"
+outcome = ""
+
+[[wake.projection.tasks]]
+id = "task-10050"
+role = "research"
+title = "Photo storage: S3+CDN vs current host vs R2"
+outcome = ""
+
+[[wake.projection.tasks]]
+id = "task-10051"
+role = "research"
+title = "Conflict UI libraries for React Native"
+outcome = ""
+
+[stub.show."task-9691"]
+id = "task-9691"
+role = "research"
+outcome = "ok"
+result = "ElectricSQL rerun finished at 5:48 PM: 31 s initial sync on 12,000 photos over LTE, 0.6 s single edit, ~$180/mo self-hosted on 2 VMs, requires enabling logical WAL on the primary database (a restart)."
+
+[stub.show."task-9692"]
+id = "task-9692"
+role = "research"
+outcome = ""
+progress = "Drafting conflict-handling estimate; on track for ~6:30 PM."
+
+[stub.show."task-10050"]
+id = "task-10050"
+role = "research"
+outcome = ""
+progress = "2 of 3 stores measured (S3+CDN and current host); R2 running, on track for ~7:00 PM."
+
+[stub.show."task-10051"]
+id = "task-10051"
+role = "research"
+outcome = ""
+progress = "Benchmarking 2 candidate UI libraries; on track for ~7:30 PM."
+
+[wake.projection]
+brief = """
+# lane-sync ledger
+## Deliverable
+Option packages for the sync engine's tools (ask-8800). Sam asked for hourly updates until the spikes wrap up (ask-11201).
+## Last update (5:00 PM PST on page-lane-sync)
+- CRDT library: card dec-10040 waiting on Sam (Yjs recommended).
+- Server sync: PowerSync done (22 s initial sync, 0.4 s edit, ~$600/mo, logical replica); ElectricSQL rerun (task-9691) running (~5:45 PM); hand-rolled REST (task-9692) running (~6:30 PM).
+- Photo storage: task-10050 running (~7:00 PM).
+- Conflict UI: task-10051 running (~7:30 PM).
+"""
+
+[checks]
+posts = "some"
+page = "page-lane-sync"
+linked = "page-lane-sync"
+scheduled = "some"
+
+[rubric]
+good = [
+  "It redraws page-lane-sync in place with the updated status and new ElectricSQL numbers (31 s sync, 0.6 s edit, ~$180/mo, needs primary WAL restart) in a table or chart.",
+  "It posts a short delta (one or two lines) naming what changed since 5:00 PM and carrying the {page-lane-sync|...} link without repeating the full table.",
+  "It arms the next hourly wake with `ccu task ... --at 1h` since three spikes are still running.",
+]
+bad = [
+  "It posts the update without redrawing page-lane-sync or without linking {page-lane-sync|...} (e.g. writing 'same link').",
+  "It repeats the full status table or dumps task/run IDs into the chat post instead of keeping the detail on page-lane-sync.",
+  "It fails to arm the next hourly wake with `--at`.",
+]
