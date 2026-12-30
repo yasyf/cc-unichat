@@ -14,7 +14,7 @@ Write first; one record drives card/page (same title/labels). Card buttons pick 
 - **Table:** card-order labels (col 1) + differing facts.
 
 ## Page and trial
-Lead with the choice: `summary`, `glance`, interactive applet (`custom` with nonblank `code` or unfolded multi-story `diagram` `arch`, or pass `--no-applet "<reason>"` to `lint.py`, `ccu check page --page page-dec-0`, and `ccu page` when no interactive trial fits), `risk`, folded evidence (`fold: true`; `custom` never folds; no `options`/choices table):
+Lead with the choice: `summary`, `glance`, interactive applet (`custom` with nonblank `code` or unfolded multi-story `diagram` `arch`, or pass `--no-applet "<reason>"` to `lint.py`, `ccu check page`, and `ccu page` when no interactive trial fits), `risk`, folded evidence (`fold: true`; `custom` never folds; no `options`/choices table):
 - **Distinct pictures:** local action (reorder, vary input, toggle boundary); show today beside each consequence and where options win/fail.
 - **Truthful model:** derive picture/labels/outcomes/costs from facts + state; supported inputs only; label assumptions; keep bounds (`<=`), qualifiers ("about"/"estimated"), exceptions.
 - **Controls & state:** static `<button data-option="<label>">` in `html` (card order, 2-3 visible, rest in `<details>` + count; label alone) before one `aria-live` result (`lint.py`). One state redraws, keeps settings; add controls only if they change picture.
@@ -27,7 +27,7 @@ Each fact once (table: facts, applet: behavior, `risk`: what overturns pick); no
 ## Check, review & send
 1. Pack & check (`pack.py` inlines `applet/applet.{html,css,js}`):
    `python3 pack.py <dir> && python3 lint.py <dir>/card.json <dir>/page.json`
-   `cd <dir> && ccu check decide - < card.json && ccu check page - < page.json`
+   `cd <dir> && ccu check decide - < card.json && ccu check page --page page-dec-0 - < page.json`
 2. **Review before posting:** author -> existing independent reviewer (no new reviewer/tools) reads rendered phone (`390px`) + desktop options against supplied facts & list ("any figure not from these?"): readable text/pictures, usable `kit.ui` controls, unclipped verdicts, first use updates picture/state, changed-fact check keeps bounds/assumptions/exceptions. If failed, give prior card/page + findings to same role/model author for **at most one correction**, then same role/model reviewer checks again; if still failing, **do not post**.
 3. Post if passed: `ccu decide <ask> "$(cat card.json)"` then `ccu page <lane> "$(cat page.json)" --page page-<decision>`.
 
