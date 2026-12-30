@@ -12,10 +12,10 @@ import {
   StandalonePageApp,
   toCcPageDoc,
 } from "./cc-page";
-import { LinkedPageView } from "./decision";
+import { DecisionPanel, deriveDecisionView, LinkedPageView, type DecisionItem } from "./decision";
 import { parseRoute } from "./use-board";
 
-function fakeDoc(scriptText: string | null, type = "application/json") {
+function fakeDoc(scriptText: string | null, type = "application/json", scriptId = "ccu-page") {
   const scriptEl = scriptText === null
     ? null
     : ({
@@ -25,7 +25,7 @@ function fakeDoc(scriptText: string | null, type = "application/json") {
       } as unknown as HTMLElement);
   return {
     title: "Server-cleaned title",
-    getElementById: (id: string) => (id === "ccu-page" ? scriptEl : null),
+    getElementById: (id: string) => (id === scriptId ? scriptEl : null),
   };
 }
 
@@ -360,4 +360,97 @@ test("toCcPageDoc forwards captioned blank diagrams while dropping uncaptioned b
     { kind: "diagram", format: "mermaid", source: "   ", caption: "Pending flowchart" },
     { kind: "diagram", format: "dot", source: "", caption: "Pending graph" },
   ]);
+});
+
+test("decision custom block renders text with safe links, respects fold, preserves glance.why, and boots offline preview without network", async () => {
+  const decision: DecisionItem = {
+    id: "dec-synth-1",
+    title: "Pick synthetic packaging mode?",
+    story: "Choose between fast packing and cushioned packing.",
+    glance: { tone: "warn", status: "Ready for pick", next: "Compare packing modes", why: "Cushioned packing adds one transit day." },
+    options: [{ id: "opt-fast", label: "Fast pack" }, { id: "opt-safe", label: "Cushioned pack" }],
+    recommended: "Fast pack",
+    reason: "Fits the synthetic morning dispatch cutoff.",
+    links: {
+      "page-dec-2": "/api/pages/page-dec-2",
+      "#/page/page-3": "/api/pages/page-3",
+      "page-hidden": null,
+    },
+    card_blocks: [{ kind: "options", options: [{ label: "Fast pack" }, { label: "Cushioned pack" }], recommended: "Fast pack", reason: "Fits the synthetic morning dispatch cutoff." }],
+    page_blocks: [
+      {
+        kind: "custom",
+        id: "trial-main",
+        title: "Try {page-dec-2|packing rates}",
+        text: "Explains the synthetic trial with {page-dec-2|rate sheet}, [notes](#/page/page-3), {page-hidden|redacted}, [bad](javascript:alert(1)), and <script>alert(1)</script>.",
+        html: "<div id='app'></div>",
+        code: "const secretRawCodeMarker = 1;",
+      },
+      {
+        kind: "custom",
+        id: "trial-folded",
+        fold: true,
+        title: "Folded breakdown",
+        text: "Hidden until expanded.",
+        html: "<div id='folded'></div>",
+      },
+    ],
+  };
+
+  const view = deriveDecisionView(decision);
+  expect(view.glanceBlock?.why).toBe("Cushioned packing adds one transit day.");
+  expect(toCcPageDoc({ page_blocks: view.glanceBlock ? [view.glanceBlock] : [] }).glance?.why).toBe("Cushioned packing adds one transit day.");
+
+  const decHtml = renderToStaticMarkup(<DecisionPanel decision={decision} onAnswer={() => {}} onUndo={() => {}} onRetry={() => {}} />);
+  expect(decHtml).toContain("Try packing rates");
+  expect(decHtml).not.toContain("{page-dec-2|");
+  expect(decHtml).toContain('class="pb-block-text');
+  expect(decHtml).toContain('href="/api/pages/page-dec-2"');
+  expect(decHtml).toContain('href="/api/pages/page-3"');
+  expect(decHtml).toContain("redacted");
+  expect(decHtml).not.toContain("page-hidden");
+  expect(decHtml).not.toContain("javascript:");
+  expect(decHtml).toContain("&lt;script&gt;alert(1)&lt;/script&gt;");
+  expect(decHtml).not.toContain("<script>alert(1)</script>");
+  expect(decHtml.replace(/<iframe\b[^>]*><\/iframe>/g, "")).not.toContain("secretRawCodeMarker");
+  expect(JSON.stringify(toCcPageDoc({ ...decision, page_blocks: decision.page_blocks }, { standalone: true }))).not.toContain("secretRawCodeMarker");
+  expect(decHtml).toContain("<details");
+  expect(decHtml).toContain("Folded breakdown");
+  expect(decHtml).toContain("Hidden until expanded.");
+
+  const linkedHtml = renderToStaticMarkup(
+    <LinkedPageView driveId="d1" driveName="Synthetic" pageId="page-synth" page={{ id: "page-synth", title: "Brief", story: null, glance: decision.glance ?? null, page_blocks: decision.page_blocks ?? [], links: decision.links ?? {} }} />,
+  );
+  expect(linkedHtml).toContain("Explains the synthetic trial");
+
+  let bootCalls = 0, fetchCalls = 0, streamCalls = 0;
+  let renderedEl: React.ReactElement | null = null;
+  const g = globalThis as Record<string, unknown>;
+  const origFetch = g.fetch, origES = g.EventSource;
+  g.fetch = () => { fetchCalls += 1; throw new Error("unexpected fetch"); };
+  g.EventSource = function () { streamCalls += 1; throw new Error("unexpected stream"); };
+  try {
+    const pvPayload = {
+      drive: { id: "preview-drive", name: "Sample review", state: "waiting", active: true, waiting: 1, counts: { review: 1 }, decisions: [decision] },
+      drives: [{ id: "preview-drive", name: "Sample review", state: "waiting", active: true, waiting: 1 }],
+    };
+    const mode = bootApp(fakeDoc(JSON.stringify(pvPayload), "application/json", "ccu-preview"), {} as HTMLElement, {
+      startBoot: () => { bootCalls += 1; return null; },
+      ensurePage: () => Promise.resolve(),
+      render: (el) => { renderedEl = el; },
+    });
+    await Promise.resolve();
+    expect(mode).toBe("preview");
+    expect(bootCalls).toBe(0);
+    expect(fetchCalls).toBe(0);
+    expect(streamCalls).toBe(0);
+    const pvHtml = renderToStaticMarkup(renderedEl!);
+    expect(pvHtml).toContain('data-offline-preview="true"');
+    expect(pvHtml).toContain("Sample review");
+    expect(pvHtml).toContain("Explains the synthetic trial");
+    expect(pvHtml).toContain('class="pb-custom-frame"');
+  } finally {
+    g.fetch = origFetch;
+    g.EventSource = origES;
+  }
 });

@@ -8,7 +8,7 @@ import { isRecord, nonEmptyText } from "./types";
 
 export type LinkMap = Readonly<Record<string, string | null | undefined>>;
 export type Tone = "plain" | "info" | "good" | "warn" | "bad";
-export interface DecisionGlance { tone?: string | null; status?: string | null; changed?: string | null; next?: string | null }
+export interface DecisionGlance { tone?: string | null; status?: string | null; changed?: string | null; next?: string | null; why?: string | null }
 export interface ChangeDetailSections {
   title?: string | null; description?: string | null; summary?: string | null; refresher?: string | null;
   stored_data?: string | null; surprise?: string | null; hate_most?: string | null; show_me?: string | null; plan?: string | null; port?: string | null; staging?: string | null;
@@ -144,13 +144,15 @@ const SafeLink = ({ href, label }: { href: string; label: string }) => {
 
 export function RichText({ text, links = null }: RichTextProps) {
   if (typeof text !== "string" || !text) return null;
-  const mapped = isRecord(links), re = new RegExp((mapped ? REF_LINK_RE : PAGE_LINK_RE).source, "g"), out: React.ReactNode[] = [];
+  const mapped = isRecord(links), re = new RegExp(`${(mapped ? REF_LINK_RE : PAGE_LINK_RE).source}|\\[([^\\]\\r\\n]+)\\]\\(([^\\s)\\r\\n]+)\\)`, "g"), out: React.ReactNode[] = [];
   let last = 0, m: RegExpExecArray | null;
   while ((m = re.exec(text)) !== null) {
-    const label = m[2].trim();
+    const label = (m[2] ?? m[3]).trim();
     if (!label) continue;
     if (m.index > last) out.push(text.slice(last, m.index));
-    const href = mapped ? resolveLinkTarget(m[1], links) : `/api/pages/page-dec-${m[1]}`;
+    const href = m[1] !== undefined
+      ? (mapped ? resolveLinkTarget(m[1], links) : `/api/pages/page-dec-${m[1]}`)
+      : (m[4].startsWith("#/page/") ? (mapped ? resolveLinkTarget(m[4], links) : null) : resolveSafeHref(m[4]));
     out.push(href ? <SafeLink key={m.index} href={href} label={label} /> : label);
     last = m.index + m[0].length;
   }
@@ -308,10 +310,10 @@ function convertBlock(
       if (items.length) return [{ ...base, kind: "status", items }];
       const st = rewriteLinksForCcPage(b.status, links, { plainOnly: true }), ch = rw(b.changed), nx = rw(b.next), why = rw(b.why);
       const note = base.text && !normEq(base.text, st) && !normEq(base.text, nx) && !normEq(base.text, ch) ? base.text : "";
-      if (st || ch || nx) {
+      if (st || ch || nx || why) {
         const g: Glance = { tone: normalizeTone(b.tone, "info"), status: st, ...(ch ? { changed: ch } : {}), next: nx, ...(why ? { why } : {}) };
         if (!base.group && !base.fold && opts.onHoistGlance?.(g)) return note ? [{ kind: "text", text: note }] : [];
-        return [{ ...base, kind: "callout", tone: g.tone, text: [st && `**Status:** ${st}`, ch && `**What changed:** ${ch}`, nx && `**Next:** ${nx}${why ? ` — ${why}` : ""}`, note].filter(Boolean).join("\n\n") }];
+        return [{ ...base, kind: "callout", tone: g.tone, text: [st && `**Status:** ${st}`, ch && `**What changed:** ${ch}`, (nx || why) && `**Next:** ${[nx, why].filter(Boolean).join(" — ")}`, note].filter(Boolean).join("\n\n") }];
       }
       return nonEmptyText(b.state) || base.text ? [{ ...base, kind: "status", state: normStatusState(b.state), text: base.text ?? "" }] : [];
     }
@@ -404,8 +406,7 @@ function convertBlock(
         (b.kind === "run" && (b.result != null || b.status != null || (Array.isArray(b.steps) && b.steps.length > 0) || (Array.isArray(b.produced) && b.produced.length > 0)));
       if (!hasInline) return [];
       const copy: Rec = { ...b, ...base };
-      delete copy.scope;
-      delete copy.card;
+      delete copy.scope; delete copy.card; delete copy.items;
       return [copy as unknown as Block];
     }
     default: return [];
@@ -649,12 +650,20 @@ export function Blocks({ blocks, story = null, glance = null, links = null, chan
       flush();
       const rendered = renderCustom ? renderCustom(b) : null;
       if (rendered !== null && rendered !== undefined && rendered !== false) {
-        out.push(
-          <section key={nonEmptyText(b.id) || `custom-${i}`} className="pb-block flex min-w-0 flex-col gap-1" data-block-kind="custom">
-            {nonEmptyText(b.title) && <h3 className="pb-block-title m-0 text-[0.9375rem] font-semibold leading-snug break-words">{b.title}</h3>}
+        const key = nonEmptyText(b.id) || `custom-${i}`, title = rewriteLinksForCcPage(b.title, links, { plainOnly: true }), text = nonEmptyText(b.text);
+        const intro = text ? <p className="pb-block-text m-0 text-[0.84375rem] leading-[1.42] whitespace-pre-line break-words text-muted-foreground"><RichText text={text} links={links} /></p> : null;
+        out.push(b.fold === true ? (
+          <details key={key} className="pb-block pb-fold rounded-lg border border-border bg-card px-3 py-2" data-block-kind="custom">
+            <summary className="pb-block-title cursor-pointer text-[0.9375rem] font-semibold leading-snug break-words">{title || "Custom"}</summary>
+            <div className="mt-2 flex min-w-0 flex-col gap-1.5">{intro}{rendered}</div>
+          </details>
+        ) : (
+          <section key={key} className="pb-block flex min-w-0 flex-col gap-1" data-block-kind="custom">
+            {title && <h3 className="pb-block-title m-0 text-[0.9375rem] font-semibold leading-snug break-words">{title}</h3>}
+            {intro}
             {rendered}
-          </section>,
-        );
+          </section>
+        ));
       }
       continue;
     }
@@ -698,9 +707,12 @@ export function parseStandalonePagePayload(raw: unknown): LinkedPageData | null 
   };
 }
 
-export function findStandalonePageScript(doc: Pick<Document, "getElementById"> | null | undefined = typeof document !== "undefined" ? document : null): { textContent: string | null } | null {
+export function findStandalonePageScript(
+  doc: Pick<Document, "getElementById"> | null | undefined = typeof document !== "undefined" ? document : null,
+  id = "ccu-page",
+): { textContent: string | null } | null {
   if (!doc) return null;
-  const el = doc.getElementById("ccu-page");
+  const el = doc.getElementById(id);
   if (!el || el.tagName?.toUpperCase() !== "SCRIPT") return null;
   return (el.getAttribute("type") ?? "").trim().toLowerCase().split(";")[0]?.trim() === "application/json" ? el : null;
 }

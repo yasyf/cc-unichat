@@ -530,3 +530,90 @@ def test_eval_dashboard_fails_first_dead_tap_and_prefers_bundled_chromium(
     assert fb_calls == [{"headless": True}]
     assert "missing bundled chromium" in str(exc_info.value) and exc_info.value.__cause__ is orig_err
     assert "\n" not in str(exc_info.value)
+
+
+@pytest.mark.anyio
+async def test_offline_preview_uses_built_dashboard_renders_custom_text_glance_why_and_inert_answers(
+    tmp_path: Path,
+) -> None:
+    root = Path(__file__).resolve().parents[1]
+    spec = importlib.util.spec_from_file_location("preview_decision", root / "scripts" / "preview_decision.py")
+    assert spec is not None and spec.loader is not None
+    spec.loader.exec_module(mod := importlib.util.module_from_spec(spec))
+
+    card = {
+        "title": "Pick synthetic parcel lane?",
+        "blocks": [
+            {"kind": "story", "happened": "Synthetic volume doubled today.", "matters": "Pick trades speed for cost."},
+            {"kind": "table", "columns": ["Option", "Cutoff", "Fee"], "rows": [["Express lane", "14:00", "$18"], ["Standard lane", "17:00", "$6"]]},
+            {"kind": "options", "options": [{"label": "Express lane"}, {"label": "Standard lane"}], "recommended": "Express lane", "reason": "Clears the synthetic 14:00 dispatch."},
+        ],
+    }
+    page = {
+        "title": card["title"],
+        "summary": "Compare both synthetic lanes before picking on the card.",
+        "glance": {"tone": "warn", "status": "Waiting on pick", "next": "Try both lanes below", "why": "Express cutoff closes first."},
+        "blocks": [
+            {
+                "kind": "custom",
+                "title": "Try synthetic lanes",
+                "text": "Explains the synthetic lane trial with {page-dec-99|lane notes} and <b>literal</b>.",
+                "html": '<button type="button" data-option="Express lane" aria-pressed="true">Express lane</button>'
+                '<button type="button" data-option="Standard lane" aria-pressed="false">Standard lane</button>'
+                '<div id="result" aria-live="polite"></div>',
+                "css": "#result{padding:6px 0}",
+                "code": 'const { h, mount, Badge } = kit.ui; mount("#result", h(Badge, { variant: "secondary" }, "Kit ready"));'
+                'document.documentElement.dataset.openedMs = "1";',
+            },
+            {"kind": "risk", "tone": "warn", "title": "What would change this", "text": "If the 14:00 truck leaves early, Express lane slips too."},
+            {"kind": "table", "fold": True, "title": "Where the numbers come from", "columns": ["Measure", "Value", "Source"], "rows": [["Express fee", "$18", "Synthetic rate card"], ["Standard fee", "$6", "Synthetic rate card"]]},
+        ],
+    }
+    card_path, page_path, out_path = tmp_path / "card.json", tmp_path / "page.json", tmp_path / "preview.html"
+    card_path.write_text(json.dumps(card), encoding="utf-8")
+    page_path.write_text(json.dumps(page), encoding="utf-8")
+    assert mod.main(["--card", str(card_path), "--page", str(page_path), "--out", str(out_path), "--dashboard-dir", str(root / "cc_unichat" / "dashboard")]) == 0
+
+    rendered = out_path.read_text("utf-8")
+    assert "default-src 'none'" in rendered and 'id="ccu-preview"' in rendered
+    assert 'name="ccu-token"' not in rendered and "<script src=" not in rendered and '<link rel="stylesheet"' not in rendered
+    assert rendered.count("</script>") == 2
+
+    check_js = """(async () => {
+      const deadline = Date.now() + 8000;
+      const waitFor = async (fn) => {
+        while (Date.now() < deadline) { const v = fn(); if (v) return v; await new Promise((r) => setTimeout(r, 25)); }
+        throw new Error("timed out waiting for offline preview");
+      };
+      const ws = await waitFor(() => document.querySelector('#workspace[data-offline-preview="true"]'));
+      const textEl = await waitFor(() => ws.querySelector('[data-block-kind="custom"] .pb-block-text'));
+      const whyEl = await waitFor(() => ws.querySelector('.decision-glance cc-page')?.shadowRoot?.querySelector('.cc-glance-why'));
+      const frame = await waitFor(() => {
+        const f = ws.querySelector('iframe.pb-custom-frame');
+        return f && f.dataset.kitState === "ready" ? f : null;
+      });
+      const btn = await waitFor(() => ws.querySelector('.options-section .option-btn'));
+      btn.click();
+      const banner = await waitFor(() => {
+        const el = ws.querySelector('#status-banner .status-text');
+        return el && el.textContent.includes("Preview only") ? el : null;
+      });
+      document.documentElement.dataset.previewCheck = JSON.stringify({
+        drive: document.getElementById("drive-name")?.textContent?.trim(),
+        customText: textEl.textContent,
+        customHtmlHasBoldTag: Boolean(textEl.querySelector("b")),
+        glanceWhy: whyEl.textContent?.trim(),
+        sandbox: frame.getAttribute("sandbox"),
+        kitState: frame.dataset.kitState,
+        kitError: frame.dataset.kitError || "",
+        banner: banner.textContent?.trim(),
+      });
+    })()"""
+    dom, _ = await picture.capture(out_path.as_uri(), tmp_path / "profile", size=(390, 844), wait=check_js)
+    got = json.loads(html.unescape(re.search(r'data-preview-check="([^"]*)"', dom)[1]))
+    assert got["drive"] == "Sample review"
+    assert "Explains the synthetic lane trial with lane notes and <b>literal</b>." == got["customText"]
+    assert got["customHtmlHasBoldTag"] is False and "page-dec-99" not in got["customText"]
+    assert got["glanceWhy"] == "Express cutoff closes first."
+    assert got["sandbox"] == "allow-scripts" and got["kitState"] == "ready" and got["kitError"] == ""
+    assert "Preview only" in got["banner"]
