@@ -463,17 +463,26 @@ def link(state: State, event: Event, page: Page, id: str | None = None) -> Post:
     return addressed(state, replace(event, at=page.at), id or f"post-{event.seq}", page.id, words)
 
 
+def _sync_decision_cards(state: State, event: Event, page: Page, effects: list[Effect]) -> Result:
+    if isinstance(dec := state.subjects.get(page.about), Decision) and dec.open:
+        cards = [p for p in reduce.decision_cards(state.subjects, dec) if p.ref and not (p.draft or p.gone or p.folded)]
+        state, more = reduce.sync_posts(state, event, cards)
+        effects = [*effects, *more]
+    return state, effects
+
+
 @on("page")
 def made(state: State, event: Event) -> Result:
     data, about = event.data, state[event.subject].id
     canon = isinstance(state[about], Decision) and f"page-{about}" in state.subjects
     id = data.get("page") or (f"page-{about}" if canon else f"page-{event.seq}")
     old, head = state.subjects.get(id), {k: data[k] for k in ("summary", "glance") if data.get(k)} or None
-    about = old.about if about == id and isinstance(old, Page) else about
+    about = old.about if isinstance(old, Page) and (about == id or id.startswith("page-dec-")) else about
     page = Page(id=id, wait=None, about=about, lane=lane_of(state, about), title=data["title"], at=event.at, head=head)
     page = replace(page, blocks=tuple(data["blocks"]), post=old.post if isinstance(old, Page) else None, edit=event.seq)
     state, fresh = state.put(page), not isinstance(old, Page) or not (data.get("page") or old.blocks)
     state, effects = publish(state, event, link(state, event, page)) if fresh else redraw(state, event, id)
+    state, effects = _sync_decision_cards(state, event, page, effects)
     return state, [*effects, Effect("judge", {"question": "advice", "about": id})]
 
 
@@ -508,7 +517,8 @@ def rewritten(state: State, event: Event) -> Result:
         if (n := dict(n) | {"blocks": [next(it) if k else b for b, k in zip(bs, kinds)]}) != w and check(n, allow_live=True) is None:
             h = {k: n[k] for k in ("summary", "glance") if n.get(k)} or None
             updated = replace(p, title=n["title"], blocks=tuple(n["blocks"]), head=h, edit=event.seq)
-            return redraw(state.put(updated), event, p.id)
+            state, effects = redraw(state.put(updated), event, p.id)
+            return _sync_decision_cards(state, event, updated, effects)
     return state, []
 
 

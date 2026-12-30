@@ -456,14 +456,16 @@ def test_a_post_that_waits_on_him_leads_with_its_open_card_until_he_answers_it()
     assert (drawn.text, [b["text"] for b in drawn.blocks]) == ("ℹ️ the pick is up", ["ℹ️ the pick is up"])
 
 
-def test_a_page_post_about_an_open_decision_carries_its_buttons_and_a_stray_decision_page_is_refused() -> None:
+def test_a_page_post_about_an_open_decision_carries_its_buttons_and_a_stray_decision_page_is_refused(
+    tmp_path: Path,
+) -> None:
     story = threaded()
     story("decide", "ask-2", doc=ASKED)
     decision = next(d for d in story.state.subjects if d.startswith("dec-"))
     page = {"title": "The whole story", "blocks": [{"kind": "text", "text": "Pick on the card."}]}
     story("page", decision, **page)
     post = next(p for p in story.state.of(Post) if p.about == f"page-{decision}")
-    drawn = asyncio.run(Slack(unused, Path()).draw(post, story.state))
+    drawn = asyncio.run(Slack(unused, tmp_path).draw(post, story.state))
     assert [e["text"]["text"] for e in drawn.blocks[-1]["elements"]] == ["a", "b", "Other"]
     assert refusal(story.state, {"kind": "page", "subject": "ask-2", "data": {"page": "page-dec-1", **page}}) == (
         f"page-dec-1 {pages.NO_PAGE}"
@@ -1187,7 +1189,7 @@ def test_manual_keep_survives_recurring_automatic_passes_while_preserving_explic
     assert curate.picked(story.state, root_job.data, {r1: r2, r2: r3}) == {"fold": [r1], "covers": {r1: r2}}
 
 
-def test_open_decision_last_buttons_stay_unfolded_until_covered_answered_or_withdrawn() -> None:
+def test_open_decision_last_buttons_stay_unfolded_until_covered_answered_or_withdrawn(tmp_path: Path) -> None:
     story = threaded()
     # Keep dec_id's root card unpublished so with_ref and page_post hold the only live buttons for dec_id.
     story("decide", "ask-2", doc=ASKED)
@@ -1219,7 +1221,7 @@ def test_open_decision_last_buttons_stay_unfolded_until_covered_answered_or_with
     card_thread = reduce.post_place(story.state[page_post])
     assert card_thread == reduce.post_place(story.state[later_page_reply])
 
-    slack = Slack(unused, Path())
+    slack = Slack(unused, tmp_path)
     for pid in (with_ref, page_post):
         drawn = asyncio.run(slack.draw(story.state[pid], story.state))
         assert [e["text"]["text"] for e in drawn.blocks[-1]["elements"]] == ["a", "b", "Other"]

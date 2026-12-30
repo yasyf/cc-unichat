@@ -447,6 +447,13 @@ def digest(value: Any) -> str:
     return hashlib.sha256(json.dumps(value, sort_keys=True, default=sorted).encode()).hexdigest()
 
 
+def post_digest(state: State, post: Post) -> str:
+    for cid in (f"page-{post.about}", post.about):
+        if (edit := getattr(state.subjects.get(cid), "edit", 0)):
+            return digest({"doc": post.doc, "page": edit})
+    return digest(post.doc)
+
+
 def redraw(state: State, event: Event, about: str, doc: Mapping[str, Any] | None = None) -> Result:
     effects, sub = [], state.subjects.get(about)
     pids = sorted((*state.linked("post_ok", about), *state.linked("post_ret", about)), key=state.subjects.ordinal)
@@ -1830,7 +1837,7 @@ def published(state: State, event: Event) -> Result:
     about, is_dec = state[post.about], isinstance(state[post.about], Decision)
     withdrawn, no_undo = is_dec and about.closed is not None, is_dec and undo_until(state, about.id) is None
     sent, sep, _ = (post.drawn or "").partition("/")
-    stale_doc = sent != digest(post.doc) if sep else (not was.ref and was.drawn is not None and post.drawn != was.drawn)
+    stale_doc = sent != post_digest(state, post) if sep else (not was.ref and was.drawn is not None and post.drawn != was.drawn)
     stale = (no_undo and (post.drawn or "").endswith(":undo")) or stale_doc
     if not was.ref:
         covered = [p for p in state.of(Post) if p.folded and p.cover == post.id and p.ref and not p.gone]

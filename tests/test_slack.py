@@ -2657,3 +2657,175 @@ async def test_seven_cross_drive_answers_refresh_nine_posts_once_across_restart(
         assert len(fake.sent("edit")) == 16
     finally:
         await close_drives(drives3, store3)
+
+
+@pytest.mark.anyio
+async def test_decision_with_page_delivers_rendered_picture_preserving_buttons_links_idempotency_and_privacy(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    card = {
+        "title": "Which WAL sync mode for CedarStore?",
+        "blocks": [
+            {"kind": "text", "text": "Crash tests showed 14 ms p99 write spikes under full sync."},
+            {
+                "kind": "table",
+                "columns": ["Option", "Write p99", "Crash window"],
+                "rows": [["Group commit", "3.2 ms", "0 rows"], ["Async flush", "0.8 ms", "500 ms"]],
+            },
+            {
+                "kind": "options",
+                "options": [{"label": "Group commit"}, {"label": "Async flush"}],
+                "recommended": "Group commit",
+                "reason": "Keeps zero-loss durability under 5 ms.",
+            },
+        ],
+    }
+    secret = "topsecretvalue999"
+    applet_marker = "UNTRUSTED_APPLET_MARKER"
+    page_data = {
+        "title": "WAL sync trade-off",
+        "summary": f"Cuts p99 to 3.2 ms (Authorization: Bearer {secret}).",
+        "glance": {"tone": "warn", "status": "Waiting on pick", "next": "Choose WAL sync mode"},
+        "blocks": [
+            {
+                "kind": "custom",
+                "html": f"<button data-option='Group commit'>Group commit</button><p>{applet_marker}</p>",
+                "code": f"throw new Error('{applet_marker}');",
+            },
+            {"kind": "risk", "text": "Overturns pick if burst writers exceed 200."},
+        ],
+    }
+
+    seen_sources: list[tuple[str, str]] = []
+    real_draw = picture.draw
+
+    async def spy_draw(kind: str, source: str, folder: Path) -> Path:
+        seen_sources.append((kind, source))
+        return await real_draw(kind, source, folder)
+
+    monkeypatch.setattr(picture, "draw", spy_draw)
+    fake = Fake()
+    channel = Slack(fake, tmp_path / "pics")
+
+    # 1. No-page case: initial decision card sends without image or Open page button.
+    story = routed()
+    story("decide", "ask-1", doc=card)
+    dec_id, post_id = f"dec-{story.state.seq}", f"post-{story.state.seq}"
+    initial = await channel.publish(story.state[post_id], story.state)
+    story(initial[0], initial[1], **initial[2])
+    initial_blocks = json.loads(flag(fake.sent("send")[0], "--blocks"))
+    assert not any(b["type"] == "image" for b in initial_blocks)
+    assert [b["text"]["text"] for b in buttons(initial_blocks)] == ["Group commit", "Async flush", "Other"]
+
+    # 2. Populating canonical decision page keeps page.about, redraws published card with real PNG, buttons & link.
+    effects = story("page", "lane-a", page=f"page-{dec_id}", **page_data)
+    assert story.state[f"page-{dec_id}"].about == dec_id
+    assert Effect("publish", {"post": post_id}) in effects
+    updated = await channel.publish(story.state[post_id], story.state)
+    story(updated[0], updated[1], **updated[2])
+    edit_blocks = json.loads(flag(fake.sent("edit")[0], "--blocks"))
+    images = [b for b in edit_blocks if b["type"] == "image"]
+    assert len(images) == 1
+    png_path = Path(images[0]["image_url"])
+    assert png_path.is_file() and png_path.read_bytes().startswith(b"\x89PNG\r\n\x1a\n")
+    assert images[0]["alt_text"] == "WAL sync trade-off"
+    assert [b["text"]["text"] for b in buttons(edit_blocks)] == ["Group commit", "Async flush", "Other", "Open page"]
+    assert next(b for b in buttons(edit_blocks) if b["text"]["text"] == "Open page")["url"] == pages.url(f"page-{dec_id}")
+    assert actions(edit_blocks)[:2] == [(f"ccu:{dec_id}:0", "Group commit"), (f"ccu:{dec_id}:1", "Async flush")]
+    assert seen_sources and all(secret not in src and applet_marker not in src for _, src in seen_sources)
+    assert any("Authorization: Bearer …" in src for _, src in seen_sources)
+
+    # 3. Idempotent republish sends no duplicate edit.
+    again = await channel.publish(story.state[post_id], story.state)
+    assert len(fake.sent("edit")) == 1 and again[2]["drawn"] == updated[2]["drawn"]
+
+    # 4. In-flight race: page arrives before initial post.published returns -> triggers in-place edit.
+    race = routed()
+    race("decide", "ask-1", doc=card)
+    r_dec, r_post = f"dec-{race.state.seq}", f"post-{race.state.seq}"
+    stale_receipt = await Slack(Fake(), tmp_path / "pics").publish(race.state[r_post], race.state)
+    assert race("page", "lane-a", page=f"page-{r_dec}", **page_data) == [Effect("judge", {"question": "advice", "about": f"page-{r_dec}"})]
+    assert Effect("publish", {"post": r_post}) in race(stale_receipt[0], stale_receipt[1], **stale_receipt[2])
+
+    # 5. Page with broken primary visual falls back to safe synthesized compare visual and records undrawn.
+    fb_story = routed()
+    fb_story("decide", "ask-1", doc=card)
+    fb_dec, fb_post = f"dec-{fb_story.state.seq}", f"post-{fb_story.state.seq}"
+    fb_story(
+        "page",
+        "lane-a",
+        page=f"page-{fb_dec}",
+        title="Fallback case",
+        blocks=[
+            {"kind": "diagram", "format": "mermaid", "source": "graph TD"},
+            {"kind": "risk", "text": "Fallback still renders page risk."},
+        ],
+    )
+    fb_fake = Fake()
+    fb_out = await Slack(fb_fake, tmp_path / "pics").publish(fb_story.state[fb_post], fb_story.state)
+    fb_blocks = json.loads(flag(fb_fake.sent("send")[0], "--blocks"))
+    assert len([b for b in fb_blocks if b["type"] == "image"]) == 1
+    assert len(fb_out[2]["undrawn"]) == 1
+
+    # 6. Explicit card visual is preserved (no duplicate synthesized image) while keeping Open page link.
+    exp_card = {
+        **card,
+        "blocks": [
+            *card["blocks"][:-1],
+            {"kind": "visual", "visual": "mermaid", "source": "flowchart LR\n  Write --> WAL", "caption": "Author diagram"},
+            card["blocks"][-1],
+        ],
+    }
+    exp_story = routed()
+    exp_story("decide", "ask-1", doc=exp_card)
+    exp_dec, exp_post = f"dec-{exp_story.state.seq}", f"post-{exp_story.state.seq}"
+    exp_story("page", "lane-a", page=f"page-{exp_dec}", **page_data)
+    exp_fake = Fake()
+    await Slack(exp_fake, tmp_path / "pics").publish(exp_story.state[exp_post], exp_story.state)
+    exp_blocks = json.loads(flag(exp_fake.sent("send")[0], "--blocks"))
+    exp_imgs = [b for b in exp_blocks if b["type"] == "image"]
+    assert len(exp_imgs) == 1 and exp_imgs[0]["alt_text"] == "Author diagram"
+    assert any(b["text"]["text"] == "Open page" for b in buttons(exp_blocks))
+
+
+@pytest.mark.anyio
+async def test_decision_page_picture_failure_refuses_silent_send_and_recovers_on_retry(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    story = routed()
+    story("decide", "ask-1", doc=QUESTION)
+    dec_id, post_id = f"dec-{story.state.seq}", f"post-{story.state.seq}"
+    story("page", "lane-a", page=f"page-{dec_id}", title="Release plan", blocks=[{"kind": "text", "text": "Cutover steps."}])
+
+    async def fail_draw(kind: str, source: str, folder: Path) -> Path:
+        raise picture.PictureError("chrome unavailable")
+
+    fake = Fake()
+    channel = Slack(fake, tmp_path / "pics")
+    monkeypatch.setattr(picture, "draw", fail_draw)
+    with pytest.raises(SlackError, match="decision page picture failed: chrome unavailable"):
+        await channel.publish(story.state[post_id], story.state)
+    assert fake.calls == []
+
+    # Ordinary post without a decision page still publishes cleanly with no picture.
+    say_id = story("say", "ask-1", doc={"blocks": [{"kind": "text", "text": "Build is green."}]})[0].data["post"]
+    await channel.publish(story.state[say_id], story.state)
+    assert not any(b["type"] == "image" for b in json.loads(flag(fake.sent("send")[0], "--blocks")))
+
+    # Retry succeeds once picture rendering recovers, keeping the exact request key.
+    story("effect.failed", "9.0", kind="publish", error="SlackError('decision page picture failed: chrome unavailable')")
+    retry_effects = story("deadline.fired", post_id, deadline=story.state[post_id].wait.deadline)
+    assert retry_effects == [Effect("publish", {"post": post_id})]
+    png = tmp_path / "recovered.png"
+    png.write_bytes(b"\x89PNG\r\n\x1a\n")
+
+    async def ok_draw(kind: str, source: str, folder: Path) -> Path:
+        return png
+
+    monkeypatch.setattr(picture, "draw", ok_draw)
+    recovered = await channel.publish(story.state[post_id], story.state)
+    assert recovered[0] == "post.published" and "undrawn" not in recovered[2]
+    sent_call = fake.sent("send")[-1]
+    assert flag(sent_call, "--request-key") == f"{int(story.state[post_id].at * 1000)}-{slack.wire(post_id)}"
+    assert [b["image_url"] for b in json.loads(flag(sent_call, "--blocks")) if b["type"] == "image"] == [str(png)]
+

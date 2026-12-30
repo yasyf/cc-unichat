@@ -15,8 +15,9 @@ from urllib.parse import urlparse
 from . import changes, hosts, intake, pages, picture, prcard, reduce
 from .doc import MARKDOWN_LINK, REF, Block, Change, Doc, DocError, Options, Status, Story, Table, Text, Visual
 from .effects import HOME, Outcome, Refused, executor
-from .model import Decision, Effect, Event, Post, State, ref_changes
+from .model import Decision, Effect, Event, Lane, Post, State, ref_changes
 from .reduce import AFTER, Result, active_card, drive_of, lane_of, on, owning, publish, undo_until
+from .run import SECRET
 
 ACTION, CARD_ACTION, SECTION_CHARS, GONE, TICK = "ccu", "cc-slack-card:", 3000, "message_not_found", "white_check_mark"
 INFO, NEEDS = "ℹ️", "🙋"
@@ -99,7 +100,9 @@ class Slack:
 
     async def publish(self, post: Post, state: State, force: bool = False) -> Outcome:
         drawn = await self.draw(post, state)
-        tag = f"{reduce.digest(post.doc)}/{drawn.digest}"
+        if _decision_page(post, Doc.of(post.doc), state) is not None and not any(b.get("type") == "image" for b in drawn.blocks):
+            raise SlackError(f"decision page picture failed: {'; '.join(drawn.undrawn) or 'no visual could be drawn'}")
+        tag = f"{reduce.post_digest(state, post)}/{drawn.digest}"
         body = ["--text", drawn.text, "--blocks", json.dumps(drawn.blocks)]
         extra = {"undrawn": list(drawn.undrawn)} if drawn.undrawn else {}
         if post.ref:
@@ -128,16 +131,35 @@ class Slack:
                 pictures[b] = await picture.draw(b.visual, b.source, self.pictures)
             except picture.PictureError as error:
                 undrawn.append(str(error))
+        dec_page, synth = _decision_page(post, doc, state), None
+        if dec_page is not None and not any(isinstance(b, Visual) for b in doc.blocks):
+            for cand in _page_visuals(*dec_page):
+                try:
+                    pictures[cand] = await picture.draw(cand.visual, cand.source, self.pictures)
+                    synth = cand
+                    break
+                except picture.PictureError as error:
+                    undrawn.append(str(error))
+        if synth is not None:
+            at = next((i for i, b in enumerate(doc.blocks) if isinstance(b, Options)), len(doc.blocks))
+            doc = replace(doc, blocks=(*doc.blocks[:at], synth, *doc.blocks[at:]))
         asked = frozenset(t for t in doc.refs if isinstance(state.subjects.get(t), Decision))
         lines = any(isinstance(b, Text) and (m := REF.fullmatch(b.text.strip())) and m[1] in asked for b in doc.blocks)
         open = {t: w for text in doc.texts for t, w in REF.findall(text) if t in asked and state[t].open}
         needs = tuple(open.items()) if post.needs or lines else ()
-        paged = about.about if isinstance(about, pages.Page) else None
+        paged = (
+            about.id.removeprefix("page-")
+            if isinstance(about, pages.Page) and about.id.startswith("page-dec-")
+            else about.about
+            if isinstance(about, pages.Page)
+            else None
+        )
         named = [*open, *([paged] if isinstance(state.subjects.get(paged), Decision) and state[paged].open else [])]
         ws = ((t, Doc.of(state[t].doc).options) for t in dict.fromkeys(named) if t != post.about)
         waiting = {t: (state[t].doc.get("title", ""), o) for t, o in ws if o}
         pgs = ((id, _page_url(id, state)) for id in (post.about, *doc.refs) if isinstance(state.subjects.get(id), pages.Page))
-        page, ask = next(pgs, None), owning(state, paged or post.about)
+        page = next(pgs, None) or ((dec_page[1].id, _page_url(dec_page[1].id, state)) if dec_page else None)
+        ask = owning(state, paged or post.about)
         view = View(decision, answer, links(doc, state), rendered, cards, pictures, "", needs, asked, waiting, page)
         view = replace(view, status=not post.folded and (ask is None or ask.open))
         if dec is not None:
@@ -599,6 +621,136 @@ def table(table: Table, links: Mapping[str, str]) -> dict[str, Any]:
     head = [rt([{"type": "text", "text": c.strip() or "—", "style": {"bold": True}}]) for c in table.columns]
     rows = [[cell(text, links) for text in row] for row in table.rows]
     return {"type": "table", "column_settings": [{"is_wrapped": True}] * len(table.columns), "rows": [head, *rows]}
+
+
+def _clean(text: Any, limit: int = 160) -> str:
+    if not isinstance(text, str):
+        return ""
+    s = " ".join(MARKDOWN_LINK.sub(r"\1", REF.sub(r"\2", SECRET.sub(r"\1…", text))).split())
+    return s if len(s) <= limit else f"{s[: limit - 1].rstrip()}…"
+
+
+def _decision_page(post: Post, doc: Doc, state: State) -> tuple[Decision, pages.Page] | None:
+    if post.folded or any(isinstance(b, Change) for b in doc.blocks):
+        return None
+    about = state[post.about]
+    if isinstance(about, pages.Page):
+        dec = state.subjects.get(about.id.removeprefix("page-") if about.id.startswith("page-dec-") else about.about)
+        if not (isinstance(dec, Decision) and dec.open and dec.answer is None and dec.closed is None):
+            return None
+        ddoc = Doc.of(dec.doc)
+        ok = ddoc.options and not any(isinstance(b, Change) for b in ddoc.blocks) and (about.blocks or about.head)
+        return (dec, about) if ok and not pages.withdrawn(state, about) else None
+    if not (isinstance(about, Decision) and doc.options and about.open and about.answer is None and about.closed is None):
+        return None
+    cands = [f"page-{about.id}", *sorted(state.linked("page_about", about.id), key=state.subjects.ordinal), *doc.refs]
+    for cid in dict.fromkeys(cands):
+        pg = state.subjects.get(cid)
+        if not (isinstance(pg, pages.Page) and (pg.blocks or pg.head) and not pages.withdrawn(state, pg)):
+            continue
+        own = pg.id == f"page-{about.id}" or pg.about == about.id
+        linked = not pg.id.startswith("page-dec-") and not isinstance(state.subjects.get(pg.about), Decision | Lane)
+        if own or (linked and pg.lane == about.lane):
+            return about, pg
+    return None
+
+
+def _chart_spec(block: Mapping[str, Any]) -> dict[str, Any] | None:
+    if isinstance(spec := block.get("spec"), Mapping):
+        return dict(spec)
+    if not (rows := [r for r in (block.get("data") or ()) if isinstance(r, Mapping) and "x" in r and "y" in r]):
+        return None
+    mark = block.get("chartType") if block.get("chartType") in ("bar", "line", "area") else "bar"
+    x_type = "quantitative" if all(type(r["x"]) in (int, float) for r in rows) else "nominal"
+    enc: dict[str, Any] = {
+        "x": {"field": "x", "type": x_type} | ({"title": _clean(block["xLabel"], 60)} if block.get("xLabel") else {}),
+        "y": {"field": "y", "type": "quantitative"} | ({"title": _clean(block["yLabel"], 60)} if block.get("yLabel") else {}),
+    }
+    if any(r.get("series") is not None for r in rows):
+        enc |= {"color": {"field": "series", "type": "nominal"}} | ({"xOffset": {"field": "series"}} if mark == "bar" else {})
+    return {"data": {"values": rows}, "mark": mark, "encoding": enc} | ({"title": _clean(block["title"], 80)} if block.get("title") else {})
+
+
+def _compare_item(o: Mapping[str, Any]) -> dict[str, Any]:
+    pts = [p for p in (_clean(o.get("consequence"), 140), *(_clean(x, 140) for x in (o.get("points") or ()))) if p][:6]
+    code = {"code": SECRET.sub(r"\1…", c)} if isinstance(c := o.get("code"), str) and c.strip() else {}
+    lang = {"language": lg.strip().lower()} if code and isinstance(lg := o.get("language"), str) and lg.strip() else {}
+    name = _clean(o.get("title") or o.get("name") or o.get("label"), 60) or "Option"
+    return {"name": name, "recommended": bool(o.get("recommended")), "points": pts} | code | lang
+
+
+def _block_visual(block: Mapping[str, Any], fallback_cap: str) -> Visual | None:
+    kind, cap = block.get("kind"), _clean(block.get("caption") or block.get("title") or fallback_cap, 180) or fallback_cap
+    if kind == "diagram":
+        if isinstance(arch := block.get("arch"), Mapping):
+            return Visual("arch", SECRET.sub(r"\1…", json.dumps(arch)), cap)
+        if isinstance(src := block.get("source"), str) and src.strip():
+            return Visual("dot" if block.get("format") == "dot" else "mermaid", SECRET.sub(r"\1…", src), cap)
+    elif kind == "chart" and (spec := _chart_spec(block)) is not None:
+        return Visual("chart", SECRET.sub(r"\1…", json.dumps(spec)), cap)
+    elif kind == "compare" and isinstance(raw_opts := block.get("options"), list | tuple):
+        if opts := [_compare_item(o) for o in raw_opts if isinstance(o, Mapping)]:
+            return Visual("compare", json.dumps({"options": opts}), cap)
+    elif kind == "visual" and isinstance(vk := block.get("visual"), str) and vk.split(":")[0] in ("arch", "mermaid", "dot", "chart", "compare"):
+        if isinstance(src := block.get("source"), str) and src.strip():
+            return Visual(vk, SECRET.sub(r"\1…", src), cap)
+    elif kind == "before_after" and isinstance(block.get("before"), str) and isinstance(block.get("after"), str):
+        before, after = _clean(block["before"], 160), _clean(block["after"], 160)
+        if before or after:
+            opts = [{"name": "Before", "points": [before] * bool(before)}, {"name": "After", "recommended": True, "points": [after] * bool(after)}]
+            return Visual("compare", json.dumps({"options": opts}), cap)
+    return None
+
+
+def _summary_visual(dec: Decision, pg: pages.Page, cap: str) -> Visual:
+    ddoc = Doc.of(dec.doc)
+    assert (opts := ddoc.options) is not None
+    labels, facts = {o.label.strip().casefold() for o in opts.options}, dict[str, list[str]]()
+    page_tables = [
+        (
+            [str(c) for c in b["columns"]],
+            [
+                [c.get("text", "") if isinstance(c, Mapping) else str(c) for c in raw_cells]
+                for r in (b.get("rows") or ())
+                if isinstance(raw_cells := (r.get("cells") if isinstance(r, Mapping) else r), list | tuple)
+            ],
+        )
+        for b in pg.blocks
+        if isinstance(b, Mapping) and b.get("kind") == "table" and isinstance(b.get("columns"), list | tuple)
+    ]
+    for cols, rows in [*page_tables, *((b.columns, b.rows) for b in ddoc.blocks if isinstance(b, Table))]:
+        for row in rows if len(cols) >= 2 else ():
+            if row and (key := _clean(row[0], 80).casefold()) in labels:
+                vals = facts.setdefault(key, [])
+                for col, val in zip(cols[1:], row[1:]):
+                    if (c := _clean(col, 40)) and (v := _clean(val, 100)) and (line := f"{c}: {v}") not in vals:
+                        vals.append(line)
+    panels = []
+    for o in opts.options[:6]:
+        pts = [
+            _clean(o.detail, 140),
+            f"- {c}" if (c := _clean(o.cost, 120)) else "",
+            *facts.get(o.label.strip().casefold(), ())[:4],
+            f"+ {r}" if o.label == opts.recommended and (r := _clean(opts.reason, 140)) else "",
+        ]
+        panels.append({"name": _clean(o.label, 60) or "Option", "recommended": o.label == opts.recommended, "points": list(dict.fromkeys(p for p in pts if p))[:5]})
+    head = pg.head or {}
+    g = head.get("glance") if isinstance(head.get("glance"), Mapping) else {}
+    notes = [_clean(head.get("summary"), 140), *(_clean(g.get(k), 120) for k in ("changed", "status", "next"))]
+    notes += [f"- {r}" for b in pg.blocks if isinstance(b, Mapping) and b.get("kind") == "risk" and (r := _clean(b.get("text"), 140))]
+    if not any(notes):
+        notes += [_clean(b.get("text") or b.get("happened") or b.get("matters"), 140) for b in pg.blocks if isinstance(b, Mapping) and b.get("kind") in ("text", "callout", "story") and not b.get("fold")]
+    if clean_notes := list(dict.fromkeys(n for n in notes if n))[:3]:
+        title = _clean(pg.title, 48)
+        label = title if title and title.casefold() != _clean(ddoc.title, 48).casefold() else "Decision context"
+        panels.append({"name": label, "points": clean_notes})
+    return Visual("compare", json.dumps({"options": panels}), cap)
+
+
+def _page_visuals(dec: Decision, pg: pages.Page) -> list[Visual]:
+    cap = _clean(pg.title or dec.doc.get("title") or "Decision visual", 180) or "Decision visual"
+    ordered = [b for b in pg.blocks if isinstance(b, Mapping) and not b.get("fold")] + [b for b in pg.blocks if isinstance(b, Mapping) and b.get("fold")]
+    return [*(v for b in ordered if (v := _block_visual(b, cap)) is not None), _summary_visual(dec, pg, cap)]
 
 
 def cell(text: str, links: Mapping[str, str]) -> dict[str, Any]:
