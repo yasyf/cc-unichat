@@ -4354,16 +4354,26 @@ def test_carry_back_preflight_independent_mailboxes_and_spend_ceilings(tmp_path:
         assert not any(sid.startswith("cci:ccu-") for sid in st_ret.subjects)
 
 
+def _stop_proc_group(proc: subprocess.Popen[Any]) -> None:
+    try:
+        os.killpg(proc.pid, signal.SIGTERM)
+    except ProcessLookupError:
+        pass
+    try:
+        proc.wait(timeout=10)
+    except subprocess.TimeoutExpired:
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        proc.wait(timeout=10)
+
+
 async def test_carry_back_liveness_dead_local_passthrough_and_old_startup(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     live_cfg = tmp_path / "live-old-config.toml"
     live_cfg.write_text('owner = "U1"\n[budget]\nmeta = 0.25\nzone = "UTC"\ndrive = 150.0\n[budget.ceilings]\n0 = 400.0\n1 = 200.0\n2 = 100.0\n')
-
-    def spawn_dead_pid() -> int:
-        p = subprocess.Popen([sys.executable, "-c", "pass"])
-        p.wait(timeout=10)
-        return p.pid
 
     def write_stream(name: str, head: Mapping[str, Any], pid: int | None = None, *, step: bool = False) -> Path:
         sp = tmp_path / f"{name}.jsonl"
@@ -4395,7 +4405,8 @@ async def test_carry_back_liveness_dead_local_passthrough_and_old_startup(
     # Proven-dead local runs on ACTIVE work pass liveness preflight (no false blocker) but carry_back feeds
     # run.ended(outcome='lost') through disposable OLD 04ee5bd6, lists every resulting retry WOULD START, and refuses
     # BEFORE fencing source, creating dest, or touching any stream file!
-    dead_c, dead_w = spawn_dead_pid(), spawn_dead_pid()
+    # Above Linux PID_MAX_LIMIT (4_194_304) and macOS PID_MAX (99_999), within signed 32-bit pid_t.
+    dead_c, dead_w = 100_000_001, 100_000_002
     c_stream = write_stream("coord-dead", {"type": "ccu.start", "host": "local"}, dead_c)
     w_stream = write_stream("work-dead", {"type": "ccu.start", "host": "local"}, dead_w)
     j_stream = write_stream("job-dead", {"type": "ccu.start", "host": "local"}, dead_w)
@@ -4496,7 +4507,7 @@ async def test_carry_back_liveness_dead_local_passthrough_and_old_startup(
     # 1. Live local process
     live_stream = tmp_path / "live.jsonl"
     live_gate = live_stream.with_suffix(".pid")
-    live_proc = subprocess.Popen(["sh", "-c", "sleep 60", str(live_gate)], start_new_session=True)
+    live_proc = subprocess.Popen(["sh", "-c", "sleep 60; :", str(live_gate)], start_new_session=True)
     try:
         live_stream.write_text(json.dumps({"type": "ccu.start", "host": "local"}) + "\n")
         live_gate.write_text(f"{live_proc.pid}\n")
@@ -4506,8 +4517,7 @@ async def test_carry_back_liveness_dead_local_passthrough_and_old_startup(
         ])
         assert_blocked("live", p_live, "live: pid .* is running")
     finally:
-        live_proc.terminate()
-        live_proc.wait(timeout=10)
+        _stop_proc_group(live_proc)
 
     # 2. Reused PID (unrelated live process holding recorded PID)
     reuse_proc = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"])
@@ -4555,14 +4565,13 @@ async def test_carry_back_liveness_dead_local_passthrough_and_old_startup(
     (pi_home / "pi").mkdir(parents=True)
     res_out = pi_home / "pi" / "res-live.jsonl"
     res_gate = res_out.with_suffix(".pid")
-    res_proc = subprocess.Popen(["sh", "-c", "sleep 60", str(res_gate)], start_new_session=True)
+    res_proc = subprocess.Popen(["sh", "-c", "sleep 60; :", str(res_gate)], start_new_session=True)
     try:
         (pi_home / "pi" / "lane.json").write_text(json.dumps({"pgid": res_proc.pid, "pi_pid": res_proc.pid, "out": str(res_out)}))
         p_idle = make_liveness_db("idle-res", [])
         assert_blocked("res-dir", p_idle, "resident Pi .* is live", home=pi_home)
     finally:
-        res_proc.terminate()
-        res_proc.wait(timeout=10)
+        _stop_proc_group(res_proc)
     # Stale dead resident Pi metadata does not false-block an idle store.
     (pi_home / "pi" / "lane.json").write_text(json.dumps({"pgid": dead_c, "pi_pid": dead_c, "out": str(res_out)}))
     assert log.carry_back_preflight(p_idle, config_path=live_cfg, home=pi_home).ok
@@ -5097,9 +5106,10 @@ def test_carry_back_allows_finished_kept_boxes_and_exact_proven_live_follow_only
     # 3. Exact ask-835074:run-866403 proven live local follow with warned=True: allowed + OLD startup proof passes.
     live_stream = tmp_path / "job-live.jsonl"
     live_gate = live_stream.with_suffix(".pid")
-    live_proc = subprocess.Popen(["sh", "-c", "sleep 60", str(live_gate)], start_new_session=True)
-    reuse_proc = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"])
+    live_proc = subprocess.Popen(["sh", "-c", "sleep 60; :", str(live_gate)], start_new_session=True)
+    reuse_proc: subprocess.Popen[bytes] | None = None
     try:
+        reuse_proc = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"])
         live_stream.write_text(json.dumps({"type": "ccu.start", "host": "local"}) + "\n")
         live_gate.write_text(f"{live_proc.pid}\n")
         job_task = Task(
@@ -5149,8 +5159,8 @@ def test_carry_back_allows_finished_kept_boxes_and_exact_proven_live_follow_only
         rep_mixed = log.carry_back_preflight(p_mixed, config_path=cfg)
         assert not rep_mixed.ok and any("reused: reused PID" in b for b in rep_mixed.blockers)
     finally:
-        live_proc.terminate()
-        live_proc.wait(timeout=10)
-        reuse_proc.terminate()
-        reuse_proc.wait(timeout=10)
+        _stop_proc_group(live_proc)
+        if reuse_proc is not None:
+            reuse_proc.terminate()
+            reuse_proc.wait(timeout=10)
 
