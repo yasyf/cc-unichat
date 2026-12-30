@@ -64,7 +64,9 @@ GH_PR = {
     "id": "PR_synth7", "repository": {"nameWithOwner": REPO}, "title": "synth change", "body": "",
     "state": "OPEN", "headRefOid": HEAD, "baseRefName": "main", "headRefName": "synth",
     "comments": {"nodes": []}, "files": {"totalCount": 1, "nodes": [{"path": "a.py"}]},
-    "commits": {"nodes": [{"commit": {"statusCheckRollup": {"contexts": {"nodes": []}}}}]},
+    "commits": {
+        "nodes": [{"commit": {"checkSuites": {"nodes": []}, "statusCheckRollup": {"contexts": {"nodes": []}}}}]
+    },
 }
 GH_DATA = json.dumps({"data": {"pr": GH_PR, "r": {"pr": GH_PR}}}, separators=(",", ":"))
 STUB_GH = (
