@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
 """Build a self-contained offline preview.html from local card.json/page.json and the built dashboard.
 
-Uses the actual bundled dashboard app.js and styles.css (including DecisionPanel, cc-page, and the
-sandboxed kit.ui TrialFrame) with invented surroundings, inert answers, and strict offline CSP.
+Inlines the actual bundled dashboard app.js and styles.css and supplies draft data to DashboardApp
+via a small inline fetch stub (or StandalonePageApp for --page only), with invented surroundings,
+in-memory preview answers, and strict offline CSP (zero external requests or real answers).
 
 Usage:
   python3 scripts/preview_decision.py --card <dir>/card.json --page <dir>/page.json --out <dir>/preview.html
@@ -28,6 +29,68 @@ OFFLINE_CSP = (
     "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; "
     "img-src data:; frame-src 'self' about:; base-uri 'none'; form-action 'none'"
 )
+PREVIEW_FETCH_STUB = r"""(() => {
+  const state = __DATA__;
+  let seq = 0;
+  const saved = new Map();
+  const json = (status, body) =>
+    Promise.resolve(new Response(JSON.stringify(body), { status, headers: { "Content-Type": "application/json" } }));
+  const nowSec = () => Math.floor(Date.now() / 1000);
+  const parseBody = (init) => {
+    try { return typeof init?.body === "string" ? JSON.parse(init.body) : {}; } catch { return {}; }
+  };
+  const summaries = () => state.order.map((id) => {
+    const d = state.drives[id];
+    return { id: d.id, name: d.name, state: d.state, active: d.active, waiting: d.decisions.length };
+  });
+  globalThis.EventSource = undefined;
+  globalThis.fetch = (input, init = {}) => {
+    const raw = typeof input === "string" ? input : input instanceof URL ? input.href : String(input?.url ?? "");
+    let u;
+    try { u = new URL(raw, "http://preview.invalid"); } catch { return json(400, { error: "Invalid URL in offline preview." }); }
+    if (u.origin !== "http://preview.invalid") return json(403, { error: "Offline preview blocks external requests." });
+    const method = String(init.method || "GET").toUpperCase();
+    const path = u.pathname;
+    if (method === "GET" && path === "/api/drives") return json(200, { drives: summaries() });
+    const dm = /^\/api\/drives\/([^/]+)(?:\/(spend|history|runs))?$/.exec(path);
+    if (method === "GET" && dm) {
+      let id;
+      try { id = decodeURIComponent(dm[1]); } catch { return json(400, { error: "Invalid drive id." }); }
+      const d = state.drives[id];
+      if (!d) return json(404, { error: "Drive not found." });
+      if (dm[2] === "spend") return json(200, { usd: 0, window: "today", all_time_usd: 0 });
+      if (dm[2] === "history") return json(200, { history: [], more: null });
+      if (dm[2] === "runs") return json(200, { runs: [], next_before: null });
+      return json(200, { ...d, waiting: d.decisions.length, counts: { ...(d.counts || {}), review: d.decisions.length }, server_now: nowSec() });
+    }
+    if (method === "POST" && path === "/api/answers") {
+      const b = parseBody(init), d = state.drives[b.drive];
+      const idx = d ? d.decisions.findIndex((x) => x.id === b.id) : -1;
+      const dec = idx >= 0 ? d.decisions[idx] : null;
+      const opt = dec?.options?.find((o) => o.id === b.option_id);
+      if (!dec || !opt) return json(404, { error: "Decision or option not found in preview." });
+      const receipt = ++seq;
+      const label = `${opt.label} (preview only — not sent)`;
+      d.decisions.splice(idx, 1);
+      d.past_decisions.unshift({ id: dec.id, title: dec.title, answer: label, answer_seq: receipt, undo_until: nowSec() + 3600, delivered_at: null });
+      saved.set(`${b.drive}\0${dec.id}`, { dec, idx });
+      return json(200, { saved: true, private: true, receipt, option_id: opt.id, label });
+    }
+    if (method === "POST" && path === "/act") {
+      const b = parseBody(init), d = state.drives[b.drive];
+      if (d && typeof b.action === "string" && b.action.startsWith("undo:")) {
+        const decId = b.action.slice(5), entry = saved.get(`${b.drive}\0${decId}`);
+        if (!entry) return json(409, { error: "Nothing to undo in preview." });
+        saved.delete(`${b.drive}\0${decId}`);
+        d.past_decisions = d.past_decisions.filter((p) => p.id !== decId);
+        d.decisions.splice(Math.min(entry.idx, d.decisions.length), 0, entry.dec);
+        return json(200, { seq: ++seq });
+      }
+      return json(400, { error: "Preview only — live actions are disabled." });
+    }
+    return json(404, { error: "Unavailable in offline preview." });
+  };
+})();"""
 
 
 def _opaque_option_id(decision_id: str, label: str, used: set[str]) -> str:
@@ -126,7 +189,7 @@ def build_preview_payload(
             "page_blocks": list(page.get("blocks") or []),
             "links": {},
         }
-        return "ccu-page", standalone, title
+        return "standalone", standalone, title
     decision = build_preview_decision(card, page)
     drive = {
         "id": "preview-drive",
@@ -134,6 +197,7 @@ def build_preview_payload(
         "state": "waiting",
         "active": True,
         "waiting": 1,
+        "position": 1,
         "progress": {"proven": 2, "remaining": 1},
         "counts": {"review": 1, "done": 2},
         "running": [],
@@ -142,11 +206,22 @@ def build_preview_payload(
         "past_decisions": [],
         "questions": [],
     }
-    drives = [
-        {"id": "preview-drive", "name": drive_name, "state": "waiting", "active": True, "waiting": 1},
-        {"id": "preview-archive", "name": "Synthetic archive", "state": "idle", "active": False, "waiting": 0},
-    ]
-    return "ccu-preview", {"drive": drive, "drives": drives}, str(decision["title"])
+    archive = {
+        "id": "preview-archive",
+        "name": "Synthetic archive",
+        "state": "idle",
+        "active": False,
+        "waiting": 0,
+        "position": 1,
+        "progress": {"proven": 1, "remaining": 0},
+        "counts": {"review": 0, "done": 1},
+        "running": [],
+        "spend": None,
+        "decisions": [],
+        "past_decisions": [],
+        "questions": [],
+    }
+    return "dashboard", {"drives": {"preview-drive": drive, "preview-archive": archive}, "order": ["preview-drive", "preview-archive"]}, str(decision["title"])
 
 
 def render_preview_html(
@@ -159,8 +234,13 @@ def render_preview_html(
     dash = resolve_dashboard_dir(dashboard_dir)
     css = _safe_inline_style((dash / "styles.css").read_text("utf-8"))
     js = _safe_inline_script((dash / "app.js").read_text("utf-8"))
-    script_id, payload, raw_title = build_preview_payload(card, page, drive_name=drive_name)
+    mode, payload, raw_title = build_preview_payload(card, page, drive_name=drive_name)
     title = html.escape(REF_RE.sub(r"\2", raw_title).strip() or "Decision preview", quote=True)
+    if mode == "standalone":
+        bootstrap = f'    <script type="application/json" id="ccu-page">{_safe_embed_json(payload)}</script>'
+    else:
+        stub = PREVIEW_FETCH_STUB.replace("__DATA__", _safe_embed_json(payload))
+        bootstrap = f"    <script>{stub}</script>"
     return (
         "<!doctype html>\n"
         '<html lang="en">\n'
@@ -174,7 +254,7 @@ def render_preview_html(
         "  </head>\n"
         "  <body>\n"
         '    <div id="root"></div>\n'
-        f'    <script type="application/json" id="{script_id}">{_safe_embed_json(payload)}</script>\n'
+        f"{bootstrap}\n"
         f'    <script type="module">{js}</script>\n'
         "  </body>\n"
         "</html>\n"

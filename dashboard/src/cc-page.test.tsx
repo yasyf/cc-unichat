@@ -15,7 +15,7 @@ import {
 import { DecisionPanel, deriveDecisionView, LinkedPageView, type DecisionItem } from "./decision";
 import { parseRoute } from "./use-board";
 
-function fakeDoc(scriptText: string | null, type = "application/json", scriptId = "ccu-page") {
+function fakeDoc(scriptText: string | null, type = "application/json") {
   const scriptEl = scriptText === null
     ? null
     : ({
@@ -25,7 +25,7 @@ function fakeDoc(scriptText: string | null, type = "application/json", scriptId 
       } as unknown as HTMLElement);
   return {
     title: "Server-cleaned title",
-    getElementById: (id: string) => (id === scriptId ? scriptEl : null),
+    getElementById: (id: string) => (id === "ccu-page" ? scriptEl : null),
   };
 }
 
@@ -362,7 +362,7 @@ test("toCcPageDoc forwards captioned blank diagrams while dropping uncaptioned b
   ]);
 });
 
-test("decision custom block renders text with safe links, respects fold, preserves glance.why, and boots offline preview without network", async () => {
+test("decision custom block renders text with safe links, respects fold, and preserves glance.why", () => {
   const decision: DecisionItem = {
     id: "dec-synth-1",
     title: "Pick synthetic packaging mode?",
@@ -422,35 +422,4 @@ test("decision custom block renders text with safe links, respects fold, preserv
     <LinkedPageView driveId="d1" driveName="Synthetic" pageId="page-synth" page={{ id: "page-synth", title: "Brief", story: null, glance: decision.glance ?? null, page_blocks: decision.page_blocks ?? [], links: decision.links ?? {} }} />,
   );
   expect(linkedHtml).toContain("Explains the synthetic trial");
-
-  let bootCalls = 0, fetchCalls = 0, streamCalls = 0;
-  let renderedEl: React.ReactElement | null = null;
-  const g = globalThis as Record<string, unknown>;
-  const origFetch = g.fetch, origES = g.EventSource;
-  g.fetch = () => { fetchCalls += 1; throw new Error("unexpected fetch"); };
-  g.EventSource = function () { streamCalls += 1; throw new Error("unexpected stream"); };
-  try {
-    const pvPayload = {
-      drive: { id: "preview-drive", name: "Sample review", state: "waiting", active: true, waiting: 1, counts: { review: 1 }, decisions: [decision] },
-      drives: [{ id: "preview-drive", name: "Sample review", state: "waiting", active: true, waiting: 1 }],
-    };
-    const mode = bootApp(fakeDoc(JSON.stringify(pvPayload), "application/json", "ccu-preview"), {} as HTMLElement, {
-      startBoot: () => { bootCalls += 1; return null; },
-      ensurePage: () => Promise.resolve(),
-      render: (el) => { renderedEl = el; },
-    });
-    await Promise.resolve();
-    expect(mode).toBe("preview");
-    expect(bootCalls).toBe(0);
-    expect(fetchCalls).toBe(0);
-    expect(streamCalls).toBe(0);
-    const pvHtml = renderToStaticMarkup(renderedEl!);
-    expect(pvHtml).toContain('data-offline-preview="true"');
-    expect(pvHtml).toContain("Sample review");
-    expect(pvHtml).toContain("Explains the synthetic trial");
-    expect(pvHtml).toContain('class="pb-custom-frame"');
-  } finally {
-    g.fetch = origFetch;
-    g.EventSource = origES;
-  }
 });

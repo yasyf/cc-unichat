@@ -708,12 +708,9 @@ export function parseStandalonePagePayload(raw: unknown): LinkedPageData | null 
   };
 }
 
-export function findStandalonePageScript(
-  doc: Pick<Document, "getElementById"> | null | undefined = typeof document !== "undefined" ? document : null,
-  id = "ccu-page",
-): { textContent: string | null } | null {
+export function findStandalonePageScript(doc: Pick<Document, "getElementById"> | null | undefined = typeof document !== "undefined" ? document : null): { textContent: string | null } | null {
   if (!doc) return null;
-  const el = doc.getElementById(id);
+  const el = doc.getElementById("ccu-page");
   if (!el || el.tagName?.toUpperCase() !== "SCRIPT") return null;
   return (el.getAttribute("type") ?? "").trim().toLowerCase().split(";")[0]?.trim() === "application/json" ? el : null;
 }

@@ -576,7 +576,8 @@ async def test_offline_preview_uses_built_dashboard_renders_custom_text_glance_w
 
     rendered = out_path.read_text("utf-8")
     head_html = rendered.split("</head>", 1)[0]
-    assert "default-src 'none'" in head_html and 'id="ccu-preview"' in rendered
+    assert "default-src 'none'" in head_html
+    assert "ccu-preview" not in rendered and "PreviewApp" not in rendered and "readOfflinePreview" not in rendered
     assert "ccu-token" not in head_html and "<script src=" not in head_html and '<link rel="stylesheet"' not in head_html
     assert rendered.count("</script>") == 2
 
@@ -586,35 +587,49 @@ async def test_offline_preview_uses_built_dashboard_renders_custom_text_glance_w
         while (Date.now() < deadline) { const v = fn(); if (v) return v; await new Promise((r) => setTimeout(r, 25)); }
         throw new Error("timed out waiting for offline preview");
       };
-      const ws = await waitFor(() => document.querySelector('#workspace[data-offline-preview="true"]'));
+      const ws = await waitFor(() => document.querySelector('#workspace'));
       const textEl = await waitFor(() => ws.querySelector('[data-block-kind="custom"] .pb-block-text'));
       const whyEl = await waitFor(() => ws.querySelector('.decision-glance cc-page')?.shadowRoot?.querySelector('.cc-glance-why'));
       const frame = await waitFor(() => {
         const f = ws.querySelector('iframe.pb-custom-frame');
         return f && f.dataset.kitState === "ready" ? f : null;
       });
-      const btn = await waitFor(() => ws.querySelector('.options-section .option-btn'));
+      const btn = await waitFor(() => ws.querySelector('.options-section .option-btn:not([disabled])'));
       btn.click();
-      const banner = await waitFor(() => {
+      const savedBanner = await waitFor(() => {
         const el = ws.querySelector('#status-banner .status-text');
-        return el && el.textContent.includes("Preview only") ? el : null;
+        return el && el.textContent.includes("preview only") ? el : null;
       });
+      const undoBtn = await waitFor(() => ws.querySelector('.decision-undo-btn:not([disabled])'));
+      const savedText = savedBanner.textContent?.trim() || "";
+      undoBtn.click();
+      const undoneBanner = await waitFor(() => {
+        const el = ws.querySelector('#status-banner .status-text');
+        return el && el.textContent.includes("Undid") ? el : null;
+      });
+      await waitFor(() => ws.querySelector('.options-section .option-btn:not([disabled])'));
+      const blocked = await fetch("https://example.invalid/blocked");
       document.documentElement.dataset.previewCheck = JSON.stringify({
         drive: document.getElementById("drive-name")?.textContent?.trim(),
+        offlineAttr: ws.getAttribute("data-offline-preview"),
         customText: textEl.textContent,
         customHtmlHasBoldTag: Boolean(textEl.querySelector("b")),
         glanceWhy: whyEl.textContent?.trim(),
         sandbox: frame.getAttribute("sandbox"),
         kitState: frame.dataset.kitState,
         kitError: frame.dataset.kitError || "",
-        banner: banner.textContent?.trim(),
+        savedBanner: savedText,
+        undoneBanner: undoneBanner.textContent?.trim() || "",
+        blockedStatus: blocked.status,
+        hasEventSource: typeof EventSource,
       });
     })()"""
     dom, _ = await picture.capture(out_path.as_uri(), tmp_path / "profile", size=(390, 844), wait=check_js)
     got = json.loads(html.unescape(re.search(r'data-preview-check="([^"]*)"', dom)[1]))
-    assert got["drive"] == "Sample review"
+    assert got["drive"] == "Sample review" and got["offlineAttr"] is None
     assert "Explains the synthetic lane trial with lane notes and <b>literal</b>." == got["customText"]
     assert got["customHtmlHasBoldTag"] is False and "page-dec-99" not in got["customText"]
     assert got["glanceWhy"] == "Express cutoff closes first."
     assert got["sandbox"] == "allow-scripts" and got["kitState"] == "ready" and got["kitError"] == ""
-    assert "Preview only" in got["banner"]
+    assert "preview only — not sent" in got["savedBanner"] and "Undid" in got["undoneBanner"]
+    assert got["blockedStatus"] == 403 and got["hasEventSource"] == "undefined"
