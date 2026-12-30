@@ -1690,6 +1690,233 @@ async def test_decide_field_correction_updates_only_named_field_in_place_and_ref
         daemon.log.db.close()
 
 
+async def test_wal_durability_gates_external_effects_ordering_failure_and_recovery(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import threading
+
+    from cc_unichat import changes
+    from cc_unichat.model import OWNER, Lane
+
+    monkeypatch.setitem(changes.REPOS, "acme/app", changes.Repo("acme/app", {"approval": True}))
+    db_path, head = tmp_path / "drives.db", "a" * 40
+    pr, app_id = "acme/app#1", f"acme/app#1@{head[:7]}"
+    app_doc = {
+        "blocks": [
+            {"kind": "change", "change": pr},
+            {"kind": "options", "options": [{"label": changes.APPROVE}, {"label": changes.HOLD}]},
+        ]
+    }
+    seed = DriveLog(db_path)
+    seed.persist(
+        "ask-1",
+        State(),
+        State().put(
+            Lane(id="lane-a", wait=None, channel="C1", asks=frozenset({"ask-1"})),
+            Ask(id="ask-1", wait=OWNER, words="ship", source="C1/1", lane="lane-a"),
+            changes.Change(
+                id=pr,
+                wait=OWNER,
+                repo="acme/app",
+                number=1,
+                ask="ask-1",
+                lane="lane-a",
+                head=head,
+                read=head,
+                graded=head,
+                active=1.0,
+                verdict="green",
+                fresh=True,
+                ready=True,
+                approval=app_id,
+            ),
+            changes.Approval(id=app_id, wait=OWNER, ask="ask-1", lane="lane-a", change=pr, doc=app_doc),
+        ),
+        {},
+        full=True,
+    )
+    seed.db.close()
+
+    # 1. Prompt ack, off-loop WAL flush, send ordering across concurrent commits, no scan/checkpoint.
+    main_tid = threading.get_ident()
+    sync_tids: list[int] = []
+    entered, release = [threading.Event(), threading.Event()], [threading.Event(), threading.Event()]
+    dispatched: list[tuple[str, str]] = []
+    judged: list[tuple[str, str]] = []
+    dispatched_ev = asyncio.Event()
+
+    async def rec_enqueue(id: str, effect: Effect, state: State) -> Outcome:
+        dispatched.append((effect.kind, effect.data["change"]))
+        dispatched_ev.set()
+        return "change.landing", effect.data["change"], {"head": effect.data["head"]}
+
+    async def rec_publish(id: str, effect: Effect, state: State) -> Outcome:
+        dispatched.append((effect.kind, effect.data["post"]))
+        dispatched_ev.set()
+        return "post.published", effect.data["post"], {"ref": f"C1/{id}"}
+
+    async def rec_judge(id: str, effect: Effect, state: State) -> None:
+        judged.append((id, effect.data["about"]))
+        return None
+
+    store = DriveLog(db_path)
+    assert store.db.execute("pragma checkpoint_fullfsync").fetchone()[0] == 1
+    legacy_check = Log(tmp_path / "legacy-check.db")
+    try:
+        assert legacy_check.db.execute("pragma checkpoint_fullfsync").fetchone()[0] == 1
+    finally:
+        legacy_check.db.close()
+    ckpt = cli.WalCheckpointer(db_path, lambda _e: None)
+    try:
+        assert ckpt._db.execute("pragma checkpoint_fullfsync").fetchone()[0] == 1
+    finally:
+        ckpt._db.close()
+    real_sync, sync_n = store._wal.sync, 0
+
+    def gated_sync() -> None:
+        nonlocal sync_n
+        idx = sync_n
+        sync_n += 1
+        sync_tids.append(threading.get_ident())
+        if idx < len(entered):
+            entered[idx].set()
+            assert release[idx].wait(5.0)
+        real_sync()
+
+    store._wal.sync = gated_sync  # type: ignore[method-assign]
+    sql_seen: list[str] = []
+    store.db.set_trace_callback(lambda s: sql_seen.append(s.lower()))
+    p_in, p_go = threading.Event(), threading.Event()
+    drives = Drives(store, {"enqueue": rec_enqueue, "publish": rec_publish, "judge": rec_judge}, now=lambda: 10.0)
+    try:
+        dm = drives.daemons["ask-1"]
+        dm.submit("decision.answered", app_id, {"answer": changes.APPROVE, "head": head})
+        await asyncio.to_thread(entered[0].wait, 5.0)
+        assert entered[0].is_set() and dispatched == [] and judged == []
+
+        ack2 = dm.answer({"kind": "say", "subject": "ask-1", "data": {"doc": REPLY}})
+        assert "seq" in ack2
+        post_id = f"post-{ack2['seq']}"
+
+        release[0].set()
+        await asyncio.to_thread(entered[1].wait, 5.0)
+        await asyncio.wait_for(dispatched_ev.wait(), 5.0)
+        assert dispatched == [("enqueue", pr)] and judged == []
+
+        release[1].set()
+        await settle(dm)
+        assert dispatched == [("enqueue", pr), ("publish", post_id)]
+        assert judged == [(f"{ack2['seq']}.1", post_id)]
+        assert dm.log.pending() == []
+        assert len(sync_tids) >= 2 and all(tid != main_tid for tid in sync_tids)
+        assert not any("wal_checkpoint" in q for q in sql_seen)
+        assert not any("from events" in q and "max(seq)" not in q for q in sql_seen)
+
+        # Pause during WAL flush: pending effects skip dispatch, keep outbox rows, and dispatch once on resume.
+        def pause_sync() -> None:
+            p_in.set()
+            assert p_go.wait(5.0)
+            real_sync()
+
+        store._wal.sync = pause_sync  # type: ignore[method-assign]
+        ack3 = dm.answer({"kind": "say", "subject": "ask-1", "data": {"doc": REPLY}})
+        assert "seq" in ack3
+        seq3, post3 = ack3["seq"], f"post-{ack3['seq']}"
+        await asyncio.to_thread(p_in.wait, 5.0)
+        assert "seq" in drives.answer({"drive": "ask-1", "kind": "drive.paused", "subject": "ask-1", "data": {"why": "hold"}})
+        p_go.set()
+        await settle(dm)
+        assert dispatched == [("enqueue", pr), ("publish", post_id)] and judged == [(f"{ack2['seq']}.1", post_id)]
+        assert [
+            (oid, kind, json.loads(data))
+            for oid, kind, data in store.db.execute(
+                "select id, kind, data from outbox where drive = 'ask-1' order by id"
+            ).fetchall()
+        ] == [
+            (f"{seq3}.0", "publish", {"post": post3}),
+            (f"{seq3}.1", "judge", {"question": "advice", "about": post3}),
+        ]
+        store._wal.sync = real_sync  # type: ignore[method-assign]
+        assert "seq" in drives.answer({"drive": "ask-1", "kind": "drive.resumed", "subject": "ask-1", "data": {}})
+        await settle(dm)
+        assert dispatched == [("enqueue", pr), ("publish", post_id), ("publish", post3)]
+        assert judged == [(f"{ack2['seq']}.1", post_id), (f"{seq3}.1", post3)]
+        assert dm.log.pending() == []
+        assert store.db.execute("select id from outbox where drive = 'ask-1'").fetchall() == []
+    finally:
+        for ev in (*release, p_go):
+            ev.set()
+        store.db.set_trace_callback(None)
+        await drives.close()
+        store.db.close()
+
+    # 2. Fail closed on flush failure: no dispatch, outbox preserved, latched across later commits.
+    bad_store = DriveLog(db_path)
+    failed_calls: list[tuple[str, str]] = []
+    fail_notified: list[BaseException] = []
+    bad_store._wal.on_fail = fail_notified.append
+
+    def broken_sync() -> None:
+        raise OSError("disk flush failed")
+
+    async def fail_pub(id: str, effect: Effect, state: State) -> Outcome:
+        failed_calls.append((id, effect.kind))
+        return "post.published", effect.data["post"], {"ref": f"C1/{id}"}
+
+    bad_store._wal.sync = broken_sync  # type: ignore[method-assign]
+    bad_drives = Drives(bad_store, {"publish": fail_pub, "judge": fail_pub}, now=lambda: 20.0)
+    try:
+        bad_dm = bad_drives.daemons["ask-1"]
+        assert "seq" in bad_dm.answer({"kind": "say", "subject": "ask-1", "data": {"doc": REPLY}})
+        with pytest.raises(OSError, match="disk flush failed"):
+            await asyncio.gather(*list(bad_dm.running))
+        assert failed_calls == [] and len(fail_notified) == 1 and bad_dm.state.defects == {}
+        assert len(bad_dm.log.pending("publish")) == 1
+
+        bad_store._wal.sync = lambda: None  # type: ignore[method-assign]
+        assert "seq" in bad_dm.answer({"kind": "say", "subject": "ask-1", "data": {"doc": REPLY}})
+        with pytest.raises(OSError, match="disk flush failed"):
+            await asyncio.gather(*list(bad_dm.running))
+        assert failed_calls == []
+        pending_both = [oid for oid, _ in bad_dm.log.pending("publish")]
+        assert len(pending_both) == 2
+    finally:
+        await bad_drives.close()
+        bad_store.db.close()
+
+    # 3. Recovery: reopened store gates pending outbox on durable WAL sync and preserves dedup.
+    rec_entered, rec_release = threading.Event(), threading.Event()
+    rec_calls: list[str] = []
+    rec_store = DriveLog(db_path)
+    real_rec_sync = rec_store._wal.sync
+
+    def gated_rec_sync() -> None:
+        rec_entered.set()
+        assert rec_release.wait(5.0)
+        real_rec_sync()
+
+    async def rec_pub_only(id: str, effect: Effect, state: State) -> Outcome:
+        rec_calls.append(id)
+        return "post.published", effect.data["post"], {"ref": f"C1/{id}"}
+
+    rec_store._wal.sync = gated_rec_sync  # type: ignore[method-assign]
+    rec_drives = Drives(rec_store, {"publish": rec_pub_only, "judge": rec_judge}, now=lambda: 30.0)
+    try:
+        rec_drives.resume()
+        rec_drives.resume()
+        await asyncio.to_thread(rec_entered.wait, 5.0)
+        assert rec_entered.is_set() and rec_calls == []
+
+        rec_release.set()
+        rec_dm = rec_drives.daemons["ask-1"]
+        await settle(rec_dm)
+        assert rec_calls == pending_both and rec_dm.log.pending() == [] and rec_dm.state.defects == {}
+    finally:
+        rec_release.set()
+        await rec_drives.close()
+        rec_store.db.close()
+
+
 async def test_in_flight_send_finishing_while_paused_saves_atomically_without_replay_or_paused_starts(
     tmp_path: Path,
 ) -> None:

@@ -268,6 +268,7 @@ def cli_daemon(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> tuple[Any, An
     monkeypatch.setattr(cli.cci, "drives", set)
     monkeypatch.setattr(cli.intake, "SOCKET", tmp_path / "slack.sock")
     monkeypatch.setattr(cli.intake, "subscriber", lambda *_: lambda *_: asyncio.sleep(0))
+    monkeypatch.setattr(cli.cci, "follower", lambda *_: lambda *_: asyncio.sleep(0))
     monkeypatch.setattr(cli, "install_ui", lambda *_: asyncio.sleep(0))
     monkeypatch.setattr(web.Web, "listen", lambda *_, **__: asyncio.sleep(0, result=[]))
     monkeypatch.setenv("CCU_LOG_LOCK", str(tmp_path / "log.lock"))

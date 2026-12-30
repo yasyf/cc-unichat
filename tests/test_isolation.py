@@ -372,7 +372,7 @@ async def test_scoped_reads_search_pause_authority_midnight_parity_and_indexed_p
     legacy.db.execute("insert into state values('seq', '104') on conflict(key) do update set value='104'")
     state = legacy.replay()
     legacy.append(state, at_transfer, "budget.configured", BUDGET, cfg)
-    legacy.db.execute("insert into outbox values('109.0', 'run.start', '{\"about\": \"task-20.w\", \"run\": \"run-20x\"}')")
+    legacy.db.execute("insert into outbox values('105.0', 'run.start', '{\"about\": \"task-20.w\", \"run\": \"run-20x\"}')")
     legacy.db.close()
 
     state_root = tmp_path / "xdg"
@@ -6738,12 +6738,14 @@ async def test_unanswered_owner_dm_falls_back_to_drive_root_lane_across_reopen(t
         )
         ask_dm = f"ask-{dm1.state.seq}"
         assert dm1.state[ask_dm].lane is None and dm1.state[ask_dm].wait.deadline == 1_000.0 + reduce.JUDGE_LEASE
+        await store1.wait_durable(store1.wal_gen)
         await asyncio.sleep(0)
         assert judge_seen == [("ask-meta", {hosts.META, "lane-child"}, hosts.META)]
 
         # Router never answers -> 20s judge lease expires and falls back to lane-meta (NOT archive's lane-main).
         now[0] = 1_025.0
         dm1.drain()
+        await store1.wait_durable(store1.wal_gen)
         await asyncio.sleep(0)
         assert reduce.MAIN not in dm1.state.subjects
         assert store1.subject_drives(reduce.MAIN) == [("archive", "Lane")]
@@ -6782,6 +6784,7 @@ async def test_unanswered_owner_dm_falls_back_to_drive_root_lane_across_reopen(t
         dm2.ready = True
         dr2.started()
         dr2.resume()
+        await store2.wait_durable(store2.wal_gen)
         await asyncio.sleep(0)
         assert reduce.MAIN not in dm2.state.subjects
         assert dm2.state[ask_dm].lane == hosts.META

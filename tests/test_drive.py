@@ -8446,8 +8446,8 @@ async def test_boat_start_window_hold_waits_until_frees_at_and_recovers_jobs_and
         return None
 
     async def settle_running(d: Daemon) -> None:
-        while d.running:
-            await asyncio.gather(*list(d.running))
+        while pending := [t for t in d.running if not t.done()]:
+            await asyncio.gather(*pending)
 
     execs = {"run.start": start_exec, "run.follow": noop, "host.release": noop, "judge": noop, "title": noop}
     daemon = Daemon(Log(tmp_path / "log.db"), execs, now=lambda: now[0])
@@ -8589,8 +8589,8 @@ async def test_remote_workspace_header_replays_across_hold_box_restart_without_r
         return None
 
     async def settle_running(d: Daemon) -> None:
-        while d.running:
-            await asyncio.gather(*list(d.running))
+        while pending := [t for t in d.running if not t.done()]:
+            await asyncio.gather(*pending)
 
     monkeypatch.setattr(run, "spawned", fake_spawned)
     monkeypatch.setattr(run, "keyed", fake_keyed)
@@ -8737,8 +8737,8 @@ async def test_remote_claim_interrupted_before_reply_replays_same_step_across_re
         assert [i for i, _ in restarted.log.pending("run.start")] == [id1] and not header_path.exists()
         restarted.started()
         restarted.resume()
-        while restarted.running:
-            await asyncio.gather(*list(restarted.running))
+        while pending := [t for t in restarted.running if not t.done()]:
+            await asyncio.gather(*pending)
         r1 = (s := restarted.state)[run1]
         head = {"type": "ccu.start", "driver": hosts.BOX, "host": "bx_1", "workspace": "ws-1", "step": step}
         assert not any(s.of(Hold)) and claims == [step, step]

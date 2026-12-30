@@ -610,14 +610,14 @@ async def test_a_signed_delivery_is_answered_before_it_applies_and_applies_once_
     again = Daemon(Log(tmp_path / "log.db"), {"config.fetch": fetch})
     assert (await post(again)).startswith(b"HTTP/1.1 200")
     again.resume()
-    while again.running:
-        await asyncio.gather(*list(again.running))
+    while pending := [t for t in again.running if not t.done()]:
+        await asyncio.gather(*pending)
     assert [e.kind for e in again.log.events()].count("config.merged") == 1
     assert fetched == [{"base": "main"}] and again.log.queued() == [] and again.log.pending() == []
     assert (await post(again, guid="g2")).startswith(b"HTTP/1.1 200")
     await asyncio.sleep(0)
-    while again.running:
-        await asyncio.gather(*list(again.running))
+    while pending := [t for t in again.running if not t.done()]:
+        await asyncio.gather(*pending)
     assert [e.kind for e in again.log.events()].count("config.merged") == 2
     assert fetched == [{"base": "main"}, {"base": "main"}] and again.log.queued() == [] and again.log.pending() == []
     assert "raw-only-marker" not in json.dumps([e.data for e in again.log.events()])

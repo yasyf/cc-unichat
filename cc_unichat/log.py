@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import dataclasses
 import fcntl
 import hashlib
@@ -24,32 +25,13 @@ from typing import Any
 
 from . import clock, doc, meta
 from .model import (
-    OWNER,
-    Ask,
-    Decision,
-    Effect,
-    Event,
-    Hold,
-    Lane,
-    Post,
-    Record,
-    Release,
-    Ruling,
-    Run,
-    State,
-    Subject,
-    Task,
-    Undo,
-    Wait,
-    live_post,
-    ref_changes,
-    ref_targets,
-    until,
+    OWNER, Ask, Decision, Effect, Event, Hold, Lane, Post, Record, Release, Ruling, Run,
+    State, Subject, Task, Undo, Wait, live_post, ref_changes, ref_targets, until,
 )
 from .reduce import drive_lane, drive_mail, drive_of, named, reduce, sync_lanes
 
 SCHEMA = """
-pragma journal_mode = wal; pragma synchronous = normal;
+pragma journal_mode = wal; pragma synchronous = normal; pragma checkpoint_fullfsync = 1;
 create table if not exists events (seq integer primary key, at real not null, kind text not null,
     subject text not null, data text not null);
 create index if not exists events_kind on events (kind);
@@ -90,7 +72,7 @@ TASK_BUCKET_EXPR = (
 )
 OK_TASK_OUTCOMES = frozenset(("ok", "handoff", "forwarded", "answered"))
 DRIVE_SCHEMA = f"""
-pragma journal_mode = wal; pragma synchronous = normal;
+pragma journal_mode = wal; pragma synchronous = normal; pragma checkpoint_fullfsync = 1;
 create table if not exists events (seq integer primary key, drive text not null check (drive != ''), at real not null,
     kind text not null, subject text not null, data text not null);
 create index if not exists events_drive on events (drive, seq);
@@ -533,11 +515,95 @@ def is_drive_log(path: Path | str) -> bool:
         return any(r[1] == "drive" for r in db.execute("pragma table_info(events)"))
 
 
+def _sync_fd(fd: int, *, full: bool = True) -> None:
+    fcntl.fcntl(fd, fcntl.F_FULLFSYNC) if full and hasattr(fcntl, "F_FULLFSYNC") else os.fsync(fd)
+
+
+def _sync_path(path: Path, *, directory: bool = False) -> None:
+    fd = os.open(path, os.O_RDONLY)
+    try:
+        _sync_fd(fd, full=not directory)
+    finally:
+        os.close(fd)
+
+
+class WalSync:
+    """Flush SQLite WAL off-loop before external effects dispatch; fail closed on sync error."""
+
+    def __init__(self, path: Path) -> None:
+        self.path, self.gen, self.durable, self._db_synced = path, 1, 0, False
+        self.error: BaseException | None = None
+        self.on_fail: Callable[[BaseException], None] | None = None
+        self._waiters: list[tuple[int, asyncio.Future[None]]] = []
+        self._task: asyncio.Task[None] | None = None
+        self._wal_ino: int | None = None
+
+    def sync(self) -> None:
+        if str(self.path) == ":memory:":
+            return
+        if dir_done := not self._db_synced:
+            _sync_path(self.path.parent, directory=True)
+            _sync_path(self.path)
+            self._db_synced = True
+        try:
+            fd = os.open(Path(f"{self.path}-wal"), os.O_RDONLY)
+        except FileNotFoundError:
+            dir_done or _sync_path(self.path)
+            self._wal_ino = None
+            return
+        try:
+            if (ino := os.fstat(fd).st_ino) != self._wal_ino and not dir_done:
+                _sync_path(self.path.parent, directory=True)
+            _sync_fd(fd)
+            self._wal_ino = ino
+        finally:
+            os.close(fd)
+
+    async def wait(self, target: int) -> None:
+        if self.error is not None:
+            raise self.error
+        if target <= self.durable:
+            return
+        fut: asyncio.Future[None] = asyncio.get_running_loop().create_future()
+        self._waiters.append((target, fut))
+        if self._task is None or self._task.done():
+            self._task = asyncio.create_task(self._run(), name="wal.sync")
+        await fut
+
+    async def _run(self) -> None:
+        while self._waiters:
+            self._waiters, target = [(n, f) for n, f in self._waiters if not f.done()], self.gen
+            if not self._waiters:
+                return
+            try:
+                await asyncio.to_thread(self.sync)
+            except asyncio.CancelledError:
+                raise
+            except BaseException as err:
+                self.error, waiters, self._waiters = err, self._waiters, []
+                [f.done() or f.set_exception(err) for _, f in waiters]
+                self.on_fail and self.on_fail(err)
+                return
+            self.durable, keep = max(self.durable, target), []
+            for need, fut in self._waiters:
+                if not fut.done():
+                    fut.set_result(None) if need <= self.durable else keep.append((need, fut))
+            self._waiters = keep
+
+    async def close(self) -> None:
+        [f.cancel() for _, f in self._waiters]
+        self._waiters.clear()
+        if (task := self._task) is not None and not task.done():
+            await asyncio.gather(task, return_exceptions=True)
+        self._task = None
+
+
 class Log:
     _on: tuple[str, tuple[str, ...]] = ("", ())
 
     def __init__(self, path: Path | str, *, readonly: bool = False) -> None:
         self.path, self.on_commit = Path(path), None
+        self._wal = WalSync(self.path)
         target = _ro_uri(self.path) if readonly else path
         self.db = sqlite3.connect(target, uri=readonly, isolation_level=None, timeout=30.0)
         if not readonly:
@@ -546,7 +612,15 @@ class Log:
                 raise StateError(f"{self.path} is a multi-drive DriveLog; open it with DriveLog, not legacy Log")
             self.db.executescript(SCHEMA)
 
+    @property
+    def wal_gen(self) -> int:
+        return self._wal.gen
+
+    async def wait_durable(self, target: int) -> None:
+        await self._wal.wait(target)
+
     def _committed(self) -> None:
+        self._wal.gen += 1
         if (cb := self.store.on_commit if isinstance(self, DriveSlice) else self.on_commit) is not None:
             cb()
 
@@ -864,17 +938,9 @@ class Log:
             picked = raw.get("picked")
             out.append(
                 Decision(
-                    id=sid,
-                    wait=None,
-                    title=raw.get("title"),
-                    ask=raw.get("ask"),
-                    lane=raw.get("lane", ""),
-                    doc=raw.get("doc") or {},
-                    answer=raw.get("answer"),
-                    answer_seq=raw.get("answer_seq"),
-                    answered_at=raw.get("answered_at"),
-                    picked=tuple(dec(picked)) if picked else (),
-                    run=raw.get("run"),
+                    id=sid, wait=None, title=raw.get("title"), ask=raw.get("ask"), lane=raw.get("lane", ""),
+                    doc=raw.get("doc") or {}, answer=raw.get("answer"), answer_seq=raw.get("answer_seq"),
+                    answered_at=raw.get("answered_at"), picked=tuple(dec(picked)) if picked else (), run=raw.get("run"),
                 )
             )
         return out
@@ -1056,12 +1122,7 @@ class Log:
         return tuple(dict.fromkeys(dr for dr, _ in sorted(wanted)))
 
     def _diff(
-        self,
-        before: State,
-        after: State,
-        sent: Sent,
-        full: bool = False,
-        refresh: Mapping[str, Mapping[str, str]] | None = None,
+        self, before: State, after: State, sent: Sent, full: bool = False, refresh: Mapping[str, Mapping[str, str]] | None = None
     ) -> tuple[list[tuple[Any, ...]], list[tuple[Any, ...]], Sequence[str], list[tuple[Any, ...]]]:
         _, d = self._on
         upserts, gone, ids = list[tuple[Any, ...]](), list[tuple[Any, ...]](), ()
@@ -1266,8 +1327,7 @@ class Log:
         return None
 
     def persist(
-        self, before: State, after: State, sent: Sent, *, full: bool = False,
-        refresh: Mapping[str, Mapping[str, str]] | None = None,
+        self, before: State, after: State, sent: Sent, *, full: bool = False, refresh: Mapping[str, Mapping[str, str]] | None = None
     ) -> None:
         on, d = self._on
         upserts, gone, ids, meta_rows = self._diff(before, after, sent, full, refresh)
@@ -1371,8 +1431,8 @@ class Log:
         return max(seq, int(self.db.execute("select coalesce(max(seq), 0) from events").fetchone()[0])) + 1
 
     def _append_rows(
-        self, state: State, at: float, rows: Sequence[Row], *, done: str | None = None,
-        queued: int | None = None, build: Callable[[int], Mapping[str, Any]] | None = None,
+        self, state: State, at: float, rows: Sequence[Row], *, done: str | None = None, queued: int | None = None,
+        build: Callable[[int], Mapping[str, Any]] | None = None,
     ) -> tuple[State, Outbox, list[Event]]:
         if not rows:
             return state, [], []
@@ -1457,7 +1517,7 @@ class DriveSlice(Log):
     """One drive's Log view over a DriveLog; every read and write is bound to that drive."""
 
     def __init__(self, store: DriveLog, drive: str) -> None:
-        self.store, self.drive, self._on, self.path, self.db = store, drive, ("drive = ? and ", (drive,)), store.path, store.db
+        self.store, self.drive, self._on, self.path, self.db, self._wal = store, drive, ("drive = ? and ", (drive,)), store.path, store.db, store._wal
 
     def replay(self, *, rebuild: bool = False) -> State:
         return self.store.load(self.drive)
@@ -1468,19 +1528,16 @@ class DriveSlice(Log):
         row = self.db.execute("select kind from outbox where drive = ? and id = ?", (self.drive, done)).fetchone()
         return row is not None and row[0] not in ("subscribe", "cci.follow")
 
-    def _append_rows(
-        self, state: State, at: float, rows: Sequence[Row], **kw: Any
-    ) -> tuple[State, Outbox, list[Event]]:
+    def _append_rows(self, state: State, at: float, rows: Sequence[Row], **kw: Any) -> tuple[State, Outbox, list[Event]]:
         if self.store.inert(self.drive):
             raise StateError(f"drive {self.drive} is inert")
-        if self.store.paused(self.drive) and not (
-            len(rows) == 1
-            and (
+        if self.store.paused(self.drive):
+            ok = len(rows) == 1 and (
                 rows[0][0] == "drive.resumed"
                 or (rows[0][0] != "effect.failed" and kw.get("queued") is None and self._completing(kw.get("done")))
             )
-        ):
-            raise StateError(f"drive {self.drive} is paused")
+            if not ok:
+                raise StateError(f"drive {self.drive} is paused")
         return super()._append_rows(state, at, rows, **kw)
 
     def enqueue(self, kind: str, subject: str, data: Mapping[str, Any]) -> None:
@@ -1500,6 +1557,7 @@ class DriveLog:
 
     def __init__(self, path: Path | str, *, readonly: bool = False) -> None:
         self.path, self.readonly, self.fault_mailbox, self.on_commit = Path(path), readonly, None, None
+        self._wal = WalSync(self.path)
         target = _ro_uri(self.path) if readonly else path
         self.db = sqlite3.connect(target, uri=readonly, isolation_level=None, timeout=30.0)
         if not readonly:
@@ -1539,7 +1597,7 @@ class DriveLog:
             for dr, seq_n in s_ready:
                 _rebuild_spend_agg(self.db, dr, seq_n)
 
-    _committed, _tx = Log._committed, Log._tx
+    _committed, _tx, wal_gen, wait_durable = Log._committed, Log._tx, Log.wal_gen, Log.wait_durable
 
     def fenced(self) -> bool:
         return bool(self.db.execute(FENCE_CHECK).fetchone())
@@ -1690,46 +1748,22 @@ class DriveLog:
         with self._tx():
             self.db.execute("update unclaimed set sent = 1 where frame = ?", (frame,))
 
+    _DELEGATED = frozenset(
+        "events sent persist append enqueue queued replace_queued pending drop page search last_at seq_at "
+        "answer_request receipt receipts steer_receipt spend_total has_finished_runs finished_runs_page archived_citations".split()
+    )
+
     def __getattr__(self, name: str) -> Any:
-        if name in (
-            "events",
-            "sent",
-            "persist",
-            "append",
-            "enqueue",
-            "queued",
-            "replace_queued",
-            "pending",
-            "drop",
-            "page",
-            "search",
-            "last_at",
-            "seq_at",
-            "answer_request",
-            "receipt",
-            "receipts",
-            "steer_receipt",
-            "spend_total",
-            "has_finished_runs",
-            "finished_runs_page",
-            "archived_citations",
-        ):
+        if name in self._DELEGATED:
             return lambda drive, *a, **kw: getattr(self.of(drive), name)(*a, **kw)
         raise AttributeError(name)
 
 
 def carry(
-    legacy: Log,
-    store: DriveLog,
-    lanes: Mapping[str, str],
-    *,
-    archive: str = "archive",
-    paused: bool | Collection[str] = False,
-    close: Collection[str] | Mapping[str, str] = (),
-    rulings: Mapping[str, str | Collection[str]] | None = None,
-    assign: Mapping[str, str] | None = None,
-    at: float | None = None,
-    export: Path | str | None = None,
+    legacy: Log, store: DriveLog, lanes: Mapping[str, str], *, archive: str = "archive",
+    paused: bool | Collection[str] = False, close: Collection[str] | Mapping[str, str] = (),
+    rulings: Mapping[str, str | Collection[str]] | None = None, assign: Mapping[str, str] | None = None,
+    at: float | None = None, export: Path | str | None = None,
 ) -> CarryReport:
     """Transfer a legacy log into drive-scoped stores via an explicit lane -> main-ask mapping (one lane, one drive)."""
     from . import context, spend
@@ -2478,13 +2512,8 @@ def _load_budget_config(config_path: Path | str | None) -> dict[str, Any]:
 
 
 def _prove_old_startup(
-    staged_tmp: Path,
-    *,
-    config_path: Path | str | None = None,
-    held_ids: Collection[str] = (),
-    parked_ids: Collection[str] = (),
-    paused_lanes: Collection[str] = (),
-    dead_ids: Collection[str] = (),
+    staged_tmp: Path, *, config_path: Path | str | None = None, held_ids: Collection[str] = (),
+    parked_ids: Collection[str] = (), paused_lanes: Collection[str] = (), dead_ids: Collection[str] = (),
 ) -> None:
     repo = Path(__file__).resolve().parent.parent
     budget_cfg = _load_budget_config(config_path)
