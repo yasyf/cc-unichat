@@ -231,9 +231,10 @@ def index_rows(state: State, ctx: str) -> list[str]:
         if len(recs) > 1:
             rows.append(f"[{kind} {status}] {p}<id>:")
         for r in recs:
-            head = f" {r.id[len(p) :]}" if len(recs) > 1 else f"{r.id} [{kind} {status}]"
-            row = f"{head} {r.title}" + (f" cites:{','.join(r.cites)}" if r.cites else "")
-            rows.append(row if len(row) <= 120 else f"{row[:119]}…")
+            lead = f"{r.id} [{kind} {status}] "
+            row = f"{lead}{r.title}" + (f" cites:{','.join(r.cites)}" if r.cites else "")
+            row = row if len(row) <= 120 else f"{row[:119]}…"
+            rows.append(f" {r.id[len(p) :]} {row[len(lead) :]}" if len(recs) > 1 and row.startswith(lead) else row)
     return rows
 
 
