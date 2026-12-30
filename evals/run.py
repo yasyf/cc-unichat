@@ -756,8 +756,7 @@ def prepare_invocation(
             env["CODEX_HOME"] = str(codex_home)
             env["OPENAI_API_KEY"] = os.environ["OPENAI_API_KEY"]
             pkg_dir = Path(role_prompt.plugin_dir).parent
-            raw_inst = config.instructions
-            inst = (p if (p := Path(raw_inst)).is_absolute() else pkg_dir / p) if raw_inst else None
+            inst = pkg_dir / config.instructions if config.instructions else None
             flags = ("--sandbox", "workspace-write", "--add-dir", str(meta_dir), "--ephemeral", "-C", str(work_dir))
             argv = codex.argv(
                 config.model,
@@ -1773,7 +1772,6 @@ def judge_one_run(
                     judge_config.model,
                     judge_config.effort,
                     JUDGE_SYSTEM_PROMPT,
-                    config=judge_config.codex_config,
                     hooks=False,
                     binary=codex_bin,
                     flags=flags,

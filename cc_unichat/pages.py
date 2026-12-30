@@ -452,8 +452,7 @@ def check(raw: Mapping[str, Any], *, allow_live: bool = False) -> None:
 
 
 def url(id: str, drive: str | None = None) -> str:
-    cfg = effects.HOME / "config.toml"
-    base = tomllib.loads(cfg.read_text()).get("web", {}).get("url") if cfg.exists() else None
+    base = tomllib.loads(c.read_text()).get("web", {}).get("url") if (c := effects.HOME / "config.toml").exists() else None
     root = base or effects.URL or DASHBOARD
     return f"{root}#/drives/{quote(drive, safe='')}/pages/{quote(id, safe='')}" if drive else f"{root}#/page/{id}"
 

@@ -19,6 +19,7 @@ async def _already_installed() -> None:
     return None
 
 
+# ccu/cli.py check_doc("page") calls asyncio.run(pages.install()), whose to_thread() deadlocks in codex's sandbox.
 pages.install = _already_installed
 
 ARGS = sys.argv[1:]
