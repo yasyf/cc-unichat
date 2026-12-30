@@ -218,7 +218,6 @@ async def test_stop_lane_cancels_work_withdraws_only_open_cards_preserves_ruling
         assert not ask.open and ask.stopped == "operator halted drive"
         assert marks.mark(d.state, ask) is None
         assert pages.ask_status(ask, {}) == ("stopped", "operator halted drive")
-        assert web.item_row(d.state, "ask-2", 1000.0)["status"] == "stopped"
         done_ref = d.answer(
             {
                 "kind": "say",
@@ -268,7 +267,7 @@ async def test_controlling_lane_protected_and_owner_messages_never_silently_drop
         await _close(d)
 
 
-async def test_durable_ordinary_cleanup_task_alerted_and_reassigned_when_owner_stops(tmp_path: Path) -> None:
+async def test_durable_ordinary_cleanup_task_reassigned_when_owner_stops(tmp_path: Path) -> None:
     clock = [2000.0]
     d = Daemon(Log(tmp_path / "clean.db"), _noop_executors(), now=lambda: clock[0])
     try:
@@ -310,7 +309,7 @@ async def test_durable_ordinary_cleanup_task_alerted_and_reassigned_when_owner_s
             assert d.state["lane-ops"].run is None
             assert not any(t.needs.get("cleanup_for") == "lane-a" for t in d.state.of(Task))
 
-        # If surviving owner lane-ops ITSELF stops with replacement --owner lane-ops2: alerted AND reassigned.
+        # If surviving owner lane-ops ITSELF stops with replacement --owner lane-ops2: reassigned.
         d.log.db.execute("delete from outbox")
         rep_ops = d.answer(
             {"kind": "lane.stopped", "subject": "lane-ops", "data": {"why": "retire ops", "owner": "lane-ops2"}}
@@ -319,12 +318,9 @@ async def test_durable_ordinary_cleanup_task_alerted_and_reassigned_when_owner_s
         assert d.state["lane-a"].cleanup_owner == "lane-ops2"
         assert d.state["lane-ops"].cleanup_owner == "lane-ops2"
         assert d.state["lane-ops2"].run is None
-        assert any(
-            e.kind == "operator.tell" and "lane-a" in e.data["text"] and "lane-ops2" in e.data["text"]
-            for _, e in d.log.pending()
-        )
+        assert not any(e.kind == "operator.tell" for _, e in d.log.pending())
 
-        # If lane-ops2 stops WITHOUT replacement owner -> alerted & reassigned to MAIN (never dropped!).
+        # If lane-ops2 stops WITHOUT replacement owner -> reassigned to MAIN (never dropped!); no drive, so no mail.
         d.log.db.execute("delete from outbox")
         rep_ops2 = d.answer({"kind": "lane.stopped", "subject": "lane-ops2", "data": {"why": "retire ops2"}})
         assert rep_ops2 == {"seq": d.state.seq, "unfinished_teardown": []}
@@ -333,10 +329,7 @@ async def test_durable_ordinary_cleanup_task_alerted_and_reassigned_when_owner_s
         assert d.state["lane-ops2"].cleanup_owner == MAIN
         assert not any(t.needs.get("cleanup_for") for t in d.state.of(Task))
         assert not any(e.kind == "run.start" for _, e in d.log.pending())
-        assert any(
-            e.kind == "operator.tell" and "lane-a" in e.data["text"] and MAIN in e.data["text"]
-            for _, e in d.log.pending()
-        )
+        assert not any(e.kind == "operator.tell" for _, e in d.log.pending())
         assert dangling(d.state) == [] and stalled(d.state) == []
         assert Log(tmp_path / "clean.db").replay() == d.state
         assert Log(tmp_path / "clean.db").replay(rebuild=True) == d.state

@@ -36,26 +36,19 @@ GIT_PIN = re.compile(
 )
 PKG_KEYS = frozenset({"source", "autoload", "extensions", "skills", "prompts", "themes"})
 REMOTE_PREP = (
-    "import json, os, shutil, sys, tempfile\n"
-    "from pathlib import Path\n"
-    "os.umask(0o077)\n"
-    "d = json.load(sys.stdin)\n"
+    "import json, os, shutil, sys, tempfile\nfrom pathlib import Path\nos.umask(0o077)\nd = json.load(sys.stdin)\n"
     "def put(p, s):\n"
     "    p.parent.mkdir(mode=0o700, parents=True, exist_ok=True)\n"
-    "    fd, t = tempfile.mkstemp(dir=p.parent)\n"
-    "    os.fchmod(fd, 0o600)\n"
+    "    fd, t = tempfile.mkstemp(dir=p.parent); os.fchmod(fd, 0o600)\n"
     "    with os.fdopen(fd, 'w') as f: f.write(s)\n"
     "    os.replace(t, p)\n"
-    "h = Path(d['home']).expanduser()\n"
-    "ad, sd = h / 'agents' / d['role'], h / 'sessions'\n"
-    "sd.mkdir(mode=0o700, parents=True, exist_ok=True)\n"
-    "sf, gd = ad / 'settings.json', ad / 'git'\n"
+    "h = Path(d['home']).expanduser()\nad, sd = h / 'agents' / d['role'], h / 'sessions'\n"
+    "sd.mkdir(mode=0o700, parents=True, exist_ok=True)\nsf, gd = ad / 'settings.json', ad / 'git'\n"
     "try: old = json.loads(sf.read_text()).get('packages') if sf.is_file() and not sf.is_symlink() else None\n"
     "except Exception: old = None\n"
     "if old != json.loads(d['files']['settings.json']).get('packages') and gd.is_dir() and not gd.is_symlink():\n"
     "    shutil.rmtree(gd)\n"
-    "for k, v in d['files'].items():\n"
-    "    (ad / k).unlink(missing_ok=True) if v is None else put(ad / k, v)\n"
+    "for k, v in d['files'].items(): (ad / k).unlink(missing_ok=True) if v is None else put(ad / k, v)\n"
     "if d['env_file']: put(Path(d['env_file']), d['env_body'])\n"
     "rd = h / 'steps' / d['step']; rd.mkdir(mode=0o700, parents=True, exist_ok=True)\n"
     "for n in ('rpc', 'pid', 'sys.md', 'pi.err'): (rd / n).unlink(missing_ok=True)\n"
@@ -185,10 +178,8 @@ def home_files(
     for name, spec in (profile.get("mcp") or {}).items():
         servers[name] = {k: v for k, v in spec.items() if k != "type"} | {"exposure": spec.get("exposure", exp)}
     doc = {"cacheWarming": "off", "quietStartup": True, "defaultProjectTrust": "never", "packages": list(pkgs)}
-    return {
-        "settings.json": json.dumps(doc, indent=2) + "\n",
-        "mcp.json": json.dumps({"mcpServers": servers}, indent=2) + "\n" if servers else None,
-    }
+    mcp_json = json.dumps({"mcpServers": servers}, indent=2) + "\n" if servers else None
+    return {"settings.json": json.dumps(doc, indent=2) + "\n", "mcp.json": mcp_json}
 
 
 def remote_prepare(
@@ -282,16 +273,17 @@ def consumed_seqs(event: Mapping[str, Any]) -> list[int]:
     return [s for e in evs if isinstance(e, Mapping) and isinstance(s := e.get("seq"), int)]
 
 
-def meta_path(home: Path, lane: str) -> Path:
-    return home / "pi" / f"{hashlib.sha256(lane.encode()).hexdigest()[:12]}.json"
+def meta_path(home: Path, lane: str, drive: str = "") -> Path:
+    key = f"{drive}\x1f{lane}" if drive else lane
+    return home / "pi" / f"{hashlib.sha256(key.encode()).hexdigest()[:12]}.json"
 
 
-def read_meta(home: Path, lane: str) -> dict[str, Any]:
-    return parse_json(p.read_bytes()) if (p := meta_path(home, lane)).is_file() else {}
+def read_meta(home: Path, lane: str, drive: str = "") -> dict[str, Any]:
+    return parse_json(p.read_bytes()) if (p := meta_path(home, lane, drive)).is_file() else {}
 
 
-def write_meta(home: Path, lane: str, data: Mapping[str, Any]) -> Path:
-    write_atomic(p := meta_path(home, lane), json.dumps(data, sort_keys=True) + "\n", mode=0o600)
+def write_meta(home: Path, lane: str, data: Mapping[str, Any], drive: str = "") -> Path:
+    write_atomic(p := meta_path(home, lane, drive), json.dumps(data, sort_keys=True) + "\n", mode=0o600)
     return p
 
 
@@ -319,6 +311,8 @@ def span_lines(stream: Path, *, limit: int | None = None) -> tuple[dict[str, Any
                 if k in ("agent_settled", "ccu.exit") or (k == "response" and handled):
                     ended = True
                     break
+            else:
+                size = len(chunk)
         if not ended and rest:
             events.extend(iter_ndjson(rest))
         return head, events, base + size
@@ -423,10 +417,9 @@ async def terminate_residents(home: Path) -> None:
         path.unlink(missing_ok=True)
 
 
-def normalize_usage(u: Mapping[str, Any]) -> dict[str, Any]:
-    inp, out = int(u.get("input") or 0), int(u.get("output") or 0)
-    cr, cw, cw1 = int(u.get("cacheRead") or 0), int(u.get("cacheWrite") or 0), int(u.get("cacheWrite1h") or 0)
-    cc = {"ephemeral_5m_input_tokens": max(0, cw - cw1), "ephemeral_1h_input_tokens": cw1}
+def _usage_dict(inp: int, out: int, cr: int, cw5: int, cw1: int) -> dict[str, Any]:
+    cw = cw5 + cw1
+    cc = {"ephemeral_5m_input_tokens": cw5, "ephemeral_1h_input_tokens": cw1}
     base = {"input_tokens": inp, "output_tokens": out, "cache_read_input_tokens": cr}
     return base | {"cache_creation_input_tokens": cw, "cache_write_input_tokens": cw, "cache_creation": cc}
 
@@ -460,23 +453,19 @@ class Translator:
         self.usage: dict[str, list[int]] = defaultdict(lambda: [0, 0, 0, 0, 0])
 
     def _add_usage(self, model: str, u: Mapping[str, Any]) -> dict[str, Any]:
-        n, cc = (norm := normalize_usage(u)), norm["cache_creation"]
-        vals = (n["input_tokens"], n["cache_read_input_tokens"], cc["ephemeral_5m_input_tokens"])
-        vals = (*vals, cc["ephemeral_1h_input_tokens"], n["output_tokens"])
-        if model and any(vals):
-            for i, v in enumerate(vals):
-                self.usage[model][i] += v
-        return norm
+        inp, out = int(u.get("input") or 0), int(u.get("output") or 0)
+        cr, cw, cw1 = int(u.get("cacheRead") or 0), int(u.get("cacheWrite") or 0), int(u.get("cacheWrite1h") or 0)
+        cw5 = max(0, cw - cw1)
+        if model and any(vals := (inp, cr, cw5, cw1, out)):
+            self.usage[model] = [a + b for a, b in zip(self.usage[model], vals)]
+        return _usage_dict(inp, out, cr, cw5, cw1)
 
     def _model_usage(self) -> dict[str, dict[str, Any]]:
         mu: dict[str, dict[str, Any]] = {}
         for m, (inp, cr, cw5, cw1, out) in self.usage.items():
-            cw = cw5 + cw1
-            cc = {"ephemeral_5m_input_tokens": cw5, "ephemeral_1h_input_tokens": cw1}
-            u = {"input_tokens": inp, "output_tokens": out, "cache_read_input_tokens": cr}
-            u |= {"cache_write_input_tokens": cw, "cache_creation": cc}
+            cost = price(m, _usage_dict(inp, out, cr, cw5, cw1), self.prices)
             row = {"inputTokens": inp, "outputTokens": out, "cacheReadInputTokens": cr}
-            mu[m] = row | {"cacheCreationInputTokens": cw, "costUSD": price(m, u, self.prices)}
+            mu[m] = row | {"cacheCreationInputTokens": cw5 + cw1, "costUSD": cost}
         return mu
 
     def _result(self, failed: bool, text: str) -> dict[str, Any]:
@@ -506,31 +495,25 @@ class Translator:
                 return {}
             case "message_end":
                 msg = event.get("message") or {}
-                role = msg.get("role")
-                if role == "assistant":
+                if (role := msg.get("role")) == "assistant":
                     self.model = (model := str(msg.get("model") or self.model).split("anthropic.")[-1]) or self.model
                     blocks, texts = [], []
-                    for b in msg.get("content") or ():
-                        if not isinstance(b, Mapping):
-                            continue
+                    for b in (b for b in msg.get("content") or () if isinstance(b, Mapping)):
                         if b.get("type") == "text":
                             blocks.append({"type": "text", "text": (txt := str(b.get("text") or ""))})
-                            if txt.strip():
-                                texts.append(txt)
+                            texts += [txt] * bool(txt.strip())
                         elif b.get("type") == "toolCall":
                             name, args = str(b.get("name") or ""), b.get("arguments")
                             inp = tool_args(name, args if isinstance(args, Mapping) else {})
                             blocks.append({"type": "tool_use", "id": b["id"], "name": tool_name(name), "input": inp})
-                    if texts:
-                        self.text = "\n".join(texts)
+                    self.text = "\n".join(texts) if texts else self.text
                     if (stop := msg.get("stopReason")) in ("error", "aborted"):
                         self.error = str(msg.get("errorMessage") or stop)
                     elif stop in ("stop", "toolUse", "length"):
                         self.error = None
                     self.seq += 1
-                    rid = msg.get("responseId") or f"pi-{self.seq}"
+                    rid, u = msg.get("responseId") or f"pi-{self.seq}", msg.get("usage")
                     out_msg: dict[str, Any] = {"id": rid, "role": "assistant", "model": model, "content": blocks}
-                    u = msg.get("usage")
                     if isinstance(u, Mapping) and any(u.get(k) for k in ("input", "output", "cacheRead", "cacheWrite")):
                         out_msg["usage"] = self._add_usage(model, u)
                     return {"type": "assistant", "message": out_msg}
@@ -538,6 +521,8 @@ class Translator:
                     item = {"type": "tool_result", "tool_use_id": msg["toolCallId"]}
                     body = item | {"is_error": bool(msg.get("isError")), "content": content_text(msg.get("content"))}
                     return {"type": "user", "message": {"content": [body]}}
+                if role == "user" and (txt := content_text(msg.get("content"))):
+                    return {"type": "user", "message": {"role": "user", "content": [{"type": "text", "text": txt}]}}
                 return {}
             case "compaction_end":
                 res = event.get("result")

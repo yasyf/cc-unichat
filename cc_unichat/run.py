@@ -16,7 +16,7 @@ import time
 import tomllib
 import uuid
 from collections import Counter, defaultdict
-from collections.abc import Awaitable, Callable, Collection, Iterator, Mapping, Sequence
+from collections.abc import Awaitable, Callable, Collection, Iterable, Iterator, Mapping, Sequence
 from contextlib import closing, contextmanager, nullcontext, suppress
 from contextvars import ContextVar
 from dataclasses import asdict
@@ -27,12 +27,12 @@ from pathlib import Path
 from typing import Any, BinaryIO
 
 from . import codex, config, context, drive, effects, hosts, pi, reduce, spend
-from .changes import CHANGE_ID, NO_CLONE, PRE_PUSH, REPOS, Approval, Change, identities, push_guard, repo, spawned
-from .effects import HOME, Outcome, executor
+from .changes import CHANGE_ID, DRIVE_NOTES, HEX_ID_RE, NO_CLONE, PRE_PUSH, REPOS, Approval, Change, identities, push_guard, repo, spawned
+from .effects import HOME, Outcome, Refused, executor
 from .hosts import BOX, JOB, PROFILES, lane_caps, parse_json, seq
-from .log import Log
+from .log import DriveLog, Log, is_drive_log
 from .model import Ask, Decision, Effect, Event, Hold, Lane, Post, Record, Ruling, Run, State, Subject, Task
-from .pages import AskSummary, ask_activity, ask_status, ask_summaries, deliverable_items, runs_by, slotless
+from .pages import AskSummary, ask_activity, ask_status, ask_summaries, deliverable_items, slotless
 from .speak import ROLES, flat, system, told
 
 WARM, ALIVE, STEP, EXIT, PRICES = 240.0, 30.0, 2.0, '{"type":"ccu.exit","code":', PROFILES["prices"]
@@ -47,24 +47,27 @@ SIGNAL_WRAPPER = (
 )
 JOB_KEYS = ("github", "github_app")
 REMOTE_CONFIG_TTL, REMOTE_CONFIG_TIMEOUT = 300.0, 30.0
-STEERING: dict[str, asyncio.Lock] = {}
+STEERING: dict[Any, asyncio.Lock] = {}
 PROGRESS: ContextVar[Callable[[str, Mapping[str, Any]], bool] | None] = ContextVar("progress", default=None)
 CURRENT: ContextVar[Callable[[], State] | None] = ContextVar("current", default=None)
 EMIT: ContextVar[Callable[[str, str, Mapping[str, Any]], Any] | None] = ContextVar("emit", default=None)
+SENT_SCOPE: ContextVar[dict[str, tuple[str, dict[str, Any]]] | None] = ContextVar("sent_scope", default=None)
+LOG_PATH: ContextVar[Path | None] = ContextVar("ccu_log_path", default=None)
 CCU, DROP = "git+https://github.com/yasyf/cc-unichat.git", frozenset("tokens dollars session offset".split())
 USAGE = {"input": "input_tokens", "output": "output_tokens", "cache_read": "cache_read_input_tokens"}
 USAGE |= {"cache_write": "cache_creation_input_tokens"}
 LANE_QUIET = frozenset("pending held run wait asks session driver".split())
 TASK_QUIET = frozenset("criteria spec pending shared_work".split())
 ITEM_QUIET, RUN_QUIET = frozenset({"wait"}), frozenset({"wait", "dollars"})
-ROW_FIELDS = tuple("id kind role status outcome title words head ready queued checks".split())
+ROW_FIELDS = tuple("id kind role status outcome title words head ready queued checks blocked_by".split())
 PLUGIN = Path(__file__).with_name("plugin")
 MAC_GIT = "/usr/bin/git"
 GUARD_HINT = "install or select Git 2.54+ (on macOS, check PATH, /usr/bin/git, and xcode-select)"
 PRIVATE = partial(os.open, mode=0o600)
 PUBLIC_GIT = "https://github.com"
 SECRET = re.compile(
-    r"(?i:([?&](?:access_token|token|signature|sig|x-amz-signature|x-amz-credential)=)[^&\s\"'\\]+)"
+    r"(?i:((?:[?&](?:access_token|token|signature|sig|x-amz-signature|x-amz-credential)=|"
+    r"(?:authorization[\"']?\s*[:=]\s*[\"']?(?:bearer|basic)\s+|x-ccu-token[\"']?\s*[:=]\s*[\"']?)))[^&\s\"'\\]+)"
     r"|(?:(?<![\w-])|(?<=\\[nrt]))(?:gh[posur]_|github_pat_|sk-|xox[bp]-|xapp-)[A-Za-z0-9_-]{10,}"
 )
 PUBLIC_ENV = (
@@ -86,8 +89,13 @@ def live_runs(state: State) -> dict[str, Run]:
     return {r.about: r for r in state.live(Run) if r.role != "judge"}
 
 
+def live_run(state: State, about: str) -> Run | None:
+    ids = state.linked("run_about", about)
+    return state[max(ids, key=state.subjects.ordinal)] if ids else None
+
+
 def task_row(state: State, t: Task, runs: Mapping[str, Run] | None = None) -> dict[str, Any]:
-    r = (live_runs(state) if runs is None else runs).get(t.id)
+    r = live_run(state, t.id) if runs is None else runs.get(t.id)
     blk = hosts.blocked_by(state, t) if r is None else {}
     idle = "blocked" if blk else "held" if hosts.HOLD_BOX in t.wait.until else "queued"
     st = ("held" if r.held is not None else "running") if r else idle
@@ -102,8 +110,7 @@ def task_row(state: State, t: Task, runs: Mapping[str, Run] | None = None) -> di
 def ask_facts(state: State, ask: object, runs: Mapping[str, Run] | None = None) -> dict[str, Any]:
     if not (isinstance(ask, Ask) and (ask.source == ask.id or ask.source not in state.subjects)):
         return {}
-    live = sorted(reduce.live_tasks(state, ask), key=lambda t: seq(t.id))
-    runs = live_runs(state) if runs is None and live else runs
+    live = sorted(reduce.live_tasks(state, ask), key=lambda t: (seq(t.id), t.id))
     last: dict[str, Any] | None = None
     if pub := [p for p in reduce.updates_for(state, ask) if p.ref]:
         last = {"post": (p := pub[-1]).id, "at": spend.clock(state, p.at), "summary": flat(p.doc)[:200]}
@@ -116,7 +123,7 @@ def short_row(item: Mapping[str, Any]) -> dict[str, Any]:
 
 
 def open_row(
-    state: State, s: Subject, live: Mapping[str, Run] | None, summaries: Mapping[str, AskSummary]
+    state: State, s: Subject, live: Mapping[str, Run] | bool | None, summaries: Mapping[str, AskSummary]
 ) -> dict[str, Any]:
     raw: dict[str, Any] = {"id": s.id, "kind": type(s).__name__.lower(), "title": s.title or None}
     match s:
@@ -131,88 +138,100 @@ def open_row(
             raw |= {"checks": s.verdict or repo(s.repo).gate(s)}
         case Record():
             raw |= {"status": s.status}
-    return short_row(raw) | (ask_facts(state, s, live) if live is not None else {})
+    facts = ask_facts(state, s, live if isinstance(live, Mapping) else None) if live is not None else {}
+    return short_row(raw) | facts
 
 
 def subject_row(s: Subject) -> dict[str, Any]:
-    skip = ("brief", "ledger", "briefed") if isinstance(s, Lane) else ("kinds",) if isinstance(s, Ask) else ()
+    skip = (
+        ("brief", "ledger", "briefed", "paused")
+        if isinstance(s, Lane)
+        else ("kinds", "mail", "operator", "operator_session", "mail_cursor", "mail_anchored")
+        if isinstance(s, Ask)
+        else ()
+    )
     row = {k: v for k, v in asdict(s).items() if k not in skip}
     if isinstance(s, Task) and s.needs.get("node"):
         row["needs"] = {k: v for k, v in row["needs"].items() if k not in TASK_QUIET}
     return row
 
 
-def lineage_set(edges: Sequence[tuple[str, str]], *seeds: str) -> set[str]:
-    up: dict[str, set[str]] = defaultdict(set)
-    down: dict[str, set[str]] = defaultdict(set)
-    for parent, child in edges:
-        up[child].add(parent)
-        down[parent].add(child)
-    return hosts.reachable(seeds, up.__getitem__) | hosts.reachable(seeds, down.__getitem__)
-
-
 def ruling_scopes(state: State, subject: Subject, seen: set[str], lane: str | None) -> set[str]:
-    lane_edges = [(ln.parent, ln.id) for ln in state.of(Lane) if ln.parent]
-    lane_edges += [
-        (up.lane, a.lane)
-        for a in state.of(Ask)
-        if a.lane and a.parent and isinstance(up := state.subjects.get(a.parent), Ask) and up.lane and up.lane != a.lane
-    ]
-    family = lineage_set(lane_edges, lane) if lane else set()
+    get = state.subjects.get
+
+    def lane_up(lid: str) -> Iterator[str]:
+        if isinstance(ln := get(lid), Lane) and ln.parent:
+            yield ln.parent
+        for aid in state.linked("lane_up_ask", lid):
+            yield state[state[aid].parent].lane
+
+    def lane_down(lid: str) -> Iterator[str]:
+        yield from state.linked("lane_parent", lid)
+        for aid in state.linked("lane_down_ask", lid):
+            yield state[aid].lane
+
+    family = hosts.reachable((lane,), lane_up) | hosts.reachable((lane,), lane_down) if lane else set()
     if isinstance(subject, Lane):
-        ask_edges = [(a.parent, a.id) for a in state.of(Ask) if a.parent and a.lane in family]
-        return seen | family | lineage_set(ask_edges, *(a.id for a in state.live(Ask) if a.lane in family))
-    ask_edges = [(a.parent, a.id) for a in state.of(Ask) if a.parent]
+        seeds = [aid for lid in family for aid in state.linked("lane_ask", lid)]
+        up = hosts.reachable(
+            seeds, lambda c: (a.parent,) if isinstance(a := get(c), Ask) and a.parent and a.lane in family else ()
+        )
+        down = hosts.reachable(seeds, lambda c: (k for k in state.linked("ask_parent", c) if state[k].lane in family))
+        return seen | family | up | down
     aid = subject.id if isinstance(subject, Ask) else getattr(subject, "ask", None)
-    return seen | family | (lineage_set(ask_edges, aid) if aid else set())
+    if not aid:
+        return seen | family
+    up = hosts.reachable((aid,), lambda c: (a.parent,) if isinstance(a := get(c), Ask) and a.parent else ())
+    return seen | family | up | hosts.reachable((aid,), lambda c: state.linked("ask_parent", c))
 
 
 def projection(state: State, about: str) -> dict[str, Any]:
-    subject = state[about]
+    subject, order = state[about], state.subjects.ordinal
     ids = [about, getattr(subject, "ask", None), getattr(subject, "lane", None)]
     line = [state[id] for id in dict.fromkeys(ids) if id in state.subjects]
     seen, lane = {s.id for s in line}, next((s.id for s in line if isinstance(s, Lane)), None)
-    work = [s for s in state.subjects.values() if s.open and lane and getattr(s, "lane", None) == lane]
-    asks = {a.id for a in state.live(Ask) if a.lane == lane}
-    all_tasks = [t for t in state.of(Task) if t.ask in asks and t.id not in seen]
-    owners = [r for r in state.of(Run) if r.about == lane and r.role == "owner" and r.outcome == "ok"]
-    last = max(owners, key=lambda r: r.finished or 0.0) if owners else None
-    after = (last.started or 0.0) if last else 0.0
-    live_tasks = {t.id for t in all_tasks if t.outcome != "stopped"}
-    fresh = [r for r in state.of(Run) if r.about in live_tasks and r.role != "judge" and r.finished is not None]
-    unseen = {r.about for r in fresh if last is None or r.finished > after}
-    tasks = [t for t in all_tasks if t.open or t.id in unseen]
-    open_tasks = {t.id for t in tasks if t.open}
-    runs = [r for r in state.of(Run) if r.about in open_tasks and r.role != "judge"]
-    scopes, rulings = ruling_scopes(state, subject, seen, lane), list(state.of(Ruling))
-    sup = {s for r in rulings if (s := r.supersedes) and s != r.id and re.fullmatch(r"ruling-[0-9]+", s)}
-    applying = [r for r in rulings if r.id not in sup and (r.scope in scopes or r.scope not in state.subjects)]
+    is_lane, is_task = isinstance(subject, Lane), isinstance(subject, Task)
+    work = [state[i] for i in sorted(state.linked("lane_open", lane), key=order)] if lane else []
+    shown = [s for s in work if s.id not in seen and (not is_task or isinstance(s, Change) and s.repo == subject.repo)]
+    open_asks = [s.id for s in shown if isinstance(s, Ask)]
+    summaries = ask_summaries(state, asks=open_asks) if open_asks else {}
+    rows = [open_row(state, s, True if is_lane else None, summaries) for s in shown]
+    fresh, after, told, slim = [], 0.0, [], []
+    if not is_task:
+        asks = state.linked("lane_ask", lane) if lane else [a.id for a in state.live(Ask) if a.lane is None]
+        last = state[next(iter(ol))] if lane and (ol := state.linked("owner_last", lane)) else None
+        after = (last.started or 0.0) if last else 0.0
+        fids = {rid for aid in asks for rid in state.linked("unseen_run", aid) if state[rid].about not in seen}
+        fresh = [state[rid] for rid in sorted(fids, key=order)]
+        open_tids = {tid for aid in asks for tid in state.linked("ask", aid) if tid not in seen}
+        tasks = [state[tid] for tid in sorted(open_tids | {r.about for r in fresh}, key=order)]
+        rids = {rid for tid in open_tids for rid in state.linked("run_of", tid)}
+        runs = [r for rid in sorted(rids, key=order) if (r := state[rid]).role != "judge"]
+        gens = hosts.generations(state, tasks)
+        told = [
+            {"id": t.id, "role": t.role, "title": t.title or t.brief[:160], "outcome": t.outcome}
+            | {k: v for k, v in (("advances", t.advances), ("pick", t.pick)) if v}
+            | ({"after": list(t.after), "gen": gens[t.id]} if t.after else {})
+            | ({"priority": t.priority} if t.priority else {})
+            | ({"blocked_by": blk} if t.open and (blk := hosts.blocked_by(state, t)) else {})
+            | ({"wakes": spend.clock(state, t.wait.deadline)} if t.open and t.wait.deadline else {})
+            | ({"slots_all_busy": n} if (n := len(slotless(state, t))) else {})
+            for t in tasks
+        ]
+        slim = [{"id": r.id, "role": r.role, "outcome": r.outcome, "dollars": r.dollars} for r in runs]
+    scopes = ruling_scopes(state, subject, seen, lane)
+    cand = {i for sc in scopes for i in state.linked("ruling_scope", sc)} | set(state.linked("ruling_global", ""))
+    applying = [state[rid] for rid in sorted(cand, key=order) if not state.linked("ruling_sup", rid)]
     out = {"subject": subject_row(subject), "lineage": [subject_row(s) for s in line[1:]]}
-    live = live_runs(state) if (is_lane := isinstance(subject, Lane)) else None
-    summaries, is_task = ask_summaries(state, runs_by(state)), isinstance(subject, Task)
-    shown = [s for s in work if isinstance(s, Change) and s.repo == subject.repo] if isinstance(subject, Task) else work
-    rows = [open_row(state, s, live, summaries) for s in shown if s.id not in seen and not isinstance(s, Task | Run)]
-    gens = hosts.generations(state)
-    told = [
-        {"id": t.id, "role": t.role, "title": t.title or t.brief[:160], "outcome": t.outcome}
-        | {k: v for k, v in (("advances", t.advances), ("pick", t.pick)) if v}
-        | ({"after": list(t.after), "gen": gens[t.id]} if t.after else {})
-        | ({"priority": t.priority} if t.priority else {})
-        | ({"blocked_by": blk} if t.open and (blk := hosts.blocked_by(state, t)) else {})
-        | ({"wakes": spend.clock(state, t.wait.deadline)} if t.open and t.wait.deadline else {})
-        | ({"slots_all_busy": n} if (n := len(slotless(state, t))) else {})
-        for t in tasks
-    ]
-    slim = [{"id": r.id, "role": r.role, "outcome": r.outcome, "dollars": r.dollars} for r in runs]
     holds = [
-        {"id": h.id, "why": h.why, "frees": spend.clock(state, h.wait.deadline)}
-        for h in state.live(Hold)
-        if h.wait.deadline is not None
+        {"id": (h := state[hid]).id, "why": h.why, "frees": spend.clock(state, h.wait.deadline)}
+        for hid in sorted(state.linked("hold", ""), key=order)
     ]
     out |= {"open": rows} | ({} if is_task else {"tasks": told, "runs": slim}) | ({"holds": holds} if holds else {})
     out |= {"caps": lane_caps(state, subject)} if is_lane else {}
     n = subject.needs if isinstance(subject, Task) else {}
-    tries = [r for r in state.of(Run) if r.about == about and r.finished is not None] if is_task else []
+    r_about = (state[i] for i in sorted(state.linked("run_of", about), key=order)) if is_task else ()
+    tries = [r for r in r_about if r.finished is not None]
     earlier = [{"run": r.id, "outcome": r.outcome, "result": r.result, "progress": r.progress} for r in tries]
     ev = hosts.dep_evidence(state, subject) if is_task else []
     out |= ({"earlier_runs": earlier} if tries else {}) | ({"evidence": ev} if ev else {})
@@ -267,9 +286,13 @@ def id_list(value: Any) -> bool:
     return isinstance(value, list) and all(isinstance(item, Mapping) and "id" in item for item in value)
 
 
+def _sent() -> dict[str, tuple[str, dict[str, Any]]]:
+    return SENT if (scoped := SENT_SCOPE.get()) is None else scoped
+
+
 def replay_remembering_sent(log: Log) -> State:
     state = log.replay()
-    SENT.update(log.sent())
+    _sent().update(log.sent())
     return state
 
 
@@ -333,7 +356,8 @@ def command(
         prov, mod = pi.resolve_model(role, profile, model, task_model=task_model)
         return pi.pi_argv(prov, mod, effort, profile, resume=resume, local=local), rules.encode()
     if codex.is_codex(picked := task_model or profile["model"]):
-        inst = codex.instructions_file(p) if (p := profile.get("instructions")) else None
+        raw = profile.get("instructions")
+        inst = (p if (p := Path(raw)).is_absolute() else codex.PACKAGE / p) if raw else None
         mcp = [f"mcp_servers.{n}={codex.mcp_server(s)}" for n, s in profile.get("mcp", {}).items()]
         cfg = [*profile.get("codex_config", ()), *mcp]
         return codex.argv(picked, effort, rules, resume=resume, instructions=inst, config=cfg), b""
@@ -392,7 +416,7 @@ async def inherited_env(
     extra: Mapping[str, str] | None = None, *, allow: Collection[str] = (), verify: bool = False
 ) -> dict[str, str]:
     await remember_secrets()
-    blocked = config.kept() | ({"OPENAI_API_KEY", "EXA_API_KEY"} - set(allow))
+    blocked = config.kept() | {"CCU_URL"} | ({"OPENAI_API_KEY", "EXA_API_KEY"} - set(allow))
     prefixes = ("CLAUDE_CODE_SESSION", "CLAUDECODE")
     env = {k: v for k, v in os.environ.items() if k not in blocked and not k.startswith(prefixes)} | dict(extra or ())
     env |= {"GIT_CONFIG_PARAMETERS": push_guard(HOME, env.get("GIT_CONFIG_PARAMETERS", ""))}
@@ -401,21 +425,31 @@ async def inherited_env(
     return env
 
 
-async def anthropic_key() -> dict[str, str]:
-    k = await config.secret("ANTHROPIC_API_KEY") or os.environ.get("ANTHROPIC_API_KEY")
-    return {"ANTHROPIC_API_KEY": k} if k else {}
+def mcp_allow(profile: Mapping[str, Any]) -> set[str]:
+    return set(re.findall(r"\$\{([A-Za-z_]\w*)(?::?-[^}]*)?\}", json.dumps(profile.get("mcp", {}))))
+
+
+async def pi_auth(
+    role: str, profile: Mapping[str, Any], lane_model: str | None, task_model: str | None = None
+) -> tuple[set[str], dict[str, str]]:
+    prov = pi.resolve_model(role, profile, lane_model, task_model=task_model)[0]
+    key = await config.secret("ANTHROPIC_API_KEY") or os.environ.get("ANTHROPIC_API_KEY") if prov == "anthropic" else ""
+    return ({"OPENAI_API_KEY"} if prov == "openai" else set()), ({"ANTHROPIC_API_KEY": key} if key else {})
 
 
 async def pi_secrets(
     role: str, profile: Mapping[str, Any], lane_model: str | None, *, task_model: str | None = None
 ) -> dict[str, str]:
     await remember_secrets()
-    prov = pi.resolve_model(role, profile, lane_model, task_model=task_model)[0]
-    allow = set(re.findall(r"\$\{([A-Za-z_]\w*)(?::?-[^}]*)?\}", json.dumps(profile.get("mcp", {}))))
-    allow |= {"OPENAI_API_KEY"} if prov == "openai" else set()
+    extra_allow, extra_env = await pi_auth(role, profile, lane_model, task_model)
+    allow = mcp_allow(profile) | extra_allow
     names = (config.settings()["secrets"].keys() | allow) - config.kept() - ({"OPENAI_API_KEY", "EXA_API_KEY"} - allow)
-    out = {k: v for k in sorted(names) if (v := os.environ.get(k))}
-    return out | (await anthropic_key() if prov == "anthropic" else {})
+    return {k: v for k in sorted(names) if (v := os.environ.get(k))} | extra_env
+
+
+def hook_packs(profile: Mapping[str, Any], *, is_pi: bool) -> str:
+    more = ("ccu@pi" if is_pi else str(PLUGIN),) if profile.get("plugin") else ()
+    return os.pathsep.join((*PROFILES["session"]["pi_packs" if is_pi else "packs"], *more))
 
 
 def hook_packs(profile: Mapping[str, Any], *, is_pi: bool) -> str:
@@ -430,27 +464,30 @@ async def environment(
     verify: bool = False,
     lane_model: str | None = None,
     task_model: str | None = None,
+    drive: str | None = None,
 ) -> dict[str, str]:
     session, profile = PROFILES["session"], PROFILES["role"][role]
     is_pi = pi.is_pi(role, profile, lane_model, task_model=task_model)
     is_codex = not is_pi and codex.is_codex(task_model or profile["model"])
     extra = {"CODEX_HOME": str(codex.prepare_home(HOME / "codex"))} if is_codex else {}
+    dr = drive if drive is not None else hosts.DRIVE.get()
     hooks = {
         "CCU_RUN": run,
+        **({"CCU_DRIVE": dr} if dr else {}),
         "HOOKS_CCU": str(Path(sys.executable).with_name("ccu")),
         "HOOKS_CCU_RUN": run,
         "HOOKS_CCN_REPOS": os.pathsep.join(str(r.clone) for r in REPOS.values() if r.clone),
         "HOOKS_CCN_LEDGER_NOTE": "off",
         "CAPT_HOOK_PACKS": hook_packs(profile, is_pi=is_pi),
     }
-    allow = set(re.findall(r"\$\{([A-Za-z_]\w*)(?::?-[^}]*)?\}", json.dumps(profile.get("mcp", {}))))
+    allow = mcp_allow(profile)
     if is_pi:
         verbs = () if role == "owner" else profile.get("verbs", ("show", "problem", "tell"))
         agent_dir, sess_dir = pi.prepare_home(HOME / "pi", role, profile, verbs)
         extra |= {"PI_CODING_AGENT_DIR": str(agent_dir), "PI_CODING_AGENT_SESSION_DIR": str(sess_dir)}
-        prov = pi.resolve_model(role, profile, lane_model, task_model=task_model)[0]
-        allow |= {"OPENAI_API_KEY"} if prov == "openai" else set()
-        extra |= (await anthropic_key() if prov == "anthropic" else {}) | PROFILES["pi"].get("env", {})
+        pi_allow, pi_key = await pi_auth(role, profile, lane_model, task_model)
+        allow |= pi_allow
+        extra |= pi_key | PROFILES["pi"].get("env", {})
     elif is_codex:
         allow |= {"OPENAI_API_KEY"}
     return await inherited_env(session["env"] | profile.get("env", {}) | hooks | extra, allow=allow, verify=verify)
@@ -501,12 +538,24 @@ def returned(state: State, event: Event, log: Log | None = None) -> dict[str, An
         wr = hosts.latest_run(state, work.id) if work and glast and glast.id == r.id else None
         art = {"work": {"task": work.id, "run": wr.id}} if wr and wr.result is not None else {}
         return {"task": task.id, "outcome": task.outcome} | ({"changes": changes} if changes else {}) | why | art
+    if event.kind == "decision.answered" and isinstance(d := state.subjects.get(event.subject), Decision):
+        return ({"question_request_id": d.request_id} if d.request_id else {}) | ({"change": d.change} if isinstance(d, Approval) else {})
     return {}
 
 
-def load_events(state: State, seqs: Sequence[int]) -> list[dict[str, Any]]:
-    if not seqs or not (path := HOME / "log.db").is_file():
+def load_events(state: State, seqs: Sequence[int], *, drive: str | None = None) -> list[dict[str, Any]]:
+    path = LOG_PATH.get() or (HOME / "log.db")
+    if not seqs or not path.is_file():
         return []
+    dr = drive if drive is not None else hosts.DRIVE.get()
+    if dr or is_drive_log(path):
+        if not dr:
+            return []
+        with closing((store := DriveLog(path, readonly=True)).db):
+            log = store.of(dr)
+            evs = log.events(list(seqs))
+            clean = [{k: v for k, v in e.data.items() if k not in DROP} if e.kind == "run.ended" else e.data for e in evs]
+            return [asdict(e) | {"data": d} | returned(state, e, log) for e, d in zip(evs, clean)]
     with closing((log := Log(path, readonly=True)).db):
         evs = log.events(list(seqs))
         clean = [{k: v for k, v in e.data.items() if k not in DROP} if e.kind == "run.ended" else e.data for e in evs]
@@ -518,7 +567,6 @@ def prompt_inputs(
 ) -> tuple[list[dict[str, Any]], str | None, str]:
     from .cli import usage
 
-    _ = state.running_about
     run, raw = state[data["run"]], data.get("events", [])
     inbox = run.inbox[run.read : read_limit]
     seqs = [*raw, *(s for s in inbox if s not in raw)]
@@ -585,6 +633,85 @@ def prompt_body(
     now |= {"posting": posting} if posting is not None else {}
     head = ({"deliverables": goals} if goals else {}) | now | ({"running": running} if running else {})
     return json.dumps(head | tail, default=sorted).encode()
+
+
+NOTES_MATCH_LIMIT, NOTES_MATCH_TIMEOUT = 8, 10.0
+DURABLE_ANSWERS_HEADING = (
+    "Durable answers already given on this branch or on what this prompt names; "
+    "honor them instead of asking again. `cc-notes answer show <id>` has the full record:"
+)
+
+
+def _notes_error(label: str, why: str) -> None:
+    print(f"{time.strftime('%Y-%m-%d %H:%M:%S %Z')} ccu: durable answers lookup failed ({label}): {why}", file=sys.stderr, flush=True)
+
+
+async def _run_cc_notes(label: str, argv: tuple[str, ...], stdin: str | None = None) -> list[dict[str, Any]]:
+    try:
+        code, out = await asyncio.wait_for(spawned(*argv, stdin=stdin), NOTES_MATCH_TIMEOUT)
+    except TimeoutError:
+        return _notes_error(label, "timeout") or []
+    except (OSError, UnicodeError) as error:
+        return _notes_error(label, type(error).__name__) or []
+    if code:
+        return _notes_error(label, f"exit {code}") or []
+    try:
+        return json.loads(out) if out.strip() else []
+    except json.JSONDecodeError:
+        return _notes_error(label, "invalid json") or []
+
+
+def _answer_ts(raw: Any) -> float:
+    try:
+        return datetime.fromisoformat(str(raw).replace("Z", "+00:00")).timestamp() if raw else 0.0
+    except ValueError:
+        return 0.0
+
+
+def _merge_durable_answers(
+    match_batches: Sequence[Sequence[Mapping[str, Any]]],
+    list_batches: Sequence[Sequence[Mapping[str, Any]]] = (),
+    *,
+    cited: Sequence[str] = (),
+    standing: Sequence[str] = (),
+) -> list[Mapping[str, Any]]:
+    active = {r["id"].lower(): r for rows in (*match_batches, *list_batches) for r in rows if not r.get("stale_at")}
+    scored: list[tuple[float, float, int, str, Mapping[str, Any]]] = []
+    for idx, rows in enumerate(match_batches):
+        if live := [(r["id"].lower(), float(r["score"]), r) for r in rows if (r.get("score") or 0) > 0]:
+            best = max(sc for _, sc, _ in live)
+            scored.extend((-(sc / best), -_answer_ts(r.get("updated_at")), idx, aid, r) for aid, sc, r in live)
+    scored.sort(key=lambda item: item[:4])
+    by_prefix = [active[hits[0]] for p in (*cited, *standing) if len(hits := [aid for aid in active if aid.startswith(p)]) == 1]
+    seen_id, seen_body, picked = set[str](), set[tuple[str, str]](), list[Mapping[str, Any]]()
+    for row in [*by_prefix, *(r for *_, r in scored)]:
+        aid = row["id"].lower()
+        content = (" ".join((row.get("title") or "").split()), " ".join((row.get("body") or "").split()))
+        if aid in seen_id or (any(content) and content in seen_body):
+            continue
+        seen_id.add(aid)
+        if any(content):
+            seen_body.add(content)
+        picked.append(row)
+        if len(picked) >= NOTES_MATCH_LIMIT:
+            break
+    return picked
+
+
+async def durable_answers_for(brief: str, repo_name: str | None, drive_id: str) -> str:
+    drive_repos, standing = DRIVE_NOTES.get(drive_id, ((), ())) if drive_id else ((), ())
+    task_clone = [r.clone.expanduser().resolve(strict=False)] if repo_name and (r := REPOS.get(repo_name)) and r.clone else []
+    stores = list(dict.fromkeys([*task_clone, *drive_repos]))
+    cited = list(dict.fromkeys(m.group(0).lower() for m in HEX_ID_RE.finditer(brief or "")))
+    if not stores or not ((brief or "").strip() or standing):
+        return ""
+    m_tasks = [_run_cc_notes(f"store[{i}]", ("cc-notes", "-R", str(c), "answer", "match", "--json", "--label", "scope:durable", "--limit", str(NOTES_MATCH_LIMIT), "-"), brief) for i, c in enumerate(stores)] if (brief or "").strip() else []
+    l_tasks = [_run_cc_notes(f"store[{i}]", ("cc-notes", "-R", str(c), "answer", "list", "--json", "--label", "scope:durable")) for i, c in enumerate(stores)] if cited or standing else []
+    res = await asyncio.gather(*m_tasks, *l_tasks)
+    if not (picked := _merge_durable_answers(res[: len(m_tasks)], res[len(m_tasks) :], cited=cited, standing=standing)):
+        return ""
+    parts = [f"{h}\n{b}" if (b := (r.get("body") or "").strip()) else h for r in picked for h in (f"{r['id']} {(r.get('title') or '').strip()}".strip(),)]
+    return "\n\n".join([DURABLE_ANSWERS_HEADING, *parts])
 
 
 JOB_PY = (
@@ -931,7 +1058,10 @@ async def start_job(
     try:
         if kind == "local":
             trees: list[Path] = []
-            env = await inherited_env({"CCU_RUN": data["run"]}, verify=not gate.exists())
+            env = await inherited_env(
+                {"CCU_RUN": data["run"]} | ({"CCU_DRIVE": dr} if (dr := hosts.DRIVE.get()) else {}),
+                verify=not gate.exists(),
+            )
             if task.repo and not gate.exists():
                 if not (clone := repo(task.repo).clone):
                     raise RuntimeError(NO_CLONE.format(task.repo))
@@ -969,6 +1099,10 @@ def stopped_reason(state: State, run: Run) -> str | None:
 def guard_stopped(state: State, run: Run) -> None:
     if why := stopped_reason(state, run):
         raise RuntimeError(why)
+
+
+def _steer_key(run_id: str, drive: str = "") -> Any:
+    return (drive, run_id) if drive else run_id
 
 
 async def pi_rpc(
@@ -1057,6 +1191,7 @@ async def start_local_pi(
     resuming: bool,
 ) -> Outcome:
     run_id, role, lane_id = cur.id, data["role"], bound.id if bound is not None else None
+    drive_id = data.get("drive") if isinstance(data.get("drive"), str) and data.get("drive") else hosts.DRIVE.get()
     is_res = bound is not None and lane_id is not None and pi.is_resident(role, profile, bound.model)
     repo_name, task_model = (sub.repo, sub.model) if isinstance(sub, Task) else (None, None)
     provider, model_id = pi.resolve_model(role, profile, picked, task_model=task_model)
@@ -1079,7 +1214,7 @@ async def start_local_pi(
         finished = [r for r in state.of(Run) if r.about == data["about"] and r.finished is not None and r.id != run_id]
         last = max(finished, key=lambda r: r.finished) if finished else None
         curated_fresh = bound.curated > 0.0 and last is not None and (last.started or 0.0) < bound.curated
-        meta = pi.read_meta(HOME, lane_id)
+        meta = pi.read_meta(HOME, lane_id, drive_id)
         m_out, m_pgid = Path(p) if isinstance(p := meta.get("out"), str) and p else None, meta.get("pgid")
         if m_out and await ours(m_pgid, m_out):
             st = None if curated_fresh or meta.get("config") != cfg else await pi_state(m_out, pgid=m_pgid)
@@ -1089,14 +1224,14 @@ async def start_local_pi(
                 st = await pi_state(m_out, pgid=m_pgid)
             if st is None or st.get("isStreaming") or st.get("isCompacting"):
                 await pi.terminate_group(m_pgid, meta.get("pi_pid"))
-                pi.meta_path(HOME, lane_id).unlink(missing_ok=True)
+                pi.meta_path(HOME, lane_id, drive_id).unlink(missing_ok=True)
             else:
                 if (st.get("pendingMessageCount") or 0) > 0:
                     await pi_rpc(m_out, "clear_queue", timeout=5.0, pgid=m_pgid)
                 live_meta = meta
         sid_hint = head.get("session") or bound.session or (live_meta.get("session") if live_meta else None)
         resume_sid = None if curated_fresh else (str(sid_hint) if sid_hint else None)
-        sent_run, prev = SENT.get(data["about"], (None, {}))
+        sent_run, prev = _sent().get(data["about"], (None, {}))
         events_only = last is not None and not curated_fresh and sent_run == last.id and bool(live_meta or resume_sid)
         prior_sent = prev if events_only else None
     else:
@@ -1117,7 +1252,7 @@ async def start_local_pi(
     spawned_pgid = spawned_pid = None
     created: list[Path] = []
     base_head = {"type": "ccu.start", "driver": pi.DRIVER, "host": "local", "model": model_id, "run": run_id}
-    base_head |= {"read": watermark} | ({"lane": lane_id} if lane_id else {})
+    base_head |= {"read": watermark} | ({"lane": lane_id} if lane_id else {}) | ({"drive": drive_id} if drive_id else {})
     check_stop = partial(stopped_reason, state, cur)
     try:
         if live_meta is not None:
@@ -1131,13 +1266,13 @@ async def start_local_pi(
             if st.get("isStreaming"):
                 return started_out(pi_pid, head.get("model") or model_id, sid)
         else:
-            local_env = await environment(run_id, role, verify=True, lane_model=picked, task_model=task_model)
+            local_env = await environment(run_id, role, verify=True, lane_model=picked, task_model=task_model, drive=drive_id)
             sess_dir = Path(local_env["PI_CODING_AGENT_SESSION_DIR"])
             if trees:
                 roots = {var: r.split("/")[1] for var, r in PROFILES["session"]["roots"].items()}
                 local_env |= {v: str(t) for v, n in roots.items() for t in trees if t.name == n}
             if is_res and lane_id is not None:
-                out_file = HOME / "pi" / f"{pi.meta_path(HOME, lane_id).stem}-{uuid.uuid4().hex[:8]}.jsonl"
+                out_file = HOME / "pi" / f"{pi.meta_path(HOME, lane_id, drive_id).stem}-{uuid.uuid4().hex[:8]}.jsonl"
                 run_file: Path | None = out_file.with_suffix(".run")
                 local_env["CCU_RUN_FILE"] = str(run_file)
             else:
@@ -1168,7 +1303,7 @@ async def start_local_pi(
             created.extend(p for p in (out_file.with_suffix(".in"), run_file) if p is not None)
             meta = {"session": new_sid, "pgid": pgid, "out": str(out_file), "config": cfg}
             if is_res and lane_id is not None:
-                pi.write_meta(HOME, lane_id, meta)
+                pi.write_meta(HOME, lane_id, meta, drive_id)
             resp = await pi_rpc(out_file, "get_state", timeout=30.0, pgid=pgid, boot=True, stopped=check_stop)
             if not resp.get("success"):
                 raise RuntimeError(str(resp.get("error") or pi.err_tail(out_file, "local pi exited before get_state")))
@@ -1176,7 +1311,7 @@ async def start_local_pi(
             sid = str(got_sid or new_sid or resume_sid or "") or None
             pi_pid = spawned_pid = pi.ccu_pid(out_file) or pgid
             if is_res and lane_id is not None:
-                pi.write_meta(HOME, lane_id, meta | {"session": sid, "pi_pid": pi_pid})
+                pi.write_meta(HOME, lane_id, meta | {"session": sid, "pi_pid": pi_pid}, drive_id)
         await pi.verify_packages(HOME / "pi" / "agents" / role, profile, spawned)
         guard_stopped(state, cur)
         if is_res:
@@ -1192,8 +1327,8 @@ async def start_local_pi(
     except BaseException:
         if spawned_pgid is not None:
             await pi.terminate_group(spawned_pgid, spawned_pid)
-            if is_res and lane_id is not None and pi.read_meta(HOME, lane_id).get("pgid") == spawned_pgid:
-                pi.meta_path(HOME, lane_id).unlink(missing_ok=True)
+            if is_res and lane_id is not None and pi.read_meta(HOME, lane_id, drive_id).get("pgid") == spawned_pgid:
+                pi.meta_path(HOME, lane_id, drive_id).unlink(missing_ok=True)
             if not is_res:
                 gate.unlink(missing_ok=True)
         for p in created:
@@ -1202,7 +1337,7 @@ async def start_local_pi(
             await cleanup_checkouts(id, gate)
         raise
     if current is not None and role == "owner":
-        SENT[data["about"]] = (run_id, current)
+        _sent()[data["about"]] = (run_id, current)
     return started_out(pi_pid, model_id, sid)
 
 
@@ -1247,8 +1382,9 @@ async def start(id: str, effect: Effect, state: State) -> Outcome:
         since = bound.curated if owner and bound else 0.0
         prior = warm_run(state, data["about"], time.time(), since=since) if resuming and not sprite else None
         resume, events_only, sent = prior.session if prior else None, False, None
+        drive_id = hosts.DRIVE.get()
         if owner and prior is not None:
-            sent_run, prior_sent = SENT.get(data["about"], (None, {}))
+            sent_run, prior_sent = _sent().get(data["about"], (None, {}))
             events_only, sent, resume = (True, prior_sent, resume) if sent_run == prior.id else (False, None, None)
         current, body = await prepare_prompt(
             state, data, bound, events_only=events_only, prior_sent=sent, read_limit=read
@@ -1279,6 +1415,7 @@ async def start(id: str, effect: Effect, state: State) -> Outcome:
             head |= {"session": resume} if is_pi and resume else {}
             head |= {"resumed": True} if found.get("resumed") else {}
             head |= {"fifo": found["fifo"]} if is_pi and found.get("fifo") else {}
+            head |= {"drive": drive_id} if is_pi and drive_id else {}
         elif not head:
             head = await claim_box(step, **({"driver": pi.DRIVER} if is_pi else {}))
         if not (already := gate.exists() or step_gate.exists()):
@@ -1313,8 +1450,12 @@ async def start(id: str, effect: Effect, state: State) -> Outcome:
                     write_step(stream, str(found.get("pid") or ""), 0)
                     WATCHER.fresh.add((head["host"], head["step"]))
                 else:
+                    if isinstance(sub, Task) and not resume:
+                        if durable := await durable_answers_for(sub.brief, repo_name, drive_id):
+                            body += f"\n\n{durable}".encode()
                     extra = dict.fromkeys(("CCU_RUN", "HOOKS_CCU_RUN"), data["run"]) | identities()[1]
                     extra |= {"CCU_URL": effects.URL} if effects.URL else {}
+                    extra |= {"CCU_DRIVE": drive_id} if drive_id else {}
                     pi_env, fifo = {}, ""
                     want = bool(at) and (node == "work" or (role == "implement" and not fresh))
                     ref_out, pushes = f"refs/heads/ccu/{id}", bool(profile.get("pushes"))
@@ -1333,7 +1474,7 @@ async def start(id: str, effect: Effect, state: State) -> Outcome:
                         sdir = Path(got["sess_dir"]).parent / "steps" / head["step"]
                         fifo, w_pid = str(sdir / "rpc"), str(sdir / "pid")
                         argv += ["--append-system-prompt", str(sdir / "sys.md")] if lead else []
-                        head |= {"run": data["run"], "fifo": fifo}
+                        head |= {"run": data["run"], "fifo": fifo} | ({"drive": drive_id} if drive_id else {})
                         pi.write_atomic(stream, json.dumps(head) + "\n", mode=0o600)
                         load = f". {shlex.quote(ef)}; rm -f {shlex.quote(ef)}; " if ef else ""
                         setup = f"exec 2>{shlex.quote(str(sdir / 'pi.err'))}; " + (f"cd {at}; " if at else "") + load
@@ -1348,7 +1489,7 @@ async def start(id: str, effect: Effect, state: State) -> Outcome:
                     env = ["env", *(f"{k}={v}" for k, v in all_env.items())]
                     guard_stopped(state, cur)
                     if owner and current is not None:
-                        SENT[data["about"]] = (data["run"], current)
+                        _sent()[data["about"]] = (data["run"], current)
                     step_pid = await detach_step(stream, head, [*env, *argv], None if is_pi else lead + body)
                     if is_pi:
                         host, check_stop = head["host"], partial(stopped_reason, state, cur)
@@ -1374,7 +1515,7 @@ async def start(id: str, effect: Effect, state: State) -> Outcome:
             if not gate.exists():
                 guard_stopped(state, cur)
                 if owner and current is not None:
-                    SENT[data["about"]] = (data["run"], current)
+                    _sent()[data["about"]] = (data["run"], current)
             pid = detach(argv, stream, lead + body, gate, local, trees, rec)
     except Exception as error:
         ws = {r.workspace for r in state.of(Run) if r.about == data["about"] and r.id != data["run"] and r.workspace}
@@ -1433,7 +1574,7 @@ def unwrap_shell(cmd: str) -> str:
     return rest[1:-1] if len(rest) >= 2 and rest[0] == rest[-1] and rest[0] in ("'", '"') else rest
 
 
-def step_input(a: Mapping[str, Any]) -> dict[str, str]:
+def step_input(a: Mapping[str, Any], limit: int | None = 4000) -> dict[str, str]:
     clean = {k: v for k, v in a.items() if k not in STEP_SKIP and v not in (None, "", [], {})}
     pick = next((a[k] for k in STEP_ARGS if isinstance(a.get(k), str) and a[k].strip()), next(iter(clean.values()), ""))
     d, path = a.get("description") or a.get("explanation"), a.get("file_path") or a.get("path") or ""
@@ -1451,30 +1592,30 @@ def step_input(a: Mapping[str, Any]) -> dict[str, str]:
         text = "\n".join(f"{k}: {v if isinstance(v, str) else json.dumps(v)}" for k, v in clean.items())
     arg = str(pick).strip().partition("\n")[0][:120]
     title = desc or (unwrap_shell(cmd).partition("\n")[0][:120] if isinstance(cmd, str) and cmd.strip() else arg)
-    return {k: v for k, v in (("arg", arg), ("description", desc), ("title", title), ("input", text[:4000])) if v}
+    return {k: v for k, v in (("arg", arg), ("description", desc), ("title", title), ("input", text[:limit])) if v}
 
 
-def step_output(raw: Any) -> str:
+def step_output(raw: Any, limit: int | None = 4000) -> str:
     if isinstance(raw, list):
-        return "\n".join(p for x in raw if (p := step_output(x)))[:4000]
+        return "\n".join(p for x in raw if (p := step_output(x, limit)))[:limit]
     if not isinstance(raw, Mapping):
-        return "" if raw is None else str(raw)[:4000]
+        return "" if raw is None else str(raw)[:limit]
     if k := next((k for k in ("success", "failure", "error") if k in raw), None):
-        return step_output(raw[k])
+        return step_output(raw[k], limit)
     if any(k in raw for k in ("interleavedOutput", "stdout", "stderr")):
         joined = "\n".join(s for k in ("stdout", "stderr") if isinstance(s := raw.get(k), str) and s)
-        return (out if isinstance(out := raw.get("interleavedOutput"), str) else joined)[:4000]
+        return (out if isinstance(out := raw.get("interleavedOutput"), str) else joined)[:limit]
     if k := next((k for k in ("content", "diffString", "output", "message", "text") if k in raw), None):
-        return step_output(raw[k])
+        return step_output(raw[k], limit)
     if isinstance(wr := raw.get("workspaceResults"), Mapping):
         found = [
             *(f for v in wr.values() for f in (v.get("files") or {}).get("files", ())),
             *(m["file"] for v in wr.values() for m in (v.get("content") or {}).get("matches", ())),
         ]
-        return "\n".join(found)[:4000]
+        return "\n".join(found)[:limit]
     if isinstance(fs := raw.get("files"), list) or "pattern" in raw:
-        return "\n".join(map(str, fs or ()))[:4000]
-    return json.dumps(raw)[:4000]
+        return "\n".join(map(str, fs or ()))[:limit]
+    return json.dumps(raw)[:limit]
 
 
 def steps(stream: Path, after: int = 0, size: int = 50) -> dict[str, Any]:
@@ -1499,6 +1640,68 @@ def steps(stream: Path, after: int = 0, size: int = 50) -> dict[str, Any]:
                 calls[b["tool_use_id"]] |= {"ok": not b.get("is_error"), "output": step_output(b.get("content", ""))}
     rows = [next(g) for _, g in groupby(calls.values(), lambda r: (r["tool"], r.get("description") or r["title"]))]
     return {"steps": rows[after : after + size], "next": after + size if len(rows) > after + size else None}
+
+
+def _entries(event: Mapping[str, Any]) -> Iterator[tuple[str, str]]:
+    kind, msg = event.get("type"), event.get("message")
+    if kind == "job.out" and isinstance(t := event.get("text"), str) and t.strip():
+        yield "tool", t
+    elif kind in ("assistant", "user") and isinstance(msg, Mapping):
+        if isinstance(content := msg.get("content"), str):
+            if content.strip():
+                yield kind, content
+            return
+        for b in content if isinstance(content, list) else ():
+            if not isinstance(b, Mapping):
+                continue
+            bt = b.get("type")
+            if bt == "text" and isinstance(t := b.get("text"), str) and t.strip():
+                yield kind, t
+            elif kind == "assistant" and bt == "tool_use" and b.get("name") != "ToolSearch":
+                name, inp = str(b.get("name") or ""), b.get("input")
+                detail = step_input(inp, None).get("input", "") if isinstance(inp, Mapping) else ""
+                if text := (f"{name}: {detail}" if name and detail else name or detail):
+                    yield "tool", text
+            elif kind == "user" and bt == "tool_result" and (out := step_output(b.get("content", ""), None)).strip():
+                yield "tool", out
+
+
+def transcript_source(stream: Path) -> Path:
+    head = header(stream)[0]
+    return Path(head["resident"]) if head.get("driver") == pi.DRIVER and isinstance(head.get("resident"), str) else stream
+
+
+def transcript(stream: Path, after: int = 0) -> dict[str, Any]:
+    head = header(stream)[0]
+    is_pi = head.get("driver") == pi.DRIVER
+    resident = is_pi and isinstance(head.get("resident"), str)
+    src, base = (Path(head["resident"]), int(head.get("offset", 0))) if resident else (stream, 0)
+    if not src.is_file():
+        return {"entries": [], "next": after}
+    tr, pos, entries = pi.Translator() if is_pi else codex.Translator(), after, []
+    if head.get("type") == "ccu.start":
+        tr.translate(head)
+    with src.open("rb") as f:
+        size, abs_pos = f.seek(0, os.SEEK_END), base + after
+        if resident and after > 0 and abs_pos <= size:
+            f.seek(abs_pos - (back := min(after, 4096)))
+            tail = f.read(back)
+            if tail.endswith(b"\n") and parse_json(tail[:-1].rsplit(b"\n", 1)[-1].removesuffix(b"\r")).get("type") in ("agent_settled", "ccu.exit"):
+                return {"entries": [], "next": after}
+        if abs_pos >= size:
+            return {"entries": [], "next": after}
+        f.seek(abs_pos)
+        for raw_line in f:
+            if not raw_line.endswith(b"\n"):
+                break
+            pos += len(raw_line)
+            if not (line := raw_line.removesuffix(b"\n").removesuffix(b"\r")):
+                continue
+            raw_ev = parse_json(line)
+            entries.extend({"cursor": pos, "role": r, "text": SECRET.sub(r"\1…", t)} for r, t in _entries(tr.translate(raw_ev)))
+            if resident and raw_ev.get("type") in ("agent_settled", "ccu.exit"):
+                break
+    return {"entries": entries, "next": pos}
 
 
 def cost(message: Mapping[str, Any]) -> tuple[float, dict[str, int]]:
@@ -1604,7 +1807,10 @@ def write_step(stream: Path, pid: str, offset: int) -> None:
     pi.write_atomic(stream.with_suffix(".step"), json.dumps({"pid": pid, "offset": offset}) + "\n")
 
 
-def exit_code(ev: Mapping[str, Any]) -> int | None:
+def exit_code(ev: Mapping[str, Any], saved: int | None = None) -> int | None:
+    off = ev.get("offset")
+    if saved is not None and (type(off) is not int or off != saved):
+        return None
     if type(code := ev.get("exitCode")) is int:
         return code
     return 128 if ev.get("signal") or ev.get("oomKilled") else None
@@ -1660,12 +1866,12 @@ class StepWatcher:
         self.entries: dict[tuple[str, str], WatchEntry] = {}
         self.fresh: set[tuple[str, str]] = set()
         self.syncing: dict[tuple[str, str], asyncio.Task[Outcome]] = {}
+        self._retired: dict[asyncio.Task[None], asyncio.subprocess.Process] = {}
         self._proc: asyncio.subprocess.Process | None = None
         self._reader: asyncio.Task[None] | None = None
-        self._retired: dict[asyncio.Task[None], asyncio.subprocess.Process] = {}
         self._argv: tuple[str, ...] | None = None
-        self._lock = asyncio.Lock()
-        self._crashes = 0
+        self._lock, self._crashes = asyncio.Lock(), 0
+        self._verify: set[tuple[str, str]] = set()
 
     @staticmethod
     def _close_in(proc: asyncio.subprocess.Process) -> None:
@@ -1693,24 +1899,19 @@ class StepWatcher:
         self._reader = asyncio.create_task(self._read_loop(proc), name="step.watch")
         return proc
 
-    @staticmethod
-    def _add_line(machine: str, step: str, entry: WatchEntry) -> bytes:
-        msg: dict[str, Any] = {"op": "add", "machine": machine, "step": step, "offset": entry.offset}
-        return (json.dumps(msg | ({"pid": entry.pid} if entry.pid else {})) + "\n").encode()
-
-    async def _send_all(self, proc: asyncio.subprocess.Process) -> None:
+    async def _send(self, proc: asyncio.subprocess.Process, items: Iterable[tuple[tuple[str, str], Any]]) -> None:
         assert proc.stdin is not None
-        for (machine, step), entry in list(self.entries.items()):
-            proc.stdin.write(self._add_line(machine, step, entry))
+        for (machine, step), entry in items:
+            msg: dict[str, Any] = {"op": "add", "machine": machine, "step": step, "offset": entry.offset}
+            proc.stdin.write((json.dumps(msg | ({"pid": entry.pid} if entry.pid else {})) + "\n").encode())
         await proc.stdin.drain()
 
     async def add(self, machine: str, step: str, pid: str, stream: Path, offset: int) -> WatchEntry:
         want, key = tuple(remote("step", "watch")), (machine, step)
         self.fresh.discard(key)
-        if existing := self.entries.get(key):
-            existing.offset = max(existing.offset, offset) if existing.stream == stream else offset
-            existing.stream, existing.pid = stream, pid or existing.pid
-            entry = existing
+        if entry := self.entries.get(key):
+            entry.offset = max(entry.offset, offset) if entry.stream == stream else offset
+            entry.stream, entry.pid = stream, pid or entry.pid
         else:
             entry = self.entries[key] = WatchEntry(stream, pid, offset)
         async with self._lock:
@@ -1721,19 +1922,15 @@ class StepWatcher:
             fresh = self._proc is None or self._proc.returncode is not None
             proc = await self._spawn(want)
             try:
-                if fresh:
-                    await self._send_all(proc)
-                else:
-                    assert proc.stdin is not None
-                    proc.stdin.write(self._add_line(machine, step, entry))
-                    await proc.stdin.drain()
+                await self._send(proc, list(self.entries.items()) if fresh else [(key, entry)])
             except OSError:
                 self._retire(proc)
-                await self._send_all(await self._spawn(want))
+                await self._send(await self._spawn(want), list(self.entries.items()))
         return entry
 
     def remove(self, machine: str, step: str) -> None:
         self.fresh.discard(key := (machine, step))
+        self._verify.discard(key)
         if (entry := self.entries.pop(key, None)) is not None:
             entry.changed.set()
         proc = self._proc
@@ -1745,54 +1942,96 @@ class StepWatcher:
         if not self.entries:
             self._retire(proc)
 
-    def _handle(self, ev: Mapping[str, Any]) -> None:
+    def _handle(self, ev: Mapping[str, Any]) -> bool:
         kind, machine, step = ev.get("type"), ev.get("machine"), ev.get("step")
         if not (isinstance(machine, str) and isinstance(step, str)):
-            return
+            return True
+        key = (machine, step)
         if kind == "output":
-            if (entry := self.entries.get((machine, step))) is None:
-                return
+            if (entry := self.entries.get(key)) is None:
+                return True
             self._crashes, entry.pid = 0, str(ev.get("pid") or entry.pid)
-            if (ev_off := int(ev["offset"])) > entry.offset:
+            if type(ev_off := ev.get("offset")) is int and ev_off > entry.offset:
                 raw = (ev.get("data") or "").encode("utf-8")
                 if part := raw[max(0, entry.offset - max(0, ev_off - len(raw))) :]:
                     write_private(entry.stream, part, "ab")
                     entry.offset = min(ev_off, entry.offset + len(part))
                     write_step(entry.stream, entry.pid, entry.offset)
                     entry.changed.set()
-            return
-        if kind not in ("exit", "lost", "error") or (entry := self.entries.pop((machine, step), None)) is None:
-            return
+            return True
+        if kind not in ("exit", "lost", "error") or (entry := self.entries.get(key)) is None:
+            return True
+        code = exit_code(ev, entry.offset) if kind == "exit" else None
+        if kind == "exit" and code is None:
+            if type(ev_off := ev.get("offset")) is int and ev_off <= entry.offset:
+                self._verify.add(key)
+            return False
+        self.entries.pop(key, None)
+        self._verify.discard(key)
         self._crashes = 0
         if kind == "exit":
-            entry.pid, entry.offset = str(ev.get("pid") or entry.pid), max(entry.offset, int(ev.get("offset") or 0))
+            entry.pid = str(ev.get("pid") or entry.pid)
             write_step(entry.stream, entry.pid, entry.offset)
-            append_exit(entry.stream, {"type": "ccu.exit", "code": exit_code(ev)})
+            append_exit(entry.stream, {"type": "ccu.exit", "code": code})
         else:
             detail = ev.get("error") or f"step {step} on {machine} lost"
             append_exit(entry.stream, {"type": "ccu.exit", "code": None, "why": f"lost: {detail}"})
         entry.changed.set()
         if not self.entries:
             self._retire(self._proc)
+        return True
+
+    async def _confirm_unknown(self) -> None:
+        for key in list(self._verify):
+            self._verify.discard(key)
+            if (entry := self.entries.get(key)) is None:
+                continue
+            try:
+                st = await step_status(key[0], key[1], entry.pid)
+            except Exception:
+                continue
+            if self.entries.get(key) is not entry:
+                continue
+            state_val, st_off = st.get("state"), st.get("offset")
+            if state_val == "exited" and (type(st_off) is not int or st_off <= entry.offset):
+                self.entries.pop(key, None)
+                self._crashes = 0
+                entry.pid = str(st.get("pid") or entry.pid)
+                write_step(entry.stream, entry.pid, entry.offset)
+                append_exit(entry.stream, {"type": "ccu.exit", "code": exit_code(st)})
+                entry.changed.set()
+            elif state_val == "lost":
+                self.entries.pop(key, None)
+                self._crashes = 0
+                detail = st.get("error") or f"step {key[1]} on {key[0]} lost"
+                append_exit(entry.stream, {"type": "ccu.exit", "code": None, "why": f"lost: {detail}"})
+                entry.changed.set()
+
+    @staticmethod
+    async def _kill(proc: asyncio.subprocess.Process) -> None:
+        if proc.returncode is None:
+            with suppress(ProcessLookupError):
+                proc.kill()
+            await proc.wait()
 
     async def _read_loop(self, proc: asyncio.subprocess.Process) -> None:
         assert proc.stdout is not None
         try:
             while self._proc is proc and (raw := await proc.stdout.readline()):
-                if self._proc is proc and (ev := parse_json(raw)):
-                    self._handle(ev)
+                if self._proc is proc and (ev := parse_json(raw)) and not self._handle(ev):
+                    break
         finally:
             if proc.returncode is None:
                 self._close_in(proc)
                 try:
                     await asyncio.wait_for(proc.wait(), 2.0)
                 except TimeoutError:
-                    with suppress(ProcessLookupError):
-                        proc.kill()
-                    await proc.wait()
+                    await self._kill(proc)
         if self._proc is not proc:
             return
         self._proc = self._reader = self._argv = None
+        if self._verify:
+            await self._confirm_unknown()
         if not self.entries:
             return
         self._crashes += 1
@@ -1800,14 +2039,14 @@ class StepWatcher:
         async with self._lock:
             if self.entries and self._proc is None:
                 with suppress(OSError):
-                    await self._send_all(await self._spawn(tuple(remote("step", "watch"))))
+                    await self._send(await self._spawn(tuple(remote("step", "watch"))), list(self.entries.items()))
 
     async def close(self) -> None:
         for entry in list(self.entries.values()):
             entry.changed.set()
         tasks = [t for t in (*self.syncing.values(), self._reader, *self._retired) if t is not None and not t.done()]
         procs = [p for p in (self._proc, *self._retired.values()) if p is not None and p.returncode is None]
-        for store in (self.entries, self.fresh, self.syncing, self._retired):
+        for store in (self.entries, self.fresh, self.syncing, self._retired, self._verify):
             store.clear()
         self._proc, self._reader, self._argv, self._crashes = None, None, None, 0
         for p in procs:
@@ -1817,10 +2056,7 @@ class StepWatcher:
         if tasks:
             await asyncio.gather(*tasks, return_exceptions=True)
         for p in procs:
-            if p.returncode is None:
-                with suppress(ProcessLookupError):
-                    p.kill()
-                await p.wait()
+            await self._kill(p)
 
 
 WATCHER = StepWatcher()
@@ -1858,10 +2094,9 @@ async def kept(
             st = await step_status(last.host, step, step_pid)
         except Exception:
             return at
-        st_state = st.get("state")
-        if st_state == "running" or (st_state == "exited" and exit_code(st) == 0):
+        if st.get("state") == "running" or (st.get("state") == "exited" and exit_code(st) == 0):
             return at | ({"pid": pid} if (pid := str(st.get("pid") or step_pid)) else {})
-        if st_state == "lost" and "sandbox" in str(st.get("error") or "").lower():
+        if st.get("state") == "lost" and "sandbox" in str(st.get("error") or "").lower():
             return None
         session, tr = None, pi.Translator()
         for e in pi.iter_ndjson(stream.read_bytes()):
@@ -1931,8 +2166,7 @@ class BoxHost(Host):
                 WATCHER.remove(*key)
                 return done
             c_head, skip, _, _, progress, _, size = cur
-            step_meta = {"progress": progress} if progress else {}
-            step_pid, saved = read_step(stream, skip, size)
+            step_meta, (step_pid, saved) = {"progress": progress} if progress else {}, read_step(stream, skip, size)
             try:
                 st = await step_status(key[0], key[1], step_pid)
             except Exception:
@@ -1940,6 +2174,7 @@ class BoxHost(Host):
             if done := ended_from(run, fresh := inspect_stream(stream), stream):
                 WATCHER.remove(*key)
                 return done
+            saved = max(saved, read_step(stream, fresh[1], fresh[6])[1])
             existing = WATCHER.entries.get(key)
             saved = max(saved, existing.offset) if existing else saved
             if st is None:
@@ -1971,13 +2206,11 @@ class BoxHost(Host):
         return await self.sync(run, stream, info)
 
     async def follow(self, run: Run, stream: Path, head: dict[str, Any], offset: int, state: State) -> Outcome | None:
-        key = (head["host"], head["step"])
-        done_watching = False
+        key, done_watching = (head["host"], head["step"]), False
         try:
             if done := ended_from(run, info := inspect_stream(stream), stream):
                 return done
-            entry = WATCHER.entries.get(key)
-            if entry is None and key in WATCHER.fresh:
+            if (entry := WATCHER.entries.get(key)) is None and key in WATCHER.fresh:
                 WATCHER.fresh.discard(key)
                 pid, saved = read_step(stream, info[1], info[6])
                 entry = await WATCHER.add(*key, pid, stream, saved)
@@ -2002,7 +2235,7 @@ class BoxHost(Host):
         if not run.open and reduce.workspace_held(state, head.get("workspace")):
             return None
         WATCHER.remove(host := head["host"], step := head["step"])
-        pid, _ = read_step(stream, 0, 0)
+        pid = read_step(stream, 0, 0)[0]
         argv = remote("step", "stop", host, step, *(["--pid", pid] if pid else []))
         try:
             await asyncio.wait_for(output(*argv), 30.0)
@@ -2034,14 +2267,49 @@ class PiHost(Host):
         out = Path(r) if res else stream
         return res, out, head.get("pgid") or read_pid(out.with_suffix(".pid"))
 
-    async def stop_lane(self, lane_id: str, *, head: Mapping[str, Any] | None = None) -> None:
-        meta = pi.read_meta(HOME, lane_id) if lane_id else {}
+    async def stop_lane(
+        self, lane_id: str, *, head: Mapping[str, Any] | None = None, drive: str | None = None
+    ) -> None:
+        dr = drive if drive is not None else hosts.DRIVE.get()
+        meta = pi.read_meta(HOME, lane_id, dr) if lane_id else {}
         src = (head or {}) | meta
         pgid, pi_pid, out = src.get("pgid"), src.get("pi_pid"), src.get("out") or src.get("resident")
         if pgid and (not out or await ours(pgid, Path(out))):
             await pi.terminate_group(pgid, pi_pid)
         if lane_id:
-            pi.meta_path(HOME, lane_id).unlink(missing_ok=True)
+            pi.meta_path(HOME, lane_id, dr).unlink(missing_ok=True)
+
+    async def steer_run(self, request: Mapping[str, Any], *, state: State | None = None) -> dict[str, Any]:
+        req = request if isinstance(request, Mapping) else {}
+        run_id = req.get("run") if isinstance(req.get("run"), str) else ""
+        drive_id = req.get("drive") if isinstance(req.get("drive"), str) else ""
+        text = req.get("text") if isinstance(req.get("text"), str) else ""
+        why = next((f"{k} is required" for k, v in (("drive", drive_id), ("run", run_id), ("text", text)) if not v.strip()), None)
+        run = state.subjects.get(run_id) if why is None and state is not None else None
+        if why is None and state is not None:
+            if not (isinstance(run, Run) and reduce.pi_steerable(run) and not reduce.task_stopped(state, run)):
+                why = f"{run_id} is not an active local pi worker run"
+            elif not (isinstance(t := state.subjects.get(run.about), Task) and t.open and t.role != "parent") or reduce.current_task_run(state.subjects, t) != run:
+                why = f"{run_id} is not the current active worker run"
+        if why is not None:
+            return {"run": run_id, "status": "refused", "reason": why}
+        if not (isinstance(run, Run) and run.stream):
+            return {"run": run_id, "status": "refused", "reason": f"{run_id} has no live stream"}
+        stream = Path(run.stream)
+        async with STEERING.setdefault(_steer_key(run_id, drive_id), asyncio.Lock()):
+            head, _, res, exited, _, _, _ = inspect_stream(stream)
+            is_res, out_file, pgid = self._target(stream, head)
+            if res is not None or exited is not None or head.get("driver") != pi.DRIVER or head.get("run") != run_id or is_res:
+                return {"run": run_id, "status": "refused", "reason": f"{run_id} is no longer live"}
+            if head.get("drive") and head["drive"] != drive_id:
+                return {"run": run_id, "status": "refused", "reason": f"{run_id} belongs to {head['drive']}, not {drive_id}"}
+            if not await ours(pgid, out_file):
+                return {"run": run_id, "status": "refused", "reason": f"{run_id} is no longer running"}
+            st = await pi_state(out_file, pgid=pgid)
+            if not st or not (st.get("isStreaming") or st.get("isCompacting")):
+                return {"run": run_id, "status": "refused", "reason": f"{run_id} is not streaming"}
+            resp = await pi_rpc(out_file, "steer", message=text, pgid=pgid)
+            return {"run": run_id, "status": "queued"} if resp.get("success") else {"run": run_id, "status": "refused", "reason": str(resp.get("error") or "pi steer failed")}
 
     async def settle(self, stream: Path, head: Mapping[str, Any]) -> None:
         is_res, out_file, pgid = self._target(stream, head)
@@ -2064,7 +2332,9 @@ class PiHost(Host):
             return done
         is_res, out_file, pgid = self._target(stream, head := fresh[0])
         why = f"lost: local pi for {run.lane or run.id} is gone"
-        if await ours(pgid, out_file):
+        drive_id = hosts.DRIVE.get()
+        drive_ok = not (drive_id and head.get("drive") and head["drive"] != drive_id)
+        if drive_ok and await ours(pgid, out_file):
             st = None if not is_res and fresh[2] is not None else await pi_state(out_file, pgid=pgid)
             if st is not None and (st.get("isStreaming") or st.get("isCompacting")):
                 pid = head.get("pi_pid") or pi.ccu_pid(out_file) or run.pid
@@ -2084,20 +2354,20 @@ class PiHost(Host):
         return closed(stream, run.id, last[2], why=why, paid=last[5], head=head)
 
     async def stop(self, run: Run, stream: Path, head: Mapping[str, Any], state: State) -> dict[str, Any] | None:
-        lane_id = str(head.get("lane") or run.lane or "")
+        lane_id, drive_id = str(head.get("lane") or run.lane or ""), hosts.DRIVE.get()
         is_res, out_file, pgid = self._target(stream, head)
         pi_pid = head.get("pi_pid") or pi.ccu_pid(out_file) or run.pid
         if not is_res:
             if await ours(pgid, out_file):
                 await pi.terminate_group(pgid, pi_pid)
         elif reduce.lane_stopped(state, lane_id or None):
-            await self.stop_lane(lane_id, head=head)
+            await self.stop_lane(lane_id, head=head, drive=drive_id)
         elif await ours(pgid, out_file):
             await pi_rpc(out_file, "clear_queue", timeout=5.0, pgid=pgid)
             if not (await pi_rpc(out_file, "abort", timeout=5.0, pgid=pgid)).get("success"):
                 await pi.terminate_group(pgid, pi_pid)
-                if lane_id and pi.read_meta(HOME, lane_id).get("pgid") == pgid:
-                    pi.meta_path(HOME, lane_id).unlink(missing_ok=True)
+                if lane_id and pi.read_meta(HOME, lane_id, drive_id).get("pgid") == pgid:
+                    pi.meta_path(HOME, lane_id, drive_id).unlink(missing_ok=True)
         return None
 
 
@@ -2299,6 +2569,8 @@ def closed(
     head: Mapping[str, Any] | None = None,
 ) -> Outcome:
     STEERING.pop(run, None)
+    if dr := ((head or {}).get("drive") or hosts.DRIVE.get()):
+        STEERING.pop((dr, run), None)
     line = json.dumps({"type": "ccu.exit", "code": None, "why": why}) if why else EXIT + "null}"
     write_private(stream, line + "\n", "a")
     return "run.ended", run, ending(result, None, stream.stat().st_size, why, paid=paid, head=head)
@@ -2315,13 +2587,21 @@ async def check(id: str, effect: Effect, state: State) -> Outcome:
 
 @executor("run.steer")
 async def steer_run(id: str, effect: Effect, state: State) -> Outcome | None:
+    if "text" in effect.data and "seqs" not in effect.data:
+        res = await PI_HOST.steer_run(effect.data, state=state)
+        if res.get("status") != "queued":
+            raise Refused(str(res.get("reason") or "steer refused"))
+        return None
     run = state.subjects.get(effect.data.get("run", ""))
     if not isinstance(run, Run) or not run.open or not run.stream or not reduce.can_steer(state, run):
         return None
+    drive_id = d if isinstance(d := effect.data.get("drive"), str) and d else hosts.DRIVE.get()
     stream, worker = Path(run.stream), run.role != "owner"
-    async with STEERING.setdefault(run.id, asyncio.Lock()):
+    async with STEERING.setdefault(_steer_key(run.id, drive_id), asyncio.Lock()):
         head, _, res, exited, _, _, _ = inspect_stream(stream)
         if res is not None or exited is not None or head.get("driver") != pi.DRIVER or head.get("run") != run.id:
+            return None
+        if drive_id and head.get("drive") and head["drive"] != drive_id:
             return None
         if "step" in head:
             if not isinstance(fifo := head.get("fifo"), str):
@@ -2334,7 +2614,7 @@ async def steer_run(id: str, effect: Effect, state: State) -> Outcome | None:
             box = None
         sent = pi.acked_seqs(stream)
         if unsent := [s for s in run.inbox[run.read :] if s not in sent]:
-            events = {ev["seq"]: ev for ev in load_events(state, unsent)}
+            events = {ev["seq"]: ev for ev in load_events(state, unsent, drive=drive_id)}
             now = spend.clock(state, time.time(), "%a %b %-d, %-I:%M %p %Z")
             for s in unsent:
                 if (ev := events.get(s)) is None or any(inspect_stream(stream)[2:4]):
@@ -2354,5 +2634,5 @@ async def steer_run(id: str, effect: Effect, state: State) -> Outcome | None:
 @executor("lane.stop")
 async def stop_lane_resident(id: str, effect: Effect, state: State) -> Outcome | None:
     if lane_id := str(effect.data.get("lane") or ""):
-        await PI_HOST.stop_lane(lane_id)
+        await PI_HOST.stop_lane(lane_id, drive=effect.data.get("drive"))
     return None

@@ -9,18 +9,14 @@ from pathlib import Path
 from typing import Any
 
 from .effects import HOME, Executor, Outcome
-from .model import Ask, Effect, Event, Lane, State, Subject, Wait
-from .reduce import AFTER, WAKE, Result, deliver, on, permalink, settle
+from .hosts import seq
+from .model import OWNER, Ask, Effect, Event, Lane, State, Subject, Task, Wait
+from .reduce import AFTER, CCI_CURSOR, WAKE, Result, _reopen_drive, deliver, on, permalink, schedule, settle
 
 UNWIRE = re.compile(r"(?:_[0-9a-f]{2})+")
 SOCKET = HOME.parent / "cc-slack/transport.sock"
-TRANSPORT = "transport"
-CONNECT = 10.0
-LEASE = 3 * CONNECT
-NAMESPACE = "ccu"
-REDELIVERY = 3 * 3600.0
-HEALTHY = 60.0
-CCU = "cci:ccu"
+TRANSPORT, NAMESPACE, CCU = "transport", "ccu", "cci:ccu"
+CONNECT, LEASE, REDELIVERY, HEALTHY = 10.0, 30.0, 3 * 3600.0, 60.0
 
 Submit = Callable[[str, str, Mapping[str, Any]], Any]
 
@@ -31,6 +27,7 @@ class Follower(Subject):
     tries: int = 0
     up: float | None = None
     cursor: int = 0
+    anchored: bool = False
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -101,9 +98,8 @@ async def follow(lines: AsyncIterator[bytes], ack: Ack, submit: Submit, owner: s
             event = event_of(frame, owner)
         except (KeyError, ValueError) as error:
             event = "transport.unread", TRANSPORT, {"frame": frame["id"], "error": repr(error)}
-        if event:
-            submit(*event)
-        await ack(frame["id"])
+        if event is None or submit(*event) is not False:
+            await ack(frame["id"])
 
 
 async def connect(socket: Path, submit: Submit, owner: str, on_up: Callable[[], None]) -> str:
@@ -129,8 +125,61 @@ async def connect(socket: Path, submit: Submit, owner: str, on_up: Callable[[], 
             writer.close()
 
 
-def subscriber(submit: Submit, owner: str, socket: Path | None = None) -> Executor:
+class _SharedTransport:
+    def __init__(self, drives: Any, owner: str, socket: Path) -> None:
+        self.drives, self.owner, self.socket = drives, owner, socket
+        self.task: asyncio.Task[str] | None = None
+        self.up = False
+        self.joined: dict[str, tuple[int, asyncio.Future[str]]] = {}
+
+    def _mark_up(self) -> None:
+        self.up = True
+        for dr, (att, _) in list(self.joined.items()):
+            if (dm := self.drives.daemons.get(dr)) is not None and dm.ready and not self.drives.store.paused(dr):
+                dm.submit("transport.up", TRANSPORT, {"attempt": att})
+
+    async def _run(self) -> str:
+        error = "cc-slack closed the subscription"
+        try:
+            error = await connect(self.socket, self.drives.route_event, self.owner, self._mark_up)
+        finally:
+            self.up, self.task = False, None
+            for _, fut in list(self.joined.values()):
+                if not fut.done():
+                    fut.set_result(error)
+            self.joined.clear()
+        return error
+
+    async def subscribe(self, id: str, effect: Effect, state: State) -> Outcome:
+        from . import hosts
+
+        dr, att = hosts.DRIVE.get(), effect.data["attempt"]
+        if not dr or dr not in self.drives.daemons or self.drives.store.paused(dr):
+            return None
+        fut: asyncio.Future[str] = asyncio.get_running_loop().create_future()
+        self.joined[dr] = (att, fut)
+        if self.task is None or self.task.done():
+            self.up = False
+            self.task = asyncio.create_task(self._run(), name="transport.shared")
+            if hasattr(self.drives, "tasks"):
+                self.drives.tasks.add(self.task)
+                self.task.add_done_callback(self.drives.tasks.discard)
+        elif self.up:
+            self.drives.daemons[dr].submit("transport.up", TRANSPORT, {"attempt": att})
+        try:
+            error = await fut
+        finally:
+            if self.joined.get(dr, (None, None))[1] is fut:
+                self.joined.pop(dr, None)
+            if not self.joined and self.task is not None and not self.task.done():
+                self.task.cancel()
+        return "transport.lost", TRANSPORT, {"attempt": att, "error": error}
+
+
+def subscriber(submit: Any, owner: str, socket: Path | None = None) -> Executor:
     target = SOCKET if socket is None else socket
+    if hasattr(submit, "route_event") and hasattr(submit, "daemons"):
+        return _SharedTransport(submit, owner, target).subscribe
 
     async def subscribe(id: str, effect: Effect, state: State) -> Outcome:
         attempt = {"attempt": effect.data["attempt"]}
@@ -140,22 +189,62 @@ def subscriber(submit: Submit, owner: str, socket: Path | None = None) -> Execut
     return subscribe
 
 
+def active_drives(state: State) -> dict[str, Ask]:
+    by_lane: dict[str, Ask] = {}
+    for aid in state.linked("ask_mail_any", ""):
+        a = state[aid]
+        if a.deleted or a.stopped is not None or not a.lane:
+            continue
+        ln = state.subjects.get(a.lane)
+        if not isinstance(ln, Lane) or ln.stopped is not None or ln.paused is not None:
+            continue
+        prev = by_lane.get(a.lane)
+        if prev is None or (a.open, seq(a.id), -state.subjects.ordinal(a.id)) > (
+            prev.open,
+            seq(prev.id),
+            -state.subjects.ordinal(prev.id),
+        ):
+            by_lane[a.lane] = a
+    return {f"cci:{a.mail}": a for a in by_lane.values()}
+
+
 def connecting(state: State, event: Event, stream: Follower) -> Result:
-    stream = replace(stream, wait=Wait(deadline=event.at + LEASE), attempt=stream.attempt + 1)
     if isinstance(stream, Transport):
+        stream = replace(stream, wait=Wait(deadline=event.at + LEASE), attempt=stream.attempt + 1)
         return state.put(stream), [Effect("subscribe", {"attempt": stream.attempt})]
     drive = stream.id.removeprefix("cci:")
+    if stream.id != CCU and any(state[i].mail == drive for i in state.linked("ask_mail_any", "")) and stream.id not in active_drives(state):
+        return (state.drop(stream.id) if stream.id in state.subjects else state), []
+    stream = replace(stream, wait=Wait(deadline=event.at + LEASE), attempt=stream.attempt + 1)
     return state.put(stream), [Effect("cci.follow", {"drive": drive, "attempt": stream.attempt})]
 
 
 WAKE[Follower] = connecting
 
 
+def advance_follower(state: State, sid: str, seq: int) -> State | None:
+    fl = state.subjects.get(sid)
+    stream = fl if isinstance(fl, Follower) else Follower(id=sid, wait=None)
+    return None if seq <= stream.cursor else state.put(replace(stream, cursor=seq, anchored=True))
+
+
+CCI_CURSOR.append(advance_follower)
+
+
+def _follower_init(active: dict[str, Ask], sid: str) -> Follower:
+    ask = active.get(sid)
+    cur = ask.mail_cursor if ask is not None else 0
+    return Follower(id=sid, wait=None, cursor=cur, anchored=cur > 0 or bool(ask and ask.mail_anchored))
+
+
 @on("cci.start")
 @on("transport.start")
 def start(state: State, event: Event) -> Result:
-    id, cls = (TRANSPORT, Transport) if event.kind == "transport.start" else (event.subject, Follower)
-    return (state, []) if id in state.subjects else connecting(state, event, cls(id=id, wait=None))
+    id = TRANSPORT if event.kind == "transport.start" else event.subject
+    if id in state.subjects:
+        return state, []
+    sub = Transport(id=id, wait=None) if event.kind == "transport.start" else _follower_init(active_drives(state), id)
+    return connecting(state, event, sub)
 
 
 @on("cci.up")
@@ -167,8 +256,15 @@ def moved(state: State, event: Event) -> Result:
         return state, []
     transport = isinstance(was, Transport)
     if event.kind.endswith(".up"):
-        extra = {"error": None, "lost": None} if transport else {}
-        return state.put(replace(was, wait=None, up=event.at, **extra)), []
+        extra: dict[str, Any] = {"error": None, "lost": None} if transport else {}
+        puts: list[Subject] = []
+        if not transport and isinstance(cur := event.data.get("cursor"), int) and not isinstance(cur, bool) and cur >= 0:
+            drive = active_drives(state).get(event.subject)
+            pos = max(was.cursor, drive.mail_cursor if drive is not None else 0, cur)
+            extra |= {"cursor": pos, "anchored": True}
+            if drive is not None and drive.mail_cursor < pos:
+                puts.append(replace(drive, mail_cursor=pos))
+        return state.put(replace(was, wait=None, up=event.at, **extra), *puts), []
     tries = 0 if was.up is not None and event.at - was.up >= HEALTHY else was.tries
     wait = Wait(deadline=event.at + min(60.0, 2.0 ** min(tries, 6)))
     fields = {"error": event.data["error"], "lost": event.at if was.lost is None else was.lost} if transport else {}
@@ -179,23 +275,53 @@ def hearing(before: State, after: State, event: Event, effects: list[Effect]) ->
     up = isinstance(t := after.subjects.get(TRANSPORT), Transport) and t.up is not None
     if not (up and event.kind in ("transport.up", "lane.configured")):
         return after, effects
-    was, now = (sorted({lane.channel for lane in s.of(Lane) if lane.channel}) for s in (before, after))
+    was, now = (sorted({s[i].channel for i in s.linked("lane", "") if s[i].channel}) for s in (before, after))
     return after, [*effects, *[Effect("hear", {"channels": now})] * (event.kind == "transport.up" or was != now)]
 
 
-AFTER.append(hearing)
+def mailboxes(state: State) -> list[str]:
+    lanes = (f"{i}@ccu" for i in state.linked("lane", "") if (ln := state[i]).stopped is None and ln.paused is None)
+    active = active_drives(state).values()
+    ops = (f"{a.operator}@{a.mail}" for a in active if a.operator and not a.operator_session)
+    return sorted([*lanes, *(f"{a.lane}@{a.mail}" for a in active), *ops])
 
 
 def reading(before: State, after: State, event: Event, effects: list[Effect]) -> Result:
     up = isinstance(f := after.subjects.get(CCU), Follower) and f.up is not None
     arrived = event.kind == "cci.up" and event.subject == CCU and before.subjects.get(CCU) != f
-    if not (up and (arrived or len(before.subjects) != len(after.subjects))):
+    touched = after.changed(before)
+    moved_box = before.subjects is not after.subjects and any(
+        isinstance(s, Lane | Ask) for k in touched for s in (before.subjects.get(k), after.subjects.get(k))
+    )
+    if not (arrived or event.kind == "daemon.started" or moved_box):
         return after, effects
-    was, now = (sorted(lane.id for lane in s.of(Lane)) for s in (before, after))
-    return after, [*effects, *[Effect("cci.reads", {"lanes": now})] * (arrived or was != now)]
+    active = active_drives(after)
+    by_mail = {f"cci:{(a := after[i]).mail}": a for i in after.linked("ask_mail_any", "")}
+    stale = sorted(sid for sid in by_mail if sid not in active and isinstance(after.subjects.get(sid), Follower))
+    saves = {
+        i: replace(a, operator_session=None)
+        for i in after.linked("ask_op_sess", "")
+        if not (a := after[i]).open
+    }
+    for sid in stale:
+        if isinstance(fl := after.subjects.get(sid), Follower) and (a := by_mail[sid]).mail_cursor < fl.cursor:
+            cur = saves.get(a.id, a)
+            saves[a.id] = replace(cur, mail_cursor=max(cur.mail_cursor, fl.cursor))
+    after = after.put(*saves.values()) if saves else after
+    after = after.drop(*stale) if stale else after
+    if not up:
+        return after, effects
+    now = mailboxes(after)
+    missing = sorted({f"cci:{box.partition('@')[2]}" for box in now} - after.subjects.keys())
+    if not (arrived or missing or stale or now != mailboxes(before)):
+        return after, effects
+    for stream in missing:
+        after, more = connecting(after, event, _follower_init(active, stream))
+        effects = [*effects, *more]
+    return after, [*effects, Effect("cci.reads", {"lanes": now})]
 
 
-AFTER.append(reading)
+AFTER.extend([hearing, reading])
 
 
 @on("cci.unread")
@@ -206,15 +332,62 @@ def unread(state: State, event: Event) -> Result:
 
 @on("cci.record")
 def cci_record(state: State, event: Event) -> Result:
-    if not isinstance(stream := state.subjects.get(event.subject), Follower):
-        stream = Follower(id=event.subject, wait=None)
-    if (rec_seq := int(event.data["seq"])) <= stream.cursor:
+    box = f"@{event.subject.removeprefix('cci:')}"
+    rec_seq = int(event.data["seq"]) if "seq" in event.data else None
+    to = (t for t in event.data.get("to") or () if isinstance(t, str) and ("@" not in t or t.endswith(box)))
+    targets = list(dict.fromkeys(t.removesuffix(box) for t in to))
+    fl, effects = state.subjects.get(event.subject), list[Effect]()
+    if event.subject == CCU:
+        if rec_seq is not None:
+            if (nxt := advance_follower(state, CCU, rec_seq)) is None:
+                return state, []
+            state = nxt
+        for target in targets:
+            if isinstance(ln := state.subjects.get(target), Lane) and ln.stopped is None and ln.paused is None:
+                state, reopened = _reopen_drive(state, target)
+                state, more = settle(deliver(state, target, event, reopened.id if reopened else None, live=True), target, event)
+                effects += more
+        return state, effects
+    if (drive := active_drives(state).get(event.subject)) is None:
+        if not event.subject.startswith("cci:ccu-") and rec_seq is not None and (nxt := advance_follower(state, event.subject, rec_seq)) is not None:
+            return nxt, []
         return state, []
-    state, effects = state.put(replace(stream, cursor=rec_seq)), []
-    for target in dict.fromkeys(t.removesuffix("@ccu") for t in event.data.get("to") or () if isinstance(t, str)):
-        if isinstance(state.subjects.get(target), Lane):
-            state, more = settle(deliver(state, target, event, live=True), target, event)
+    if rec_seq is not None:
+        if rec_seq <= max(fl.cursor if isinstance(fl, Follower) else 0, drive.mail_cursor):
+            return state, []
+        stream = replace(fl, cursor=rec_seq, anchored=True) if isinstance(fl, Follower) else Follower(id=event.subject, wait=None, cursor=rec_seq, anchored=True)
+        drive = replace(drive, mail_cursor=rec_seq)
+        state = state.put(stream, drive)
+    for target in targets:
+        if target == drive.lane:
+            reopened_id = drive.id if not drive.open else None
+            if not drive.open:
+                drive = replace(drive, front=None, wait=OWNER)
+                state = state.put(drive)
+            state, more = settle(deliver(state, drive.lane, event, reopened_id, live=True), drive.lane, event)
             effects += more
+        elif drive.operator and target == drive.operator and not drive.operator_session:
+            if not drive.open:
+                drive = replace(drive, front=None, wait=OWNER)
+                state = state.put(drive)
+            kind = f" ({event.data['kind']})" if event.data.get("kind") else ""
+            brief = (
+                f"Operator mail on {drive.mail} from {event.data.get('lane') or 'unknown'}{kind}: "
+                f"{event.data.get('text') or ''}"
+            )
+            task = Task(
+                id=f"task-{event.seq}.operator",
+                wait=OWNER,
+                ask=drive.id,
+                lane=drive.lane,
+                brief=brief,
+                role="operator",
+                rank=state[drive.lane].rank,
+                needs={"operator_mail": rec_seq, "mail": drive.mail},
+            )
+            state, more = schedule(state.put(task), event)
+            state, settled = settle(state, drive.lane, event)
+            effects += [*more, *settled]
     return state, effects
 
 

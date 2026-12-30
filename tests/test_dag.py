@@ -341,7 +341,7 @@ async def test_missing_cyclic_and_invalid_deps_rejected_and_failed_or_stopped_pr
     assert not any(r.about in (b, c) for r in d.state.of(Run))
     assert dangling(d.state) == [] and stalled(d.state) == []
 
-    # Blockers are exposed in show, projection, task_row, pages.task_info, and spend.live.
+    # Blockers are exposed in show, projection, task_row, and spend.live.
     shown_b = d.answer({"kind": "show", "subject": b})
     assert shown_b["after"] == (a,) and shown_b["generation"] == 1 and shown_b["blocked_by"] == {a: "stopped"}
     proj_tasks = {t["id"]: t for t in run.projection(d.state, "lane-a")["tasks"]}
@@ -349,7 +349,6 @@ async def test_missing_cyclic_and_invalid_deps_rejected_and_failed_or_stopped_pr
     assert proj_tasks[c]["blocked_by"] == {b: "blocked"} and proj_tasks[c]["gen"] == 2
     assert run.task_row(d.state, d.state[b])["status"] == "blocked"
     assert run.task_row(d.state, d.state[b])["blocked_by"] == {a: "stopped"}
-    assert pages.task_info(d.state, d.state[b], ())[:2] == ("held", f"Blocked by {a} (stopped)")
     assert f"blocked by {a} (stopped)" in spend.live(d.state, 0.0)
 
     # Re-wiring blocked B with --clear-after unblocks B and starts it immediately (slots are now free!).

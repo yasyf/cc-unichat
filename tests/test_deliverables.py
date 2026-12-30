@@ -161,22 +161,19 @@ def test_lane_without_its_own_deliverable_takes_the_owners_words_from_repo_confi
     assert list(payload)[0] == "deliverables"
     assert [g["deliverable"] for g in payload["deliverables"]] == [words, "Its own words"]
     assert "deliverables" not in json.loads(prompt(story.state, lead | {"about": "lane-b"}))
-    assert web.project(story.state, 0.0)["asks"]["ask-4"]["deliverable"] == words
-    assert words in pages.view(story.state, "page-lane-a", 0.0)["blocks"][0]["text"]
+    assert pages.deliverable_items(story.state, "lane-a")[0]["deliverable"] == words
     assert "(research): A task that names no pick" in payload["deliverables"][0]["left"][0]
 
 
-def test_lane_page_shows_deliverable_and_what_is_left() -> None:
+def test_lane_deliverable_items_track_done_and_what_is_left() -> None:
     story = Story()
     story("budget.configured", BUDGET, **DEFAULT)
     story("lane.configured", "lane-a", channel="C1")
     story("lane.asked", "lane-a", text="Evaluate storage", deliverable="Tooling choices + spikes")
     story("page", "lane-a", page="page-lane-a", title="Storage", blocks=[{"kind": "text", "text": "Summary."}])
 
-    empty_view = pages.view(story.state, "page-lane-a", 0.0)
-    assert empty_view["blocks"][0]["title"] == "Deliverable"
-    assert "Tooling choices + spikes" in empty_view["blocks"][0]["text"]
-    assert "Not started yet" in empty_view["blocks"][0]["text"]
+    empty_items = pages.deliverable_items(story.state, "lane-a")
+    assert empty_items == [{"id": "ask-3", "deliverable": "Tooling choices + spikes", "done": [], "done_total": 0, "left": []}]
 
     story("task", "ask-3", brief="Bench S3", role="research", advances="S3 latency", pick="S3 vs io2")
     story("task", "ask-3", brief="Bench parser", role="research", advances="parser", pick="sql vs nom")
@@ -195,19 +192,12 @@ def test_lane_page_shows_deliverable_and_what_is_left() -> None:
     )
     story.state = story.state.put(pr)
 
-    view = pages.view(story.state, "page-lane-a", 0.0)
-    block = view["blocks"][0]
-    assert block["kind"] == "text" and block["title"] == "Deliverable"
-    assert "Tooling choices + spikes" in block["text"]
-    assert f"dec-8 (decision): {QUESTION['title']}" in block["text"]
-    assert "o/r#7 (PR): Add spike script" in block["text"]
-    assert "task-6 (research): parser (pick: sql vs nom)" in block["text"]
-    assert "Done (1):" in block["text"] and "S3 latency (pick: S3 vs io2)" in block["text"]
-
-    dec_view = pages.view(story.state, "page-dec-8", 0.0)
-    assert not any(b.get("title") == "Deliverable" for b in dec_view["blocks"])
-    assert dec_view["ask"]["deliverable"] == "Tooling choices + spikes"
-    assert web.project(story.state, 0.0)["asks"]["ask-3"]["deliverable"] == "Tooling choices + spikes"
+    items = pages.deliverable_items(story.state, "lane-a")
+    assert items[0]["deliverable"] == "Tooling choices + spikes"
+    assert f"dec-8 (decision): {QUESTION['title']}" in items[0]["left"]
+    assert "o/r#7 (PR): Add spike script" in items[0]["left"]
+    assert "task-6 (research): parser (pick: sql vs nom)" in items[0]["left"]
+    assert items[0]["done_total"] == 1 and "S3 latency (pick: S3 vs io2)" in items[0]["done"][0]
 
     story.state = story.state.put(
         Ask(
@@ -219,8 +209,7 @@ def test_lane_page_shows_deliverable_and_what_is_left() -> None:
             deliverable="Tooling choices + spikes",
         )
     )
-    closed_view = pages.view(story.state, "page-lane-a", 0.0)
-    assert not any(b.get("title") == "Deliverable" for b in closed_view["blocks"])
+    assert pages.deliverable_items(story.state, "lane-a") == []
 
 
 def test_saved_state_loads_legacy_rows_and_roundtrips_new_deliverable_fields(tmp_path: Path) -> None:
@@ -273,44 +262,6 @@ def test_saved_state_loads_legacy_rows_and_roundtrips_new_deliverable_fields(tmp
     reopened.db.close()
 
 
-def test_deliverables_block_draws_only_on_the_lanes_own_page() -> None:
-    story = Story()
-    story("budget.configured", BUDGET, **(DEFAULT | {"judged_tasks": False, "judged_pages": False}))
-    story("lane.configured", "lane-a", channel="C1")
-    story("lane.asked", "lane-a", text="Evaluate storage", deliverable="Tooling choices + spikes")
-    story("page", "lane-a", page="page-lane-a", title="Storage", blocks=[{"kind": "text", "text": "Summary."}])
-
-    lane_view = pages.view(story.state, "page-lane-a", 0.0)
-    assert lane_view["blocks"][0]["title"] == "Deliverable"
-    assert "Tooling choices + spikes" in lane_view["blocks"][0]["text"]
-    assert lane_view["blocks"][1] == {"id": "b1", "kind": "text", "text": "Summary."}
-
-    story("page", "lane-a", title="Ad-hoc notes", blocks=[{"kind": "text", "text": "Just notes."}])
-    adhoc = f"page-{story.state.seq}"
-    assert story.state[adhoc].about == "lane-a"
-    assert pages.view(story.state, adhoc, 0.0)["blocks"] == [{"id": "b0", "kind": "text", "text": "Just notes."}]
-
-    orphan = pages.Page(
-        id="page-dec-56810",
-        wait=None,
-        about="lane-a",
-        lane="lane-a",
-        title="Stale",
-        at=0.0,
-        blocks=({"kind": "text", "text": "Old."},),
-    )
-    story.state = story.state.put(orphan)
-    assert pages.view(story.state, "page-dec-56810", 0.0)["blocks"] == [{"id": "b0", "kind": "text", "text": "Old."}]
-
-    story("decide", "ask-3", doc=QUESTION)
-    dec = f"dec-{story.state.seq}"
-    story("page", "lane-a", page=f"page-{dec}", title="Which day?", blocks=[{"kind": "text", "text": "Friday."}])
-    assert pages.view(story.state, f"page-{dec}", 0.0)["blocks"] == [
-        {"id": "b0", "kind": "cards", "items": [dec]},
-        {"id": "b1", "kind": "text", "text": "Friday."},
-    ]
-
-
 def test_free_text_answers_show_picked_option_or_answered_in_deliverables_and_pages() -> None:
     secret = "Use token zebra-private-473 for Rotate"
     card_doc = {
@@ -329,17 +280,15 @@ def test_free_text_answers_show_picked_option_or_answered_in_deliverables_and_pa
 
     items = pages.deliverable_items(story.state, "lane-a")
     assert items[0]["done"] == [f"{dec_id}: Choose credentials -> answered"]
-    lane_view = pages.view(story.state, "page-lane-a", 0.0)
-    proj = web.project(story.state, 0.0)
-    assert "zebra-private-473" not in json.dumps(lane_view)
-    assert "zebra-private-473" not in json.dumps(proj["decisions"][dec_id])
-    assert "zebra-private-473" not in json.dumps(proj["listed"])
+    detail = web.drive_detail(ask_id, story.state, 0.0, {"history": [], "more": None})
+    assert "zebra-private-473" not in json.dumps(detail)
+    assert detail["past_decisions"][0]["answer"] == "answered"
 
     story("judge.answered", dec_id, question="picks", answer=secret, picked=["Rotate"])
     assert pages.deliverable_items(story.state, "lane-a")[0]["done"] == [f"{dec_id}: Choose credentials -> Rotate"]
-    picked_view = pages.view(story.state, "page-lane-a", 0.0)
-    assert "zebra-private-473" not in json.dumps(picked_view)
-    assert any(d["answered"] == {"label": "Rotate"} for r in picked_view["rows"].values() for d in r["decisions"])
+    picked_detail = web.drive_detail(ask_id, story.state, 0.0, {"history": [], "more": None})
+    assert "zebra-private-473" not in json.dumps(picked_detail)
+    assert picked_detail["past_decisions"][0]["answer"] == "Rotate"
 
     drawn = slack.layout(slack.Doc.of(card_doc), slack.View(dec_id, answer=secret))
     assert secret in json.dumps(drawn.blocks)

@@ -66,7 +66,7 @@ def row(pr: Mapping[str, Any]) -> dict[str, Any]:
     drawn |= {"stored_data": next((w for h in found if STORED_HEADING.search(h) and (w := words(found, h))), "")}
     drawn |= {"surprise": words(found, "biggest surprise"), "hate_most": words(found, *HATE_HEADINGS)}
     drawn |= {"show_me": words(found, "show me"), "plan": words(found, *PLAN_HEADINGS), "port": words(found, "port")}
-    drawn |= {"description": body.strip(), "staging": pr.get("staging", "")}
+    drawn |= {"description": body.strip(), "staging": " ".join(str(pr.get("staging") or "").split())}
     return {key: value for key, value in drawn.items() if value or key in ("plan", "refresher")}
 
 

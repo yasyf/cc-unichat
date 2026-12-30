@@ -22,7 +22,7 @@ from typing import Any
 
 import pytest
 
-from cc_unichat import changes, cli, codex, config, context, drive, effects, intake, pi, reduce, run, speak, spend
+from cc_unichat import changes, cli, codex, config, context, drive, effects, intake, pages, pi, reduce, run, speak, spend
 from cc_unichat.changes import REPOS, Approval, Change, Repo
 from cc_unichat.daemon import Daemon
 from cc_unichat.effects import EXECUTORS, Outcome
@@ -35,6 +35,7 @@ from cc_unichat.model import (
     Decision,
     Effect,
     Event,
+    Hold,
     Lane,
     Post,
     Record,
@@ -42,6 +43,7 @@ from cc_unichat.model import (
     Ruling,
     Run,
     State,
+    Subjects,
     Task,
     Wait,
     until,
@@ -1693,7 +1695,7 @@ async def test_a_secret_set_inherit_false_is_read_only_when_used_and_never_reach
     assert await run.config.secret("DEPLOY_KEY") == "deploy-secret" and asked[-1] == ["keychain", "read", "deploy"]
 
 
-async def test_a_local_job_filters_kept_secrets_from_its_environment(
+async def test_a_local_job_filters_kept_secrets_and_an_inherited_daemon_url_from_its_environment(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setattr(run, "HOME", tmp_path / "home")
@@ -1705,8 +1707,9 @@ async def test_a_local_job_filters_kept_secrets_from_its_environment(
     monkeypatch.setenv("DEPLOY_KEY", "deploy-from-shell")
     monkeypatch.setenv("CEREBRAS_API_KEY", "title-from-shell")
     monkeypatch.setenv("CLAUDECODE", "1")
+    monkeypatch.setenv("CCU_URL", "http://192.0.2.1:9/")
     monkeypatch.delenv("SEARCH_KEY", raising=False)
-    keys = ("SEARCH_KEY", "DEPLOY_KEY", "CEREBRAS_API_KEY", "CLAUDECODE", "CCU_RUN")
+    keys = ("SEARCH_KEY", "DEPLOY_KEY", "CEREBRAS_API_KEY", "CLAUDECODE", "CCU_URL", "CCU_RUN")
     script = f"import json, os; print(json.dumps({{k: os.environ.get(k) for k in {keys!r}}}))"
     probe = f"{shlex.quote(sys.executable)} -c {shlex.quote(script)}"
     lane = Lane(id="lane-a", wait=OWNER, channel="C1")
@@ -1732,6 +1735,7 @@ async def test_a_local_job_filters_kept_secrets_from_its_environment(
         "DEPLOY_KEY": None,
         "CEREBRAS_API_KEY": None,
         "CLAUDECODE": None,
+        "CCU_URL": None,
         "CCU_RUN": "run-1",
     }
 
@@ -2959,9 +2963,10 @@ def test_forward_advice_and_already_sent_posts_are_never_marked_returned_in_prom
     from cc_unichat import cli
 
     runner = CliRunner()
-    assert "--replace DECISION" in runner.invoke(cli.main, ["decide", "--help"]).output
-    bad_cli = runner.invoke(cli.main, ["decide", "ask-1", json.dumps(card_doc), "--replaces", unsent_dec])
-    assert bad_cli.exit_code != 0 and "No such option" in bad_cli.output and "--replaces" in bad_cli.output
+    help_out = runner.invoke(cli.main, ["decide", "--help"]).output
+    assert "--correct DECISION" in help_out and "--field POINTER" in help_out and "--replace" not in help_out
+    bad_cli = runner.invoke(cli.main, ["decide", "ask-1", json.dumps(card_doc), "--replace", unsent_dec])
+    assert bad_cli.exit_code != 0 and "No such option" in bad_cli.output and "--replace" in bad_cli.output
 
 
 def test_a_tell_sent_before_the_coordinator_starts_reaches_its_first_prompt_once(
@@ -8731,6 +8736,213 @@ async def test_step_watcher_tracks_raw_byte_offsets_across_split_multibyte_chunk
     assert overlap.read_bytes() == "aé中😀b\n".encode()
 
 
+@pytest.mark.usefixtures("quiet_meta")
+async def test_remote_follower_eof_missing_exit_and_shutdown_race_never_synthesize_exit(
+    fakes: Path, tmp_path: Path
+) -> None:
+    turn_mid = json.dumps(
+        {"type": "assistant", "message": {"id": "m-mid", "content": [{"type": "text", "text": "checking"}]}}
+    )
+    turn_done = json.dumps({"type": "result", "subtype": "success", "session_id": "s-ok", "result": "approved"})
+    mid_bytes = (turn_mid + "\n").encode()
+
+    # 1. Direct exit_code and StepWatcher checks: missing exit data or undrained output never writes ccu.exit;
+    # real lost events still close with code=None.
+    assert run.exit_code({}) is None and run.exit_code({"exitCode": None}) is None
+    assert run.exit_code({"exitCode": False}) is None and run.exit_code({"exitCode": 0, "offset": 5}, 3) is None
+    assert run.exit_code({"exitCode": 0}, 3) is None and run.exit_code({"exitCode": 0, "offset": 3}, 3) == 0
+    assert run.exit_code({"signal": "SIGTERM"}) == 128 and run.exit_code({"oomKilled": True}) == 128
+
+    unit_stream = spool(tmp_path, {"type": "ccu.start", "host": "m-u", "workspace": "w-u", "step": "s-u"}, b"")
+    watcher = run.StepWatcher()
+    entry = watcher.entries[("m-u", "s-u")] = run.WatchEntry(unit_stream, "p1", 0)
+    out_ev = {
+        "type": "output",
+        "machine": "m-u",
+        "step": "s-u",
+        "pid": "p1",
+        "offset": len(mid_bytes),
+        "data": turn_mid + "\n",
+    }
+    assert watcher._handle(out_ev)
+    assert not watcher._handle({"type": "exit", "machine": "m-u", "step": "s-u", "pid": "p1", "offset": len(mid_bytes)})
+    undrained = {"type": "exit", "machine": "m-u", "step": "s-u", "pid": "p1", "offset": len(mid_bytes) + 10}
+    assert not watcher._handle(undrained | {"exitCode": 0})
+    assert ("m-u", "s-u") in watcher.entries and entry.offset == len(mid_bytes)
+    assert run.read_step(unit_stream, 0, 0)[1] == len(mid_bytes) and '"ccu.exit"' not in unit_stream.read_text()
+    assert watcher._handle({"type": "lost", "machine": "m-u", "step": "s-u", "error": "box gone"})
+    assert ("m-u", "s-u") not in watcher.entries and run.inspect_stream(unit_stream)[3] == {
+        "type": "ccu.exit",
+        "code": None,
+        "why": "lost: box gone",
+    }
+
+    # 2. Restart with one remote worker mid-turn at shutdown (plus missing-exit status & follower EOF on reopen)
+    # and a second remote worker whose completion races log close.
+    wrap_cc_remote(
+        fakes,
+        "if args[:2] == ['step', 'status'] and (bf := log / f'bad_status.{args[3]}').is_file():\n"
+        "    bf.unlink(missing_ok=True)\n"
+        "    sd = log / 'steps' / args[3]\n"
+        "    out_sz = (sd / 'out').stat().st_size if (sd / 'out').is_file() else 0\n"
+        "    pid = (sd / 'pid').read_text().strip() if (sd / 'pid').is_file() else ''\n"
+        "    row = {'machine': args[2], 'step': args[3], 'pid': pid, 'state': 'exited', 'offset': out_sz}\n"
+        "    print(json.dumps(row))\n"
+        "    sys.exit(0)\n"
+        "if args[:2] == ['step', 'watch']:\n"
+        "    _orig = sys.stdin\n"
+        "    def _tap():\n"
+        "        for line in _orig:\n"
+        "            if line.strip():\n"
+        "                with (log / 'watch-adds.jsonl').open('a') as wf:\n"
+        "                    wf.write(line)\n"
+        "                req = json.loads(line)\n"
+        "                ef = log / f\"eof_watch.{req.get('step', '')}\"\n"
+        "                if req.get('op') == 'add' and ef.is_file():\n"
+        "                    ef.unlink(missing_ok=True)\n"
+        "                    print(json.dumps({\n"
+        "                        'type': 'exit', 'machine': req['machine'], 'step': req['step'],\n"
+        "                        'pid': str(req.get('pid') or ''), 'offset': int(req.get('offset', 0)),\n"
+        "                    }), flush=True)\n"
+        "                    sys.exit(0)\n"
+        "            yield line\n"
+        "    sys.stdin = _tap()\n",
+    )
+    claude_bin = fakes.parent / "bin" / "claude"
+    claude_bin.write_text(
+        f"#!{sys.executable}\n"
+        "import os, pathlib, sys, time\n"
+        "log = pathlib.Path(os.environ['FAKE_LOG'])\n"
+        "with (log / 'claude').open('a') as f:\n"
+        "    f.write(' '.join(sys.argv[1:]) + '\\n')\n"
+        "sys.stdin.buffer.read()\n"
+        f"print({turn_mid!r}, flush=True)\n"
+        "gate = log / f\"go.{os.environ['CCU_RUN']}\"\n"
+        "while not gate.exists():\n"
+        "    time.sleep(0.02)\n"
+        f"print({turn_done!r}, flush=True)\n"
+    )
+    claude_bin.chmod(0o755)
+
+    first = daemon(run.HOME)
+    second: Daemon | None = None
+    gates: list[Path] = []
+    try:
+        first.submit("budget.configured", BUDGET, DEFAULT | {"caps": 5})
+        ask_id = f"ask-{first.submit('owner.said', 'C1/1.0', {'text': 'review both', 'channel': 'C1'}).seq}"
+        await settle(first)
+        seq_mid = first.submit("task", ask_id, {"brief": "mid-turn review", "role": "builder"}).seq
+        seq_race = first.submit("task", ask_id, {"brief": "racing review", "role": "builder"}).seq
+        await until_true(
+            lambda: all(
+                any(
+                    r.about == f"task-{s}"
+                    and r.stream is not None
+                    and run.read_step(Path(r.stream), 0, 0)[1] == len(mid_bytes)
+                    for r in first.state.live(Run)
+                )
+                for s in (seq_mid, seq_race)
+            )
+        )
+        [r_mid] = [r for r in first.state.live(Run) if r.about == f"task-{seq_mid}"]
+        [r_race] = [r for r in first.state.live(Run) if r.about == f"task-{seq_race}"]
+        assert r_mid.stream is not None and r_race.stream is not None
+        s_mid, s_race = Path(r_mid.stream), Path(r_race.stream)
+        step_mid, step_race = run.header(s_mid)[0]["step"], run.header(s_race)[0]["step"]
+        go_mid, go_race = fakes / f"go.{r_mid.id}", fakes / f"go.{r_race.id}"
+        gates.extend((go_mid, go_race))
+
+        race_hit = asyncio.Event()
+        real_submit = first.submit
+
+        def racing_submit(
+            kind: str, subject: str, data: Mapping[str, Any], done: str | None = None, queued: int | None = None
+        ) -> State:
+            if kind == "run.ended" and subject == r_race.id:
+                race_hit.set()
+                first.log.db.close()
+            return real_submit(kind, subject, data, done, queued)
+
+        first.submit = racing_submit  # type: ignore[method-assign]
+        go_race.write_text("")
+        await asyncio.wait_for(race_hit.wait(), 10.0)
+        for task in list(first.running):
+            task.cancel()
+        await asyncio.gather(*first.running, return_exceptions=True)
+        if first.timer:
+            first.timer.cancel()
+        await run.WATCHER.close()
+
+        assert '"ccu.exit"' not in s_mid.read_text() and run.read_step(s_mid, 0, 0)[1] == len(mid_bytes)
+        assert '"ccu.exit"' in s_race.read_text()
+
+        adds_p = fakes / "watch-adds.jsonl"
+
+        def mid_adds() -> list[int]:
+            if not adds_p.is_file():
+                return []
+            return [
+                req["offset"]
+                for line in adds_p.read_text().splitlines()
+                if line.strip() and (req := json.loads(line)).get("op") == "add" and req.get("step") == step_mid
+            ]
+
+        pre_adds = mid_adds()
+        assert pre_adds and pre_adds[0] == 0
+        pre_count = len(pre_adds)
+
+        bad_status, eof_watch = fakes / f"bad_status.{step_mid}", fakes / f"eof_watch.{step_mid}"
+        bad_status.write_text("")
+        eof_watch.write_text("")
+
+        second = daemon(run.HOME)
+        assert second.state[r_mid.id].open and second.state[r_race.id].open
+        second.started()
+        second.resume()
+
+        def reattached_mid() -> bool:
+            return (
+                second is not None
+                and not second.state[r_race.id].open
+                and not bad_status.exists()
+                and not eof_watch.exists()
+                and len(mid_adds()) >= pre_count + 2
+            )
+
+        await until_true(reattached_mid)
+        assert second.state[r_mid.id].open and '"ccu.exit"' not in s_mid.read_text()
+        post_adds = mid_adds()[pre_count:]
+        assert len(post_adds) >= 2 and all(off == len(mid_bytes) for off in post_adds)
+
+        go_mid.write_text("")
+        await settle(second)
+
+        assert len(kinds(second, "run.ended", r_mid.id)) == 1
+        assert second.state[r_mid.id].outcome == "ok" and second.state[r_mid.id].result == "approved"
+        assert s_mid.read_text().splitlines()[1:-1] == [turn_mid, turn_done]
+        assert len(kinds(second, "run.ended", r_race.id)) == 1
+        assert second.state[r_race.id].outcome == "ok" and second.state[r_race.id].result == "approved"
+        assert s_race.read_text().splitlines()[1:-1] == [turn_mid, turn_done]
+    finally:
+        for g in gates:
+            g.write_text("")
+        for srv in (first, second):
+            if srv is not None:
+                for task in list(srv.running):
+                    task.cancel()
+                if srv.running:
+                    await asyncio.gather(*srv.running, return_exceptions=True)
+                if srv.timer:
+                    srv.timer.cancel()
+                srv.log.db.close()
+        await run.WATCHER.close()
+
+    calls = (fakes / "cc-remote").read_text().splitlines()
+    detached = [c.split()[c.split().index("--id") + 1] for c in calls if c.startswith("step --detach")]
+    assert detached.count(step_mid) == 1 and detached.count(step_race) == 1
+    assert len((fakes / "claude").read_text().splitlines()) == 2
+
+
 async def test_pre_swap_remote_run_without_step_file_keeps_its_local_process(fakes: Path, tmp_path: Path) -> None:
     line1 = json.dumps({"type": "assistant", "message": {"id": "m1", "content": [{"type": "text", "text": "working"}]}})
     line2 = json.dumps({"type": "result", "subtype": "success", "session_id": "s-old", "result": "old done"})
@@ -8845,6 +9057,317 @@ async def test_pre_swap_remote_run_without_step_file_keeps_its_local_process(fak
     assert (jk, jdata["pid"], jdata["host"], jdata["workspace"]) == ("run.started", 434343, "m-job", "w-job")
     assert not job_stream.with_suffix(".step").exists()
     assert (fakes / "cc-remote").read_text().splitlines() == ["destroy w-old --config c.yaml"]
+
+
+def test_projection_reads_snapshot_links_without_traversing_unrelated_history(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    base = State().put(
+        Lane(id="lane-a", wait=OWNER, channel="C1", context="o/r:ctx/proj"),
+        Lane(id="lane-child", wait=OWNER, channel="C1", parent="lane-a"),
+        Lane(id="lane-cross", wait=OWNER, channel="C3"),
+        Lane(id="lane-other", wait=OWNER, channel="C2"),
+        Ask(id="ask-1", wait=until("task-run", "task-next"), words="ship projection", source="web/1", lane="lane-a"),
+        Ask(id="ask-cross", wait=OWNER, words="cross ask", source="ask-cross", lane="lane-cross", parent="ask-1"),
+        Post(
+            id="post-1",
+            wait=None,
+            about="ask-1",
+            channel="C1",
+            doc={"blocks": [{"kind": "text", "text": "Update sent"}]},
+            at=11.0,
+            ref="C1/11",
+        ),
+        Run(
+            id="run-10",
+            wait=None,
+            role="owner",
+            about="lane-a",
+            lane="lane-a",
+            outcome="ok",
+            started=10.0,
+            finished=12.0,
+        ),
+        Task(id="task-old", wait=None, ask="ask-1", lane="lane-a", brief="old work", outcome="ok"),
+        Run(
+            id="run-11",
+            wait=None,
+            role="builder",
+            about="task-old",
+            lane="lane-a",
+            outcome="ok",
+            finished=9.0,
+            result="old",
+        ),
+        Task(id="task-done", wait=None, ask="ask-1", lane="lane-a", brief="done work", outcome="ok"),
+        Run(
+            id="run-12",
+            wait=None,
+            role="builder",
+            about="task-done",
+            lane="lane-a",
+            outcome="ok",
+            finished=15.0,
+            result="ok!",
+        ),
+        Task(id="task-run", wait=until("run-13"), ask="ask-1", lane="lane-a", brief="live work"),
+        Run(id="run-13", wait=OWNER, role="builder", about="task-run", lane="lane-a", started=16.0),
+        Task(
+            id="task-next",
+            wait=Wait(deadline=99.0),
+            ask="ask-1",
+            lane="lane-a",
+            brief="dependent work",
+            after=("task-done", "task-run"),
+        ),
+        Run(
+            id="run-14",
+            wait=None,
+            role="builder",
+            about="task-next",
+            lane="lane-a",
+            outcome="failed",
+            finished=14.0,
+            result="retry",
+        ),
+        Hold(id="hold-1", wait=Wait(deadline=500.0), why="quota"),
+        Record(id="proj/D1", wait=None, kind="decision", path="d1.md", title="Keep links", status="done", commit="abc"),
+        Ruling(id="ruling-1", wait=None, words="global rule", scope="policy", at=1.0),
+        Ruling(id="ruling-2", wait=None, words="old rule", scope="policy", at=2.0),
+        Ruling(id="ruling-3", wait=None, words="replaces old", scope="lane-other", supersedes="ruling-2", at=3.0),
+        Ruling(id="ruling-4", wait=None, words="lane rule", scope="lane-a", at=4.0),
+        Ruling(id="ruling-5", wait=None, words="child rule", scope="lane-child", at=5.0),
+        Ruling(id="ruling-6", wait=None, words="cross rule", scope="lane-cross", at=6.0),
+        Ruling(id="ruling-7", wait=None, words="ask rule", scope="ask-1", at=7.0),
+        Ruling(id="ruling-8", wait=None, words="other rule", scope="lane-other", at=8.0),
+    )
+    filler: list[Any] = []
+    for i in range(1, 201):
+        aid, tid = f"ask-other-{i}", f"task-other-{i}"
+        filler.extend(
+            (
+                Ask(id=aid, wait=OWNER if i <= 20 else None, words=f"other {i}", source=f"web/o{i}", lane="lane-other"),
+                Task(
+                    id=tid,
+                    wait=OWNER if i <= 20 else None,
+                    ask=aid,
+                    lane="lane-other",
+                    brief=f"other task {i}",
+                    outcome=None if i <= 20 else "ok",
+                    after=(f"task-other-{i - 1}",) if i > 1 else (),
+                ),
+                Run(
+                    id=f"run-other-{i}",
+                    wait=None,
+                    role="builder",
+                    about=tid,
+                    lane="lane-other",
+                    outcome="ok",
+                    finished=float(i),
+                    result="done",
+                ),
+                Post(
+                    id=f"post-other-{i}",
+                    wait=None,
+                    about=aid,
+                    channel="C2",
+                    doc={"blocks": [{"kind": "text", "text": f"other {i}"}]},
+                    at=float(i),
+                    ref=f"C2/{i}",
+                ),
+            )
+        )
+    filler.extend(
+        (
+            *(
+                Record(
+                    id=f"other/D{i}",
+                    wait=None,
+                    kind="decision",
+                    path=f"o/{i}.md",
+                    title=f"O {i}",
+                    status="done",
+                    commit="def",
+                )
+                for i in range(1, 51)
+            ),
+            *(
+                Ruling(id=f"ruling-other-{i}", wait=None, words=f"other {i}", scope=f"ask-other-{i}", at=float(i))
+                for i in range(1, 51)
+            ),
+        )
+    )
+    state = base.put(*filler)
+    assert state.subjects.links == Subjects(dict(state.subjects)).links
+
+    want_lane, want_task = run.projection(base, "lane-a"), run.projection(base, "task-next")
+    gen_args: list[list[str]] = []
+    real_gens = run.hosts.generations
+
+    def spy_gens(s: State, tasks: Any = None) -> dict[str, int]:
+        assert tasks is not None
+        picked = list(tasks)
+        gen_args.append([t.id for t in picked])
+        return real_gens(s, picked)
+
+    def fail_scan(*_: Any, **__: Any) -> Any:
+        raise AssertionError("unrelated history traversed")
+
+    monkeypatch.setattr(run.hosts, "generations", spy_gens)
+    monkeypatch.setattr(State, "of", fail_scan)
+    monkeypatch.setattr(State, "live", fail_scan)
+    monkeypatch.setattr(Subjects, "values", fail_scan)
+    monkeypatch.setattr(pages, "posts_by", fail_scan)
+
+    got_lane, got_task = run.projection(state, "lane-a"), run.projection(state, "task-next")
+    assert got_lane == want_lane and got_task == want_task
+    assert gen_args == [["task-done", "task-run", "task-next"]]
+    assert [t["id"] for t in got_lane["tasks"]] == ["task-done", "task-run", "task-next"]
+    assert got_lane["tasks"][-1]["gen"] == 1 and got_lane["tasks"][-1]["blocked_by"] == {"task-run": "running"}
+    assert "wakes" in got_lane["tasks"][-1]
+    assert got_lane["returns"] == [
+        {"task": "task-next", "run": "run-14", "outcome": "failed"},
+        {"task": "task-done", "run": "run-12", "outcome": "ok"},
+    ]
+    assert [r["id"] for r in got_lane["rulings"]] == ["ruling-1", "ruling-4", "ruling-5", "ruling-6", "ruling-7"]
+    assert got_lane["open"][0]["last_told"]["post"] == "post-1"
+    assert got_lane["context"] == ["proj/D1 [decision done] Keep links"]
+    assert [e["id"] for e in got_task["evidence"]] == ["task-done"]
+    assert [r["run"] for r in got_task["earlier_runs"]] == ["run-14"]
+
+    # Adding a subject matching a global ruling's scope removes it from global; dropping restores it.
+    scoped = state.put(Ask(id="policy", wait=None, words="now a subject", source="web/p", lane="lane-other"))
+    assert scoped.subjects.links == Subjects(dict(scoped.subjects)).links
+    assert [r["id"] for r in run.projection(scoped, "lane-a")["rulings"]] == [
+        "ruling-4",
+        "ruling-5",
+        "ruling-6",
+        "ruling-7",
+    ]
+    restored = scoped.drop("policy")
+    assert restored.subjects.links == Subjects(dict(restored.subjects)).links
+    assert [r["id"] for r in run.projection(restored, "lane-a")["rulings"]] == [
+        "ruling-1",
+        "ruling-4",
+        "ruling-5",
+        "ruling-6",
+        "ruling-7",
+    ]
+
+
+def test_projection_bounds_same_lane_history_with_full_parity(monkeypatch: pytest.MonkeyPatch) -> None:
+    def mk_task(id: str, brief: str, **kw: Any) -> Task:
+        return Task(id=id, wait=kw.pop("wait", None), ask="ask-1", lane="lane-a", brief=brief, **kw)
+
+    def mk_run(id: str, about: str, **kw: Any) -> Run:
+        return Run(id=id, wait=kw.pop("wait", None), role=kw.pop("role", "builder"), about=about, lane="lane-a", **kw)
+
+    head = (
+        Lane(id="lane-a", wait=OWNER, channel="C1"),
+        Ask(id="ask-1", wait=until("task-open-run", "task-open-next"), words="handoff", source="web/1", lane="lane-a"),
+        Post(
+            id="post-1",
+            wait=None,
+            about="ask-1",
+            channel="C1",
+            doc={"blocks": [{"kind": "text", "text": "Update sent"}]},
+            at=500.0,
+            ref="C1/500",
+        ),
+    )
+    tail = (
+        mk_run("run-500", "lane-a", role="owner", outcome="ok", started=1000.0, finished=1010.0),
+        mk_run("run-501", "lane-a", role="owner", outcome="failed", started=1015.0, finished=1020.0),
+        mk_task("task-unseen-a", "unseen a", outcome="ok"),
+        mk_run("run-602", "task-unseen-a", outcome="ok", finished=1008.0, result="res-a"),
+        mk_task("task-unseen-b", "unseen b", outcome="ok"),
+        mk_run("run-601", "task-unseen-b", outcome="failed", finished=1005.0, result="try-1"),
+        mk_run("run-603", "task-unseen-b", outcome="ok", finished=1008.0, result="try-2"),
+        mk_task("task-unseen-nores", "no result", outcome="failed"),
+        mk_run("run-604", "task-unseen-nores", outcome="failed", finished=1006.0),
+        mk_task("task-judge-only", "judge only", outcome="ok"),
+        mk_run("run-605", "task-judge-only", role="judge", outcome="ok", finished=1009.0, result="j"),
+        mk_task("task-open-run", "open running", wait=until("run-611")),
+        mk_run("run-610", "task-open-run", outcome="failed", finished=900.0, result="earlier"),
+        mk_run("run-611", "task-open-run", wait=OWNER, started=1012.0),
+        mk_task("task-open-next", "open dep", wait=Wait(deadline=2000.0), after=("task-unseen-a", "task-open-run")),
+    )
+    history: list[Any] = [
+        mk_run(f"run-{i}", "lane-a", role="owner", outcome="ok", started=float(i * 10), finished=float(i * 10 + 5))
+        for i in range(1, 81)
+    ]
+    for i in range(1, 201):
+        tid = f"task-seen-{i}"
+        history += [
+            mk_task(tid, f"seen {i}", outcome="ok"),
+            mk_run(f"run-seen-{i}", tid, outcome="ok", finished=float(800 + i), result=f"done {i}"),
+        ]
+    for i in range(1, 21):
+        tid = f"task-stop-{i}"
+        history += [
+            mk_task(tid, f"stop {i}", outcome="stopped"),
+            mk_run(f"run-stop-{i}", tid, outcome="ok", finished=float(1001 + i), result=f"stopped {i}"),
+        ]
+    base, big = State().put(*head, *tail), State().put(*head, *history, *tail)
+    assert big.subjects.links == Subjects(dict(big.subjects)).links
+    want = run.projection(base, "lane-a")
+
+    touched: set[str] = set()
+    queried: list[tuple[str, str]] = []
+    real_get, real_linked = State.__getitem__, State.linked
+
+    def spy_get(s: State, key: str) -> Any:
+        touched.add(key)
+        return real_get(s, key)
+
+    def spy_linked(s: State, link: str, id: str) -> Any:
+        queried.append((link, id))
+        return real_linked(s, link, id)
+
+    def fail_scan(*_: Any, **__: Any) -> Any:
+        raise AssertionError("full scan during projection")
+
+    monkeypatch.setattr(State, "__getitem__", spy_get)
+    monkeypatch.setattr(State, "linked", spy_linked)
+    monkeypatch.setattr(State, "of", fail_scan)
+    monkeypatch.setattr(State, "live", fail_scan)
+    monkeypatch.setattr(Subjects, "values", fail_scan)
+
+    got = run.projection(big, "lane-a")
+    assert got == want
+    assert [t["id"] for t in got["tasks"]] == [
+        "task-unseen-a",
+        "task-unseen-b",
+        "task-unseen-nores",
+        "task-open-run",
+        "task-open-next",
+    ]
+    assert [r["id"] for r in got["runs"]] == ["run-610", "run-611"]
+    assert got["returns"] == [
+        {"task": "task-unseen-b", "run": "run-601", "outcome": "failed"},
+        {"task": "task-unseen-a", "run": "run-602", "outcome": "ok"},
+        {"task": "task-unseen-b", "run": "run-603", "outcome": "ok"},
+    ]
+    assert got["open"][0]["last_told"]["post"] == "post-1"
+    assert not any(i.startswith(("task-seen-", "run-seen-", "task-stop-", "run-stop-")) for i in touched)
+    assert not any(f"run-{i}" in touched for i in range(1, 81))
+    assert ("of_ask", "ask-1") not in queried and ("run_of", "lane-a") not in queried
+
+    advanced = big.put(
+        mk_run("run-700", "lane-a", role="owner", outcome="ok", started=1008.0, finished=1015.0),
+        mk_run("run-701", "task-unseen-a", outcome="ok", finished=1016.0, result="fresh"),
+    )
+    assert advanced.subjects.links == Subjects(dict(advanced.subjects)).links
+    touched.clear()
+    queried.clear()
+    after_adv = run.projection(advanced, "lane-a")
+    assert [t["id"] for t in after_adv["tasks"]] == ["task-unseen-a", "task-open-run", "task-open-next"]
+    assert after_adv["returns"] == [{"task": "task-unseen-a", "run": "run-701", "outcome": "ok"}]
+    assert not any(i.startswith(("task-seen-", "run-seen-", "task-stop-", "run-stop-")) for i in touched)
+
+    rolled = advanced.drop("run-700", "run-701")
+    assert rolled.subjects.links == Subjects(dict(rolled.subjects)).links
+    assert run.projection(rolled, "lane-a") == want
 
 
 @pytest.mark.usefixtures("quiet_meta")

@@ -470,6 +470,8 @@ def target_lane(subjects: Mapping[str, Subject], subject: str) -> tuple[Lane, As
         fail(subject, "permission", f"{subject} is not a lane or ask")
     if ln.stopped is not None:
         fail(ln.id, "permission", f"{ln.id} is stopped: {ln.stopped}")
+    if ln.paused is not None:
+        fail(ln.id, "permission", f"{ln.id} is paused: {ln.paused}")
     return ln, t
 
 
@@ -682,6 +684,11 @@ def apply_plans(state: State, event: Event, doc: Mapping[str, Any], *, fencing: 
         if kd or dd:
             kinds = {k: v for k, v in ask.kinds.items() if k not in dd} | {k: walk(v) for k, v in kd.items()}
             ask = replace(ask, kinds=kinds)
+        if event.kind == "drive.started" and not any(a.lane == lane.id and a.mail for a in state.live(Ask)):
+            want: dict[str, Any] = {k: v for k, v in reduce.drive_mail(aid).items() if getattr(ask, k) is None}
+            if "mail" in want:
+                want["mail_anchored"] = True
+            ask = replace(ask, **want) if want else ask
         if ask is not state.subjects.get(aid):
             state = state.put(ask)
         for wid in dp.get("drop", ()):
@@ -746,12 +753,14 @@ def card_ask(a: Subject | None) -> bool:
 
 
 def decide_data(state: State, subject: str, data: Mapping[str, Any]) -> str | Mapping[str, Any]:
+    if "correct" in data or "field" in data:
+        return "--correct cannot be combined with --item" if "item" in data else data
     t, item = state.subjects.get(subject), data.get("item")
     asks = (a for a in state.live(Ask) if isinstance(t, Lane) and a.lane == t.id and card_ask(a))
     strict = t if card_ask(t) else min(asks, key=lambda a: seq(a.id), default=None)
     if strict is not None and (not isinstance(t, Ask) or not isinstance(item, str) or not item or "doc" in data):
         return (
-            f"{strict.id} defines a card check; use: ccu decide {strict.id} --item ITEM [--replace DEC]\n"
+            f"{strict.id} defines a card check; use: ccu decide {strict.id} --item ITEM\n"
             f"For unrelated questions: ccu ask {strict.lane or 'LANE'} WORDS then ccu decide NEW_ASK DOC"
         )
     if item is None:

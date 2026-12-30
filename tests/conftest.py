@@ -24,6 +24,9 @@ if TYPE_CHECKING:
 # scratch first: this machine's ~/.config/unichat/ never reaches a test. Scratch and tmp_path live under /tmp: macOS's
 # TMPDIR overflows a unix socket path's 104 bytes.
 os.environ["XDG_STATE_HOME"] = SCRATCH = tempfile.mkdtemp(prefix="ccu-state-", dir="/tmp")
+# A builder host sets CCU_URL and CCU_RUN to a live daemon; no test, fixture or child it starts inherits them.
+for name in [name for name in os.environ if name.startswith("CCU_")]:
+    del os.environ[name]
 # cc-slack ignores XDG_STATE_HOME and reaches the machine's one daemon, so a test daemon's hear once
 # replaced the live ccu's heard channels. Every test, and every daemon a test spawns, gets this one.
 os.makedirs(SHIMS := os.path.join(SCRATCH, "bin"))
@@ -47,9 +50,10 @@ def pytest_configure(config: pytest.Config) -> None:
     if not config.option.basetemp:
         config.option.basetemp = tempfile.mkdtemp(prefix="ccu-", dir="/tmp")
         atexit.register(shutil.rmtree, config.option.basetemp, ignore_errors=True)
-    from cc_unichat import cli, log, reduce
+    from cc_unichat import effects, log, reduce
 
-    cli.LOCK = Path(SCRATCH) / "cc-unichat" / "log.lock"
+    assert effects.HOME.is_relative_to(SCRATCH), f"cc_unichat was imported before conftest and dials {effects.HOME}"
+    log.LOCK_PATH = Path(SCRATCH) / "cc-unichat" / "log.lock"
     real = reduce.reduce
     table = log.kinds()
     known = {n: frozenset(f.name for f in log.dataclasses.fields(c) if f.init) for n, c in table.items()}
@@ -76,13 +80,6 @@ def cc_ui() -> None:
     from cc_unichat import pages
 
     asyncio.run(pages.install())
-
-
-@pytest.fixture(autouse=True)
-def no_live_daemon(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Every builder host sets CCU_URL and CCU_RUN; a test that needs one sets it itself."""
-    for name in [name for name in os.environ if name.startswith("CCU_")]:
-        monkeypatch.delenv(name)
 
 
 @pytest.fixture(autouse=True)
@@ -270,13 +267,15 @@ def cli_daemon(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> tuple[Any, An
     monkeypatch.setattr(cli.cci, "drives", set)
     monkeypatch.setattr(cli.intake, "SOCKET", tmp_path / "slack.sock")
     monkeypatch.setattr(cli.intake, "subscriber", lambda *_: lambda *_: asyncio.sleep(0))
+    monkeypatch.setattr(cli, "install_ui", lambda *_: asyncio.sleep(0))
     monkeypatch.setattr(web.Web, "listen", lambda *_, **__: asyncio.sleep(0, result=[]))
+    monkeypatch.setenv("CCU_LOG_LOCK", str(tmp_path / "log.lock"))
 
     @asynccontextmanager
-    async def served() -> AsyncIterator[cli.Daemon]:
-        up: asyncio.Future[cli.Daemon] = asyncio.get_running_loop().create_future()
+    async def served() -> AsyncIterator[cli.Drives]:
+        up: asyncio.Future[cli.Drives] = asyncio.get_running_loop().create_future()
 
-        async def on_webhook(d: cli.Daemon, *_: Any) -> AbstractAsyncContextManager[None]:
+        async def on_webhook(d: cli.Drives, *_: Any) -> AbstractAsyncContextManager[None]:
             return nullcontext(up.set_result(d))
 
         monkeypatch.setattr(cli.webhook, "listen", on_webhook)
@@ -288,11 +287,13 @@ def cli_daemon(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> tuple[Any, An
             with suppress(asyncio.CancelledError):
                 await task
             if up.done() and not up.cancelled() and (d := up.result()):
-                for t in (pending := list(d.running)):
+                pending = [*(t for dm in d.daemons.values() for t in dm.running), *d.tasks]
+                for t in pending:
                     t.cancel()
                 await asyncio.gather(*pending, return_exceptions=True)
-                d.timer and d.timer.cancel()
-                d.log.db.close()
+                for dm in d.daemons.values():
+                    dm.timer and dm.timer.cancel()
+                d.store.db.close()
 
     async def ccu(*args: str) -> bytes:
         res = await asyncio.to_thread(CliRunner().invoke, cli.main, list(args))

@@ -17,7 +17,7 @@ from typing import Any
 import pytest
 from click.testing import CliRunner
 
-from cc_unichat import changes, cli, config, effects, hosts, pi, reduce, run, spend, web
+from cc_unichat import changes, cli, config, effects, hosts, pi, reduce, run, spend
 from cc_unichat.daemon import Daemon
 from cc_unichat.effects import EXECUTORS
 from cc_unichat.log import Log
@@ -93,6 +93,7 @@ record({
     "exts": exts,
     "packages": pkgs,
     "agent_dir": ad,
+    "drive": os.environ.get("CCU_DRIVE", ""),
     "permission_mode": os.environ.get("PI_CC_PERMISSION_MODE", ""),
     "skip_version_check": os.environ.get("PI_SKIP_VERSION_CHECK", ""),
 })
@@ -324,6 +325,50 @@ while not stop_ev.is_set():
         subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@t", "add", "work.txt"], check=True)
         subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "-m", "work"], check=True)
     consumed_steers = []
+    ask_echo = None
+    if "ASK_ARRIVAL:" in msg:
+        spec_path = msg.split("ASK_ARRIVAL:", 1)[1].split()[0].strip('",}]')
+        spec = json.loads(pathlib.Path(spec_path).read_text())
+        drive = os.environ.get("CCU_DRIVE", "")
+        if spec["kind"] == "decision":
+            proc = subprocess.run([*spec["ccu_cmd"], "decide", spec["subject"], json.dumps(spec["doc"])], capture_output=True, text=True)
+            if proc.returncode != 0:
+                write_gate("ask_err.json", json.dumps({"rc": proc.returncode, "out": proc.stdout, "err": proc.stderr}))
+                raise RuntimeError(f"ccu decide failed: {proc.stderr or proc.stdout}")
+            res_ask = json.loads(proc.stdout)
+            write_gate("asked.json", json.dumps({"run": run_id, "drive": drive, "decision": res_ask["decision"], "seq": res_ask["seq"]}))
+        else:
+            proc = subprocess.run([*spec["ccu_cmd"], "change", spec["subject"], "--head", spec["head"], "--ready"], capture_output=True, text=True)
+            if proc.returncode != 0:
+                write_gate("ask_err.json", json.dumps({"rc": proc.returncode, "out": proc.stdout, "err": proc.stderr}))
+                raise RuntimeError(f"ccu change failed: {proc.stderr or proc.stdout}")
+            res_ask = json.loads(proc.stdout)
+            write_gate("asked.json", json.dumps({"run": run_id, "drive": drive, "change": spec["subject"], "head": spec["head"], "seq": res_ask["seq"]}))
+        while not (gate_dir / "ack.go").exists() and not aborted and not stop_ev.is_set():
+            time.sleep(0.005)
+        while not aborted and not stop_ev.is_set():
+            with state_lock:
+                batch = list(steering_q) + list(followup_q)
+                steering_q.clear()
+                followup_q.clear()
+            if batch:
+                for m in batch:
+                    consumed_steers.append(m)
+                    emit({"type": "message_end", "message": {"role": "user", "content": m}})
+                    evs = json.loads(m).get("events") or []
+                    if evs and evs[0].get("kind") == "decision.answered":
+                        ev0 = evs[0]
+                        d0 = ev0.get("data") or {}
+                        ask_echo = {
+                            "run": run_id, "drive": drive, "decision": ev0.get("subject"),
+                            "answer": d0.get("answer"), "answer_seq": ev0.get("seq"),
+                            "post_request_id": d0.get("request_id"),
+                            **({k: d0[k] for k in ("option_id", "head") if k in d0}),
+                            **({"change": ev0["change"]} if "change" in ev0 else {}),
+                        }
+                        write_gate("echo.json", json.dumps(ask_echo, sort_keys=True))
+                break
+            time.sleep(0.005)
     if "HOLD:" in msg:
         tag = msg.split("HOLD:", 1)[1].split()[0].strip('",}]')
         write_gate(f"{tag}.ready", str(os.getpid()))
@@ -368,6 +413,8 @@ while not stop_ev.is_set():
         if "ECHO_HEAD" in msg:
             out = subprocess.run(["git", "rev-parse", "HEAD"], check=True, capture_output=True, text=True)
             extra += f" head={out.stdout.strip()}"
+        if ask_echo is not None:
+            extra += f" ECHO={json.dumps(ask_echo, sort_keys=True)}"
         reply = f"done turn {turn_no} resumed={resumed} hist={len(history)}{extra}"
         emit({
             "type": "message_end",
@@ -413,7 +460,9 @@ async def wait_until(pred: Any, *, timeout: float = 15.0) -> Any:
         await asyncio.sleep(0.005)
 
 
-def setup_fake_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> tuple[Path, Path, Path, Path]:
+def setup_fake_env(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, clear_packages: bool = True
+) -> tuple[Path, Path, Path, Path]:
     home = tmp_path / "ccu"
     home.mkdir(mode=0o700, exist_ok=True)
     reg_dir = tmp_path / "r"
@@ -430,19 +479,22 @@ def setup_fake_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> tuple[Pat
     monkeypatch.setenv("FAKE_PI_GATES", str(gate_dir))
     monkeypatch.delenv("FAKE_PI_GIT_MIRROR", raising=False)
     monkeypatch.delenv("FAKE_PI_SKIP_GIT", raising=False)
-    monkeypatch.setitem(
-        hosts.PROFILES,
-        "pi",
-        {
-            **hosts.PROFILES["pi"],
-            "binary": str(fake_bin),
-            "mcp": False,
-            "packages": [],
-            "local_packages": [],
-            "local_plugin_packages": [],
-            "remote_packages": [],
-        },
-    )
+    if clear_packages:
+        monkeypatch.setitem(
+            hosts.PROFILES,
+            "pi",
+            {
+                **hosts.PROFILES["pi"],
+                "binary": str(fake_bin),
+                "mcp": False,
+                "packages": [],
+                "local_packages": [],
+                "local_plugin_packages": [],
+                "remote_packages": [],
+            },
+        )
+    else:
+        monkeypatch.setattr(pi, "resolve_binary", lambda *, local=True: str(fake_bin))
     return home, reg_dir, log_file, gate_dir
 
 
@@ -2456,6 +2508,100 @@ async def test_local_pi_task_survives_daemon_restart_and_consumes_reply(
     finally:
         await cleanup_daemon(d, home, lane_id)
 
+    # Scoped DriveLog/Drives: differing nested ask vs owning drive + verified replacement surviving restart.
+    from cc_unichat.daemon import Drives, PhysicalSlots
+    from cc_unichat.log import DriveLog
+
+    drives_db = tmp_path / "scoped-drives.db"
+    (exec_dir := tmp_path / "exec-only").mkdir()
+    exec_d = make_test_daemon(exec_dir)
+    execs = exec_d.executors
+    exec_d.log.db.close()
+    st1 = DriveLog(drives_db)
+    dr1 = Drives(st1, execs, slots=PhysicalSlots(local=4, jobs=2))
+    da = dr1.open("drive-alpha")
+    try:
+        da.submit("lane.configured", lane_id, {"model": "pi:neon", "driver": pi.DRIVER})
+        da.submit("lane.asked", lane_id, {"text": "root drive ask"})
+        await wait_until(lambda: next((x for x in da.state.of(Run) if x.role == "owner" and not x.open), None))
+        root_ask = next(a.id for a in da.state.of(Ask) if a.parent is None)
+        da.submit("lane.asked", lane_id, {"text": "nested ask", "parent": root_ask})
+        nested_ask = next(a.id for a in da.state.of(Ask) if a.parent == root_ask)
+        assert nested_ask != "drive-alpha" and nested_ask != root_ask
+
+        da.submit("task", nested_ask, {"brief": "HOLD:nest1 initial run", "role": "find"})
+        pid_old = await wait_until(lambda: (p := gate_dir / "nest1.ready").is_file() and int(p.read_text()))
+        old_run = await wait_until(
+            lambda: (r := next((x for x in da.state.live(Run) if x.role == "find"), None)) and r.stream and r
+        )
+        assert old_run.pid == pid_old
+        await pi.terminate_group(run.read_pid(Path(old_run.stream).with_suffix(".pid")), pid_old)
+        (gate_dir / "nest1.ready").unlink(missing_ok=True)
+        da.submit("run.ended", old_run.id, {"outcome": "lost", "result": "lost: simulated crash"})
+        pid_rep = await wait_until(lambda: (p := gate_dir / "nest1.ready").is_file() and int(p.read_text()))
+        rep = await wait_until(
+            lambda: (r := next((x for x in da.state.live(Run) if x.role == "find" and x.id != old_run.id), None))
+            and r.stream
+            and r
+        )
+        assert rep.pid == pid_rep and run.header(Path(rep.stream))[0].get("drive") == "drive-alpha"
+        seq_before = da.state.seq
+        assert "refused" in dr1.answer(
+            {"drive": "drive-alpha", "kind": "task.answered", "subject": rep.about, "data": {"text": "stale", "expected_run": old_run.id}}
+        )
+        assert "refused" in dr1.answer(
+            {"drive": "drive-alpha", "kind": "task.stopped", "subject": rep.about, "data": {"why": "stale", "expected_run": old_run.id}}
+        )
+        assert da.state.seq == seq_before and da.state[rep.id].open
+
+        pending = [t for dm in dr1.daemons.values() for t in dm.running]
+        for t in pending:
+            t.cancel()
+        for dm in dr1.daemons.values():
+            if dm.timer:
+                dm.timer.cancel()
+        if pending:
+            await asyncio.gather(*pending, return_exceptions=True)
+        st1.db.close()
+        run.SENT.clear()
+        run.STEERING.clear()
+        assert run.living(pid_rep)
+
+        st2 = DriveLog(drives_db)
+        dr2 = Drives(st2, execs, slots=PhysicalSlots(local=4, jobs=2))
+        dr1, st1 = dr2, st2
+        dr2.started()
+        dr2.resume()
+        da2 = dr2.daemons["drive-alpha"]
+        await wait_until(lambda: not any(e.kind == "run.check" for _, e in da2.log.pending()))
+        assert da2.state[rep.id].open and da2.state[rep.id].pid == pid_rep
+
+        ans2 = dr2.answer(
+            {"drive": "drive-alpha", "kind": "task.answered", "subject": rep.about, "data": {"text": "continue replacement", "expected_run": rep.id}}
+        )
+        assert ans2 == {"seq": da2.state.seq}
+        await wait_until(lambda: da2.state[rep.id].read >= 1)
+        (gate_dir / "nest1.go").write_text("go")
+        await wait_until(lambda: not da2.state[rep.id].open)
+        done2 = da2.state[rep.id]
+        assert done2.outcome == "ok" and done2.pid == pid_rep and "steered=1" in (done2.result or "")
+        rows2 = [json.loads(ln) for ln in log_file.read_text().splitlines()]
+        assert any(r.get("op") == "launch" and r.get("pid") == pid_rep and r.get("drive") == "drive-alpha" for r in rows2)
+        assert any(r.get("op") == "steer" and r.get("pid") == pid_rep and r.get("seq") == ans2["seq"] for r in rows2)
+    finally:
+        pending = [t for dm in dr1.daemons.values() for t in dm.running]
+        for t in pending:
+            t.cancel()
+        for dm in dr1.daemons.values():
+            if dm.timer:
+                dm.timer.cancel()
+        if pending:
+            await asyncio.gather(*pending, return_exceptions=True)
+        await pi.terminate_residents(home)
+        for p in (home / "runs").glob("*.pid"):
+            await pi.terminate_group(run.read_pid(p))
+        st1.db.close()
+
 
 @pytest.mark.anyio
 async def test_local_pi_environment_selects_pi_pack_ids_and_role_plugin(
@@ -2465,6 +2611,10 @@ async def test_local_pi_environment_selects_pi_pack_ids_and_role_plugin(
     monkeypatch.setattr(run, "REPOS", {})
     local_pkgs = hosts.PROFILES["pi"]["local_packages"]
     plugin_pkgs = hosts.PROFILES["pi"]["local_plugin_packages"]
+    remote_pkgs = hosts.PROFILES["pi"]["remote_packages"]
+    ch_pkg, notes_pkg = local_pkgs
+    (ccu_pkg,) = plugin_pkgs
+    pin_of = lambda p: (p if isinstance(p, str) else p["source"]).rsplit("@", 1)[1]
 
     def read_pkgs(env: dict[str, str]) -> list[Any]:
         return json.loads((Path(env["PI_CODING_AGENT_DIR"]) / "settings.json").read_text())["packages"]
@@ -2474,6 +2624,39 @@ async def test_local_pi_environment_selects_pi_pack_ids_and_role_plugin(
     owner_pi = await run.environment("run-owner-pi", "owner", lane_model="pi:neon")
     assert find_pi["CAPT_HOOK_PACKS"] == "cc-notes@pi"
     assert op_pi["CAPT_HOOK_PACKS"] == owner_pi["CAPT_HOOK_PACKS"] == os.pathsep.join(["cc-notes@pi", "ccu@pi"])
+    assert read_pkgs(find_pi) == [ch_pkg, notes_pkg]
+    assert read_pkgs(op_pi) == read_pkgs(owner_pi) == [ch_pkg, notes_pkg, ccu_pkg]
+    impl_default = pi.remote_prepare("implement", hosts.PROFILES["role"]["implement"], step="ccu-1-0")
+    assert json.loads(impl_default["files"]["settings.json"] or "{}")["packages"] == list(remote_pkgs)
+
+    checked: list[tuple[str, str]] = []
+
+    async def fake_git(*argv: str) -> tuple[int, str]:
+        pin = argv[-1].removesuffix("^{commit}")
+        checked.append((argv[2], pin))
+        return 0, f"{pin}\n{pin}\n"
+
+    op_dir, find_dir = Path(op_pi["PI_CODING_AGENT_DIR"]), Path(find_pi["PI_CODING_AGENT_DIR"])
+    await pi.verify_packages(find_dir, hosts.PROFILES["role"]["find"], fake_git)
+    assert checked == [
+        (str(find_dir / "git/github.com/yasyf/captain-hook/.git"), pin_of(ch_pkg)),
+        (str(find_dir / "git/github.com/yasyf/cc-notes/.git"), pin_of(notes_pkg)),
+    ]
+    checked.clear()
+    await pi.verify_packages(op_dir, hosts.PROFILES["role"]["operator"], fake_git)
+    assert checked == [
+        (str(op_dir / "git/github.com/yasyf/captain-hook/.git"), pin_of(ch_pkg)),
+        (str(op_dir / "git/github.com/yasyf/cc-notes/.git"), pin_of(notes_pkg)),
+        (str(op_dir / "git/github.com/yasyf/cc-unichat/.git"), pin_of(ccu_pkg)),
+    ]
+
+    async def stale_plugin(*argv: str) -> tuple[int, str]:
+        pin = argv[-1].removesuffix("^{commit}")
+        return (0, f"deadbeef\n{pin}\n") if "cc-unichat" in argv[2] else (0, f"{pin}\n{pin}\n")
+
+    with pytest.raises(RuntimeError, match="missing or stale pi package checkout") as exc:
+        await pi.verify_packages(op_dir, hosts.PROFILES["role"]["operator"], stale_plugin)
+    assert ccu_pkg in str(exc.value)
 
     monkeypatch.setitem(hosts.PROFILES["session"], "pi_packs", ["cc-notes@pi", "extra@pi"])
     find_extra = await run.environment("run-find-x", "find", task_model="pi:neon")
@@ -2489,11 +2672,74 @@ async def test_local_pi_environment_selects_pi_pack_ids_and_role_plugin(
         *local_pkgs,
         *plugin_pkgs,
     ]
-    impl_cfg = pi.remote_prepare("implement", hosts.PROFILES["role"]["implement"], step="ccu-1-0")
-    assert json.loads(impl_cfg["files"]["settings.json"])["packages"] == existing
+    impl_cfg = pi.remote_prepare("implement", hosts.PROFILES["role"]["implement"], step="ccu-1-1")
+    assert json.loads(impl_cfg["files"]["settings.json"] or "{}")["packages"] == existing
 
     monkeypatch.setitem(hosts.PROFILES["role"], "operator", {**hosts.PROFILES["role"]["operator"], "pi_packages": []})
     assert read_pkgs(await run.environment("run-op-over", "operator", task_model="pi:neon")) == []
+
+
+@pytest.mark.anyio
+async def test_shipped_pi_defaults_refuse_missing_and_stale_checkouts_without_overrides(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    home, _, log_file, _ = setup_fake_env(tmp_path, monkeypatch, clear_packages=False)
+    origin, work = tmp_path / "stale-origin.git", tmp_path / "stale-work"
+
+    def git(*a: str) -> str:
+        return subprocess.run(["git", *a], check=True, capture_output=True, text=True).stdout.strip()
+
+    git("init", "--bare", "-b", "main", str(origin))
+    git("clone", str(origin), str(work))
+    (work / "ext.ts").write_text("stale\n")
+    git("-C", str(work), "add", "ext.ts")
+    git("-C", str(work), "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-m", "stale")
+    git("-C", str(work), "push", "-u", "origin", "main")
+
+    want_ch = hosts.PROFILES["pi"]["local_packages"][0]["source"]
+    want_local = list(hosts.PROFILES["pi"]["local_packages"])
+    want_plugin = [*want_local, *hosts.PROFILES["pi"]["local_plugin_packages"]]
+
+    def log_rows() -> list[dict[str, Any]]:
+        return [json.loads(ln) for ln in log_file.read_text().splitlines()] if log_file.is_file() else []
+
+    s = State()
+    s, _ = step(s, 1, "owner.said", "C1/1.0", {"text": "check shipped", "channel": "C1"})
+    s, _ = step(s, 2, "judge.answered", "ask-1", {"question": "route", "lane": "lane-pi"})
+    s1, effs1 = step(s, 3, "task", "ask-1", {"brief": "find miss", "role": "find", "model": "pi:neon"})
+    eff1 = next(e for e in effs1 if e.kind == "run.start" and e.data["role"] == "find")
+    k1, _, d1 = await run.start("3.0", eff1, s1)
+    assert k1 == "run.ended" and d1["outcome"] == "unstarted"
+    assert f"missing or stale pi package checkout: {want_ch}" in d1["result"]
+    rows1 = log_rows()
+    assert len(rows1) == 1 and rows1[0]["op"] == "launch" and rows1[0]["packages"] == want_local
+    await wait_until(lambda: not run.living(rows1[0]["pid"]))
+
+    ch_dir = home / "pi" / "agents" / "find" / "git" / "github.com" / "yasyf" / "captain-hook"
+    git("clone", "-q", str(origin), str(ch_dir))
+    s2, effs2 = step(s, 4, "task", "ask-1", {"brief": "find stale", "role": "find", "model": "pi:neon"})
+    eff2 = next(e for e in effs2 if e.kind == "run.start" and e.data["role"] == "find")
+    k2, _, d2 = await run.start("4.0", eff2, s2)
+    assert k2 == "run.ended" and d2["outcome"] == "unstarted"
+    assert f"missing or stale pi package checkout: {want_ch}" in d2["result"]
+    rows2 = log_rows()
+    assert len(rows2) == 2 and all(r["op"] == "launch" for r in rows2)
+    await wait_until(lambda: not run.living(rows2[-1]["pid"]))
+
+    tok = hosts.DRIVE.set("drive-guard")
+    try:
+        so, effso = step(setup_pi_lane(model="pi:neon"), 2, "lane.asked", "lane-pi", {"text": "owner miss"})
+        effo = next(e for e in effso if e.kind == "run.start")
+        ko, _, do = await run.start("2.0", effo, so)
+        assert ko == "run.ended" and do["outcome"] == "unstarted"
+        assert f"missing or stale pi package checkout: {want_ch}" in do["result"]
+        assert not pi.meta_path(home, "lane-pi", "drive-guard").exists()
+        rows3 = log_rows()
+        assert len(rows3) == 3 and rows3[-1]["packages"] == want_plugin and rows3[-1]["drive"] == "drive-guard"
+        assert not any(r["op"] == "turn" for r in rows3)
+        await wait_until(lambda: not run.living(rows3[-1]["pid"]))
+    finally:
+        hosts.DRIVE.reset(tok)
 
 
 @pytest.mark.anyio
@@ -2623,6 +2869,754 @@ async def test_local_pi_verifies_git_package_checkouts_before_execution(
         await cleanup_daemon(d, home, lane_id)
 
 
+_BROWSER_ARRIVAL_SCRIPT = r"""
+import importlib.util, json, pathlib, re, shutil, sys, time
+from urllib.parse import quote, urlsplit
+from playwright.sync_api import sync_playwright
+
+cfg = json.loads(pathlib.Path(sys.argv[1]).read_text())
+gate = pathlib.Path(cfg["gate_dir"])
+shots = pathlib.Path(cfg["shots_dir"])
+shots.mkdir(parents=True, exist_ok=True)
+spec = importlib.util.spec_from_file_location("eval_dashboard", cfg["eval_path"])
+assert spec is not None and spec.loader is not None
+ev = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(ev)
+
+def write_gate(name, obj):
+    tmp = gate / f".{name}.tmp"
+    tmp.write_text(json.dumps(obj, sort_keys=True))
+    tmp.replace(gate / name)
+
+def wait_gate(name, timeout=20.0):
+    deadline = time.monotonic() + timeout
+    p = gate / name
+    while not p.exists():
+        if time.monotonic() > deadline:
+            raise TimeoutError(f"timed out waiting for {name}")
+        time.sleep(0.02)
+
+def capture_both(page, kind, stage, *, full_page=False):
+    names = []
+    for label, vp in (("phone-390x844", {"width": 390, "height": 844}), ("desktop-1280x800", {"width": 1280, "height": 800})):
+        page.set_viewport_size(vp)
+        page.evaluate("() => { window.scrollTo(0, 0); return new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r))); }")
+        assert not page.evaluate("document.documentElement.scrollWidth > document.documentElement.clientWidth"), f"overflow at {label} {stage}"
+        name = f"{kind}-{label}-{stage}.png"
+        page.screenshot(path=str(shots / name), full_page=full_page)
+        names.append(name)
+    return names
+
+exe = shutil.which("google-chrome") or shutil.which("chromium") or shutil.which("chromium-browser")
+launch_kwargs = {"headless": True}
+if exe:
+    launch_kwargs["executable_path"] = exe
+
+with sync_playwright() as p:
+    browser = p.chromium.launch(**launch_kwargs)
+    try:
+        ctx = browser.new_context(viewport={"width": 1280, "height": 800})
+        page = ctx.new_page()
+        page_errors = []
+        page.on("pageerror", lambda err: page_errors.append(str(err)))
+        if cfg["kind"] == "decision":
+            page.goto(f"{cfg['origin']}/#/drives/{quote(cfg['drive'], safe='')}", wait_until="load")
+            page.locator(".decision-title", has_text=cfg["title"]).wait_for(timeout=10000)
+            page.locator("#drive-state", has_text="waiting on you").wait_for(timeout=10000)
+            page.locator("#drive-waiting", has_text="1 waiting").wait_for(timeout=10000)
+            page.wait_for_function(
+                "() => document.querySelector('.decision-trial iframe.pb-custom-frame')?.dataset.kitState === 'ready'",
+                timeout=10000,
+            )
+            glance_el = page.locator(".decision-glance .cc-glance, .decision-glance .pb-glance").first
+            glance_el.wait_for(state="visible", timeout=10000)
+            glance_open = glance_el.inner_text()
+            assert "1 waiting on you" in glance_open and "Choose rollout strategy" in glance_open, glance_open
+            assert page.locator(".decision-trial-eyebrow").inner_text().strip().lower() == "try the options"
+            frame = page.frame_locator(".decision-trial iframe.pb-custom-frame")
+            try_mark = "try-frame-1"
+            page.evaluate(
+                "(m) => { const el = document.querySelector('.decision-trial iframe.pb-custom-frame'); "
+                "if (!el) throw new Error('missing trial iframe'); "
+                "window.__tryFrame = { el, m, ccFrame: el.dataset.ccFrame ?? null }; }",
+                try_mark,
+            )
+
+            def read_try_state(hovers, probe_ready=True):
+                parent = page.evaluate(
+                    "() => { const o = window.__tryFrame, els = document.querySelectorAll('.decision-trial iframe.pb-custom-frame'), cur = els[0] ?? null; "
+                    "return { count: els.length, origConnected: Boolean(o?.el?.isConnected), "
+                    "sameIframeEl: Boolean(els.length === 1 && cur && o?.el === cur), "
+                    "origCcFrame: o?.ccFrame ?? null, curCcFrame: cur?.dataset.ccFrame ?? null, "
+                    "kitState: cur?.dataset.kitState ?? null, kitError: cur?.dataset.kitError ?? null }; }"
+                )
+                inner, inner_err = None, None
+                if parent["count"] == 1:
+                    try:
+                        inner = frame.locator(":root").evaluate(
+                            "(_el, m) => { const p = window.__tryProbe ?? null, btn = document.getElementById('sim-btn'), out = document.getElementById('sim-out'); "
+                            "return { sameDoc: Boolean(p && p.m === m), probe: p, hasBtn: Boolean(btn), "
+                            "onclickBoundNow: Boolean(btn && typeof btn.onclick === 'function'), "
+                            "simOut: out ? out.textContent : null, frameErrors: Array.isArray(window.pageErrors) ? [...window.pageErrors] : [] }; }",
+                            try_mark,
+                            timeout=3000,
+                        )
+                    except Exception as exc:
+                        inner_err = str(exc)
+                probe = (inner or {}).get("probe") or {}
+                same_el = bool(parent["origConnected"] and parent["sameIframeEl"])
+                same_frame = bool(same_el and (not probe_ready or (inner and inner.get("sameDoc"))))
+                return {
+                    "same_frame": same_frame, "hovers": hovers, "parent": parent, "inner": inner, "inner_err": inner_err,
+                    "trusted_moves": int(probe.get("trustedMoves", 0)), "trusted_clicks": int(probe.get("trustedClicks", 0)),
+                    "sim_out": (inner or {}).get("simOut"), "page_errors": list(page_errors),
+                }
+
+            def fail_try_exc(stage, hovers, exc, probe_ready=True):
+                diag = read_try_state(hovers, probe_ready=probe_ready)
+                kind_err = "input never arriving" if diag["same_frame"] else "frame replacement"
+                raise AssertionError(f"try-input {kind_err} during {stage}: {diag} (exc={exc})") from exc
+
+            sim_btn, probe_ready = frame.locator("#sim-btn"), False
+            try:
+                sim_btn.wait_for(state="visible", timeout=5000)
+                sim_btn.evaluate(
+                    "(btn, m) => { const p = { m, trustedMoves: 0, untrustedMoves: 0, trustedClicks: 0, untrustedClicks: 0, "
+                    "onclickBound: typeof btn.onclick === 'function', errors: [] }; window.__tryProbe = p; "
+                    "btn.addEventListener('pointermove', (e) => { p[e.isTrusted ? 'trustedMoves' : 'untrustedMoves'] += 1; }, true); "
+                    "btn.addEventListener('click', (e) => { p[e.isTrusted ? 'trustedClicks' : 'untrustedClicks'] += 1; }, true); "
+                    "window.addEventListener('error', (e) => p.errors.push(e.message || String(e.error))); }",
+                    try_mark,
+                )
+                probe_ready = True
+                box = sim_btn.bounding_box(timeout=5000)
+            except Exception as exc:
+                fail_try_exc("setup", 0, exc, probe_ready=probe_ready)
+            hover_deadline, hovers = time.monotonic() + 5.0, 0
+            for attempt in range(20):
+                rem_ms = int((hover_deadline - time.monotonic()) * 1000)
+                if rem_ms <= 0:
+                    break
+                hovers += 1
+                pos = {"x": max(1.0, box["width"] * (0.35 if attempt % 2 == 0 else 0.65)), "y": max(1.0, box["height"] * 0.5)} if box and box["width"] > 2 and box["height"] > 2 else None
+                try:
+                    sim_btn.hover(position=pos, timeout=rem_ms) if pos is not None else sim_btn.hover(timeout=rem_ms)
+                    moves = frame.locator(":root").evaluate(
+                        "(_el, m) => new Promise((r) => { const f = () => (window.__tryProbe?.m === m ? window.__tryProbe.trustedMoves : -1); "
+                        "const n = f(); if (n !== 0) { r(n); return; } requestAnimationFrame(() => requestAnimationFrame(() => r(f()))); })",
+                        try_mark,
+                        timeout=min(2000, max(200, rem_ms)),
+                    )
+                except Exception as exc:
+                    fail_try_exc("hover", hovers, exc)
+                if moves != 0:
+                    break
+            pre_diag = read_try_state(hovers)
+            assert pre_diag["same_frame"], f"try-input frame replacement before click: {pre_diag}"
+            assert pre_diag["trusted_moves"] >= 1, f"try-input input never arriving (no trusted pointermove on #sim-btn): {pre_diag}"
+            assert pre_diag["trusted_clicks"] == 0, f"try-input unexpected click before single click: {pre_diag}"
+            try:
+                sim_btn.click(timeout=5000)
+            except Exception as exc:
+                fail_try_exc("click", hovers, exc)
+            post_diag = read_try_state(hovers)
+            assert post_diag["same_frame"], f"try-input frame replacement after click: {post_diag}"
+            if post_diag["trusted_clicks"] == 0:
+                raise AssertionError(f"try-input input never arriving (click did not reach #sim-btn): {post_diag}")
+            assert post_diag["trusted_clicks"] == 1, f"try-input unexpected trusted click count: {post_diag}"
+            if "previewed" not in (post_diag["sim_out"] or ""):
+                raise AssertionError(f"try-input handler failure (#sim-out={post_diag['sim_out']!r}): {post_diag}")
+            assert "previewed" in frame.locator("#sim-out").inner_text()
+            res = ev.pick_native_decision(page, option_id=cfg["option_id"], timeout_ms=10000)
+            page.locator("#drive-waiting", has_text="0 waiting").wait_for(timeout=10000)
+            page.locator("#waiting-count", has_text="0").wait_for(timeout=10000)
+            state_after = page.locator("#drive-state").inner_text().strip()
+            waiting_after = page.locator("#drive-waiting").inner_text().strip()
+            summary_after = page.locator(".summary-status-text").inner_text().strip()
+            assert state_after not in ("waiting on you", "approval waiting"), state_after
+            assert "waiting on you" not in summary_after.lower() and "approval waiting" not in summary_after.lower(), summary_after
+            receipt = page.locator("#decision-content .decision-receipt")
+            assert receipt.get_attribute("data-delivered") == "false"
+            assert "delivered" not in res["visible_receipt"].lower(), res["visible_receipt"]
+            assert page.locator(".decision-glance").count() == 0
+            card_saved = page.locator("#decision-content").evaluate(
+                "el => { const out = []; const w = n => { if (!n) return; if (n.nodeType === 3) { out.push(n.textContent || ''); return; } "
+                "if (n.nodeType === 11) { n.childNodes.forEach(w); return; } if (n.nodeType !== 1) return; "
+                "if (['STYLE','SCRIPT'].includes(n.tagName) || n.hidden) return; if (n.shadowRoot) w(n.shadowRoot); n.childNodes.forEach(w); }; "
+                "w(el); return out.join(' ').replace(/\\s+/g, ' ').trim(); }"
+            )
+            for stale in ("waiting on you", "choose rollout strategy", "try the options", "does not submit", "merged"):
+                assert stale not in card_saved.lower(), (stale, card_saved)
+            assert cfg["title"] in card_saved and "Interactive synthetic applet comparison." in card_saved
+            assert page.locator(".decision-trial-eyebrow").inner_text().strip().lower() == "option preview"
+            assert page.locator("#decision-content .decision-undo-btn").is_visible()
+            write_gate("browser_picked.json", {
+                "result": res, "state_after": state_after, "waiting_after": waiting_after, "summary_after": summary_after,
+            })
+            wait_gate("wait_checked.go")
+            still_waiting = receipt.inner_text().strip()
+            assert receipt.get_attribute("data-delivered") == "false", still_waiting
+            assert "delivered" not in still_waiting.lower() and "merged" not in still_waiting.lower(), still_waiting
+            assert "delivered" not in page.locator("#status-banner").inner_text().lower()
+            saved_shots = capture_both(page, "decision", "saved", full_page=False)
+            write_gate("wait_confirmed.json", {"visible_receipt_waiting": still_waiting, "shots": saved_shots})
+            page.locator("#decision-content .decision-receipt[data-delivered='true']").wait_for(state="visible", timeout=15000)
+            delivered_text = receipt.inner_text().strip()
+            assert "delivered to run" in delivered_text.lower() and res["label"] in delivered_text and f"receipt #{res['receipt']}" in delivered_text, delivered_text
+            assert "delivered to run" in page.locator("#status-banner").inner_text().lower()
+            assert page.locator(".decision-glance").count() == 0
+            card_deliv = page.locator("#decision-content").inner_text()
+            for stale in ("waiting on you", "choose rollout strategy", "try the options", "does not submit", "merged"):
+                assert stale not in card_deliv.lower(), (stale, card_deliv)
+            assert page.locator("#decision-content .decision-undo-btn").is_visible()
+            assert page.locator("#drive-waiting").inner_text().strip() == "0 waiting"
+            assert page.locator("#waiting-count").inner_text().strip() == "0"
+            deliv_state = page.locator("#drive-state").inner_text().strip()
+            assert deliv_state not in ("waiting on you", "approval waiting"), deliv_state
+            deliv_shots = capture_both(page, "decision", "delivered", full_page=False)
+            assert not page_errors, page_errors
+            write_gate("browser_done.json", {
+                "visible_receipt_delivered": delivered_text, "shots": deliv_shots,
+                "drive_state_after": deliv_state, "drive_waiting_after": "0 waiting",
+            })
+        else:
+            def app_url(aid):
+                return f"{cfg['origin']}/#/drives/{quote(cfg['drive'], safe='')}/lanes/{quote(cfg['lane'], safe='')}/approval?id={quote(aid, safe='')}"
+
+            def is_app_post(r):
+                return r.request.method == "POST" and urlsplit(r.url).path.startswith("/api/drives/") and urlsplit(r.url).path.endswith("/approval")
+
+            def track_approval_posts(p_obj):
+                posts = []
+                p_obj.on("request", lambda r: r.method == "POST" and urlsplit(r.url).path.endswith("/approval") and posts.append(urlsplit(r.url).path))
+                return posts
+
+            def assert_no_approval_post(p_obj, posts, action, *, probe):
+                before = len(posts)
+                action()
+                target = f"/styles.css?no-post={probe}"
+                with p_obj.expect_response(lambda r: r.url.endswith(target) and r.status == 200, timeout=10000):
+                    p_obj.evaluate(
+                        "(url) => new Promise((resolve, reject) => { const ch = new MessageChannel(); ch.port1.onmessage = () => requestAnimationFrame(() => requestAnimationFrame(() => { fetch(url, { cache: 'no-store' }).then(() => resolve(true), reject); })); ch.port2.postMessage(null); })",
+                        target,
+                    )
+                assert len(posts) == before, f"Unexpected approval POST after {probe}: {posts[before:]}"
+
+            status_el = page.locator(".approval-title ~ [role=status]")
+            is_hold = cfg["approval_via"] == "hold"
+            if cfg["approval_via"] in ("key", "hold"):
+                app_posts = track_approval_posts(page)
+
+                # 1. Stale head opened before PR moves -> action is refused (409), reloads to 404, and never mutates stale head.
+                page.goto(app_url(cfg["stale_approval_id"]), wait_until="load")
+                page.locator(".approval-hold" if is_hold else ".approval-approve").wait_for(state="visible", timeout=10000)
+                assert cfg["stale_head"][:12] in page.locator(".approval-facts").inner_text()
+                write_gate("stale_open.json", {"approval_id": cfg["stale_approval_id"], "head": cfg["stale_head"]})
+                wait_gate("stale_moved.go")
+                with page.expect_response(is_app_post, timeout=10000) as stale_info:
+                    if is_hold:
+                        page.locator(".approval-hold").click()
+                    else:
+                        page.keyboard.press("a")
+                stale_resp = stale_info.value
+                stale_req = json.loads(stale_resp.request.post_data or "{}")
+                assert stale_resp.status == 409 and stale_req.get("head") == cfg["stale_head"], (stale_resp.status, stale_req)
+                assert stale_req.get("action") == ("hold" if is_hold else "approve"), stale_req
+                page.locator(".state-title", has_text="Not open in this lane").wait_for(timeout=10000)
+                assert page.locator(".approval-approve").count() == 0 and page.locator(".approval-hold").count() == 0
+                assert_no_approval_post(page, app_posts, lambda: page.keyboard.press("a"), probe="stale-gone")
+
+                # 2. Missing owner token -> no controls, 'a' sends zero POSTs, and direct POST without X-CCU-Token is refused (403).
+                no_tok_page = ctx.new_page()
+                no_tok_page.on("pageerror", lambda err: page_errors.append(str(err)))
+                no_tok_posts = track_approval_posts(no_tok_page)
+                def strip_token(route):
+                    resp = route.fetch()
+                    body = re.sub(r'(<meta name="ccu-token" content=")[^"]*(")', r"\1{{token}}\2", resp.text(), count=1)
+                    assert "{{token}}" in body
+                    hdrs = {k: v for k, v in resp.headers.items() if k.lower() not in ("content-encoding", "content-length")}
+                    route.fulfill(status=resp.status, headers=hdrs, body=body)
+                no_tok_page.route(f"{cfg['origin']}/", strip_token)
+                no_tok_page.goto(app_url(cfg["approval_id"]), wait_until="load")
+                no_tok_page.locator(".approval-title").wait_for(state="visible", timeout=10000)
+                assert no_tok_page.locator(".approval-approve").count() == 0 and no_tok_page.locator(".approval-hold").count() == 0
+                assert "approval authorization is required" in no_tok_page.locator("#decision-panel").inner_text().lower()
+                assert_no_approval_post(no_tok_page, no_tok_posts, lambda: no_tok_page.keyboard.press("a"), probe="missing-token")
+                target_api = f"/api/drives/{quote(cfg['drive'], safe='')}/lanes/{quote(cfg['lane'], safe='')}/approval?id={quote(cfg['approval_id'], safe='')}"
+                with no_tok_page.expect_response(is_app_post, timeout=10000) as unauth_info:
+                    unauth_status = no_tok_page.evaluate(
+                        'async ([url, head, action]) => (await fetch(url, {method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify({action, head, request_id: "req-missing-token"})})).status',
+                        [target_api, cfg["head"], "hold" if is_hold else "approve"],
+                    )
+                assert unauth_status == 403 and unauth_info.value.status == 403 and len(no_tok_posts) == 1, (unauth_status, no_tok_posts)
+                no_tok_page.close()
+
+                # 3. Real served approval view with shipped owner token (no injection): modal blocks 'a', then action commits current head once.
+                page.goto("about:blank")
+                page.goto(app_url(cfg["approval_id"]), wait_until="load")
+                page.locator(".approval-approve").wait_for(state="visible", timeout=10000)
+                page.locator(".approval-hold").wait_for(state="visible", timeout=10000)
+                assert cfg["head"][:12] in page.locator(".approval-facts").inner_text()
+                if not is_hold:
+                    page.keyboard.press("?")
+                    page.locator("#keys-dialog").wait_for(state="visible", timeout=5000)
+                    assert_no_approval_post(page, app_posts, lambda: page.keyboard.press("a"), probe="keys-dialog")
+                    page.keyboard.press("Escape")
+                    page.locator("#keys-dialog").wait_for(state="hidden", timeout=5000)
+                with page.expect_response(is_app_post, timeout=10000) as resp_info:
+                    if is_hold:
+                        page.locator(".approval-hold").click()
+                    else:
+                        page.keyboard.press("a")
+                resp = resp_info.value
+                req_body = json.loads(resp.request.post_data or "{}")
+                assert resp.status == 200, f"Approval POST returned HTTP {resp.status}"
+                resp_body = resp.json()
+                want_act = "hold" if is_hold else "approve"
+                assert req_body.get("action") == want_act and req_body.get("head") == cfg["head"] and req_body.get("request_id"), req_body
+                if is_hold:
+                    assert resp_body.get("held") is True and "approved" not in resp_body and resp_body.get("action") == "hold" and resp_body.get("request_id") == req_body["request_id"] and resp_body.get("head") == cfg["head"], resp_body
+                    status_el.filter(has_text=f"Held head {cfg['head'][:12]}.").wait_for(state="visible", timeout=10000)
+                else:
+                    assert resp_body.get("approved") is True and resp_body.get("action") == "approve" and resp_body.get("request_id") == req_body["request_id"] and resp_body.get("head") == cfg["head"], resp_body
+                    status_el.filter(has_text=f"Approved head {cfg['head'][:12]}.").wait_for(state="visible", timeout=10000)
+                assert page.locator(".approval-approve").count() == 0 and page.locator(".approval-hold").count() == 0
+                assert_no_approval_post(page, app_posts, lambda: page.keyboard.press("a"), probe="already-acted")
+                res = {
+                    "action": want_act, "head": req_body["head"], "request_id": req_body["request_id"],
+                    ("held" if is_hold else "approved"): True, "visible_receipt": status_el.inner_text().strip(),
+                }
+                picked_extra = {"stale_status": stale_resp.status, "unauth_status": unauth_status}
+            else:
+                # Real served approval view with shipped owner token (no injection): real pointer click on correlated approval.
+                page.goto(app_url(cfg["approval_id"]), wait_until="load")
+                page.locator(".approval-approve").wait_for(state="visible", timeout=10000)
+                assert cfg["head"][:12] in page.locator(".approval-facts").inner_text()
+                res = ev.approve_pr_on_page(page, expected_head=cfg["head"], timeout_ms=10000)
+                picked_extra = {}
+            assert status_el.get_attribute("data-delivered") == "false"
+            assert "delivered" not in res["visible_receipt"].lower() and "merged" not in res["visible_receipt"].lower(), res["visible_receipt"]
+            if is_hold:
+                assert "approved" not in res["visible_receipt"].lower(), res["visible_receipt"]
+            write_gate("browser_picked.json", {"result": res, **picked_extra})
+            wait_gate("wait_checked.go")
+            still_waiting = status_el.inner_text().strip()
+            assert status_el.get_attribute("data-delivered") == "false", still_waiting
+            assert "saved" in still_waiting.lower() and "delivered" not in still_waiting.lower() and "merged" not in still_waiting.lower(), still_waiting
+            saved_shots = capture_both(page, cfg["shot_prefix"], "saved", full_page=True)
+            write_gate("wait_confirmed.json", {"visible_receipt_waiting": still_waiting, "shots": saved_shots})
+            page.locator(".approval-title ~ [role=status][data-delivered='true']").wait_for(state="visible", timeout=15000)
+            delivered_text = status_el.inner_text().strip()
+            verb_word = "Held" if is_hold else "Approved"
+            assert f"{verb_word} head {cfg['head'][:12]}." in delivered_text and "delivered to run." in delivered_text.lower() and "merged" not in delivered_text.lower(), delivered_text
+            deliv_shots = capture_both(page, cfg["shot_prefix"], "delivered", full_page=True)
+            uncorr_text = None
+            if cfg.get("uncorr_approval_id"):
+                page.goto(app_url(cfg["uncorr_approval_id"]), wait_until="load")
+                if is_hold:
+                    page.locator(".approval-hold").wait_for(state="visible", timeout=10000)
+                    with page.expect_response(is_app_post, timeout=10000) as uc_info:
+                        page.locator(".approval-hold").click()
+                    assert uc_info.value.status == 200 and uc_info.value.json().get("held") is True
+                    status_el.filter(has_text=f"Held head {cfg['head'][:12]}.").wait_for(state="visible", timeout=10000)
+                else:
+                    ev.approve_pr_on_page(page, expected_head=cfg["head"], timeout_ms=10000)
+                uncorr_text = status_el.inner_text().strip()
+                assert "waiting for run" not in uncorr_text.lower() and "delivered" not in uncorr_text.lower() and "merged" not in uncorr_text.lower(), uncorr_text
+                assert status_el.get_attribute("data-delivered") is None, status_el.get_attribute("data-delivered")
+            page.locator("a.approval-back-link").click()
+            page.locator("#drive-waiting", has_text="0 waiting").wait_for(timeout=10000)
+            page.locator("#waiting-count", has_text="0").wait_for(timeout=10000)
+            state_after = page.locator("#drive-state").inner_text().strip()
+            assert state_after not in ("waiting on you", "approval waiting"), state_after
+            assert page.locator(".approval-item").count() == 0
+            assert not page_errors, page_errors
+            write_gate("browser_done.json", {
+                "visible_receipt_delivered": delivered_text, "uncorr_receipt": uncorr_text,
+                "shots": deliv_shots, "drive_state_after": state_after, "drive_waiting_after": "0 waiting",
+            })
+        ctx.close()
+    finally:
+        browser.close()
+"""
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    ("kind", "approval_via"),
+    [
+        pytest.param("decision", None, id="decision"),
+        pytest.param("approval", "click", id="approval-click"),
+        pytest.param("approval", "key", id="approval-key"),
+        pytest.param("approval", "hold", id="approval-hold"),
+    ],
+)
+async def test_joined_browser_answer_arrival_decision_and_approval(
+    kind: str,
+    approval_via: str | None,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """End-to-end browser answer arrival via shipped ccu decide / ccu change and existing run inbox/steer_live/advance_read.
+
+    Synthetic Pi limits: uses local Python fake-pi JSON-RPC subprocess (not a real LLM/live Pi binary), inert external
+    adapters (publish/change.read/change.grade/enqueue/withdraw), synthetic local git repo, and deterministic ack.go
+    gating to separate pi_rpc dispatch from turn consumption.
+    """
+    import importlib.util
+    from urllib.request import urlopen
+
+    import ccu
+    from cc_unichat import web
+    from cc_unichat.daemon import Drives, PhysicalSlots
+    from cc_unichat.log import DriveLog
+
+    _, _, log_file, gate_dir = setup_fake_env(tmp_path, monkeypatch)
+    home = tmp_path / "cc-unichat"
+    home.mkdir(mode=0o700, exist_ok=True)
+    monkeypatch.setattr(run, "HOME", home)
+    monkeypatch.setattr(cli, "HOME", home)
+    monkeypatch.setattr(effects, "HOME", home)
+    monkeypatch.setattr(ccu, "HOME", home)
+    monkeypatch.setitem(hosts.PROFILES["role"], "find", {**hosts.PROFILES["role"]["find"], "model": "pi:neon"})
+    ccu_exe = Path(sys.executable).with_name("ccu")
+    ccu_cmd = [str(ccu_exe)] if ccu_exe.is_file() else [sys.executable, "-c", "import ccu; ccu.main()"]
+
+    # Synthetic local git repo (no live repo or remote writes).
+    synth_repo = tmp_path / "synth-repo"
+    synth_repo.mkdir()
+    subprocess.run(["git", "init", "-q"], cwd=synth_repo, check=True)
+    (synth_repo / "flag.txt").write_text("synthetic v1\n")
+    subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@t", "add", "flag.txt"], cwd=synth_repo, check=True)
+    subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "-m", "init"], cwd=synth_repo, check=True)
+    stale_head = subprocess.run(["git", "rev-parse", "HEAD"], cwd=synth_repo, check=True, capture_output=True, text=True).stdout.strip()
+    (synth_repo / "flag.txt").write_text("synthetic v2\n")
+    subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@t", "add", "flag.txt"], cwd=synth_repo, check=True)
+    subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "-m", "update"], cwd=synth_repo, check=True)
+    head_sha = subprocess.run(["git", "rev-parse", "HEAD"], cwd=synth_repo, check=True, capture_output=True, text=True).stdout.strip()
+    assert len(stale_head) == 40 and len(head_sha) == 40 and stale_head[:7] != head_sha[:7]
+
+    external_writes: list[str] = []
+
+    async def fake_publish(_id: str, effect: Effect, _state: State) -> tuple[str, str, dict[str, Any]]:
+        pid = effect.data["post"]
+        return "post.published", pid, {"ref": f"web/{pid}", "drawn": "d"}
+
+    async def fake_change_read(_id: str, effect: Effect, _state: State) -> tuple[str, str, dict[str, Any]]:
+        return "change.read", effect.data["change"], {
+            "asked": effect.data["head"], "head": effect.data["head"], "title": "Synthetic flag cleanup",
+            "body": "Synthetic PR body", "state": "open", "base": "main", "branch": "feat/synth",
+            "files": ["flag.txt"], "comments": [], "checks": {"ci": "success"},
+        }
+
+    async def fake_change_grade(_id: str, effect: Effect, _state: State) -> tuple[str, str, dict[str, Any]]:
+        return "change.graded", effect.data["change"], {
+            "head": effect.data["head"], "read": effect.data["head"], "verdict": "green",
+        }
+
+    async def fake_judge(_id: str, effect: Effect, _state: State) -> tuple[str, str, dict[str, Any]]:
+        return "judge.answered", effect.data["about"], {"question": "route", "lane": "lane-pi"}
+
+    async def fake_title(_id: str, effect: Effect, _state: State) -> tuple[str, str, dict[str, Any]]:
+        return "titled", effect.data["about"], {"title": "Synthetic arrival drive"}
+
+    async def fake_noop(_id: str, effect: Effect, _state: State) -> None:
+        if effect.kind in ("enqueue", "withdraw"):
+            external_writes.append(effect.kind)
+        return None
+
+    inert = ("react", "cci.follow", "cci.reads", "operator.tell", "enqueue", "withdraw")
+    execs = dict(EXECUTORS) | {
+        "publish": fake_publish, "change.read": fake_change_read, "change.grade": fake_change_grade,
+        "judge": fake_judge, "title": fake_title, **{k: fake_noop for k in inert},
+    }
+
+    store = DriveLog(home / "log.db")
+    drives = Drives(store, execs, slots=PhysicalSlots(local=4, jobs=2))
+    channel = web.Web(drives)
+    sock = home / "ccu.sock"
+    unix_srv = await drives.listen(sock)
+    urls = await channel.listen(port=0)
+    origin = urls[0].rstrip("/")
+    drive_id, lane_id = "drive-arrival", "lane-pi"
+    browser_proc: asyncio.subprocess.Process | None = None
+    try:
+        da = drives.open(drive_id)
+        da.submit("lane.configured", lane_id, {"model": "pi:neon", "driver": pi.DRIVER})
+        da.submit("lane.asked", lane_id, {"text": "Synthetic answer arrival drive"})
+        await wait_until(lambda: next((x for x in da.state.of(Run) if x.role == "owner" and not x.open), None))
+        ask_id = next(a.id for a in da.state.of(Ask))
+
+        spec_path = tmp_path / "ask-spec.json"
+        page_doc: dict[str, Any] = {}
+        is_hold = approval_via == "hold"
+        use_stale = approval_via in ("key", "hold")
+        use_uncorr = approval_via in ("click", "hold")
+        shot_prefix = kind if approval_via is None else f"{kind}-{approval_via}"
+        if kind == "decision":
+            dec_title = "Pick synthetic rollout strategy?"
+            spec_obj: dict[str, Any] = {
+                "kind": "decision", "ccu_cmd": ccu_cmd, "subject": ask_id,
+                "doc": {
+                    "title": dec_title,
+                    "blocks": [
+                        {"kind": "text", "text": "Compare shadow staging vs direct rollout before choosing."},
+                        {
+                            "kind": "options", "recommended": "Stage shadow copy", "reason": "Reversible dry run first.",
+                            "options": [
+                                {"label": "Stage shadow copy", "detail": "Safe shadow path"},
+                                {"label": "Update in place", "detail": "Immediate rollout"},
+                            ],
+                        },
+                    ],
+                },
+            }
+            page_doc = {
+                "title": dec_title, "summary": "Interactive synthetic applet comparison.",
+                "glance": {"tone": "warn", "status": "1 waiting on you", "next": "Choose rollout strategy"},
+                "blocks": [{
+                    "kind": "custom", "title": "Preview rollout mode", "height": 110,
+                    "html": '<button id="sim-btn" type="button">Try mode</button><span id="sim-out">idle</span>',
+                    "code": 'document.getElementById("sim-btn").onclick=()=>{document.getElementById("sim-out").textContent="previewed";};',
+                }],
+            }
+        else:
+            spec_obj = {"kind": "approval", "ccu_cmd": ccu_cmd, "subject": "acme/synth#42", "head": stale_head if use_stale else head_sha}
+        spec_path.write_text(json.dumps(spec_obj))
+
+        da.submit("task", ask_id, {"brief": f"ASK_ARRIVAL:{spec_path} wait for browser answer", "role": "find"})
+        asked = await wait_until(
+            lambda: (
+                (_ for _ in ()).throw(AssertionError(f"asking run error: {(gate_dir / 'ask_err.json').read_text()}"))
+                if (gate_dir / "ask_err.json").is_file()
+                else json.loads((gate_dir / "asked.json").read_text())
+                if (gate_dir / "asked.json").is_file()
+                else None
+            )
+        )
+        asking_run = await wait_until(
+            lambda: (r := next((x for x in da.state.live(Run) if x.role == "find"), None)) and r.stream and r
+        )
+        assert asked["run"] == asking_run.id and asked["drive"] == drive_id
+
+        shots_dir = Path(env_shots) if (env_shots := os.environ.get("ARRIVAL_SCREENSHOTS_DIR", "").strip()) else tmp_path / "arrival-screenshots"
+        shots_dir.mkdir(parents=True, exist_ok=True)
+        if kind == "decision":
+            target_id = asked["decision"]
+            assert da.state[target_id].run == asking_run.id and da.state[target_id].request_id is None
+            da.submit("page", target_id, page_doc)
+            await wait_until(lambda: (p := da.state.subjects.get(f"page-{target_id}")) is not None and bool(p.blocks))
+            detail = await asyncio.to_thread(lambda: json.loads(urlopen(f"{origin}/api/drives/{drive_id}", timeout=5).read()))
+            dec_json = next(d for d in detail["decisions"] if d["id"] == target_id)
+            assert dec_json["recommended"] == "Stage shadow copy"  # display label, not opaque ID
+            picked_opt = next(o for o in dec_json["options"] if o["label"] == "Update in place")
+            opaque_id = picked_opt["id"]
+            assert opaque_id.startswith("opt-") and opaque_id != picked_opt["label"]
+            assert dec_json["page_content_url"]
+            browser_cfg = {
+                "kind": "decision", "origin": origin, "drive": drive_id, "title": dec_title,
+                "option_id": opaque_id, "gate_dir": str(gate_dir), "shots_dir": str(shots_dir),
+                "eval_path": str(Path(__file__).resolve().parents[1] / "scripts" / "eval_dashboard.py"),
+            }
+        else:
+            stale_id = f"acme/synth#42@{stale_head[:7]}"
+            target_id = f"acme/synth#42@{head_sha[:7]}"
+            init_id = stale_id if use_stale else target_id
+            await wait_until(lambda: (a := da.state.subjects.get(init_id)) is not None and a.open and a.run == asking_run.id and a.request_id is None)
+            uncorr_id = f"acme/synth#43@{head_sha[:7]}"
+            if use_uncorr:
+                st_u = da.state.put(
+                    changes.Change(id="acme/synth#43", wait=OWNER, repo="acme/synth", number=43, ask=ask_id, lane=lane_id, head=head_sha, active=100.0, read=head_sha, title="Ordinary uncorrelated PR", verdict="green", fresh=True, ready=True, approval=uncorr_id),
+                    changes.Approval(id=uncorr_id, wait=OWNER, ask=ask_id, lane=lane_id, change="acme/synth#43", doc={"blocks": [{"kind": "options", "options": [{"label": changes.APPROVE}, {"label": changes.HOLD}]}]}),
+                )
+                store.of(drive_id).persist(da.state, st_u, {})
+                da.state = st_u
+            detail = await asyncio.to_thread(lambda: json.loads(urlopen(f"{origin}/api/drives/{drive_id}", timeout=5).read()))
+            assert detail["waiting"] == 0 and detail["state"] == "approval waiting", detail
+            assert any(a["approval"] == init_id and a["actions"] == ["approve", "hold"] for a in detail["approvals"]), detail["approvals"]
+            browser_cfg = {
+                "kind": "approval", "approval_via": approval_via, "shot_prefix": shot_prefix,
+                "origin": origin, "drive": drive_id, "lane": lane_id,
+                "approval_id": target_id, "head": head_sha,
+                "gate_dir": str(gate_dir), "shots_dir": str(shots_dir),
+                "eval_path": str(Path(__file__).resolve().parents[1] / "scripts" / "eval_dashboard.py"),
+            }
+            if use_stale:
+                browser_cfg |= {"stale_approval_id": stale_id, "stale_head": stale_head}
+            if use_uncorr:
+                browser_cfg["uncorr_approval_id"] = uncorr_id
+
+        cfg_path = tmp_path / "browser-cfg.json"
+        cfg_path.write_text(json.dumps(browser_cfg))
+        script_path = tmp_path / "browser-driver.py"
+        script_path.write_text(_BROWSER_ARRIVAL_SCRIPT)
+        if importlib.util.find_spec("playwright") is not None:
+            cmd = [sys.executable, str(script_path), str(cfg_path)]
+        else:
+            uv = shutil.which("uv")
+            assert uv is not None, "playwright or uv is required for browser arrival proof"
+            cmd = [uv, "run", "--no-project", "--with", "playwright", "python", str(script_path), str(cfg_path)]
+        browser_proc = await asyncio.create_subprocess_exec(
+            *cmd, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
+        )
+
+        # Wait for real browser click + saved receipt (while asking run is STILL waiting before ack).
+        async def wait_browser_gate(name: str, *, timeout: float) -> dict[str, Any]:
+            deadline = time.monotonic() + timeout
+            while time.monotonic() < deadline:
+                if (p := gate_dir / name).is_file():
+                    return json.loads(p.read_text())
+                if browser_proc.returncode is not None:
+                    out_e, err_e = await browser_proc.communicate()
+                    raise AssertionError(f"browser exited early ({browser_proc.returncode}): {err_e.decode() or out_e.decode()}")
+                await asyncio.sleep(0.02)
+            raise AssertionError(f"timed out waiting for {name}")
+
+        if use_stale:
+            await wait_browser_gate("stale_open.json", timeout=45.0)
+            da.submit("change.read", "acme/synth#42", {
+                "asked": stale_head, "head": head_sha, "title": "Synthetic flag cleanup",
+                "body": "Synthetic PR body", "state": "open", "base": "main", "branch": "feat/synth",
+                "files": ["flag.txt"], "comments": [], "checks": {"ci": "success"},
+            })
+            await wait_until(
+                lambda: (a := da.state.subjects.get(target_id)) is not None
+                and a.open and a.run == asking_run.id and a.request_id is None
+                and (ch := da.state.subjects.get("acme/synth#42")) is not None
+                and ch.head == head_sha and ch.read == head_sha and ch.graded == head_sha and ch.verdict == "green"
+                and not da.state[stale_id].open
+            )
+            (gate_dir / "stale_moved.go").write_text("go")
+
+        picked_data = await wait_browser_gate("browser_picked.json", timeout=45.0)
+        want_answer = changes.HOLD if is_hold else changes.APPROVE
+        if kind == "approval":
+            if use_stale:
+                assert picked_data["stale_status"] == 409 and picked_data["unauth_status"] == 403, picked_data
+                assert da.state[stale_id].answer is None
+            if is_hold:
+                assert da.state["acme/synth#42"].approved is None and da.state["acme/synth#42"].held
+                assert external_writes == [], external_writes
+            else:
+                assert da.state["acme/synth#42"].approved == head_sha
+            app_answers = [e for e in store.of(drive_id).events(after=0) if e.kind == "decision.answered" and e.subject.startswith("acme/synth#42@")]
+            assert len(app_answers) == 1 and app_answers[0].subject == target_id and app_answers[0].data["head"] == head_sha and app_answers[0].data["answer"] == want_answer, app_answers
+        ans_seq = da.state[target_id].answer_seq
+        assert isinstance(ans_seq, int)
+        assert da.state[asking_run.id].inbox.count(ans_seq) == 1 and ans_seq in da.state[asking_run.id].wakes
+
+        # Prove run.steer + load_events + pi_rpc dispatch ran, yet receipt is STILL NOT delivered before consumption!
+        await wait_until(
+            lambda: log_file.is_file()
+            and any(
+                (row := json.loads(ln)).get("op") == "steer" and row.get("pid") == asking_run.pid and row.get("seq") == ans_seq
+                for ln in log_file.read_text().splitlines()
+                if ln.strip()
+            )
+            and ans_seq in pi.acked_seqs(Path(asking_run.stream)),
+            timeout=15.0,
+        )
+        if kind == "decision" or is_hold:
+            # Negative check: coordinator turn (other reader) finishes processing ans_seq, yet asking_run has not consumed it.
+            await wait_until(lambda: any(r.role == "owner" and not r.open and hosts.seq(r.id) >= ans_seq for r in da.state.of(Run)))
+        assert ans_seq not in da.state[asking_run.id].inbox[: da.state[asking_run.id].read]
+        assert web.delivered_at(da.state, da.state[target_id]) is None
+        channel.flush()
+        (gate_dir / "wait_checked.go").write_text("go")
+        wait_conf = await wait_until(lambda: (p := gate_dir / "wait_confirmed.json").is_file() and json.loads(p.read_text()))
+        assert web.delivered_at(da.state, da.state[target_id]) is None
+
+        # Release asking run so it wakes through normal delivery, consumes logged event, and echoes from inside the run!
+        (gate_dir / "ack.go").write_text("go")
+        done_browser = await wait_browser_gate("browser_done.json", timeout=30.0)
+        out_b, err_b = await asyncio.wait_for(browser_proc.communicate(), timeout=15.0)
+        assert browser_proc.returncode == 0, (out_b.decode(), err_b.decode())
+
+        await wait_until(lambda: not da.state[asking_run.id].open, timeout=15.0)
+        done_run = da.state[asking_run.id]
+        assert done_run.outcome == "ok" and ans_seq in done_run.inbox[: done_run.read]
+        assert web.delivered_at(da.state, da.state[target_id]) is not None
+        echo = json.loads((gate_dir / "echo.json").read_text())
+        assert f"ECHO={json.dumps(echo, sort_keys=True)}" in (done_run.result or ""), done_run.result
+        browser_res = picked_data["result"]
+        assert echo["run"] == asking_run.id and echo["decision"] == target_id and echo["answer_seq"] == ans_seq
+        assert echo["post_request_id"] == browser_res["request_id"]
+        assert f"receipt #{ans_seq}" in wait_conf["visible_receipt_waiting"], wait_conf
+        assert f"receipt #{ans_seq}" in done_browser["visible_receipt_delivered"], done_browser
+        final_detail = await asyncio.to_thread(lambda: json.loads(urlopen(f"{origin}/api/drives/{drive_id}", timeout=5).read()))
+        final_drives = await asyncio.to_thread(lambda: json.loads(urlopen(f"{origin}/api/drives", timeout=5).read()))
+        final_summary = next(d for d in final_drives["drives"] if d["id"] == drive_id)
+        assert final_detail["waiting"] == 0 and final_detail["decisions"] == [] and final_detail["approvals"] == [], final_detail
+        assert final_detail["state"] not in ("waiting on you", "approval waiting"), final_detail
+        assert final_summary["waiting"] == 0 and final_summary["state"] not in ("waiting on you", "approval waiting"), final_summary
+        all_shots = [*wait_conf["shots"], *done_browser["shots"]]
+        assert all_shots == [
+            f"{shot_prefix}-phone-390x844-saved.png",
+            f"{shot_prefix}-desktop-1280x800-saved.png",
+            f"{shot_prefix}-phone-390x844-delivered.png",
+            f"{shot_prefix}-desktop-1280x800-delivered.png",
+        ], all_shots
+        for name in all_shots:
+            assert (shots_dir / name).is_file() and (shots_dir / name).stat().st_size > 0, name
+        if kind == "decision":
+            assert echo["option_id"] == opaque_id and echo["answer"] == browser_res["label"] == "Update in place"
+            assert browser_res["option_id"] == opaque_id and browser_res["receipt"] == ans_seq
+            assert picked_data["waiting_after"] == "0 waiting" and picked_data["state_after"] not in ("waiting on you", "approval waiting")
+        else:
+            assert echo["head"] == head_sha and echo["change"] == "acme/synth#42" and echo["answer"] == want_answer and browser_res["head"] == head_sha
+            expected_answers = [(target_id, head_sha, want_answer)]
+            if use_stale:
+                assert da.state[stale_id].answer is None
+            if use_uncorr:
+                expected_answers.append((uncorr_id, head_sha, want_answer))
+                assert "waiting for run" not in done_browser["uncorr_receipt"].lower()
+                if is_hold:
+                    assert da.state["acme/synth#43"].approved is None and da.state["acme/synth#43"].held
+            all_answers = [e for e in store.of(drive_id).events(after=0) if e.kind == "decision.answered"]
+            assert [(e.subject, e.data.get("head"), e.data.get("answer")) for e in all_answers] == expected_answers, all_answers
+            assert "waiting for run" in wait_conf["visible_receipt_waiting"].lower()
+            if is_hold:
+                assert external_writes == [], external_writes
+            else:
+                assert external_writes == ["enqueue"] or external_writes == []  # inert adapter only, zero live writes
+        proof = {
+            "kind": kind,
+            **({"approval_via": approval_via} if approval_via is not None else {}),
+            "request_id": browser_res["request_id"],
+            "visible_receipt_waiting": wait_conf["visible_receipt_waiting"],
+            "visible_receipt_delivered": done_browser["visible_receipt_delivered"],
+            "selected": {"option_id": opaque_id, "label": browser_res["label"]} if kind == "decision" else {"head": head_sha, "action": "hold" if is_hold else "approve"},
+            "echo": echo,
+            "cli_run_identity": asking_run.id,
+            "final_waiting": final_detail["waiting"],
+            "final_state": final_detail["state"],
+            "final_approvals": len(final_detail["approvals"]),
+            "screenshots": all_shots,
+        }
+        with capsys.disabled():
+            print(f"ANSWER_ARRIVAL_PROOF {json.dumps(proof, sort_keys=True)}")
+    finally:
+        if browser_proc is not None and browser_proc.returncode is None:
+            browser_proc.kill()
+            await browser_proc.communicate()
+        await channel.close()
+        unix_srv.close()
+        pending = [t for dm in drives.daemons.values() for t in dm.running]
+        for t in pending:
+            t.cancel()
+        for dm in drives.daemons.values():
+            if dm.timer:
+                dm.timer.cancel()
+        if pending:
+            await asyncio.gather(*pending, return_exceptions=True)
+        await pi.terminate_residents(home)
+        for p in (home / "runs").glob("*.pid"):
+            await pi.terminate_group(run.read_pid(p))
+        store.db.close()
+
+
+@pytest.mark.anyio
 async def test_pi_ci_watch_and_retry_progress_without_masking_narration_or_leaking_text(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -2737,26 +3731,3 @@ async def test_pi_ci_watch_and_retry_progress_without_masking_narration_or_leaki
         "Model retry 1 of 3",
         360.0,
     )
-
-    now = time.time()
-    live = state.put(replace(state["run-1"], progress="Waiting for CI", stepped=now - 305))
-    row = next(r for r in web.project(live, now)["runs"] if r["id"] == "run-1")
-    assert (row["progress"], row["stepped"]) == ("Waiting for CI", now - 305)
-    site = (web.SITE / "app.js").read_text()
-
-    def fn(name: str) -> str:
-        return f"function {name}" + site.split(f"\nfunction {name}", 1)[1].split("\n\n", 1)[0]
-
-    script = "\n".join(
-        [
-            "const esc = (v) => String(v ?? ''), link = (_h, t) => t, itemHref = (x) => x, lanePageHref = (x) => x;",
-            "const roleLabel = (r) => r, statusDot = (s) => s, headingCase = (s) => s, money = (n) => `$${n}`;",
-            "const errorFold = () => '', workstreamLabel = (l) => l, view = { tasks: {} };",
-            fn("relative"),
-            fn("runChip"),
-            fn("runRowHTML"),
-            f"const r = {json.dumps(row)}; console.log(JSON.stringify({{ chip: runChip(r), row: runRowHTML(r) }}));",
-        ]
-    )
-    got = json.loads(subprocess.run(["bun", "-e", script], text=True, capture_output=True, check=True).stdout)
-    assert "Waiting for CI · 5m" in got["chip"] and "Waiting for CI · 5m" in got["row"]

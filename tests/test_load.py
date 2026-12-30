@@ -11,12 +11,17 @@ from tests import load
 
 
 @pytest.mark.anyio
-async def test_socket_load_baseline(tmp_path: Path, cli_daemon: Any) -> None:
+async def test_socket_load_baseline(tmp_path: Path, cli_daemon: Any, monkeypatch: pytest.MonkeyPatch) -> None:
     served, ccu = cli_daemon
+    monkeypatch.setenv("CCU_DRIVE", "lane-a")
     one = load.schedule(1, seed=7)
     assert one == load.schedule(1, seed=7) and len(one) == 124
     assert [sum(r["kind"] == "ruling" for r in load.schedule(f, seed=7)) for f in (1, 10, 100)] == [62, 620, 6200]
-    requests = [*one, {"kind": "decision.answered", "subject": "dec-1", "data": {"answer": "x"}}, "{not json"]
+    requests = [
+        *({**r, "drive": "lane-a"} for r in one),
+        {"drive": "lane-a", "kind": "decision.answered", "subject": "dec-1", "data": {"answer": "x"}},
+        "{not json",
+    ]
 
     loop = asyncio.get_running_loop()
     prev = loop.get_exception_handler()

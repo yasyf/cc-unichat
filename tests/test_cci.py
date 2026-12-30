@@ -494,34 +494,37 @@ def test_ccu_up_and_new_lanes_declare_every_lane_the_daemon_reads() -> None:
     assert story("lane.configured", "lane-z", channel="C1") == []
     assert story("lane.configured", "lane-a", channel="C2") == []
     assert story("cci.start", "cci:ccu") == [Effect("cci.follow", {"drive": "ccu", "attempt": 1})]
-    assert story("cci.up", "cci:ccu", attempt=1) == [Effect("cci.reads", {"lanes": ["lane-a", "lane-z"]})]
+    assert story("cci.up", "cci:ccu", attempt=1) == [Effect("cci.reads", {"lanes": ["lane-a@ccu", "lane-z@ccu"]})]
 
     assert story("lane.configured", "lane-a", model="fable") == []
     assert story("lane.configured", "lane-m", channel="C3") == [
-        Effect("cci.reads", {"lanes": ["lane-a", "lane-m", "lane-z"]})
+        Effect("cci.reads", {"lanes": ["lane-a@ccu", "lane-m@ccu", "lane-z@ccu"]})
     ]
 
     asked = story("lane.asked", "lane-b", text="check")
     assert [e for e in asked if e.kind == "cci.reads"] == [
-        Effect("cci.reads", {"lanes": ["lane-a", "lane-b", "lane-m", "lane-z"]})
+        Effect("cci.reads", {"lanes": ["lane-a@ccu", "lane-b@ccu", "lane-m@ccu", "lane-z@ccu"]})
     ]
 
     said = story("owner.said", "C1/1.0", text="route me", channel="C1")
     assert [e for e in said if e.kind == "cci.reads"] == []
     routed = story("judge.answered", f"ask-{story.state.seq}", question="route", lane="lane-c", channel="C1")
     assert [e for e in routed if e.kind == "cci.reads"] == [
-        Effect("cci.reads", {"lanes": ["lane-a", "lane-b", "lane-c", "lane-m", "lane-z"]})
+        Effect("cci.reads", {"lanes": ["lane-a@ccu", "lane-b@ccu", "lane-c@ccu", "lane-m@ccu", "lane-z@ccu"]})
     ]
 
     story("owner.said", "C1/2.0", text="timeout me", channel="C1")
     ask_id = f"ask-{story.state.seq}"
     fired = story("deadline.fired", ask_id, deadline=story.state[ask_id].wait.deadline)
     assert [e for e in fired if e.kind == "cci.reads"] == [
-        Effect("cci.reads", {"lanes": ["lane-a", "lane-b", "lane-c", "lane-m", "lane-main", "lane-z"]})
+        Effect(
+            "cci.reads",
+            {"lanes": ["lane-a@ccu", "lane-b@ccu", "lane-c@ccu", "lane-m@ccu", "lane-main@ccu", "lane-z@ccu"]},
+        )
     ]
 
     budgeted = story("budget.configured", BUDGET, **DEFAULT)
-    expected = ["lane-a", "lane-b", "lane-c", "lane-m", "lane-main", "lane-meta", "lane-z"]
+    expected = ["lane-a@ccu", "lane-b@ccu", "lane-c@ccu", "lane-m@ccu", "lane-main@ccu", "lane-meta@ccu", "lane-z@ccu"]
     assert budgeted == [Effect("cci.reads", {"lanes": expected})]
 
     assert story("cci.read", "cci:ccu") == []
@@ -536,7 +539,7 @@ def test_ccu_up_and_new_lanes_declare_every_lane_the_daemon_reads() -> None:
     assert story("lane.configured", "lane-d", channel="C4") == []
     story.at = 6.0
     assert story("deadline.fired", "cci:ccu", deadline=6.0) == [Effect("cci.follow", {"drive": "ccu", "attempt": 2})]
-    reconnected = ["lane-a", "lane-b", "lane-c", "lane-d", "lane-m", "lane-main", "lane-meta", "lane-z"]
+    reconnected = sorted([*expected, "lane-d@ccu"])
     assert story("cci.up", "cci:ccu", attempt=2) == [Effect("cci.reads", {"lanes": reconnected})]
     assert story.state.defects == {}
 
@@ -557,9 +560,10 @@ async def test_cci_reads_executor_announces_each_lane_or_clears_tags_and_raises_
     pid = str(os.getpid())
     head = ("env", f"CCI_SESSION_ID={cci.SESSION}", "cci", "announce", "--role", "daemon", "--pid", pid)
 
-    outcome = await cci.reads("1.0", Effect("cci.reads", {"lanes": ["lane-a", "lane-meta"]}), Story().state)
+    boxes = ["lane-a@ccu", "lane-a@ccu-ask-1", "lane-meta@ccu"]
+    outcome = await cci.reads("1.0", Effect("cci.reads", {"lanes": boxes}), Story().state)
     assert outcome == ("cci.read", "cci:ccu", {})
-    assert calls[-1] == (*head, "--tag=reads:lane-a@ccu", "--tag=reads:lane-meta@ccu")
+    assert calls[-1] == (*head, "--tag=reads:lane-a@ccu", "--tag=reads:lane-a@ccu-ask-1", "--tag=reads:lane-meta@ccu")
     assert os.environ.get("CCI_SESSION_ID") == before_env
 
     outcome = await cci.reads("2.0", Effect("cci.reads", {"lanes": []}), Story().state)
@@ -568,8 +572,587 @@ async def test_cci_reads_executor_announces_each_lane_or_clears_tags_and_raises_
 
     reply = (1, "daemon unreachable\n")
     with pytest.raises(RuntimeError, match="cci announce: daemon unreachable"):
-        await cci.reads("3.0", Effect("cci.reads", {"lanes": ["lane-a"]}), Story().state)
+        await cci.reads("3.0", Effect("cci.reads", {"lanes": ["lane-a@ccu"]}), Story().state)
 
     reply = (2, "")
     with pytest.raises(RuntimeError, match="cci announce: exited 2"):
         await cci.reads("4.0", Effect("cci.reads", {"lanes": []}), Story().state)
+
+
+@pytest.mark.anyio
+async def test_mail_and_provider_streams_share_durable_cursor_across_restarts(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from cc_unichat import log as log_mod
+    from cc_unichat.changes import Change
+    from cc_unichat.daemon import Drives
+    from cc_unichat.model import OWNER, Lane, Task
+
+    pr8 = "o/r#8"
+    monkeypatch.setitem(REPOS, "o/r", Repo("o/r", {"follow": ["github", "trunk"], "context": "ctx"}))
+    monkeypatch.setattr(cci, "drives", lambda: {"ccu", "github", "trunk"})
+
+    # Synthetic cc-inbox 0.63.9 SSE server: ONE inbox-wide monotonic sequence and inbox-wide X-CCI-Head.
+    records: list[dict[str, object]] = [
+        {"drive": "ccu-ask-old", "seq": 50, "kind": "note", "lane": "operator", "text": "old-own-50", "to": ["lane-old@ccu-ask-old"]},
+        {"drive": "ccu", "seq": 100, "kind": "note", "lane": "operator", "text": "old-backlog-100", "to": ["lane-old@ccu"]},
+        {"drive": "ccu", "seq": 200, "kind": "note", "lane": "operator", "text": "precreate-200", "to": ["lane-new@ccu"]},
+        record("pull_request", "merged", {"base": "main", "branch": "fix"}) | {"id": "gh-stale-300", "seq": 300},
+        {"drive": "trunk", "seq": 400, "refs": {"prs": [pr8]}, "text": f"{pr8} stale ejection"},
+    ]
+    reqs: list[tuple[str, str | None]] = []
+    waiters: list[asyncio.Event] = []
+    stop_srv = asyncio.Event()
+    exposed_anchor: list[tuple[int, bool]] = []
+    hold_fresh = asyncio.Event()
+    holding_fresh = [True]
+
+    def push_rec(rec: dict[str, object]) -> None:
+        assert not records or int(rec["seq"]) > int(records[-1]["seq"]), (rec["seq"], records[-1]["seq"])
+        records.append(rec)
+        for ev in list(waiters):
+            ev.set()
+
+    async def handle_cci(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        wake = asyncio.Event()
+        waiters.append(wake)
+        try:
+            line = (await reader.readuntil(b"\r\n\r\n")).split(b"\r\n", 1)[0].decode()
+            params = dict(p.split("=", 1) for p in line.split(" ", 2)[1].partition("?")[2].split("&") if "=" in p)
+            drv, since_raw = params["drive"], params.get("since")
+            if holding_fresh[0] and drv.startswith("ccu-ask-") and drv != "ccu-ask-old":
+                hold_fresh.set()
+                await stop_srv.wait()
+                return
+            head = max((int(r["seq"]) for r in records), default=0)
+            after = int(since_raw) if since_raw is not None and since_raw.isdigit() else head
+            reqs.append((drv, since_raw))
+            writer.write(f"HTTP/1.0 200 OK\r\nContent-Type: text/event-stream\r\nX-CCI-Head: {head}\r\n\r\n".encode())
+            await writer.drain()
+            idx = 0
+            while not stop_srv.is_set():
+                wake.clear()
+                while idx < len(records):
+                    rec = records[idx]
+                    idx += 1
+                    if rec["drive"] == drv and int(rec["seq"]) > after:
+                        writer.write(f"data: {json.dumps(rec)}\n".encode())
+                        await writer.drain()
+                wt, st = asyncio.create_task(wake.wait()), asyncio.create_task(stop_srv.wait())
+                _, pend = await asyncio.wait({wt, st}, return_when=asyncio.FIRST_COMPLETED)
+                for p in pend:
+                    p.cancel()
+        except (ConnectionError, asyncio.IncompleteReadError):
+            pass
+        finally:
+            waiters.remove(wake)
+            writer.close()
+
+    async def wait_for(pred: object, timeout: float = 5.0) -> None:
+        end = asyncio.get_running_loop().time() + timeout
+        while not pred():  # type: ignore[operator]
+            assert asyncio.get_running_loop().time() < end
+            await asyncio.sleep(0.01)
+
+    db_path = tmp_path / "drives.db"
+    st0 = log_mod.DriveLog(db_path)
+    st0.persist(
+        "ask-old",
+        State(),
+        State(seq=10).put(
+            Lane(id="lane-old", wait=OWNER, channel="C1", context="o/r:ctx"),
+            Ask(id="ask-old", wait=OWNER, words="Existing drive", source="C1/1", lane="lane-old", mail="ccu-ask-old"),
+            Change(id=PR, wait=OWNER, repo="o/r", number=7, ask="ask-old", lane="lane-old", head=H2, active=1.0, read=H2),
+            Change(id=pr8, wait=OWNER, repo="o/r", number=8, ask="ask-old", lane="lane-old", head=H1, active=1.0, read=H1, queued=H1),
+            intake.Follower(id="cci:ccu", wait=None, attempt=1, cursor=100),
+            intake.Follower(id="cci:github", wait=None, attempt=1, cursor=0),
+            intake.Follower(id="cci:trunk", wait=None, attempt=1, cursor=0),
+        ),
+        {},
+        full=True,
+    )
+    for drv in ("ccu", "github", "trunk"):
+        st0.db.execute("insert into outbox values('ask-old', ?, 'cci.follow', ?)", (f"old:cci:{drv}", json.dumps({"drive": drv, "attempt": 1})))
+    st0.db.close()
+
+    srv = await asyncio.start_server(handle_cci, "127.0.0.1", 0)
+    monkeypatch.setattr(cci, "ADDRESS", ("127.0.0.1", srv.sockets[0].getsockname()[1]))
+
+    async def open_drives() -> tuple[log_mod.DriveLog, Drives]:
+        store = log_mod.DriveLog(db_path)
+
+        async def noop(*_: object) -> None:
+            return None
+
+        async def fake_reads(_id: str, eff: Effect, st: State) -> tuple[str, str, dict[str, object]]:
+            if any(b.startswith("lane-new@") for b in eff.data["lanes"]):
+                fl = st.subjects.get("cci:ccu")
+                assert isinstance(fl, intake.Follower)
+                exposed_anchor.append((fl.cursor, fl.anchored))
+            return "cci.read", "cci:ccu", {}
+
+        execs = dict.fromkeys(
+            ("hear", "publish", "judge", "title", "react", "run.start", "subscribe", "change.read", "context.read", "withdraw"),
+            noop,
+        ) | {"cci.reads": fake_reads}
+        dr = Drives(store, execs, budget_config=DEFAULT | {"scoped": True})
+        execs["cci.follow"] = cci.follower(dr)
+        dr.started()
+        dr.resume()
+        return store, dr
+
+    async def close_drives(store: log_mod.DriveLog, dr: Drives) -> None:
+        tasks = [*(t for dm in dr.daemons.values() for t in dm.running), *dr.tasks]
+        for t in tasks:
+            t.cancel()
+        if tasks:
+            await asyncio.gather(*tasks, return_exceptions=True)
+        for dm in dr.daemons.values():
+            if dm.timer is not None:
+                dm.timer.cancel()
+        store.db.close()
+
+    def texts(dr: Drives, drive: str) -> list[str]:
+        return [str(e.data["text"]) for e in dr.store.events(drive) if e.kind == "cci.record" and "text" in e.data]
+
+    def kinds(dr: Drives, drive: str, kind: str) -> list[object]:
+        return [e for e in dr.store.events(drive) if e.kind == kind]
+
+    try:
+        # 1. Existing zero-position mailbox (ask-old) anchors at inbox-wide X-CCI-Head=400 (NO since=0, NO old-own-50 replay);
+        #    fresh drive.started own mailbox (lane-new) persists mail_anchored=True across restart before first connect!
+        s0, d0 = await open_drives()
+        try:
+            assert "refused" not in d0.answer({"kind": "lane.configured", "subject": "lane-new", "data": {"channel": "C2"}})
+            ask_new = d0.answer(
+                {
+                    "kind": "drive.started",
+                    "subject": "lane-new",
+                    "data": {"drive": {"deliverable": "Ship first mail", "items": [{"id": "w1", "worker": "builder", "brief": "go"}]}},
+                }
+            )["ask"]
+            own_mail = f"ccu-{ask_new}"
+            await wait_for(
+                lambda: all(
+                    (f := d0.daemons["ask-old"].state.subjects.get(sid)) is not None and f.up is not None
+                    for sid in ("cci:ccu", "cci:ccu-ask-old", "cci:github", "cci:trunk")
+                )
+                and (fn := d0.daemons["lane-new"].state.subjects.get("cci:ccu")) is not None
+                and fn.up is not None
+                and (fo := d0.daemons["lane-new"].state.subjects.get(f"cci:{own_mail}")) is not None
+                and fo.up is None
+                and hold_fresh.is_set()
+                and bool(exposed_anchor)
+            )
+            assert exposed_anchor[0] == (400, True)
+            assert ("ccu-ask-old", None) in reqs and ("ccu", "100") in reqs and ("ccu", None) in reqs
+            assert d0.daemons["ask-old"].state["cci:ccu-ask-old"].cursor == 400 and d0.daemons["ask-old"].state["ask-old"].mail_cursor == 400
+            assert d0.daemons["ask-old"].state["ask-old"].mail_anchored is False
+            assert d0.daemons["ask-old"].state["cci:github"].cursor == 400 and d0.daemons["ask-old"].state["cci:trunk"].cursor == 400
+            assert d0.daemons["ask-old"].state[PR].status == "open" and d0.daemons["ask-old"].state[pr8].queued == H1
+            assert d0.daemons["lane-new"].state[ask_new].mail_anchored is True and d0.daemons["lane-new"].state[f"cci:{own_mail}"].anchored is True
+            assert d0.daemons["lane-new"].state["cci:ccu"].cursor == 400
+            assert texts(d0, "lane-new") == [] and texts(d0, "ask-old") == []
+            assert kinds(d0, "ask-old", "github") == [] and kinds(d0, "ask-old", "change.landing") == []
+        finally:
+            await close_drives(s0, d0)
+
+        # Pre-connect first mail arrives at seq=401 BEFORE own_mail ever connected (inbox-wide head is now 401!).
+        holding_fresh[0] = False
+        push_rec({"drive": own_mail, "seq": 401, "kind": "note", "lane": "operator", "text": "preconnect-first-401", "to": [f"lane-new@{own_mail}"]})
+        reqs.clear()
+        s1, d1 = await open_drives()
+        try:
+            await wait_for(
+                lambda: d1.daemons["lane-new"].state[f"cci:{own_mail}"].cursor == 401
+                and all(
+                    (f := d1.daemons["lane-new"].state.subjects.get(sid)) is not None and f.up is not None
+                    for sid in ("cci:ccu", f"cci:{own_mail}", "cci:github", "cci:trunk")
+                )
+                and all(
+                    (f := d1.daemons["ask-old"].state.subjects.get(sid)) is not None and f.up is not None
+                    for sid in ("cci:ccu", "cci:ccu-ask-old", "cci:github", "cci:trunk")
+                )
+            )
+            # Provably fresh own mailbox used since=0 through restart; existing ask-old used since=400!
+            assert (own_mail, "0") in reqs and ("ccu-ask-old", "400") in reqs
+            assert texts(d1, "lane-new") == ["preconnect-first-401"]
+
+            # No unrelated saves: inherently ignored topics + unrelated GitHub PR + unrelated Trunk PR write ZERO events on either drive.
+            new_ev_before = len(d1.store.events("lane-new"))
+            old_ev_before = len(d1.store.events("ask-old"))
+            push_rec({"drive": "github", "id": "gh-ign-405", "seq": 405, "topic": "issue_comment", "fields": {"attrs": {}, "outcome": "created", "commit": H1}, "refs": {"prs": [PR]}})
+            push_rec({"drive": "github", "id": "gh-chk-406", "seq": 406, "topic": "check", "fields": {"attrs": {"check": "ci"}, "outcome": "completed", "commit": H2}, "refs": {"prs": [PR]}})
+            push_rec(record("pull_request", "merged", {"base": "main", "branch": "other"}, prs=["other/repo#99"]) | {"id": "gh-other-407", "seq": 407})
+            push_rec({"drive": "trunk", "seq": 408, "refs": {"prs": ["o/r#99"]}, "text": "unrelated pr ejection"})
+            # Actionable GitHub review on ask-old PR (seq=410) + matched-unqueued Trunk ejection on ask-old PR (seq=411).
+            push_rec(record("review", "changes_requested", {"reviewer": "bot"}) | {"id": "gh-rev-410", "seq": 410})
+            push_rec({"drive": "trunk", "seq": 411, "refs": {"prs": [PR]}, "text": f"{PR} unqueued ejection"})
+            await wait_for(
+                lambda: d1.daemons["ask-old"].state["cci:github"].cursor == 410
+                and d1.daemons["ask-old"].state["cci:trunk"].cursor == 411
+            )
+            # Zero events written on lane-new for any of 405..411; ask-old wrote ONLY github(410) + matched-unqueued trunk(411).
+            assert len(d1.store.events("lane-new")) == new_ev_before
+            assert len(d1.store.events("ask-old")) == old_ev_before + 2
+            assert len(kinds(d1, "ask-old", "github")) == 1
+            assert not [e for e in kinds(d1, "ask-old", "cci.record") if e.subject == "cci:github"]
+            assert [e.data["seq"] for e in kinds(d1, "ask-old", "cci.record") if e.subject == "cci:trunk"] == [411]
+            # Queue PR at a new head H2 before restart: seq=411 must NOT replay and falsely eject PR@H2 on restart #1.
+            old_dm = d1.daemons["ask-old"]
+            st_q = old_dm.state.put(replace(old_dm.state[PR], queued=H2))
+            s1.of("ask-old").persist(old_dm.state, st_q, {})
+            old_dm.state = st_q
+        finally:
+            await close_drives(s1, d1)
+
+        # 2. Downtime records (one monotonic sequence): mail + multi-event GitHub merge + Trunk ejection.
+        push_rec({"drive": "ccu", "seq": 420, "kind": "note", "lane": "operator", "text": "shared-first-420", "to": ["lane-new@ccu"]})
+        push_rec({"drive": own_mail, "seq": 421, "kind": "report", "lane": "lane-new", "text": "own-op-421", "to": [f"operator@{own_mail}"]})
+        push_rec({"drive": "ccu-ask-old", "seq": 422, "kind": "note", "lane": "operator", "text": "old-own-422", "to": ["lane-old@ccu-ask-old"]})
+        push_rec(record("pull_request", "merged", {"base": "main", "branch": "fix"}) | {"id": "gh-merge-423", "seq": 423})
+        push_rec({"drive": "trunk", "seq": 424, "refs": {"prs": [pr8]}, "text": f"{pr8} downtime ejection"})
+
+        # 3. Restart #1: all streams resume from saved cursors -> every missed downtime event delivered once.
+        reqs.clear()
+        s2, d2 = await open_drives()
+        try:
+            await wait_for(
+                lambda: d2.daemons["lane-new"].state["cci:ccu"].cursor == 420
+                and d2.daemons["lane-new"].state[f"cci:{own_mail}"].cursor == 421
+                and d2.daemons["ask-old"].state["cci:ccu-ask-old"].cursor == 422
+                and d2.daemons["ask-old"].state["cci:github"].cursor == 423
+                and d2.daemons["ask-old"].state["cci:trunk"].cursor == 424
+            )
+            assert {("ccu", "400"), (own_mail, "401"), ("ccu-ask-old", "400"), ("github", "410"), ("trunk", "411")} <= set(reqs)
+            assert sorted(texts(d2, "lane-new")) == ["own-op-421", "preconnect-first-401", "shared-first-420"]
+            assert d2.daemons["lane-new"].state[ask_new].mail_cursor == 421
+            assert any(t.role == "operator" and "own-op-421" in t.brief for t in d2.daemons["lane-new"].state.of(Task))
+            assert texts(d2, "ask-old") == ["old-own-422"]
+            assert d2.daemons["ask-old"].state[PR].status == "merged"
+            assert len(kinds(d2, "ask-old", "github")) == 2 and len(kinds(d2, "ask-old", "context.merged")) == 1
+            assert [e.subject for e in kinds(d2, "ask-old", "change.landing")] == [pr8]
+            assert not [e for e in kinds(d2, "ask-old", "cci.record") if e.subject == "cci:github"]
+            assert [e.data["seq"] for e in kinds(d2, "ask-old", "cci.record") if e.subject == "cci:trunk"] == [411]
+        finally:
+            await close_drives(s2, d2)
+
+        # 4. Restart #2: zero duplicates and no stale merge/ejection replay; new mail delivered once.
+        reqs.clear()
+        s3, d3 = await open_drives()
+        try:
+            push_rec({"drive": "ccu", "seq": 430, "kind": "note", "lane": "operator", "text": "shared-after-430", "to": ["lane-new@ccu"]})
+            await wait_for(
+                lambda: d3.daemons["lane-new"].state["cci:ccu"].cursor == 430
+                and d3.daemons["ask-old"].state["cci:github"].up is not None
+                and d3.daemons["ask-old"].state["cci:trunk"].up is not None
+            )
+            assert {("ccu", "420"), (own_mail, "421"), ("ccu-ask-old", "422"), ("github", "423"), ("trunk", "424")} <= set(reqs)
+            assert sorted(texts(d3, "lane-new")) == ["own-op-421", "preconnect-first-401", "shared-after-430", "shared-first-420"]
+            assert len(kinds(d3, "ask-old", "github")) == 2 and len(kinds(d3, "ask-old", "context.merged")) == 1
+            assert [e.subject for e in kinds(d3, "ask-old", "change.landing")] == [pr8]
+        finally:
+            await close_drives(s3, d3)
+    finally:
+        stop_srv.set()
+        for ev in list(waiters):
+            ev.set()
+        srv.close()
+        await srv.wait_closed()
+
+
+@pytest.mark.anyio
+async def test_closed_drive_reopens_on_addressed_mail_and_owned_slack_reply_preserving_isolation_stops_holds_and_paused(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from dataclasses import replace
+    from urllib.parse import parse_qs, urlsplit
+
+    from cc_unichat import hosts, log
+    from cc_unichat.daemon import Drives
+    from cc_unichat.hosts import HOLD_BOX, META
+    from cc_unichat.intake import Follower
+    from cc_unichat.model import Ask, Hold, Lane, State, Task, Wait
+    from cc_unichat.spend import BUDGET, DEFAULT
+
+    records: list[dict[str, Any]] = []
+    head_ref, waiters, stop_srv = [500], set[asyncio.Event](), asyncio.Event()
+
+    def push_rec(rec: dict[str, Any]) -> None:
+        records.append(rec)
+        head_ref[0] = max(head_ref[0], int(rec["seq"]))
+        for ev in list(waiters):
+            ev.set()
+
+    async def handle_cci(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        ev = asyncio.Event()
+        waiters.add(ev)
+        try:
+            req_line = (await reader.readline()).decode().strip()
+            while (line := await reader.readline()) and line != b"\r\n":
+                pass
+            qs = parse_qs(urlsplit(req_line.split(" ", 2)[1]).query)
+            drv = qs.get("drive", [""])[0]
+            since = int(qs["since"][0]) if "since" in qs else None
+            head = head_ref[0]
+            writer.write(f"HTTP/1.0 200 OK\r\nContent-Type: text/event-stream\r\nX-CCI-Head: {head}\r\n\r\n".encode())
+            await writer.drain()
+            sent = since if since is not None else head
+            while not stop_srv.is_set():
+                for rec in list(records):
+                    if rec["drive"] == drv and int(rec["seq"]) > sent:
+                        writer.write(f"data: {json.dumps(rec)}\n\n".encode())
+                        await writer.drain()
+                        sent = int(rec["seq"])
+                ev.clear()
+                done, _ = await asyncio.wait(
+                    [asyncio.create_task(ev.wait()), asyncio.create_task(stop_srv.wait())],
+                    return_when=asyncio.FIRST_COMPLETED,
+                )
+                for t in done:
+                    t.result()
+        except (ConnectionError, asyncio.CancelledError):
+            pass
+        finally:
+            waiters.discard(ev)
+            writer.close()
+
+    srv = await asyncio.start_server(handle_cci, "127.0.0.1", 0)
+    monkeypatch.setattr(cci, "ADDRESS", ("127.0.0.1", srv.sockets[0].getsockname()[1]))
+    monkeypatch.setattr(cci, "drives", lambda: {"ccu"})
+
+    db_path, at = tmp_path / "reopen.db", 1_700_050_000.0
+    fin_src = "https://acme.slack.com/archives/C_FIN/p1700000000000100"
+    stop_src = "https://acme.slack.com/archives/C_STOP/p1700000000000200"
+    paused_src = "https://acme.slack.com/archives/C_PAUSED/p1700000000000300"
+
+    st0 = log.DriveLog(db_path)
+    try:
+        # 1. Finished lane-meta drive (root already closed, retains prior task history).
+        meta_st = State().put(
+            Lane(id=META, wait=None, channel="C_META"),
+            Ask(id="ask-meta-1", wait=None, words="Live ccu fixes", source="C_META/1", lane=META, mail="ccu-ask-meta-1", operator="operator", mail_cursor=500),
+            Task(id="task-hist-1", wait=None, ask="ask-meta-1", lane=META, brief="Past fix", outcome="ok"),
+            Follower(id="cci:ccu", wait=None, attempt=1, up=at - 10.0, cursor=500, anchored=True),
+            Follower(id="cci:ccu-ask-meta-1", wait=None, attempt=1, up=at - 10.0, cursor=500, anchored=True),
+        )
+        # 2. Finished sibling drive for owned Slack reply + isolation.
+        fin_st = State().put(
+            Lane(id="lane-fin", wait=None, channel="C_FIN"),
+            Ask(id="ask-fin", wait=None, words="Finished drive", source=fin_src, lane="lane-fin", mail="ccu-ask-fin", operator="operator", mail_cursor=500),
+            Task(id="task-fin-hist", wait=None, ask="ask-fin", lane="lane-fin", brief="Old work", outcome="ok"),
+            Follower(id="cci:ccu", wait=None, attempt=1, up=at - 10.0, cursor=500, anchored=True),
+            Follower(id="cci:ccu-ask-fin", wait=None, attempt=1, up=at - 10.0, cursor=500, anchored=True),
+        )
+        # 3. Explicitly stopped drive (must stay silent on mail & Slack reply).
+        stop_st = State().put(
+            Lane(id="lane-stop", wait=None, channel="C_STOP", stopped="owner stopped"),
+            Ask(id="ask-stop", wait=None, words="Stopped drive", source=stop_src, lane="lane-stop", mail="ccu-ask-stop", operator="operator", stopped="owner stopped", mail_cursor=500),
+            Follower(id="cci:ccu", wait=None, attempt=1, up=at - 10.0, cursor=500, anchored=True),
+        )
+        # 4. Paused drive (zero starts on mail, Slack reply, and restart).
+        paused_st = State().put(
+            Lane(id="lane-paused", wait=None, channel="C_PAUSED", paused="holding"),
+            Ask(id="ask-paused", wait=None, words="Paused drive", source=paused_src, lane="lane-paused", mail="ccu-ask-paused", operator="operator", mail_cursor=500),
+            Follower(id="cci:ccu", wait=None, attempt=1, up=at - 10.0, cursor=500, anchored=True),
+        )
+        # 5. Finished drive with active HOLD_BOX + held remote task (reopen preserves active Hold, zero blocked builder starts).
+        hold_st = State().put(
+            Lane(id="lane-hold", wait=None, channel="C_HOLD"),
+            Ask(id="ask-hold", wait=None, words="Held drive", source="C_HOLD/1", lane="lane-hold", mail="ccu-ask-hold", operator="operator", mail_cursor=500),
+            Task(id="task-held-box", wait=Wait(until=frozenset({HOLD_BOX})), ask="ask-hold", lane="lane-hold", brief="Held remote work", role="builder"),
+            Hold(id=HOLD_BOX, wait=Wait(deadline=at + 3600.0), why="box outage"),
+            Follower(id="cci:ccu", wait=None, attempt=1, up=at - 10.0, cursor=500, anchored=True),
+            Follower(id="cci:ccu-ask-hold", wait=None, attempt=1, up=at - 10.0, cursor=500, anchored=True),
+        )
+        for did, st in (("ask-meta-1", meta_st), ("ask-fin", fin_st), ("ask-stop", stop_st), ("ask-paused", paused_st), ("ask-hold", hold_st)):
+            if did == "ask-paused":
+                st_unpaused = st.put(replace(st["lane-paused"], paused=None))
+                st0.of(did).persist(State(), st_unpaused, {}, full=True)
+                st_b, _ = st0.of(did).append(st0.load(did), at, "budget.configured", BUDGET, DEFAULT | {"scoped": True})
+                st0.of(did).persist(st_b, st_b.put(replace(st_b["lane-paused"], paused="holding")), {})
+            else:
+                st0.of(did).persist(State(), st, {}, full=True)
+                st0.of(did).append(st0.load(did), at, "budget.configured", BUDGET, DEFAULT | {"scoped": True})
+            for sid in sorted(s for s in st.subjects if s.startswith("cci:")):
+                drv = sid.removeprefix("cci:")
+                st0.db.execute("insert into outbox values(?, ?, 'cci.follow', ?)", (did, f"init:{did}:{sid}", json.dumps({"drive": drv, "attempt": 1})))
+    finally:
+        st0.db.close()
+
+    started: list[tuple[str, str, str]] = []
+    judged: list[tuple[str, dict[str, Any]]] = []
+
+    async def fake_start(_oid: str, effect: Effect, _state: State) -> None:
+        started.append((hosts.DRIVE.get(), effect.data["role"], effect.data["lane"]))
+        return None
+
+    async def fake_judge(_oid: str, effect: Effect, _state: State) -> None:
+        judged.append((hosts.DRIVE.get(), dict(effect.data)))
+        return None
+
+    async def fake_noop(_oid: str, _effect: Effect, _state: State) -> None:
+        return None
+
+    async def wait_for(pred: Callable[[], bool], timeout: float = 5.0) -> None:
+        deadline = asyncio.get_running_loop().time() + timeout
+        while not pred():
+            if asyncio.get_running_loop().time() >= deadline:
+                raise AssertionError("timed out waiting for state")
+            await asyncio.sleep(0.02)
+
+    async def open_drives() -> tuple[log.DriveLog, Drives]:
+        st = log.DriveLog(db_path)
+        execs: dict[str, Any] = {"run.start": fake_start, "judge": fake_judge, "cci.reads": fake_noop, "publish": fake_noop, "react": fake_noop}
+        dr = Drives(st, execs, now=lambda: at)
+        execs["cci.follow"] = cci.follower(dr)
+        for dm in dr.daemons.values():
+            dm.ready = True
+        dr.started()
+        dr.resume()
+        return st, dr
+
+    async def close_drives(st: log.DriveLog, dr: Drives) -> None:
+        for dm in dr.daemons.values():
+            if dm.timer is not None:
+                dm.timer.cancel()
+            for t in list(dm.running):
+                t.cancel()
+            if dm.running:
+                await asyncio.gather(*dm.running, return_exceptions=True)
+        for t in list(dr.tasks):
+            t.cancel()
+        st.db.close()
+
+    try:
+        s1, d1 = await open_drives()
+        try:
+            await wait_for(
+                lambda: all(
+                    (f := d1.daemons[did].state.subjects.get(sid)) is not None and f.up is not None
+                    for did, sid in (
+                        ("ask-meta-1", "cci:ccu"),
+                        ("ask-meta-1", "cci:ccu-ask-meta-1"),
+                        ("ask-fin", "cci:ccu-ask-fin"),
+                        ("ask-hold", "cci:ccu-ask-hold"),
+                    )
+                )
+            )
+            # Stopped & paused drives have zero followers and zero starts.
+            assert "cci:ccu-ask-stop" not in d1.daemons["ask-stop"].state.subjects
+            assert "cci:ccu-ask-paused" not in d1.daemons["ask-paused"].state.subjects
+            assert started == []
+
+            # 1. Unrelated mail on cci:ccu-ask-meta-1 and cci:ccu advances cursor ONLY; does NOT reopen ask-meta-1.
+            push_rec({"drive": "ccu-ask-meta-1", "seq": 501, "kind": "note", "lane": "other", "text": "noise", "to": ["nobody@ccu-ask-meta-1"]})
+            push_rec({"drive": "ccu", "seq": 502, "kind": "note", "lane": "other", "text": "noise-ccu", "to": ["nobody@ccu"]})
+            await wait_for(
+                lambda: d1.daemons["ask-meta-1"].state["cci:ccu-ask-meta-1"].cursor == 501
+                and d1.daemons["ask-meta-1"].state["cci:ccu"].cursor == 502
+            )
+            assert not d1.daemons["ask-meta-1"].state["ask-meta-1"].open
+            assert d1.daemons["ask-meta-1"].state["ask-meta-1"].mail_cursor == 501
+            assert started == []
+
+            # 2. Addressed mail to lane-meta on cci:ccu-ask-meta-1 reopens ask-meta-1 retaining root & history; sibling stays closed.
+            push_rec({"drive": "ccu-ask-meta-1", "seq": 503, "kind": "note", "lane": "operator", "text": "wake meta", "to": [f"{META}@ccu-ask-meta-1"]})
+            await wait_for(lambda: d1.daemons["ask-meta-1"].state["ask-meta-1"].open and len(started) == 1)
+            meta_dm = d1.daemons["ask-meta-1"]
+            assert meta_dm.state["ask-meta-1"].open and meta_dm.state["ask-meta-1"].mail_cursor == 503
+            assert meta_dm.state["cci:ccu-ask-meta-1"].cursor == 503
+            assert "task-hist-1" in meta_dm.state.subjects
+            assert started[-1] == ("ask-meta-1", "owner", META)
+            assert not d1.daemons["ask-fin"].state["ask-fin"].open
+            # operator.bound now succeeds on the reopened drive.
+            assert "seq" in d1.answer({"drive": "ask-meta-1", "kind": "operator.bound", "subject": "ask-meta-1", "data": {"session": "sess-meta"}})
+
+            # Finish ask-meta-1 via real tell(--done) + run.ended, then reopen via shared cci:ccu addressed mail to lane-meta@ccu.
+            meta_run = meta_dm.state[META].run
+            assert meta_run is not None
+            meta_dm.submit("tell", meta_run, {"text": "done", "done": "ask-meta-1"})
+            meta_dm.submit("run.ended", meta_run, {"outcome": "ok"})
+            assert not meta_dm.state["ask-meta-1"].open and meta_dm.state["ask-meta-1"].operator_session is None
+            push_rec({"drive": "ccu", "seq": 504, "kind": "note", "lane": "operator", "text": "wake via ccu", "to": [f"{META}@ccu"]})
+            await wait_for(lambda: d1.daemons["ask-meta-1"].state["ask-meta-1"].open and len(started) == 2)
+            assert started[-1] == ("ask-meta-1", "owner", META) and meta_dm.state["cci:ccu"].cursor == 504
+
+            # 3. Owned Slack thread reply on finished drive ask-fin reopens root ask-fin + runs normal new-ask handling.
+            assert d1.route_event(
+                "owner.said",
+                "https://acme.slack.com/archives/C_FIN/p1700000000000505?thread_ts=1700000000.000100",
+                {"channel": "C_FIN", "thread": "1700000000.000100", "text": "follow up on finished drive", "frame": "f-fin-1"},
+            )
+            await wait_for(lambda: d1.daemons["ask-fin"].state["ask-fin"].open and len(started) == 3)
+            fin_dm = d1.daemons["ask-fin"]
+            assert fin_dm.state["ask-fin"].open and "task-fin-hist" in fin_dm.state.subjects
+            new_asks = [a for a in fin_dm.state.of(Ask) if a.id != "ask-fin"]
+            assert len(new_asks) == 1 and new_asks[0].open and new_asks[0].lane == "lane-fin" and new_asks[0].words == "follow up on finished drive"
+            assert started[-1] == ("ask-fin", "owner", "lane-fin")
+
+            # Finish ask-fin again, then send top-level owned-channel Slack message -> judge route -> reopens ask-fin.
+            fin_run = fin_dm.state["lane-fin"].run
+            assert fin_run is not None
+            fin_dm.submit("tell", fin_run, {"text": "done", "done": new_asks[0].id})
+            fin_dm.submit("tell", fin_run, {"text": "done", "done": "ask-fin"})
+            fin_dm.submit("run.ended", fin_run, {"outcome": "ok"})
+            assert not fin_dm.state["ask-fin"].open
+            assert d1.route_event(
+                "owner.said",
+                "https://acme.slack.com/archives/C_FIN/p1700000000000600",
+                {"channel": "C_FIN", "text": "new top-level ask in owned channel", "frame": "f-fin-2"},
+            )
+            await wait_for(lambda: bool(judged))
+            top_ask = judged[-1][1]["about"]
+            fin_dm.submit("judge.answered", top_ask, {"question": "route", "lane": "lane-fin", "channel": "C_FIN"})
+            await wait_for(lambda: fin_dm.state["ask-fin"].open and len(started) == 4)
+            assert fin_dm.state[top_ask].open and fin_dm.state[top_ask].lane == "lane-fin" and started[-1] == ("ask-fin", "owner", "lane-fin")
+
+            # Unowned channel still goes to unclaimed (not reopened).
+            assert not d1.route_event("owner.said", "https://acme.slack.com/archives/C_UNOWNED/p1", {"channel": "C_UNOWNED", "text": "orphan", "frame": "f-unowned"})
+
+            # 4. Stopped drive and paused drive stay silent with ZERO starts on mail and Slack reply.
+            d1.route_event("owner.said", "https://acme.slack.com/archives/C_STOP/p1?thread_ts=1700000000.000200", {"channel": "C_STOP", "thread": "1700000000.000200", "text": "wake stop", "frame": "f-stop"})
+            d1.route_event("owner.said", "https://acme.slack.com/archives/C_PAUSED/p1?thread_ts=1700000000.000300", {"channel": "C_PAUSED", "thread": "1700000000.000300", "text": "wake paused", "frame": "f-paused"})
+            d1.daemons["ask-stop"].submit("cci.record", "cci:ccu-ask-stop", {"seq": 506, "lane": "operator", "text": "ignored", "to": ["lane-stop@ccu-ask-stop"]})
+            await asyncio.sleep(0.05)
+            assert not d1.daemons["ask-stop"].state["ask-stop"].open
+            assert "lane-main" not in d1.daemons["ask-stop"].state.subjects
+            assert not d1.daemons["ask-paused"].state["ask-paused"].open
+            assert not any(dr in ("ask-stop", "ask-paused") for dr, _, _ in started), started
+
+            # 5. Active Hold preserved: operator mail reopens ask-hold and creates operator task, while held builder stays on HOLD_BOX.
+            push_rec({"drive": "ccu-ask-hold", "seq": 507, "kind": "report", "lane": "lane-hold", "text": "op check", "to": ["operator@ccu-ask-hold"]})
+            await wait_for(
+                lambda: d1.daemons["ask-hold"].state["ask-hold"].open
+                and any(dr == "ask-hold" and role == "operator" for dr, role, _ in started)
+                and all(not dm.log.pending("run.start") for dm in d1.daemons.values())
+            )
+            hold_dm = d1.daemons["ask-hold"]
+            assert hold_dm.state[HOLD_BOX].open and hold_dm.state["task-held-box"].wait == Wait(until=frozenset({HOLD_BOX}))
+            assert any(t.role == "operator" and t.ask == "ask-hold" for t in hold_dm.state.of(Task))
+            assert not any(role == "builder" for _, role, _ in started), started
+        finally:
+            await close_drives(s1, d1)
+
+        # 6. Restart & replay idempotence: cursors preserved, zero duplicate wakes/starts, paused & stopped drives still zero starts.
+        started_before_restart = list(started)
+        s2, d2 = await open_drives()
+        try:
+            await wait_for(
+                lambda: d2.daemons["ask-meta-1"].state["cci:ccu-ask-meta-1"].up is not None
+                and d2.daemons["ask-meta-1"].state["cci:ccu"].up is not None
+            )
+            await asyncio.sleep(0.05)
+            assert started == started_before_restart
+            assert d2.daemons["ask-meta-1"].state["ask-meta-1"].mail_cursor == 503
+            assert not d2.daemons["ask-stop"].state["ask-stop"].open
+            assert not d2.daemons["ask-paused"].state["ask-paused"].open
+            assert not any(dr in ("ask-stop", "ask-paused") for dr, _, _ in started), started
+        finally:
+            await close_drives(s2, d2)
+    finally:
+        stop_srv.set()
+        for ev in list(waiters):
+            ev.set()
+        srv.close()
+        await srv.wait_closed()

@@ -1,0 +1,69 @@
+name: Dashboard
+
+on:
+  push:
+    paths:
+      - "dashboard/**"
+      - "cc_unichat/**"
+      - "scripts/check_dashboard.py"
+      - ".github/workflows/dashboard.yml"
+
+concurrency:
+  group: dashboard-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  browser-check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v8.2.0
+        with:
+          python-version: "3.14"
+
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: '1.3.14'
+
+      - name: Install, typecheck, test and build shared dashboard
+        working-directory: dashboard
+        run: |
+          bun install --frozen-lockfile
+          bun run typecheck
+          bun test
+          bun run build
+
+      - name: Verify tracked packaged dashboard assets match build without drift
+        run: |
+          python3 -c '
+          from pathlib import Path
+          pkg = Path("cc_unichat/dashboard")
+          want = {
+              "index.html": Path("dashboard/index.html"),
+              "app.js": Path("dashboard/dist/app.js"),
+              "styles.css": Path("dashboard/dist/styles.css"),
+          }
+          actual = sorted(p.relative_to(pkg).as_posix() for p in pkg.rglob("*") if p.is_file())
+          assert actual == sorted(want), f"unexpected packaged dashboard files: {actual}"
+          for name, src in want.items():
+              assert (pkg / name).read_bytes() == src.read_bytes(), f"packaged dashboard drift in cc_unichat/dashboard/{name}; rebuild with bun run build"
+          '
+
+      - name: Sync Python dev environment with pinned Playwright
+        run: |
+          uv sync --extra dev
+          uv pip install --python .venv/bin/python playwright==1.66.1
+
+      - name: Phone and desktop browser check, real scoped handler proof, and timings
+        run: .venv/bin/python scripts/check_dashboard.py --screenshots-dir dashboard-screenshots --timing --scoped-proof
+
+      - name: Upload screenshots for the visual review
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: dashboard-screenshots
+          path: dashboard-screenshots/
+          if-no-files-found: error

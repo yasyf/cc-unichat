@@ -40,7 +40,8 @@ def schedule(factor: int, seed: int, minutes: int = 1, reads_per_write: float = 
             data = {"list": True} if slot in (1, 2) else {}
             return {"kind": "show", "subject": "lane-a" if slot < 2 else "", "data": data}
         if slot < 7:
-            data = {"of": "ruling"} if slot == 4 else {"text": f"load-{rng.randrange(writes)}"} if slot == 6 else {}
+            text = f"load-{rng.randrange(writes)}" if slot == 6 else ""
+            data = {"of": "ruling"} if slot == 4 else {"text": text, "drive": "lane-a"} if text else {}
             return {"kind": "log", "subject": "lane-a" if slot == 5 else "", "data": data}
         return {"kind": "spend", "subject": "", "data": {}}
 

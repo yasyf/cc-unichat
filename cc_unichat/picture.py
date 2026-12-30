@@ -12,7 +12,7 @@ import shutil
 import sys
 import tempfile
 import zlib
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Mapping
 from http import HTTPStatus
 from pathlib import Path
 from typing import Any
@@ -36,13 +36,12 @@ CHROME_APPS = (
 )
 CHROME_NAMES = ("google-chrome", "chromium", "chromium-browser", "chrome")
 REMAP = "import os, sys; a = sys.argv; os.dup2(int(a[1]), 3); os.dup2(int(a[2]), 4); os.execvp(a[3], a[3:])"
-TYPES = {
-    ".js": "text/javascript",
-    ".mjs": "text/javascript",
-    ".css": "text/css",
-    ".html": "text/html",
-    ".wasm": "application/wasm",
-}
+TYPES = {".js": "text/javascript", ".mjs": "text/javascript", ".css": "text/css", ".html": "text/html"}
+TYPES[".wasm"] = "application/wasm"
+CHROME_FLAGS = (
+    "--headless=new --incognito --disable-gpu --no-first-run "
+    "--hide-scrollbars --use-mock-keychain --remote-debugging-pipe"
+).split()
 PAGE = """<!doctype html>
 <html data-print><head><meta charset="utf-8"><style>
 html,body{margin:0;background:#fff}
@@ -211,14 +210,21 @@ async def draw(kind: str, source: str, folder: Path) -> Path:
     return out
 
 
-def response(status: int, body: bytes, kind: str = "application/json", accept: str | None = None) -> bytes:
-    extra = ""
-    if accept is not None and body and (kind.startswith("text/") or kind in ("application/json", "application/wasm")):
-        extra = "Vary: Accept-Encoding\r\n"
+def response(
+    status: int,
+    body: bytes,
+    kind: str = "application/json",
+    accept: str | None = None,
+    cache: str = "no-cache",
+    headers: Mapping[str, str] | None = None,
+) -> bytes:
+    extra = "".join(f"{k}: {v}\r\n" for k, v in (headers or {}).items())
+    if accept is not None and body and (kind.startswith(("text/", "application/json")) or kind == "application/wasm"):
+        extra = f"Vary: Accept-Encoding\r\n{extra}"
         if (m := GZIP.search(accept)) and (m[1] is None or float(m[1]) > 0):
-            body, extra = zlib.compress(body, 4, wbits=31), f"Content-Encoding: gzip\r\n{extra}"
+            body, extra = zlib.compress(body, 1, wbits=31), f"Content-Encoding: gzip\r\n{extra}"
     head = f"HTTP/1.1 {status} {HTTPStatus(status).phrase}\r\nContent-Type: {kind}\r\nContent-Length: {len(body)}\r\n"
-    return f"{head}{extra}Cache-Control: no-cache\r\nConnection: close\r\n\r\n".encode() + body
+    return f"{head}{extra}Cache-Control: {cache}\r\nConnection: close\r\n\r\n".encode() + body
 
 
 def served(root: Path, grammars: dict[str, str] | None = None) -> Handler:
@@ -286,17 +292,7 @@ async def capture(
     clip: Clip | None = None,
 ) -> tuple[str, bytes]:
     width, height = size
-    flags = (
-        "--headless=new",
-        "--incognito",
-        "--disable-gpu",
-        "--no-first-run",
-        "--hide-scrollbars",
-        f"--user-data-dir={profile}",
-        "--use-mock-keychain",
-        "--remote-debugging-pipe",
-        f"--window-size={width},{height}",
-    )
+    flags = (*CHROME_FLAGS, f"--user-data-dir={profile}", f"--window-size={width},{height}")
     executable, (to_r, to_w), (from_r, from_w) = chrome(), os.pipe(), os.pipe()
     argv = (sys.executable, "-IS", "-c", REMAP, str(to_r), str(from_w), executable, *flags)
     unowned, closables = {to_r, to_w, from_r, from_w}, []

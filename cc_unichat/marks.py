@@ -1,11 +1,11 @@
 from __future__ import annotations
 
-from collections.abc import Iterable
+from collections.abc import Iterable, Iterator
 
 from . import slack
 from .effects import Outcome, executor
 from .hosts import seq
-from .model import Ask, Decision, Effect, Event, Post, Run, State, Task
+from .model import Ask, Decision, Effect, Event, Run, State, Task
 from .reduce import AFTER, HANDLERS, Result
 
 
@@ -13,9 +13,8 @@ def mark(state: State, ask: Ask | None) -> str | None:
     if ask is None or ask.deleted or ask.source in state.subjects:
         return None
     if not ask.open:
-        posted = any(p.about == ask.id and p.done and p.ref for p in state.of(Post))
         decided = isinstance(card := state.subjects.get(ask.about or ""), Decision) and card.answer is not None
-        return "white_check_mark" if posted or decided else None
+        return "white_check_mark" if state.linked("reply", ask.id) or decided else None
     on = [state.subjects.get(id) for id in ask.wait.until]
     if any(isinstance(s, Task) and any(isinstance(state.subjects.get(r), Run) for r in s.wait.until) for s in on):
         return "construction"
@@ -25,7 +24,7 @@ def mark(state: State, ask: Ask | None) -> str | None:
 def note(state: State, ask: Ask | None) -> str:
     if ask is None or ask.deleted or not ask.open:
         return ""
-    if work := [t for t in state.of(Task) if t.ask == ask.id and t.open and live(state, t.wait.until)]:
+    if work := [t for i in state.linked("ask", ask.id) if live(state, (t := state[i]).wait.until)]:
         return f"Working on: {title}" if (title := max(work, key=lambda t: seq(t.id)).title) else "Working on it"
     own = [r for r in live(state, ask.wait.until) if ask.id in (r.asks if r.role == "owner" else (r.about,))]
     return "Reading your message" if own else ""
@@ -35,9 +34,23 @@ def live(state: State, ids: Iterable[str]) -> list[Run]:
     return [r for i in ids if isinstance(r := state.subjects.get(i), Run) and r.open]
 
 
+def near(state: State, id: str) -> Iterator[str]:
+    yield id
+    yield from state.linked("source", id)
+    if isinstance(s := state.subjects.get(id), Task):
+        yield s.ask
+    for w in state.linked("wait", id):
+        yield w
+        if isinstance(t := state[w], Task):
+            yield t.ask
+            yield from state.linked("wait", w)
+
+
 def marked(before: State, after: State, event: Event, effects: list[Effect]) -> Result:
     shown: list[Effect] = []
-    for ask in after.of(Ask):
+    ids = {i for id in after.changed(before) for state in (before, after) for i in near(state, id)}
+    asks = (a for i in ids if isinstance(a := after.subjects.get(i), Ask))
+    for ask in sorted(asks, key=lambda a: after.subjects.ordinal(a.id)):
         was = before.subjects.get(ask.id)
         if ask.deleted or (was is not None and not (ask.open or was.open)):
             continue

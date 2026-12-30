@@ -7,14 +7,14 @@ from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
 from unittest.mock import patch
+from urllib.parse import quote
 
-from .. import changes, config, pi, picture
-from ..daemon import Daemon
+from .. import changes, config, pages, pi, picture
+from ..daemon import Drives
 from ..effects import EXECUTORS
 from ..judge import QUESTIONS, Pick, Yes, answer, sonnet
-from ..log import Log
-from ..model import OWNER, Ask, Decision, Event, Lane, State, Subject
-from ..reduce import reduce
+from ..log import DriveLog
+from ..model import OWNER, Ask, Decision, Lane, State, Subject
 from ..speak import prefix
 from ..web import Web
 from . import Scenario, play
@@ -46,7 +46,26 @@ LOOK = (
 VERDICTS = {"na": "It does not apply to this post.", "pass": "The post meets it.", "fail": "The post breaks it."}
 WHOLE = {"good": "The owner would call it good.", "bad": "The owner would call it bad."}
 BREAKS = ("It clearly breaks that criterion.", "It meets it, or the criterion does not apply to this post.")
-READY = "window.__ccuReady()"
+SCOPED_READY = (
+    "(async () => {"
+    "const raf = () => new Promise((r) => requestAnimationFrame(r));"
+    "const root = () => document.getElementById('root');"
+    "const ready = () => root() ? Boolean(root().querySelector('.decision-title, .state-title, .approval-title, #standalone-page cc-page')) : document.readyState === 'complete';"
+    "while (!ready()) await raf();"
+    "if (root()?.querySelector('.decision-page-link')) {"
+    "  const pageRe = /\\/api\\/drives\\/[^/?#]+\\/pages\\/[^/?#]+\\/[0-9a-f]{64}$/;"
+    "  while (!performance.getEntriesByType('resource').some((e) => pageRe.test(e.name))) await raf();"
+    "  await new Promise((r) => setTimeout(r, 50));"
+    "  await raf(); await raf();"
+    "}"
+    "while (![...document.querySelectorAll('cc-page')].every((p) => p.shadowRoot && p.shadowRoot.children.length > 0)) await raf();"
+    "while (![...document.querySelectorAll('iframe[data-cc-frame]')].every((f) => f.dataset.kitState === 'ready' || f.dataset.kitState === 'failed')) await raf();"
+    "if (document.fonts && document.fonts.ready) await document.fonts.ready;"
+    "await raf(); await raf();"
+    "const el = document.documentElement;"
+    "el.setAttribute('data-drawn', `${Math.max(window.innerWidth, el.scrollWidth)}x${Math.max(window.innerHeight, el.scrollHeight)}`);"
+    "})()"
+)
 
 
 def criteria(step: str) -> dict[str, Mapping[str, Any]]:
@@ -146,7 +165,8 @@ async def fronted(case: Mapping[str, Any]) -> list[str]:
     said = {"kind": "owner.said", "subject": "https://sim.slack/archives/C1/p1", "data": {"text": case["said"]}}
     expect, turns = {"answer_s": case["answer_s"], "closed": ["ask-1"]}, [{"role": "owner", "real": True}]
     front = Scenario(case["name"], [said], turns=turns, expect=expect)
-    repos = {at[0]: await changes.plugin(at[0], at[1])} if (at := config.target()) else {}
+    at = config.machine().get("sim", {})
+    repos = {at["repo"]: await changes.plugin(at["repo"], Path(at["clone"]).expanduser())} if at else {}
     with tempfile.TemporaryDirectory(prefix="ccu-") as scratch, patch.dict("os.environ", XDG_STATE_HOME=scratch):
         (home := Path(scratch) / "cc-unichat").mkdir()
         with patch.dict(changes.REPOS, repos), patch("cc_unichat.run.HOME", home):
@@ -174,22 +194,34 @@ async def prefix_tokens() -> int:
 
 
 async def shot(decided: Mapping[str, Any], scratch: Path, page: str) -> Path:
+    store = DriveLog(scratch / "log.db")
     state, at = State(), time.time()
     said = [
         ("owner.said", "sim/1", {"text": "which way should claims move during the handover?", "channel": "C1"}),
         ("judge.answered", "ask-1", {"question": "route", "lane": "lane-claims", "channel": "C1"}),
         ("decide", "ask-1", {"doc": decided}),
     ]
-    for seq, (kind, subject, data) in enumerate(said, 1):
-        state, _ = reduce(state, Event(seq, at, kind, subject, data))
-    daemon = Daemon(Log(scratch / "log.db"), {})
-    daemon.state = state
-    url, out = f"{(await Web(daemon).listen(0))[0]}#/page/{page}", scratch / "shot.png"
+    for kind, subject, data in said:
+        state, _ = store.append("ask-1", state, at, kind, subject, data)
+    running = Drives(store, {})
+    channel = Web(running)
+    pg = state.subjects.get(page)
+    use_page = isinstance(pg, pages.Page) and not page.startswith("page-dec-") and bool(pg.blocks or pg.head)
+    base = (await channel.listen(0))[0]
+    url = f"{base}api/pages/{quote(page, safe='')}?drive=ask-1" if use_page else f"{base}#/drives/ask-1"
+    out = scratch / "shot.png"
 
     def full_box(dom: str) -> tuple[int, int]:
         m = (d := picture.DRAWN.search(dom)) and picture.SIZE.fullmatch(d[1])
         return (int(m[1]), int(m[2])) if m else (1280, 720)
 
-    _, png = await picture.capture(url, scratch / "profile", size=(1280, 720), wait=READY, clip=full_box)
+    try:
+        _, png = await picture.capture(url, scratch / "profile", size=(1280, 720), wait=SCOPED_READY, clip=full_box)
+    finally:
+        for d in running.daemons.values():
+            if d.timer is not None:
+                d.timer.cancel()
+        await channel.close()
+        store.db.close()
     out.write_bytes(png)
     return out

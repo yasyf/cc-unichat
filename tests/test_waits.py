@@ -1,18 +1,23 @@
 from __future__ import annotations
 
-from collections.abc import Iterator, Mapping
+from collections.abc import Iterator
 from dataclasses import replace
+from pathlib import Path
 from typing import Any
 
 import pytest
 from click.testing import CliRunner
 
-from cc_unichat import cli, daemon, doc, hosts, pages, run
+from cc_unichat import cli, daemon, doc, hosts, pages, reduce, run
+from cc_unichat.daemon import Daemon
+from cc_unichat.effects import EXECUTORS, Outcome
 from cc_unichat.hosts import BOX, JOB, blocked_by, dep_evidence, lane_caps
-from cc_unichat.model import OWNER, Event, Run, State, Subject, Task, Wait, until
+from cc_unichat.log import Log
+from cc_unichat.model import OWNER, Effect, Event, Items, Ordered, Run, State, Task, Values, Wait, until
 from cc_unichat.sim.grade import dangling, stalled
 from cc_unichat.spend import BUDGET, DEFAULT
 from tests.test_reduce import Story
+from tests.test_run import judge, publish, react, settle, title
 
 
 def setup_story(**budget_over: Any) -> tuple[Story, str]:
@@ -135,7 +140,6 @@ def test_stale_held_runs_cannot_start_after_decision_undo_withdrawal_or_rewire()
     assert story.state[t_dep].open and story.state[t_dep].wait == OWNER
     assert blocked_by(story.state, story.state[t_dep]) == {dec: "withdrawn"}
     assert not [r for r in story.state.live(Run) if r.about in (t_dep, t_rew)]
-    assert pages.task_info(story.state, story.state[t_dep], ())[:2] == ("held", f"Blocked by {dec} (withdrawn)")
 
     # Rewiring clears block and starts immediately.
     eff_clear = story("task.updated", t_dep, after=[])
@@ -272,34 +276,332 @@ def test_unread_yield_completion_resumes_work_without_grading_wait_and_formats_m
     assert_sound(story)
 
 
-def test_blocked_by_scans_once_queues_on_put_and_keeps_title_rules_unchanged() -> None:
-    class Counted(Mapping[str, Subject]):
-        def __init__(self, inner: Mapping[str, Subject]) -> None:
-            self.inner, self.scans = inner, 0
-
-        def __getitem__(self, key: str) -> Subject:
-            return self.inner[key]
-
-        def __iter__(self) -> Iterator[str]:
-            self.scans += 1
-            return iter(self.inner)
-
-        def __len__(self) -> int:
-            return len(self.inner)
-
+def test_blocked_by_scans_once_queues_on_put_and_keeps_title_rules_unchanged(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     t1 = Task(id="task-1", wait=until("run-1"), ask="ask-1", lane="lane-a", brief="root")
     t2 = Task(id="task-2", wait=until("task-1"), ask="ask-1", lane="lane-a", brief="child a", after=("task-1",))
     t3 = Task(id="task-3", wait=until("task-1"), ask="ask-1", lane="lane-a", brief="child b", after=("task-1",))
     t4 = Task(id="task-4", wait=until("task-1"), ask="ask-1", lane="lane-a", brief="child c", after=("task-1",))
     r1 = Run(id="run-1", wait=Wait(deadline=60.0), role="builder", about="task-1", lane="lane-a")
-    base = State().put(t1, t2, t3, t4, r1)
-    counted = Counted(base.subjects)
-    state = State(subjects=counted, seq=base.seq, defects=base.defects)
+    filler = [
+        Run(id=f"run-old-{i}", wait=None, role="builder", about=f"task-old-{i}", lane="lane-old", outcome="ok")
+        for i in range(40)
+    ]
+    state = State().put(*filler, t1, t2, t3, t4, r1)
+
+    history_scans = active_scans = 0
+    tracked_history, tracked_active = {id(state.subjects)}, {id(state.active)}
+    for cls in (Ordered, Values, Items):
+        orig = cls.__iter__
+
+        def counted(self: Any, _orig: Any = orig) -> Iterator[Any]:
+            nonlocal history_scans, active_scans
+            target = getattr(self, "_mapping", self)
+            if id(target) in tracked_history:
+                history_scans += 1
+            elif id(target) in tracked_active:
+                active_scans += 1
+            return _orig(self)
+
+        monkeypatch.setattr(cls, "__iter__", counted)
 
     for task in (t2, t3, t4):
         assert blocked_by(state, task) == {"task-1": "running"}
-    assert counted.scans == 1
+    assert history_scans == 0
+    assert active_scans <= 1
 
     next_state = state.put(replace(r1, wait=None, outcome="ok"))
+    tracked_history.add(id(next_state.subjects))
+    tracked_active.add(id(next_state.active))
     assert blocked_by(next_state, t2) == {"task-1": "queued"}
+    assert history_scans == 0
     assert "@lru_cache" not in doc.title_rules()
+
+
+def test_impossible_prerequisite_wakes_coordinator_immediately_once_or_queues_when_busy() -> None:
+    story = Story()
+    story("budget.configured", BUDGET, **(DEFAULT | {"caps": 10, "job_caps": 10}))
+    story("lane.configured", "lane-a", channel="C1")
+    story("lane.asked", "lane-a", text="Run drive", deliverable="Finish drive")
+    ask = f"ask-{story.state.seq}"
+    story("run.ended", story.state["lane-a"].run, outcome="ok")
+    story("task", ask, brief="unrelated active", role="builder")
+    story("decide", ask, doc=card_doc("Unrelated pending"))
+    dec_open = f"dec-{story.state.seq}"
+    assert story.state["lane-a"].run is None and pages.ask_activity(story.state, story.state[ask])[0] == "active"
+
+    def owner_starts(effs: list[Effect]) -> list[Effect]:
+        return [e for e in effs if e.kind == "run.start" and e.data["role"] == "owner" and e.data["lane"] == "lane-a"]
+
+    def end_owner() -> None:
+        if rid := story.state["lane-a"].run:
+            assert owner_starts(story("run.ended", rid, outcome="ok")) == []
+
+    # 1. Ordinary wait & legit 1st lost retry stay quiet; final failure immediately wakes once even with active work + decision.
+    eff_up = story("task", ask, brief="upstream", role="builder")
+    t_up, r_up1 = f"task-{story.state.seq}", next(e.data["run"] for e in eff_up if e.kind == "run.start")
+    eff_ord = story("task", ask, brief="downstream", role="builder", after=[t_up])
+    t_down = f"task-{story.state.seq}"
+    assert owner_starts(eff_ord) == []
+    eff_lost = story("run.ended", r_up1, outcome="lost", result="transient")
+    assert owner_starts(eff_lost) == []
+    r_up2 = next(e.data["run"] for e in eff_lost if e.kind == "run.start" and e.data["about"] == t_up)
+    eff_fail = story("run.ended", r_up2, outcome="failed", result="boom")
+    assert len(owner_starts(eff_fail)) == 1 and blocked_by(story.state, story.state[t_down]) == {t_up: "failed"}
+    end_owner()
+
+    # 2. Drive rework stays quiet; final rejection starts teardown AND immediately wakes coordinator once.
+    defn = {
+        "deliverable": "Reject wake",
+        "items": [
+            {
+                "id": "exp",
+                "worker": "builder",
+                "brief": "Run",
+                "criteria": [{"text": "Green", "check": "c1"}],
+                "checks": [{"id": "c1", "command": "pytest"}],
+                "max_rework": 1,
+                "teardown": "td",
+            },
+            {"id": "succ", "worker": "builder", "brief": "After exp", "after": ["exp"]},
+            {"id": "td", "worker": "operator", "brief": "Clean", "after": ["exp"]},
+        ],
+    }
+    story("drive.started", ask, drive=defn)
+    s = story.state.seq
+    w, c1, succ, td = f"task-{s}.exp", f"task-{s}.exp.check.c1", f"task-{s}.succ", f"task-{s}.td"
+    story("run.ended", next(r.id for r in story.state.live(Run) if r.about == w), outcome="ok", result="v0")
+    eff_rw = story("run.ended", next(r.id for r in story.state.live(Run) if r.about == c1), outcome="failed", result="r0")
+    assert owner_starts(eff_rw) == [] and story.state[w].open and story.state[w].needs["reworks"] == 1
+    story("run.ended", next(r.id for r in story.state.live(Run) if r.about == w), outcome="ok", result="v1")
+    eff_rej = story("run.ended", next(r.id for r in story.state.live(Run) if r.about == c1), outcome="failed", result="r1")
+    assert len(owner_starts(eff_rej)) == 1 and any(e.kind == "run.start" and e.data["about"] == td for e in eff_rej)
+    assert blocked_by(story.state, story.state[succ]) == {c1: "rejected"}
+    end_owner()
+
+    # 3. Stopped prerequisite immediately wakes once (and shows blocked_by in warm projection_diff); late run.ended does not repeat.
+    eff_s1 = story("task", ask, brief="stoppable", role="builder")
+    t_stop, r_stop = f"task-{story.state.seq}", next(e.data["run"] for e in eff_s1 if e.kind == "run.start")
+    story("task", ask, brief="after stoppable", role="builder", after=[t_stop])
+    t_after_stop = f"task-{story.state.seq}"
+    proj_before = run.projection(story.state, "lane-a")
+    eff_stopped = story("task.stopped", t_stop, why="cancelled")
+    assert len(owner_starts(eff_stopped)) == 1 and blocked_by(story.state, story.state[t_after_stop]) == {t_stop: "stopped"}
+    diff = run.projection_diff(proj_before, run.projection(story.state, "lane-a"))
+    assert next(r for r in diff["tasks"] if r["id"] == t_after_stop)["blocked_by"] == {t_stop: "stopped"}
+    end_owner()
+    assert owner_starts(story("run.ended", r_stop, outcome="stopped", result="stopped: cancelled")) == []
+
+    # 4. Withdrawn decision prerequisite immediately wakes once while open decision wait stays quiet.
+    story("decide", ask, doc=card_doc("Gate pick"))
+    dec_gate = f"dec-{story.state.seq}"
+    eff_dw = story("task", ask, brief="after dec", role="builder", after=[dec_gate])
+    t_after_dec = f"task-{story.state.seq}"
+    assert owner_starts(eff_dw) == []
+    eff_wd = story(
+        "say", ask, doc={"title": "Drop", "blocks": [{"kind": "text", "text": "Dropped."}]}, withdraws=dec_gate
+    )
+    assert len(owner_starts(eff_wd)) == 1 and blocked_by(story.state, story.state[t_after_dec]) == {dec_gate: "withdrawn"}
+    end_owner()
+
+    # 5. Attaching a wait to already failed work (direct & transitive) immediately wakes once; priority edit stays quiet.
+    eff_att1 = story("task", ask, brief="late direct", role="builder", after=[t_up])
+    t_att1 = f"task-{story.state.seq}"
+    assert len(owner_starts(eff_att1)) == 1 and blocked_by(story.state, story.state[t_att1]) == {t_up: "failed"}
+    end_owner()
+    assert owner_starts(story("task.updated", t_att1, priority=5)) == []
+    story("task", ask, brief="rewire target", role="builder", after=[dec_open])
+    t_att2 = f"task-{story.state.seq}"
+    eff_att2 = story("task.updated", t_att2, after=[t_down])
+    assert len(owner_starts(eff_att2)) == 1 and blocked_by(story.state, story.state[t_att2]) == {t_down: "blocked"}
+    end_owner()
+
+    # 6. Busy coordinator queues once and runs one follow-up turn when finished.
+    story("lane.asked", "lane-a", text="busy turn")
+    busy_run = story.state["lane-a"].run
+    assert busy_run is not None
+    story("task", ask, brief="b1", role="builder")
+    t_b1 = f"task-{story.state.seq}"
+    story("task", ask, brief="b2", role="builder", after=[t_b1])
+    eff_q1 = story("task.stopped", t_b1, why="external stop")
+    seq_q1 = story.state.seq
+    eff_q2 = story("task", ask, brief="b3", role="builder", after=[t_up])
+    seq_q2 = story.state.seq
+    assert owner_starts(eff_q1) == [] and owner_starts(eff_q2) == []
+    assert story.state["lane-a"].pending == (seq_q1, seq_q2)
+    eff_follow = story("run.ended", busy_run, outcome="ok")
+    starts = owner_starts(eff_follow)
+    assert len(starts) == 1 and set(starts[0].data["events"]) >= {seq_q1, seq_q2}
+    end_owner()
+
+    # 7. Paused lane stays completely quiet.
+    story("task", ask, brief="p1", role="builder")
+    t_p1 = f"task-{story.state.seq}"
+    story("task", ask, brief="p2", role="builder", after=[t_p1])
+    story("drive.paused", ask, why="holding")
+    eff_p = story("task.stopped", t_p1, why="stopped while paused")
+    assert owner_starts(eff_p) == [] and story.state["lane-a"].run is None and story.state["lane-a"].pending == ()
+    assert_sound(story)
+
+
+@pytest.mark.anyio
+async def test_impossible_prerequisite_wake_dedupes_across_daemon_restart_without_graph_scans(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    now, owner_runs = [1000.0], []
+
+    async def stub_start(id: str, effect: Effect, st: State) -> Outcome:
+        if effect.data["role"] == "owner":
+            owner_runs.append(dict(effect.data))
+        return "run.started", effect.data["run"], {"host": "local", "stream": "/s/stub.jsonl", "pid": 1}
+
+    async def stub_alive(id: str, effect: Effect, st: State) -> Outcome:
+        return "run.alive", effect.data["run"], {"progress": "ok"}
+
+    async def stub_stop(id: str, effect: Effect, st: State) -> Outcome | None:
+        return None
+
+    execs = {
+        **EXECUTORS,
+        "run.start": stub_start,
+        "run.check": stub_alive,
+        "run.follow": stub_alive,
+        "run.stop": stub_stop,
+        "judge": judge,
+        "react": react,
+        "publish": publish,
+        "title": title,
+    }
+    db_path = tmp_path / "dep-wake.db"
+    d1 = Daemon(Log(db_path), execs, now=lambda: now[0])
+    d1.submit("budget.configured", BUDGET, DEFAULT | {"caps": 10, "job_caps": 10})
+    d1.submit("lane.configured", "lane-a", {"channel": "C1"})
+    d1.submit("lane.asked", "lane-a", {"text": "Coordinate DAG", "deliverable": "Finish DAG"})
+    ask_id, init_run = f"ask-{d1.state.seq}", d1.state["lane-a"].run
+    assert init_run is not None
+    await settle(d1)
+    d1.submit("run.ended", init_run, {"outcome": "ok"})
+    await settle(d1)
+    assert len(owner_runs) == 1
+
+    d1.submit("task", ask_id, {"brief": "unrelated active", "role": "builder"})
+    d1.submit("decide", ask_id, {"doc": card_doc("Pending owner call")})
+    d1.submit("task", ask_id, {"brief": "upstream", "role": "builder"})
+    t_up = f"task-{d1.state.seq}"
+    d1.submit("task", ask_id, {"brief": "downstream", "role": "builder", "after": [t_up]})
+    t_down = f"task-{d1.state.seq}"
+    await settle(d1)
+    assert len(owner_runs) == 1 and pages.ask_activity(d1.state, d1.state[ask_id])[0] == "active"
+
+    # Direct blocked_deps check never calls State.of (no full graph scans).
+    before = d1.state
+    stopped_state = before.put(replace(before[t_up], wait=None, outcome="stopped", why="bad"))
+    with monkeypatch.context() as mp:
+        mp.setattr(State, "of", lambda *a, **kw: pytest.fail("full graph scan"))
+        _, direct_effs = reduce.blocked_deps(
+            before, stopped_state, Event(before.seq + 1, now[0], "task.stopped", t_up, {"why": "bad"}), []
+        )
+    assert any(e.kind == "run.start" and e.data["role"] == "owner" and e.data["lane"] == "lane-a" for e in direct_effs)
+
+    # Real daemon submit immediately wakes coordinator once without waiting on idle grace.
+    d1.submit("task.stopped", t_up, {"why": "bad prereq"})
+    await settle(d1)
+    assert len(owner_runs) == 2 and owner_runs[-1]["lane"] == "lane-a"
+    wake_run = d1.state["lane-a"].run
+    assert wake_run is not None and blocked_by(d1.state, d1.state[t_down]) == {t_up: "stopped"}
+
+    # Coordinator exits without fixing t_down; daemon restart must not re-wake.
+    now[0] += 5.0
+    d1.submit("run.ended", wake_run, {"outcome": "ok"})
+    await settle(d1)
+    assert d1.state["lane-a"].run is None and len(owner_runs) == 2
+    d1.log.db.close()
+
+    now[0] += 10.0
+    d2 = Daemon(Log(db_path), execs, now=lambda: now[0])
+    d2.started()
+    d2.resume()
+    d2.drain()
+    await settle(d2)
+    assert len(owner_runs) == 2 and d2.state["lane-a"].run is None
+    assert d2.state.defects == {} and dangling(d2.state) == [] and stalled(d2.state) == []
+    check_log = Log(db_path)
+    try:
+        assert check_log.replay() == d2.state
+        assert check_log.replay(rebuild=True) == d2.state
+    finally:
+        check_log.db.close()
+        d2.log.db.close()
+
+
+def test_named_dependency_vs_unrelated_sibling_and_own_lane_coordinator_handoff_wait() -> None:
+    story = Story()
+    story("budget.configured", BUDGET, **(DEFAULT | {"caps": 10, "job_caps": 10}))
+    story("lane.configured", "lane-a", channel="C1")
+    story("lane.asked", "lane-a", text="Primary drive", deliverable="Ship primary")
+    ask_a = f"ask-{story.state.seq}"
+    story.state = story.state.put(replace(story.state[ask_a], mail=f"ccu-{ask_a}", operator="operator"))
+    r0 = story.state["lane-a"].run
+    assert r0 is not None
+    story("run.ended", r0, outcome="ok")
+    assert story.state[f"idle-{ask_a}"].open
+
+    # Unrelated sibling ask + active builder worker on the same lane does NOT count as movement for ask_a.
+    story("lane.asked", "lane-a", text="Unrelated sibling")
+    ask_sib = f"ask-{story.state.seq}"
+    r_sib_c = story.state["lane-a"].run
+    assert r_sib_c is not None
+    story("task", ask_sib, brief="sibling worker", role="builder")
+    t_sib = f"task-{story.state.seq}"
+    r_sib = next(r.id for r in story.state.live(Run) if r.about == t_sib)
+    story("run.ended", r_sib_c, outcome="ok")
+    assert story.state[r_sib].open and pages.ask_activity(story.state, story.state[ask_a]) == ("stranded", [], False)
+
+    # Fire stranded timer -> wakes coordinator wake1 with reported=True, notified=False.
+    due = story.state[f"idle-{ask_a}"].wait.deadline
+    assert due is not None
+    story.at = due
+    story("deadline.fired", f"idle-{ask_a}", deadline=due)
+    wake1 = story.state["lane-a"].run
+    assert wake1 is not None
+    assert story.state[f"idle-{ask_a}"] == pages.Idle(
+        id=f"idle-{ask_a}", wait=None, target=ask_a, lane="lane-a", reported=True
+    )
+
+    # Queue an impossible-prerequisite wake on the sibling while wake1 is busy -> ending wake1 settles into wake2;
+    # own-lane coordinator guard suppresses premature stranded notice and preserves reported Idle without rearming!
+    story("task", ask_sib, brief="sibling downstream", role="builder", after=[t_sib])
+    t_sib_down = f"task-{story.state.seq}"
+    story("task.stopped", t_sib, why="cancelled")
+    assert story.state["lane-a"].pending and blocked_by(story.state, story.state[t_sib_down]) == {t_sib: "stopped"}
+    eff_handoff = story("run.ended", wake1, outcome="ok")
+    wake2 = story.state["lane-a"].run
+    assert wake2 is not None and wake2 != wake1
+    assert not any(e.kind == "operator.tell" for e in eff_handoff)
+    assert story.state[f"idle-{ask_a}"] == pages.Idle(
+        id=f"idle-{ask_a}", wait=None, target=ask_a, lane="lane-a", reported=True
+    )
+
+    # Actual named dependency from ask_a onto a live task counts as real movement and clears the reported timer.
+    story("task", ask_sib, brief="shared prereq", role="builder")
+    t_prereq = f"task-{story.state.seq}"
+    story("task", ask_a, brief="depends on shared prereq", role="builder", after=[t_prereq])
+    t_dep = f"task-{story.state.seq}"
+    assert pages.ask_activity(story.state, story.state[ask_a]) == ("active", [], True)
+    assert f"idle-{ask_a}" not in story.state.subjects
+    story("run.ended", wake2, outcome="ok")
+    assert f"idle-{ask_a}" not in story.state.subjects
+
+    # Stopping that named prerequisite immediately wakes coordinator and marks ask_a stranded with failed dep reason.
+    eff_stop = story("task.stopped", t_prereq, why="upstream failed")
+    assert any(e.kind == "run.start" and e.data["role"] == "owner" and e.data["lane"] == "lane-a" for e in eff_stop)
+    assert blocked_by(story.state, story.state[t_dep]) == {t_prereq: "stopped"}
+    assert pages.ask_activity(story.state, story.state[ask_a])[0] == "active"
+    wake3 = story.state["lane-a"].run
+    assert wake3 is not None
+    story("run.ended", wake3, outcome="ok")
+    st, reasons, work_live = pages.ask_activity(story.state, story.state[ask_a])
+    assert st == "stranded" and not work_live and any(t_dep in r and t_prereq in r for r in reasons)
+    assert story.state[f"idle-{ask_a}"].open
+    assert_sound(story)

@@ -7,11 +7,13 @@ from typing import Any
 
 import pytest
 
+from cc_unichat import intake
 from cc_unichat.daemon import Daemon
 from cc_unichat.effects import Outcome
-from cc_unichat.intake import REDELIVERY, TRANSPORT, Heard, event_of, subscriber
+from cc_unichat.intake import CCU, REDELIVERY, TRANSPORT, Follower, Heard, event_of, mailboxes, reading, subscriber
 from cc_unichat.log import Log
-from cc_unichat.model import Ask, Decision, Effect, State
+from cc_unichat.model import OWNER as WAIT_OWNER
+from cc_unichat.model import Ask, Decision, Effect, Event, Lane, Run, State, Subjects, Task, Wait
 from tests.test_reduce import Story
 
 OWNER = "U1"
@@ -381,3 +383,55 @@ def test_a_tap_that_moves_a_decision_ticks_its_card_and_an_undo_takes_the_tick_b
     assert told(story, "answer") == [Effect("publish", {"post": "post-3"}), Effect("react", tick)]
     assert told(story, "undo") == [Effect("publish", {"post": "post-3"}), Effect("react", tick | {"remove": True})]
     assert told(story, "undo") == []
+
+
+def test_mailboxes_and_reading_bound_to_relevant_changes_without_history_walks(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    filler = [
+        *(
+            Ask(id=f"ask-old-{i}", wait=None, lane="lane-a", words=f"old {i}", source=f"C1/{i}.0", mail=f"ccu-old-{i}")
+            for i in range(60)
+        ),
+        *(
+            Task(id=f"task-old-{i}", wait=None, ask=f"ask-old-{i}", lane="lane-a", brief="old", outcome="ok")
+            for i in range(60)
+        ),
+        *(
+            Run(id=f"run-old-{i}", wait=None, role="builder", about=f"task-old-{i}", lane="lane-a", outcome="ok")
+            for i in range(60)
+        ),
+    ]
+    base = State().put(
+        *filler,
+        Follower(id=CCU, wait=None, attempt=1, up=1.0),
+        Lane(id="lane-a", wait=WAIT_OWNER, channel="C1"),
+        Ask(id="ask-open", wait=WAIT_OWNER, lane="lane-a", words="drive", source="C1/99.0", mail="ccu-ask-open"),
+    )
+    assert base.subjects.links == Subjects(dict(base.subjects)).links
+
+    def fail_scan(*_: Any, **__: Any) -> Any:
+        raise AssertionError("unrelated history traversed")
+
+    monkeypatch.setattr(State, "of", fail_scan)
+    monkeypatch.setattr(Subjects, "values", fail_scan)
+
+    assert mailboxes(base) == ["lane-a@ccu", "lane-a@ccu-ask-open"]
+
+    # Adding/dropping a non-mailbox subject (e.g. a new Run) changes len(subjects) without calling mailboxes() at all.
+    called: list[int] = []
+    real_mailboxes = intake.mailboxes
+    monkeypatch.setattr(intake, "mailboxes", lambda s: (called.append(1), real_mailboxes(s))[1])
+
+    added_run = base.put(Run(id="run-new", wait=Wait(deadline=10.0), role="builder", about="task-1", lane="lane-a"))
+    s1, eff1 = reading(base, added_run, Event(200, 2.0, "run.ended", "run-old-1", {}), [])
+    assert s1 is added_run and eff1 == [] and called == []
+
+    # Adding a new Lane triggers cci.reads via snapshot links without scanning unrelated history.
+    added_lane = base.put(Lane(id="lane-b", wait=WAIT_OWNER, channel="C2"))
+    _, eff2 = reading(base, added_lane, Event(201, 3.0, "lane.configured", "lane-b", {}), [])
+    assert eff2 == [
+        Effect("cci.follow", {"drive": "ccu-ask-open", "attempt": 1}),
+        Effect("cci.reads", {"lanes": ["lane-a@ccu", "lane-a@ccu-ask-open", "lane-b@ccu"]}),
+    ]
+    assert added_lane.subjects.links == Subjects(dict(added_lane.subjects)).links

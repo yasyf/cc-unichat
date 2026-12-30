@@ -1,4 +1,34 @@
 {
+  "Alert": {
+    "at": {
+      "default": false,
+      "type": "float"
+    },
+    "category": {
+      "default": false,
+      "type": "str"
+    },
+    "fields": {
+      "default": false,
+      "type": "Mapping[str, Any]"
+    },
+    "id": {
+      "default": false,
+      "type": "str"
+    },
+    "title": {
+      "default": true,
+      "type": "str | None"
+    },
+    "title_digest": {
+      "default": true,
+      "type": "str | None"
+    },
+    "wait": {
+      "default": false,
+      "type": "Wait | None"
+    }
+  },
   "Approval": {
     "answer": {
       "default": true,
@@ -43,6 +73,14 @@
     "picked": {
       "default": true,
       "type": "tuple[str, ...]"
+    },
+    "request_id": {
+      "default": true,
+      "type": "str | None"
+    },
+    "run": {
+      "default": true,
+      "type": "str | None"
     },
     "title": {
       "default": true,
@@ -94,9 +132,29 @@
       "default": true,
       "type": "str | None"
     },
+    "mail": {
+      "default": true,
+      "type": "str | None"
+    },
+    "mail_anchored": {
+      "default": true,
+      "type": "bool"
+    },
+    "mail_cursor": {
+      "default": true,
+      "type": "int"
+    },
     "misses": {
       "default": true,
       "type": "int"
+    },
+    "operator": {
+      "default": true,
+      "type": "str | None"
+    },
+    "operator_session": {
+      "default": true,
+      "type": "str | None"
     },
     "origin": {
       "default": true,
@@ -253,6 +311,10 @@
       "type": "Mapping[str, Mapping[str, int]]"
     },
     "says_running": {
+      "default": true,
+      "type": "bool"
+    },
+    "scoped": {
       "default": true,
       "type": "bool"
     },
@@ -430,6 +492,10 @@
       "default": false,
       "type": "str"
     },
+    "request_id": {
+      "default": true,
+      "type": "str | None"
+    },
     "reviewed": {
       "default": true,
       "type": "tuple[Mapping[str, str], ...]"
@@ -546,6 +612,14 @@
       "default": true,
       "type": "tuple[str, ...]"
     },
+    "request_id": {
+      "default": true,
+      "type": "str | None"
+    },
+    "run": {
+      "default": true,
+      "type": "str | None"
+    },
     "title": {
       "default": true,
       "type": "str | None"
@@ -590,6 +664,10 @@
     }
   },
   "Follower": {
+    "anchored": {
+      "default": true,
+      "type": "bool"
+    },
     "attempt": {
       "default": true,
       "type": "int"
@@ -680,6 +758,10 @@
       "default": false,
       "type": "str"
     },
+    "notified": {
+      "default": true,
+      "type": "bool"
+    },
     "reported": {
       "default": true,
       "type": "bool"
@@ -763,6 +845,10 @@
       "type": "str | None"
     },
     "parent": {
+      "default": true,
+      "type": "str | None"
+    },
+    "paused": {
       "default": true,
       "type": "str | None"
     },
@@ -905,6 +991,14 @@
     "picked": {
       "default": true,
       "type": "tuple[str, ...]"
+    },
+    "request_id": {
+      "default": true,
+      "type": "str | None"
+    },
+    "run": {
+      "default": true,
+      "type": "str | None"
     },
     "title": {
       "default": true,
@@ -1120,6 +1214,14 @@
       "default": true,
       "type": "tuple[str, ...]"
     },
+    "request_id": {
+      "default": true,
+      "type": "str | None"
+    },
+    "run": {
+      "default": true,
+      "type": "str | None"
+    },
     "title": {
       "default": true,
       "type": "str | None"
@@ -1332,6 +1434,10 @@
       "default": true,
       "type": "int"
     },
+    "read_at": {
+      "default": true,
+      "type": "Mapping[str, float]"
+    },
     "released": {
       "default": true,
       "type": "bool | None"
@@ -1494,6 +1600,10 @@
     }
   },
   "Transport": {
+    "anchored": {
+      "default": true,
+      "type": "bool"
+    },
     "attempt": {
       "default": true,
       "type": "int"
