@@ -4476,7 +4476,7 @@ async def test_review_implement_role_validates_repo_and_never_reuses_prior_box_a
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setattr(run, "HOME", tmp_path)
-    (tmp_path / "config.toml").write_text('[remote]\ncommand = ["cc-remote"]\n')
+    (tmp_path / "config.toml").write_text(f'[remote]\ncommand = ["cc-remote"]\nccu = "{run.CCU}"\n')
     Log(tmp_path / "log.db").db.close()
 
     bad_no_repo = {
@@ -6738,7 +6738,7 @@ async def test_check_result_handoff_ccu_result_and_worker_exit_commit_on_local_a
     assert real_git is not None
     home = tmp_path / "home"
     home.mkdir()
-    (home / "config.toml").write_text("[remote]\n")
+    (home / "config.toml").write_text(f'[remote]\nccu = "{run.CCU}"\n')
     monkeypatch.setattr(run, "HOME", home)
     monkeypatch.setattr(run.effects, "HOME", home)
     monkeypatch.setattr(run.effects, "URL", "")
@@ -7158,7 +7158,7 @@ async def test_box_worker_records_and_pushes_exit_commit_for_its_check(
     home = tmp_path / "home"
     home.mkdir()
     Log(home / "log.db").db.close()
-    (home / "config.toml").write_text('[remote]\ncommand = ["cc-remote"]\n')
+    (home / "config.toml").write_text(f'[remote]\ncommand = ["cc-remote"]\nccu = "{run.CCU}"\n')
     monkeypatch.setattr(run, "HOME", home)
     monkeypatch.setattr(run.effects, "HOME", home)
     monkeypatch.setattr(run.effects, "URL", "")
@@ -7502,7 +7502,7 @@ async def test_only_box_drive_work_items_record_and_push_head(
     home = tmp_path / "home"
     home.mkdir()
     Log(home / "log.db").db.close()
-    (home / "config.toml").write_text('[remote]\ncommand = ["cc-remote"]\n')
+    (home / "config.toml").write_text(f'[remote]\ncommand = ["cc-remote"]\nccu = "{run.CCU}"\n')
     monkeypatch.setattr(run, "HOME", home)
     monkeypatch.setattr(run.effects, "HOME", home)
     monkeypatch.setattr(run.effects, "URL", "")
@@ -8399,7 +8399,7 @@ async def test_boat_start_window_hold_waits_until_frees_at_and_recovers_jobs_and
         "cc-remote: boat api HTTP 429 (start_window_exhausted): day start window exhausted "
         "(limit 924, cause plan, freesAt {frees}); the provider returned no machine ID for ccu-1"
     )
-    (tmp_path / "config.toml").write_text('[remote]\ncommand = ["cc-remote"]\n')
+    (tmp_path / "config.toml").write_text(f'[remote]\ncommand = ["cc-remote"]\nccu = "{run.CCU}"\n')
     monkeypatch.setattr(run, "HOME", tmp_path)
     monkeypatch.setattr(run, "REPOS", {})
     monkeypatch.setitem(hosts.PROFILES["role"], "review", {**hosts.PROFILES["role"]["review"], "host": "remote"})
@@ -8560,7 +8560,7 @@ async def test_remote_workspace_header_replays_across_hold_box_restart_without_r
         "cc-remote: boat api HTTP 429 (start_window_exhausted): day start window exhausted "
         f"(limit 924, cause plan, freesAt {frees_iso}); the provider returned no machine ID for ccu-1"
     )
-    (tmp_path / "config.toml").write_text('[remote]\ncommand = ["cc-remote"]\n')
+    (tmp_path / "config.toml").write_text(f'[remote]\ncommand = ["cc-remote"]\nccu = "{run.CCU}"\n')
     monkeypatch.setattr(run, "HOME", tmp_path)
     monkeypatch.setitem(START_PREP, "claim", 2)
     monkeypatch.setattr(run, "REPOS", {})
@@ -8675,7 +8675,7 @@ async def test_remote_workspace_header_replays_across_hold_box_restart_without_r
 async def test_remote_claim_interrupted_before_reply_replays_same_step_across_restart(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    (tmp_path / "config.toml").write_text('[remote]\ncommand = ["cc-remote"]\n')
+    (tmp_path / "config.toml").write_text(f'[remote]\ncommand = ["cc-remote"]\nccu = "{run.CCU}"\n')
     claims: list[str] = []
     allocated: dict[str, dict[str, str]] = {}
     claim_entered, claim_release, claim_stopped = asyncio.Event(), asyncio.Event(), asyncio.Event()

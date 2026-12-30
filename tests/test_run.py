@@ -443,7 +443,7 @@ def fakes(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     home = tmp_path / "state" / "cc-unichat"
     home.mkdir(parents=True)
     (home / "config.toml").write_text(
-        f'[remote]\ncommand = ["{bin / "cc-remote"}"]\nflags = ["--config", "c.yaml"]\n'
+        f'[remote]\ncommand = ["{bin / "cc-remote"}"]\nflags = ["--config", "c.yaml"]\nccu = "{run.CCU}"\n'
         f'credential_url = "https://creds.example.test"\ncredential_grant = ["{bin / "grant-signer"}"]\n'
     )
     monkeypatch.setattr(run, "HOME", home)
@@ -805,6 +805,52 @@ async def test_a_replayed_remote_start_with_a_claim_but_no_step_launches_that_st
     assert calls[1] == f"step m-1 --config c.yaml -- uv tool install -q -p 3.13 {run.CCU}"
     assert calls[2].startswith("step m-1 --config c.yaml -- sh -c mkdir -p ~/.config/ccu")
     assert calls[3].startswith("step --detach --ttl 24h --id ccu-6-0 --stdin m-1")
+
+
+async def test_remote_ccu_defaults_to_installed_commit_for_workers_and_box_jobs_and_fails_when_missing(
+    fakes: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setitem(PROFILES["role"], "builder", {"model": "opus", "effort": "high", "host": "remote"})
+    monkeypatch.setenv("FAKE_STREAM", str(SPRITE))
+    cfg = run.HOME / "config.toml"
+    cfg.write_text(cfg.read_text().replace(f'ccu = "{run.CCU}"\n', ""))
+    sha = "a1b2c3d4e5f60718293a4b5c6d7e8f9012345678"
+    direct = json.dumps({"url": "file:///local/checkout", "vcs_info": {"vcs": "git", "commit_id": sha}})
+
+    class FakeDist:
+        def __init__(self, payload: str | None) -> None:
+            self.payload = payload
+
+        def read_text(self, name: str) -> str | None:
+            return self.payload if name == "direct_url.json" else None
+
+    monkeypatch.setattr(run, "distribution", lambda _name: FakeDist(direct))
+
+    state = Story()
+    state("owner.said", "C1/1.0", text="ship it", channel="C1")
+    state("judge.answered", "ask-1", question="route", lane="lane-a")
+    state("task", "ask-1", brief="build it", role="builder")
+    state("task", "ask-1", brief="check it", role=run.JOB, needs={"command": "echo ok", "host": run.BOX})
+
+    worker = Effect("run.start", {"run": "run-3", "role": "builder", "about": "task-3", "lane": "lane-a"})
+    job = Effect("run.start", {"run": "run-4", "role": run.JOB, "about": "task-4", "lane": "lane-a"})
+    assert (await run.start("10.0", worker, state.state))[0] == "run.started"
+    assert (await run.start("11.0", job, state.state))[0] == "run.started"
+    pinned = f"tool install -q -p 3.13 {run.CCU}@{sha}"
+    assert (fakes / "uv").read_text().splitlines() == [pinned, pinned]
+
+    monkeypatch.setattr(run, "distribution", lambda _name: FakeDist('{"dir_info": {"editable": true}}'))
+    with pytest.raises(RuntimeError, match=r"\[remote\]\.ccu"):
+        run.remote_ccu()
+
+
+def test_remote_ccu_honors_explicit_override(fakes: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    override = "git+https://github.com/example/cc-unichat.git@override"
+    cfg = run.HOME / "config.toml"
+    cfg.write_text(cfg.read_text().replace(f'ccu = "{run.CCU}"', f'ccu = "{override}"'))
+    direct = json.dumps({"vcs_info": {"commit_id": "a1b2c3d4e5f60718293a4b5c6d7e8f9012345678"}})
+    monkeypatch.setattr(run, "distribution", lambda _name: type("D", (), {"read_text": lambda self, n: direct})())
+    assert run.remote_ccu() == override
 
 
 async def test_a_refused_claim_ends_the_run_at_once_requeues_its_task_once_then_tells_the_lane_owner(
@@ -5058,7 +5104,7 @@ async def test_remote_config_refreshes_when_stale_and_swaps_atomically(
 
     bin_dir = fakes.parent / "bin"
     (run.HOME / "config.toml").write_text(
-        f'[remote]\ncommand = ["{bin_dir / "cc-remote"}"]\nflags = ["--config", "{cfg}"]\n'
+        f'[remote]\ncommand = ["{bin_dir / "cc-remote"}"]\nflags = ["--config", "{cfg}"]\nccu = "{run.CCU}"\n'
         f'credential_url = "https://creds.example.test"\ncredential_grant = ["{bin_dir / "grant-signer"}"]\n'
     )
     monkeypatch.setenv("FAKE_STREAM", str(SPRITE))
@@ -5170,7 +5216,7 @@ async def test_remote_config_refresh_failure_keeps_old_copy_and_logs(
 
     bin_dir = fakes.parent / "bin"
     (run.HOME / "config.toml").write_text(
-        f'[remote]\ncommand = ["{bin_dir / "cc-remote"}"]\nflags = ["--config", "{cfg}"]\n'
+        f'[remote]\ncommand = ["{bin_dir / "cc-remote"}"]\nflags = ["--config", "{cfg}"]\nccu = "{run.CCU}"\n'
         f'credential_url = "https://creds.example.test"\ncredential_grant = ["{bin_dir / "grant-signer"}"]\n'
     )
     monkeypatch.setenv("FAKE_STREAM", str(SPRITE))
@@ -5204,7 +5250,7 @@ async def test_remote_config_failed_fetch_backs_off_for_ttl_and_logs_error_type(
 
     bin_dir = fakes.parent / "bin"
     (run.HOME / "config.toml").write_text(
-        f'[remote]\ncommand = ["{bin_dir / "cc-remote"}"]\nflags = ["--config", "{cfg}"]\n'
+        f'[remote]\ncommand = ["{bin_dir / "cc-remote"}"]\nflags = ["--config", "{cfg}"]\nccu = "{run.CCU}"\n'
         f'credential_url = "https://creds.example.test"\ncredential_grant = ["{bin_dir / "grant-signer"}"]\n'
     )
     monkeypatch.setenv("FAKE_STREAM", str(SPRITE))
@@ -7687,7 +7733,7 @@ async def test_explicit_kind_and_item_effort_applies_to_every_agent_role_and_omi
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setattr(run, "HOME", tmp_path)
-    (tmp_path / "config.toml").write_text("[remote]\n")
+    (tmp_path / "config.toml").write_text(f'[remote]\nccu = "{run.CCU}"\n')
     monkeypatch.setitem(PROFILES["role"], "find", {"model": "gpt-6.3-astra", "effort": "medium", "host": "local"})
     monkeypatch.setitem(PROFILES["role"], "research", {"model": "opus", "effort": "medium", "host": "local"})
     monkeypatch.setitem(PROFILES["role"], "builder", {"model": "opus", "effort": "high", "host": "remote"})
