@@ -431,7 +431,7 @@ def test_lint_requires_card_visual_or_nonblank_reason() -> None:
     assert lint.check(no_vis, prose, no_applet="Binary policy signoff", no_visual="Purely verbal policy pick") == []
 
 
-def test_eval_dashboard_taps_phone_catches_dead_taps_and_prefers_bundled_chromium(
+def test_eval_dashboard_fails_first_dead_tap_and_prefers_bundled_chromium(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     spec = importlib.util.spec_from_file_location(
@@ -441,39 +441,51 @@ def test_eval_dashboard_taps_phone_catches_dead_taps_and_prefers_bundled_chromiu
     ed = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(ed)
 
-    decision = {"id": "d-1", "recommended": "A", "options": [{"id": "opt-a", "label": "A"}]}
+    decision = {"id": "d-1", "recommended": "Rent press", "options": [{"id": "opt-a", "label": "Rent press"}]}
     cd = SimpleNamespace(ANSWER_KEYS={"drive", "id", "option_id", "request_id"})
 
-    def run_case(width: int, changes: set[int]) -> tuple[list[tuple[str, int]], list[dict[str, str]], dict[str, Any]]:
-        actions: list[tuple[str, int]] = []
-        pressed = ["false", "false"]
+    def run_case(
+        width: int, working: set[str], log: list[tuple[str, str]] | None = None
+    ) -> tuple[list[tuple[str, str]], list[dict[str, str]], dict[str, Any]]:
+        actions = log if log is not None else []
+        btns = [
+            {"opt": "Rent press", "vis": True, "pressed": "true"},
+            {"opt": "Split shift", "vis": True, "pressed": "false"},
+            {"opt": "Backup", "vis": True, "pressed": "false"},
+        ]
         store = SimpleNamespace(calls=[], seq=1)
 
-        def ctrl(i: int) -> dict[str, Any]:
-            return {"tag": "BUTTON", "text": f"Opt {i}", "aria_pressed": pressed[i]}
+        def act(kind: str, b: dict[str, Any]) -> None:
+            actions.append((kind, b["opt"]))
+            if b["opt"] in working:
+                b["pressed"] = "true"
 
-        def act(kind: str, i: int) -> None:
-            actions.append((kind, i))
-            if i in changes:
-                pressed[i] = "true"
+        def btn_loc(b: dict[str, Any]) -> Any:
+            attrs = {"data-option": b["opt"], "aria-pressed": b["pressed"]}
+            return SimpleNamespace(
+                is_visible=lambda: b["vis"],
+                get_attribute=lambda k: b["pressed"] if k == "aria-pressed" else attrs.get(k),
+                inner_text=lambda: b["opt"],
+                tap=lambda: act("tap", b),
+                click=lambda: act("click", b),
+            )
 
-        def snap(_js: str, arg: dict[str, Any]) -> dict[str, Any]:
-            idx = arg.get("idx")
-            ctrls = [ctrl(0), ctrl(1)]
-            target = ctrls[idx] if idx is not None else None
-            return {"candidates": [0, 1], "target": target, "controls": ctrls, "live": []}
+        def frame_locator(sel: str) -> Any:
+            if "[aria-pressed='true']" in sel:
+                target = next(b for b in btns if f'data-option="{b["opt"]}"' in sel)
 
-        class _CtrlLoc:
-            def nth(self, i: int) -> Any:
-                return SimpleNamespace(tap=lambda: act("tap", i), click=lambda: act("click", i))
+                def wait_for(*, state: str = "visible", timeout: int = 0) -> None:
+                    assert state == "visible" and timeout > 0
+                    if target["pressed"] != "true":
+                        raise TimeoutError("still unpressed")
 
-        frame = SimpleNamespace(
-            locator=lambda sel: SimpleNamespace(evaluate=snap) if sel == "body" else _CtrlLoc(),
-        )
+                return SimpleNamespace(first=SimpleNamespace(wait_for=wait_for))
+            return SimpleNamespace(count=lambda: len(btns), nth=lambda i: btn_loc(btns[i]))
+
         page = SimpleNamespace(
             viewport_size={"width": width, "height": 844},
             locator=lambda _sel: SimpleNamespace(first=SimpleNamespace(scroll_into_view_if_needed=lambda: None)),
-            frame_locator=lambda _sel: frame,
+            frame_locator=lambda _sel: SimpleNamespace(locator=frame_locator),
         )
 
         def fake_pick(_page: Any, *, option_id: str, check_dashboard: Any = None) -> dict[str, Any]:
@@ -485,35 +497,27 @@ def test_eval_dashboard_taps_phone_catches_dead_taps_and_prefers_bundled_chromiu
         res = ed._verify_trial_and_native_receipt(page, cd, store, decision)
         return actions, store.calls, res
 
-    with pytest.raises(AssertionError, match="Trial tap did not change control state"):
-        run_case(390, set())
-    actions, calls, res = run_case(390, {1})
-    assert actions == [("tap", 0), ("tap", 1)] and len(calls) == 1
-    assert res["trial_interaction"] == "tap" and res["trial_control_state_changed"] is True
-    assert res["trial_interaction_did_not_submit"] is True
-    d_actions, d_calls, d_res = run_case(1280, {0})
-    assert d_actions == [("click", 0)] and len(d_calls) == 1 and d_res["trial_interaction"] == "click"
+    dead_actions: list[tuple[str, str]] = []
+    with pytest.raises(AssertionError, match="Trial tap did not press 'Split shift'"):
+        run_case(390, {"Backup"}, dead_actions)
+    assert dead_actions == [("tap", "Split shift")]
 
-    launch_calls: list[dict[str, Any]] = []
-
-    def make_browser(product: str, version: str) -> Any:
-        cdp = SimpleNamespace(
-            send=lambda _m: {"product": product, "revision": "@rev", "userAgent": product}, detach=lambda: None
-        )
-        return SimpleNamespace(
-            browser_type=SimpleNamespace(name="chromium"), version=version, new_browser_cdp_session=lambda: cdp
-        )
+    actions, calls, res = run_case(390, {"Split shift"})
+    assert actions == [("tap", "Split shift")] and len(calls) == 1
+    assert res["trial_interaction"] == "tap" and res["trial_control"] == "Split shift"
+    assert res["trial_control_pressed"] is True and res["trial_interaction_did_not_submit"] is True
+    d_actions, d_calls, d_res = run_case(1280, {"Split shift"})
+    assert d_actions == [("click", "Split shift")] and len(d_calls) == 1 and d_res["trial_interaction"] == "click"
 
     monkeypatch.setattr(ed.shutil, "which", lambda n: "/usr/bin/google-chrome" if n == "google-chrome" else None)
+    launch_calls: list[dict[str, Any]] = []
 
     def ok_launch(**kw: Any) -> Any:
         launch_calls.append(kw)
-        return make_browser("HeadlessChrome/161", "161")
+        return SimpleNamespace(version="161.0")
 
-    pw_ok = SimpleNamespace(chromium=SimpleNamespace(launch=ok_launch))
-    _, info = ed._launch_chromium(pw_ok)
-    assert launch_calls == [{"headless": True}] and info["source"] == "playwright_bundled"
-    assert info["product"] == "HeadlessChrome/161" and info["executable_path"] is None
+    _, info = ed._launch_chromium(SimpleNamespace(chromium=SimpleNamespace(launch=ok_launch)))
+    assert launch_calls == [{"headless": True}] and info == {"source": "playwright_bundled", "version": "161.0"}
 
     fb_calls: list[dict[str, Any]] = []
 
@@ -521,8 +525,8 @@ def test_eval_dashboard_taps_phone_catches_dead_taps_and_prefers_bundled_chromiu
         fb_calls.append(kw)
         if "executable_path" not in kw:
             raise RuntimeError("missing bundled chromium")
-        return make_browser("Chrome/151", "151")
+        return SimpleNamespace(version="151.0")
 
     _, fb_info = ed._launch_chromium(SimpleNamespace(chromium=SimpleNamespace(launch=fb_launch)))
     assert fb_calls == [{"headless": True}, {"headless": True, "executable_path": "/usr/bin/google-chrome"}]
-    assert fb_info["source"] == "path_fallback" and fb_info["executable_path"] == "/usr/bin/google-chrome"
+    assert fb_info == {"source": "path_fallback", "version": "151.0"}
