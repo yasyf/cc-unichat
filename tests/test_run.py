@@ -2690,7 +2690,7 @@ def test_only_roles_that_write_to_the_owner_read_his_voice_guide(role: str) -> N
 
 
 FIRST_PROMPT_BYTES = {"owner": 58200, "side": 32200, "operator": 16100, "research": 16600, "review": 10100}
-FIRST_PROMPT_BYTES |= {"builder": 10300, "implement": 10400, "rote": 8900, "find": 8900}
+FIRST_PROMPT_BYTES |= {"builder": 10300, "implement": 10400, "rote": 8900, "find": 8900, "design": 9900}
 
 
 def first_prompt_bytes(role: str) -> int:
@@ -2723,6 +2723,63 @@ def test_each_roles_first_prompt_on_a_fixed_drive_stays_within_its_measured_size
     monkeypatch.setitem(REPOS, "o/a", Repo("o/a", {"rules": "Merge on green. " * 60}))
     monkeypatch.setitem(REPOS, "o/b", Repo("o/b", {"rules": "Tap to merge. " * 60}))
     assert first_prompt_bytes(role) <= FIRST_PROMPT_BYTES[role]
+
+
+def test_design_role_acceptance_effort_model_and_instructions(monkeypatch: pytest.MonkeyPatch) -> None:
+    from click.testing import CliRunner
+
+    from cc_unichat import hosts, mcp
+
+    assert config.problems() == []
+    design, research = PROFILES["role"]["design"], PROFILES["role"]["research"]
+    assert (design["model"], design["effort"], design["host"]) == (research["model"], "xhigh", "local")
+    assert (research["effort"], design.get("pushes"), design.get("checkout")) == ("medium", None, True)
+    assert (design.get("strict_mcp"), design.get("plugin"), design.get("web")) == (False, True, True)
+    assert "design" in cli.TASK_ROLES and "design" in mcp.tool_spec("task")["inputSchema"]["properties"]["role"]["enum"]
+
+    sent: list[tuple[str, str, dict[str, Any]]] = []
+    monkeypatch.setattr(cli, "send", lambda kind, subject, **data: sent.append((kind, subject, data)))
+    res = CliRunner().invoke(cli.main, ["task", "ask-1", "Propose schema", "--role", "design"])
+    assert res.exit_code == 0 and sent == [("task", "ask-1", {"brief": "Propose schema", "role": "design"})]
+    assert hosts.valid_work("design", {}) == []
+
+    plan = drive.compile_drive(
+        {
+            "deliverable": "Storage schema design",
+            "kinds": {"design": {"worker": "design", "criteria": [{"text": "Covers mobile"}]}},
+            "items": [{"id": "d1", "kind": "design", "brief": "Propose storage schema", "verify": "design"}],
+        }
+    )
+    assert (plan["items"][0]["task"]["role"], plan["items"][0]["review"]["role"]) == ("design", "design")
+    decision_example = Path(__file__).parent.parent / "cc_unichat/plugin/skills/starting-drives/examples/decision.json"
+    assert drive.compile_drive(json.loads(decision_example.read_text()))["kinds"]["design"]["worker"] == "design"
+
+    d_cmd, r_cmd = command("design", None, True), command("research", None, True)
+    assert (d_cmd[0][d_cmd[0].index("--model") + 1], d_cmd[0][d_cmd[0].index("--effort") + 1]) == ("opus", "xhigh")
+    assert (r_cmd[0][r_cmd[0].index("--model") + 1], r_cmd[0][r_cmd[0].index("--effort") + 1]) == ("opus", "medium")
+    assert "--plugin-dir" in d_cmd[0] and "--strict-mcp-config" not in d_cmd[0]
+
+    d_rules = rules_of(d_cmd)
+    for phrase in (
+        "no edits, commits, posts or external writes",
+        "owner's need",
+        "observable outcome",
+        "analogous features",
+        "mobile",
+        "current source lines",
+        "unknowns",
+        "past choices as evidence, not justification",
+        "ordered file and symbol steps",
+        "owner-only choices",
+        "owner approval undone",
+    ):
+        assert phrase in d_rules
+    assert config.text("voice/rules.md") not in d_rules and config.text("voice/rules.md") in rules_of(r_cmd)
+
+    owner_rules = config.text("roles/owner.md")
+    skill = Path(__file__).parent.parent / "cc_unichat/plugin/skills/starting-drives"
+    for text in (owner_rules, (skill / "item.md").read_text(), (skill / "design.md").read_text()):
+        assert "`design`" in text and "`research`" in text and "behavior placement" in text and "fact-finding" in text
 
 
 def test_the_prelude_hands_claude_only_the_body_even_when_it_reads_stdin_from_its_start(tmp_path: Path) -> None:
@@ -5890,7 +5947,7 @@ def test_coordinator_usage_lists_change_on_both_clis_and_no_worker_usage_does(
         change_line = next(line for line in usage_block.splitlines() if line.startswith("ccu change "))
         assert "--hold WHY" in change_line and "--head SHA --ready" in change_line
     assert "ccu change " not in cli.usage(*PROFILES["role"]["side"]["verbs"])
-    for role in ("builder", "rote", "operator", "find", "research", "review"):
+    for role in ("builder", "rote", "operator", "find", "research", "design", "review"):
         worker_prompt = rules_of(command(role, None, PROFILES["role"][role]["host"] == "local"))
         assert "ccu change " not in worker_prompt.split("<usage>\n", 1)[1].split("\n</usage>", 1)[0]
 

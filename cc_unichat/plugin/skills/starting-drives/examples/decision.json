@@ -1,8 +1,8 @@
 {
   "deliverable": "A ruling for every open question in the service requirements, each with a record, and a design page whose every section cites the ruling behind it",
   "kinds": {
-    "research": {
-      "worker": "research",
+    "design": {
+      "worker": "design",
       "criteria": [
         {
           "text": "Every source line that bears on the question is quoted and linked"
@@ -54,14 +54,14 @@
   "items": [
     {
       "id": "q-storage",
-      "kind": "research",
+      "kind": "design",
       "priority": 1,
       "advances": "The storage ruling",
       "brief": "Answer requirements question 3 (where session state is stored) from docs/requirements.md: options, costs, recommendation"
     },
     {
       "id": "q-cache",
-      "kind": "research",
+      "kind": "design",
       "advances": "The cache ruling",
       "brief": "Answer requirements question 5 (read cache in front of storage) from docs/requirements.md: options, costs, recommendation"
     },

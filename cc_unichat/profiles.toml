@@ -143,6 +143,16 @@ effort = "medium"
 host = "local"
 help = "reading and checks, no code"
 
+[role.design]
+model = "opus"
+checkout = true
+strict_mcp = false
+plugin = true
+web = true
+effort = "xhigh"
+host = "local"
+help = "design proposals and comparisons (approach, schema, API, storage, behavior placement), no code or writes"
+
 [role.review]
 model = "opus"
 checkout = true
@@ -152,7 +162,7 @@ host = "local"
 help = "a challenge of a plan or diff"
 
 [words]
-routing = "Pick the role whose `--role` help fits the work."
+routing = "Pick the role whose `--role` help fits the work; route design proposals or comparisons to `design` even when tracing code, and keep plain fact-finding on `research`."
 
 [speak]
 unfurls = []
