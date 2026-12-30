@@ -801,13 +801,12 @@ def steer(lane: str, text: str, **kw: Any) -> None:
         op = shown.get("operator") or op
     if cfg := lane_data(kw, auto_fresh=True):
         rpc("lane.configured", target, **cfg)
-    note = ["--drive", box, "--lane", op, "--kind", "note", "--to", f"{target}@{box}", text]
-    bound = (os.environ.get("CCI_DRIVE") or "").strip()
-    if (bound and bound != box) or os.environ.get("CCI_SESSION_ID"):
-        env = {k: v for k, v in os.environ.items() if k not in ("CCI_DRIVE", "CCI_SESSION_ID", "CCI_LANE")}
-        _lazy("subprocess").run(["cci", "post", *note], check=True, env=env)
-    else:
-        _lazy("subprocess").run(["cci", "post", *note], check=True)
+    bound = (os.environ.get("CLAUDE_LONG_RUNNING_DRIVE") or "").strip()
+    sess = ("CCI_SESSION_ID", "PI_SESSION_ID", "GROK_SESSION_ID", "CLAUDE_CODE_SESSION_ID", "CODEX_THREAD_ID")
+    cur = ("CURSOR_CONVERSATION_ID", "CURSOR_AGENT_SOCKET")
+    drive = [] if (bound and bound != box) or any(os.environ.get(k) for k in sess + cur) else ["--drive", box]
+    note = [*drive, "--lane", op, "--kind", "note", "--to", f"{target}@{box}", text]
+    _lazy("subprocess").run(["cci", "post", *note], check=True)
 
 
 @main.command()

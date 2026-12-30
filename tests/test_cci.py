@@ -1460,3 +1460,86 @@ async def test_cross_drive_addressed_record_delivers_once_with_reply_isolation_a
             ev.set()
         srv.close()
         await srv.wait_closed()
+
+
+@pytest.mark.anyio
+async def test_shared_ccu_late_peer_resume_after_dedup_expiry_does_not_replay(tmp_path: Path) -> None:
+    from cc_unichat import effects, log
+    from cc_unichat.daemon import Drives
+    from cc_unichat.intake import REDELIVERY, Follower
+    from cc_unichat.model import OWNER, Lane
+
+    clock = [1_700_070_000.0]
+    store = log.DriveLog(tmp_path / "shared-replay.db")
+    drives: Drives | None = None
+
+    async def noop(*_: object) -> None:
+        return None
+
+    try:
+        for did, lane, ch in (("ask-b", "lane-b", "C2"), ("ask-c", "lane-c", "C3")):
+            mail = f"ccu-{did}"
+            seed = State().put(
+                Lane(id=lane, wait=OWNER, channel=ch),
+                Ask(
+                    id=did,
+                    wait=OWNER,
+                    words=did,
+                    source=f"{ch}/1",
+                    lane=lane,
+                    mail=mail,
+                    operator="operator",
+                    mail_cursor=600,
+                ),
+                Follower(id="cci:ccu", wait=None, attempt=1, up=clock[0] - 10.0, cursor=600, anchored=True),
+                Follower(id=f"cci:{mail}", wait=None, attempt=1, up=clock[0] - 10.0, cursor=600, anchored=True),
+            )
+            with store.db:
+                store.persist(did, State(), seed, {}, full=True)
+        drives = Drives(store, dict.fromkeys(effects.EXECUTORS, noop), now=lambda: clock[0])
+        dm_b, dm_c = drives.daemons["ask-b"], drives.daemons["ask-c"]
+        dm_b.ready = dm_c.ready = True
+
+        # Peer ask-c is paused while shared ccu mail addressed to ask-b arrives and is processed once by ask-b.
+        assert "seq" in drives.answer({"drive": "ask-c", "kind": "drive.paused", "subject": "ask-c", "data": {"why": "hold"}})
+        rec = {"drive": "ccu", "seq": 607, "kind": "note", "lane": "peer", "text": "once only", "to": ["lane-b@ccu-ask-b"]}
+        cci.take(dm_b, rec, drives)
+        b_recs = [e for e in dm_b.log.events() if e.kind == "cci.record" and e.subject == "cci:ccu-ask-b"]
+        assert len(b_recs) == 1 and b_recs[0].data["text"] == "once only" and b_recs[0].data["lane"] == "peer@ccu"
+        assert dm_b.state["cci:ccu"].cursor == 607 and "heard:cci:ccu:607" in dm_b.state.subjects
+
+        # Advance past 3h REDELIVERY expiry and trigger pruning of heard:cci:ccu:607 on ask-b.
+        clock[0] += REDELIVERY + 60.0
+        later = {
+            "frame": "cci:ccu-ask-a:900",
+            "kind": "note",
+            "lane": "peer@ccu-ask-a",
+            "text": "later",
+            "to": ["lane-b@ccu-ask-b"],
+        }
+        dm_b.submit("cci.record", "cci:ccu-ask-b", later)
+        assert "heard:cci:ccu:607" not in dm_b.state.subjects
+
+        # Peer ask-c resumes >3h later and replays seq 607 on shared cci:ccu -> advances its own cursor, NEVER re-forwards ask-b.
+        assert "seq" in drives.answer({"drive": "ask-c", "kind": "drive.resumed", "subject": "ask-c", "data": {}})
+        cci.take(dm_c, rec, drives)
+        assert dm_c.state["cci:ccu"].cursor == 607
+        b_recs = [e for e in dm_b.log.events() if e.kind == "cci.record" and e.subject == "cci:ccu-ask-b"]
+        assert [e.data["text"] for e in b_recs] == ["once only", "later"]
+        assert "heard:cci:ccu:607" not in dm_b.state.subjects
+
+        # If ask-b itself is paused when shared ccu mail arrives, peer ask-c does NOT enqueue it; ask-b processes it once on resume.
+        assert "seq" in drives.answer({"drive": "ask-b", "kind": "drive.paused", "subject": "ask-b", "data": {"why": "hold"}})
+        rec2 = {"drive": "ccu", "seq": 608, "kind": "note", "lane": "peer", "text": "after resume", "to": ["lane-b@ccu-ask-b"]}
+        cci.take(dm_c, rec2, drives)
+        assert dm_c.state["cci:ccu"].cursor == 608
+        assert store.db.execute("select count(*) from inbox where drive = 'ask-b'").fetchone()[0] == 0
+        assert "seq" in drives.answer({"drive": "ask-b", "kind": "drive.resumed", "subject": "ask-b", "data": {}})
+        cci.take(dm_b, rec2, drives)
+        assert dm_b.state["cci:ccu"].cursor == 608
+        b_recs = [e for e in dm_b.log.events() if e.kind == "cci.record" and e.subject == "cci:ccu-ask-b"]
+        assert [e.data["text"] for e in b_recs] == ["once only", "later", "after resume"]
+    finally:
+        if drives is not None:
+            await drives.close()
+        store.db.close()

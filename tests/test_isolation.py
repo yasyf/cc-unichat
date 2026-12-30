@@ -6468,10 +6468,12 @@ async def test_terminal_cli_drive_resolution_steer_reads_writes_collisions_and_s
         f"#!{sys.executable}\nimport json, os, pathlib, sys\n"
         "args = sys.argv[1:]\n"
         "drv = args[args.index('--drive') + 1] if '--drive' in args else ''\n"
-        "if (os.environ.get('CCI_DRIVE') and os.environ['CCI_DRIVE'] != drv) or os.environ.get('CCI_SESSION_ID'):\n"
-        "    sys.exit('cci: bound session cannot post to another drive')\n"
+        "bound = (os.environ.get('CLAUDE_LONG_RUNNING_DRIVE') or '').strip()\n"
+        "sess = any(os.environ.get(k) for k in ('CCI_SESSION_ID', 'CLAUDE_CODE_SESSION_ID', 'CODEX_THREAD_ID', 'PI_SESSION_ID'))\n"
+        "if drv and ((bound and bound != drv) or sess):\n"
+        "    sys.exit('cci: bound session cannot post with foreign --drive')\n"
         f"with pathlib.Path({str(cci_log)!r}).open('a') as f:\n"
-        f"    f.write(json.dumps(args) + '\\n')\n"
+        "    f.write(json.dumps({'args': args, 'sid': os.environ.get('CLAUDE_CODE_SESSION_ID', ''), 'cci_sid': os.environ.get('CCI_SESSION_ID', ''), 'drv': bound}) + '\\n')\n"
     )
     fake_cci.chmod(fake_cci.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
 
@@ -6515,7 +6517,16 @@ async def test_terminal_cli_drive_resolution_steer_reads_writes_collisions_and_s
     drives.started()
     sock_srv = await drives.listen(sock)
 
-    base_env = {k: v for k, v in os.environ.items() if not k.startswith(("CCU_", "CCI_"))} | {
+    strip_env = (
+        "CLAUDE_LONG_RUNNING_DRIVE",
+        "CLAUDE_CODE_SESSION_ID",
+        "CODEX_THREAD_ID",
+        "PI_SESSION_ID",
+        "GROK_SESSION_ID",
+        "CURSOR_CONVERSATION_ID",
+        "CURSOR_AGENT_SOCKET",
+    )
+    base_env = {k: v for k, v in os.environ.items() if not k.startswith(("CCU_", "CCI_")) and k not in strip_env} | {
         "XDG_STATE_HOME": str(state_root),
         "PATH": f"{fake_bin}:{os.environ.get('PATH', '')}",
     }
@@ -6527,7 +6538,7 @@ async def test_terminal_cli_drive_resolution_steer_reads_writes_collisions_and_s
             subprocess.run, cmd, env=base_env | (extra_env or {}), capture_output=True, text=True, timeout=15.0
         )
 
-    def cci_posts() -> list[list[str]]:
+    def cci_posts() -> list[dict[str, Any]]:
         return [json.loads(line) for line in cci_log.read_text().splitlines() if line] if cci_log.exists() else []
 
     try:
@@ -6590,7 +6601,7 @@ async def test_terminal_cli_drive_resolution_steer_reads_writes_collisions_and_s
         assert r_exp_steer.returncode != 0 and "works in no drive" in (r_exp_steer.stderr + r_exp_steer.stdout)
         r_exp_cci = await run_sub(
             [sys.executable, "-m", "cc_unichat", "steer", "lane-a", "no cross"],
-            {"CCU_DRIVE": "drive-b", "CCI_DRIVE": "other-drive"},
+            {"CCU_DRIVE": "drive-b", "CLAUDE_LONG_RUNNING_DRIVE": "other-drive"},
         )
         assert r_exp_cci.returncode != 0 and "works in no drive" in (r_exp_cci.stderr + r_exp_cci.stdout)
         r_wk_read = await run_sub([sys.executable, "-c", thin_guard, "show", "ask-20"], {"CCU_RUN": "run-10"})
@@ -6611,13 +6622,13 @@ async def test_terminal_cli_drive_resolution_steer_reads_writes_collisions_and_s
         assert r_st_b.returncode == 0, r_st_b.stderr + r_st_b.stdout
         r_st_other = await run_sub(
             [sys.executable, "-m", "cc_unichat", "steer", "lane-a", "Cross cci"],
-            {"CCI_DRIVE": "other-drive", "CCI_SESSION_ID": "sess-other"},
+            {"CLAUDE_LONG_RUNNING_DRIVE": "other-drive", "CLAUDE_CODE_SESSION_ID": "sess-other", "CCI_SESSION_ID": "cci-other"},
         )
         assert r_st_other.returncode == 0, r_st_other.stderr + r_st_other.stdout
         assert cci_posts() == [
-            ["post", "--drive", "ccu-ask-10", "--lane", "op-a", "--kind", "note", "--to", "lane-a@ccu-ask-10", "Check PR #12"],
-            ["post", "--drive", "ccu", "--lane", "operator", "--kind", "note", "--to", "lane-b@ccu", "Shared op ping"],
-            ["post", "--drive", "ccu-ask-10", "--lane", "op-a", "--kind", "note", "--to", "lane-a@ccu-ask-10", "Cross cci"],
+            {"args": ["post", "--drive", "ccu-ask-10", "--lane", "op-a", "--kind", "note", "--to", "lane-a@ccu-ask-10", "Check PR #12"], "sid": "", "cci_sid": "", "drv": ""},
+            {"args": ["post", "--drive", "ccu", "--lane", "operator", "--kind", "note", "--to", "lane-b@ccu", "Shared op ping"], "sid": "", "cci_sid": "", "drv": ""},
+            {"args": ["post", "--lane", "op-a", "--kind", "note", "--to", "lane-a@ccu-ask-10", "Cross cci"], "sid": "sess-other", "cci_sid": "cci-other", "drv": "other-drive"},
         ]
         r_title = await run_sub([sys.executable, "-m", "cc_unichat", "title", "ask-10", "Alpha renamed"])
         assert r_title.returncode == 0 and drives.daemons["drive-a"].state["ask-10"].title == "Alpha renamed"
