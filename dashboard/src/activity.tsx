@@ -90,7 +90,7 @@ export function Activity({ driveId, history, historyMore, defaultOpen = false }:
       state={st} loaded={fresh.length > 0 || st.loaded || defaultOpen} empty={items.length === 0} cursor={disclosureCursor} title="Activity"
       loadingText="Loading activity…" retry={deferred}
       triggerClass="activity-toggle h-auto min-h-10 px-2.5 py-2 text-left"
-      badge={<Badge variant="secondary" className="activity-count tabular-nums">{items.length > 0 ? `${items.length}${more !== null ? "+" : ""}` : "Earlier"}</Badge>}
+      badge={<Badge variant="secondary" nowrap className="activity-count tabular-nums">{items.length > 0 ? `${items.length}${more !== null ? "+" : ""}` : "Earlier"}</Badge>}
       className="context-group activity-group flex flex-col gap-1.5" panelClass="activity-content flex flex-col gap-2 pt-1"
       emptyText="No recent entries in this window."
       moreLabel="Load earlier" moreLoadingLabel="Loading earlier…" moreClass="activity-more-btn h-auto min-h-10 w-full justify-center text-xs font-semibold"
@@ -105,7 +105,7 @@ export function Activity({ driveId, history, historyMore, defaultOpen = false }:
             return (
               <li key={item.seq} className={`activity-item ${ITEM_CLS} gap-1`} data-seq={item.seq} data-kind={item.kind || undefined}>
                 <div className={ROW_CLS}>
-                  <Badge variant={variant} className="activity-label max-w-full whitespace-normal [overflow-wrap:anywhere]">{item.label}</Badge>
+                  <Badge variant={variant} className="activity-label">{item.label}</Badge>
                   <TimeNote sec={item.at} className="activity-time text-[0.6875rem] text-muted-foreground tabular-nums" />
                 </div>
                 <p className="activity-text m-0 text-[0.8125rem] leading-snug text-foreground [overflow-wrap:anywhere]">{item.text}</p>

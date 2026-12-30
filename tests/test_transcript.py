@@ -440,10 +440,11 @@ async def test_held_transcript_wait_follow_turn_partial_and_disconnect(
 
                     yield wake
             else:
-                seen = [os.fstat(spool.fileno()).st_size]
+                fd = spool if isinstance(spool, int) else spool.fileno()
+                seen = [os.fstat(fd).st_size]
 
                 async def wake() -> None:
-                    while (cur := os.fstat(spool.fileno()).st_size) == seen[0]:
+                    while (cur := os.fstat(fd).st_size) == seen[0]:
                         await asyncio.sleep(0.01)
                     seen[0] = cur
                     wake_count[0] += 1
@@ -928,3 +929,157 @@ async def test_idle_follow_turn_reads_stay_constant_at_one_vs_hundred(
 
     m1, m100 = await measure(1), await measure(100)
     assert m1 == m100 and m1["worker_and_turn"] > 0 and m1["alive"] == m1["steer"] == m1["stop"] == 0
+
+
+def test_transcript_extracts_prompt_text_from_ccu_json_envelopes(tmp_path: Path) -> None:
+    stream = tmp_path / "prompts.jsonl"
+    worker_env = json.dumps(
+        {
+            "now": "Tue Dec 29, 8:26 PM PST",
+            "events": [],
+            "projection": {"subject": {"id": "task-9", "brief": "Fix refresh sk-secret1234567890"}},
+        }
+    ) + "Trailing hook instructions"
+    steer_env = json.dumps(
+        {
+            "now": "Tue Dec 29, 8:27 PM PST",
+            "events": [{"seq": 5, "kind": "cci.record", "subject": "cci:m", "data": {"text": "Ship follow-up"}}],
+            "projection": {"subject": {"id": "lane-a", "brief": "Whole lane brief"}},
+        }
+    )
+    ended_env = json.dumps(
+        {
+            "now": "Tue Dec 29, 8:28 PM PST",
+            "events": [{"seq": 6, "kind": "run.ended", "subject": "run-5", "data": {"outcome": "ok"}}],
+        }
+    )
+    empty_resumed = json.dumps({"now": "Tue Dec 29, 8:29 PM PST", "events": [], "session": {"context": 12}})
+    rows = [
+        {"type": "ccu.start", "driver": pi.DRIVER},
+        {"type": "message_end", "message": {"role": "user", "content": [{"type": "text", "text": worker_env}]}},
+        {"type": "message_end", "message": {"role": "user", "content": [{"type": "text", "text": steer_env}]}},
+        {"type": "message_end", "message": {"role": "user", "content": [{"type": "text", "text": ended_env}]}},
+        {"type": "message_end", "message": {"role": "user", "content": [{"type": "text", "text": empty_resumed}]}},
+        {"type": "message_end", "message": {"role": "user", "content": [{"type": "text", "text": '{"plain":"json"}'}]}},
+        {"type": "message_end", "message": {"role": "user", "content": [{"type": "text", "text": "Plain prompt"}]}},
+    ]
+    stream.write_text("\n".join(json.dumps(r) for r in rows) + "\n")
+    out = run.transcript(stream, after=0)
+    assert [(e["role"], e["text"]) for e in out["entries"]] == [
+        ("user", "Fix refresh …"),
+        ("user", "Ship follow-up"),
+        ("user", "run.ended run-5 (ok)"),
+        ("user", '{"plain":"json"}'),
+        ("user", "Plain prompt"),
+    ]
+    dumped = json.dumps(out)
+    assert "Trailing hook instructions" not in dumped and "Whole lane brief" not in dumped and "sk-secret" not in dumped
+
+
+@pytest.mark.anyio
+async def test_workers_changed_wake_and_delayed_stream_without_stall(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    if not hasattr(select, "kqueue"):
+        @contextmanager
+        def linux_watched(spool: Any) -> Iterator[Any]:
+            fd = spool if isinstance(spool, int) else spool.fileno()
+            st0 = os.fstat(fd)
+            seen = [(st0.st_size, st0.st_mtime_ns, st0.st_nlink)]
+
+            async def wake() -> None:
+                while True:
+                    st = os.fstat(fd)
+                    cur = (st.st_size, st.st_mtime_ns, st.st_nlink)
+                    if cur != seen[0]:
+                        seen[0] = cur
+                        return
+                    await asyncio.sleep(0.01)
+
+            yield wake
+
+        monkeypatch.setattr(run, "watched", linux_watched)
+
+    monkeypatch.setattr(web, "HOLD_WAIT", 30.0)
+    delayed_paths: dict[str, Path] = {}
+
+    async def noop(_id: str, _effect: Effect, _state: State) -> None:
+        return None
+
+    async def start_run(_id: str, effect: Effect, _state: State) -> tuple[str, str, dict[str, Any]]:
+        rid = effect.data["run"]
+        p = tmp_path / f"remote-{rid}.jsonl"
+        if effect.data.get("role") == "owner":
+            p.write_text(json.dumps({"type": "ccu.start", "host": "local"}) + "\n")
+        else:
+            delayed_paths[rid] = p
+        return "run.started", rid, {"host": "box-1", "stream": str(p), "pid": 1}
+
+    executors = {k: noop for k in ("run.follow", "run.stop", "run.steer", "lane.stop", "publish", "react", "judge", "title", "cci.follow", "cci.reads", "operator.tell")} | {"run.start": start_run}
+    store = log.DriveLog(tmp_path / "wk.db")
+    drives = Drives(store, executors, now=lambda: 100.0, slots=PhysicalSlots(local=4, boxes=2))
+    channel = web.Web(drives)
+    sock = tmp_path / "wk.sock"
+    unix_srv = await drives.listen(sock)
+    await channel.listen(port=0)
+
+    async def settle_all() -> None:
+        while pending := [t for d in drives.daemons.values() for t in d.running if not t.done()]:
+            await asyncio.gather(*pending)
+
+    try:
+        da = drives.open("drive-a")
+        da.submit("lane.configured", "lane-a", {"channel": "C1"})
+        da.submit("drive.started", "lane-a", {"drive": {"deliverable": "Alpha", "items": [{"id": "w1", "worker": "builder", "brief": "a1"}]}})
+        await settle_all()
+        w1 = next(r.id for r in da.state.live(Run) if r.role == "builder")
+        p1 = delayed_paths[w1]
+        assert not p1.exists()
+
+        assert "refused" in await unix_rpc(sock, {"drive": "drive-a", "kind": "transcript", "subject": w1, "after": 0, "wait": True, "workers": "bad"})
+
+        wait_missing = asyncio.create_task(unix_rpc(sock, {"drive": "drive-a", "kind": "transcript", "subject": w1, "after": 0, "wait": True}))
+        await asyncio.sleep(0.05)
+        assert not wait_missing.done()
+        p1.write_text(
+            json.dumps({"type": "ccu.start", "host": "box-1"}) + "\n"
+            + json.dumps({"type": "assistant", "message": {"content": [{"type": "text", "text": "remote wave 1"}]}}) + "\n"
+        )
+        got1 = await asyncio.wait_for(wait_missing, 2.0)
+        assert got1["ended"] is False and [e["text"] for e in got1["entries"]] == ["remote wave 1"]
+
+        da_ask = next(a.id for a in da.state.live(Ask) if a.mail)
+        coord_wait = asyncio.create_task(
+            unix_rpc(sock, {"drive": "drive-a", "kind": "transcript", "subject": "", "after": 0, "wait": True, "follow_turn": True, "workers": [w1]})
+        )
+        await asyncio.sleep(0.05)
+        da.submit("run.alive", w1, {"progress": "still working"})
+        await asyncio.sleep(0.05)
+        assert not coord_wait.done()
+        da.submit("task", da_ask, {"role": "builder", "brief": "second worker"})
+        await settle_all()
+        cw = await asyncio.wait_for(coord_wait, 2.0)
+        assert cw == {"entries": [], "next": 0, "ended": True, "waiting": True, "workers_changed": True}
+
+        w2 = next(r.id for r in da.state.live(Run) if r.role == "builder" and r.id != w1)
+        da.submit("run.ended", w1, {"outcome": "ok"})
+        await settle_all()
+        t1 = da.state["lane-a"].run
+        assert t1 is not None
+        t1_cur = (await unix_rpc(sock, {"drive": "drive-a", "kind": "transcript", "subject": t1, "after": 0}))["next"]
+        active_wait = asyncio.create_task(
+            unix_rpc(sock, {"drive": "drive-a", "kind": "transcript", "subject": t1, "after": t1_cur, "wait": True, "workers": [w2]})
+        )
+        await asyncio.sleep(0.05)
+        da.submit("run.ended", w2, {"outcome": "ok"})
+        aw = await asyncio.wait_for(active_wait, 2.0)
+        assert aw == {"entries": [], "next": t1_cur, "ended": False, "workers_changed": True}
+    finally:
+        await channel.close()
+        unix_srv.close()
+        for d in drives.daemons.values():
+            if d.timer is not None:
+                d.timer.cancel()
+            for task in list(d.running):
+                task.cancel()
+        store.db.close()

@@ -16,8 +16,8 @@ import time
 import tomllib
 import uuid
 from collections import Counter, defaultdict
-from collections.abc import Awaitable, Callable, Collection, Iterable, Iterator, Mapping, Sequence
-from contextlib import closing, contextmanager, nullcontext, suppress
+from collections.abc import AsyncIterator, Awaitable, Callable, Collection, Iterable, Iterator, Mapping, Sequence
+from contextlib import asynccontextmanager, closing, contextmanager, nullcontext, suppress
 from contextvars import ContextVar
 from dataclasses import asdict
 from datetime import datetime
@@ -42,7 +42,7 @@ DETACH_END = f'printf \'{EXIT}%s}}\\n\' "$rc"; exit "$rc"'
 SENT: dict[str, tuple[str, dict[str, Any]]] = {}
 REFRESHING: dict[Path, asyncio.Lock] = {}
 PI_PREP: dict[Path, asyncio.Lock] = {}
-STEP_TTL, WATCH_LIMIT = "24h", 16 * 1024 * 1024
+STEP_TTL, WATCH_LIMIT, SETTLE_BASE, SETTLE_CAP = "24h", 16 * 1024 * 1024, 1.0, 30.0
 SIGNAL_WRAPPER = (
     'w=$(cat "$1" 2>/dev/null); case "$w" in ""|*[!0-9]*) exit 0;; esac; [ "$w" != "$$" ] '
     '&& case "$(ps -ww -o command= -p "$w" 2>/dev/null)" in *" $1 "*) kill -USR1 "$w" 2>/dev/null;; esac; :'
@@ -1679,20 +1679,32 @@ def steps(stream: Path, after: int = 0, size: int = 50) -> dict[str, Any]:
     return {"steps": rows[after : after + size], "next": after + size if len(rows) > after + size else None}
 
 
+def _prompt_text(raw: str) -> str:
+    with suppress(json.JSONDecodeError):
+        if isinstance(obj := json.JSONDecoder().raw_decode(raw.lstrip())[0], Mapping) and isinstance(obj.get("now"), str) and isinstance(evs := obj.get("events"), list):
+            pick = lambda m, ks: next((v.strip() for k in ks if isinstance(v := m.get(k), str) and v.strip()), "")
+            lines = [line for e in evs if isinstance(e, Mapping) for d in (e.get("data") if isinstance(e.get("data"), Mapping) else {},)
+                     if (line := pick(d, ("text", "answer", "brief", "words", "why")) or f"{e.get('kind') or ''} {e.get('subject') or ''}{f' ({o})' if e.get('kind') == 'run.ended' and isinstance(o := d.get('outcome'), str) and o else ''}".strip())]
+            proj = obj.get("projection") if isinstance(obj.get("projection"), Mapping) else {}
+            sub = proj.get("subject") if isinstance(proj.get("subject"), Mapping) else {}
+            return "\n".join(lines) or pick(sub, ("brief", "words", "title")) or pick(proj, ("brief",)) or pick(obj, ("resume_note",))
+    return raw
+
+
 def _entries(event: Mapping[str, Any]) -> Iterator[tuple[str, str]]:
     kind, msg = event.get("type"), event.get("message")
     if kind == "job.out" and isinstance(t := event.get("text"), str) and t.strip():
         yield "tool", t
     elif kind in ("assistant", "user") and isinstance(msg, Mapping):
         if isinstance(content := msg.get("content"), str):
-            if content.strip():
-                yield kind, content
+            if t := (_prompt_text(content) if kind == "user" else content).strip():
+                yield kind, t
             return
         for b in content if isinstance(content, list) else ():
             if not isinstance(b, Mapping):
                 continue
             bt = b.get("type")
-            if bt == "text" and isinstance(t := b.get("text"), str) and t.strip():
+            if bt == "text" and isinstance(raw_t := b.get("text"), str) and (t := (_prompt_text(raw_t) if kind == "user" else raw_t).strip()):
                 yield kind, t
             elif kind == "assistant" and bt == "tool_use" and b.get("name") != "ToolSearch":
                 name, inp = str(b.get("name") or ""), b.get("input")
@@ -2183,22 +2195,41 @@ class Host:
         if await ours(pid, stream):
             out: dict[str, Any] = {"pid": pid} if pid != run.pid else {}
             return "run.alive", run.id, out | ({"progress": info[4]} if info[4] else {})
-        return ended_from(run, inspect_stream(stream), stream) or await self.missing(run, stream, info, id, pid, state)
+        return ended_from(run, fresh := inspect_stream(stream), stream) or await self.missing(run, stream, fresh, id, pid, state)
 
     async def missing(self, run: Run, stream: Path, info: Spool, id: str, pid: int | None, state: State) -> Outcome:
         why = f"lost: local process {pid} is gone" if pid else "lost: local process missing"
         return closed(stream, run.id, info[2], why=why, paid=info[5], head=info[0])
 
+    async def _follow(
+        self, run: Run, stream: Path, out: Path, head: dict[str, Any], offset: int, pid: int | None, state: State, start_at: int = 0
+    ) -> Outcome | None:
+        with out.open("rb") as spool, watched(spool) as wake:
+            async with exit_watch(pid, out) as gone:
+                res = await appended(spool, run, offset, wake, head=head, stream=stream, start_at=start_at, gone=gone)
+                if res is not None or gone is None or not gone.done():
+                    return res
+        return ended_from(run, fresh := inspect_stream(stream), stream) or await self.missing(run, stream, fresh, run.id, pid, state)
+
     async def follow(self, run: Run, stream: Path, head: dict[str, Any], offset: int, state: State) -> Outcome | None:
-        with open(stream, "rb") as spool, watched(spool) as wake:
-            return await appended(spool, run, offset, wake, head=head)
+        return await self._follow(run, stream, stream, head, offset, run.pid or read_pid(stream.with_suffix(".pid")), state)
 
     async def stop(self, run: Run, stream: Path, head: Mapping[str, Any], state: State) -> dict[str, Any] | None:
         if (pid := run.pid or read_pid(stream.with_suffix(".pid"))) is not None and await ours(pid, stream):
             with suppress(ProcessLookupError):
                 os.killpg(pid, signal.SIGTERM)
 
-    async def settle(self, stream: Path, head: Mapping[str, Any]) -> None:
+    async def settle(self, stream: Path, head: Mapping[str, Any]) -> bool:
+        try:
+            await self._settle(stream, head)
+        except (RuntimeError, TimeoutError, OSError) as error:
+            who = " ".join(str(v) for k in ("run", "host", "step") if (v := head.get(k))) or "local"
+            msg = f"{time.strftime('%Y-%m-%d %H:%M:%S %Z')} ccu: settle failed ({who}): {type(error).__name__}"
+            print(f"{msg}: {d}" if (d := _err_tail(error)) else msg, file=sys.stderr, flush=True)
+            return False
+        return True
+
+    async def _settle(self, stream: Path, head: Mapping[str, Any]) -> None:
         return None
 
     async def release(
@@ -2247,12 +2278,11 @@ class BoxHost(Host):
         task.add_done_callback(lambda t: WATCHER.syncing.pop(key, None) if WATCHER.syncing.get(key) is t else None)
         return await asyncio.shield(task)
 
-    async def settle(self, stream: Path, head: Mapping[str, Any]) -> None:
+    async def _settle(self, stream: Path, head: Mapping[str, Any]) -> None:
         if not isinstance(fifo := head.get("fifo"), str):
             return
         cmd = (*remote("step", head["host"]), "--", "sh", "-c", SIGNAL_WRAPPER, "_", str(Path(fifo).with_name("pid")))
-        with suppress(RuntimeError, TimeoutError, OSError):
-            await asyncio.wait_for(output(*cmd), 30.0)
+        await asyncio.wait_for(output(*cmd), 30.0)
 
     async def probe(self, run: Run, stream: Path, info: Spool, id: str, state: State) -> Outcome:
         return await self.sync(run, stream, info)
@@ -2331,21 +2361,22 @@ class PiHost(Host):
         if lane_id:
             pi.meta_path(HOME, lane_id, dr).unlink(missing_ok=True)
 
-    async def settle(self, stream: Path, head: Mapping[str, Any]) -> None:
+    async def _settle(self, stream: Path, head: Mapping[str, Any]) -> None:
         is_res, out_file, pgid = self._target(stream, head)
         if not is_res and pgid is not None and await ours(pgid, out_file):
-            with suppress(ProcessLookupError, PermissionError):
+            with suppress(ProcessLookupError):
                 os.kill(pgid, signal.SIGUSR1)
+
+    async def missing(self, run: Run, stream: Path, info: Spool, id: str, pid: int | None, state: State) -> Outcome:
+        return closed(stream, run.id, info[2], why=f"lost: local pi for {run.lane or run.id} is gone", paid=info[5], head=info[0])
 
     async def follow(self, run: Run, stream: Path, head: dict[str, Any], offset: int, state: State) -> Outcome | None:
         if done := ended_from(run, info := inspect_stream(stream), stream):
             return done
-        is_res, out_file, _ = self._target(stream, head)
+        is_res, out_file, pgid = self._target(stream, head)
         if is_res and not out_file.is_file():
             return await self.probe(run, stream, info, run.id, state)
-        with out_file.open("rb") as spool, watched(spool) as wake:
-            start_at = int(head.get("offset", 0)) if is_res else 0
-            return await appended(spool, run, offset, wake, head=head, stream=stream, start_at=start_at)
+        return await self._follow(run, stream, out_file, head, offset, pgid, state, int(head.get("offset", 0)) if is_res else 0)
 
     async def probe(self, run: Run, stream: Path, info: Spool, id: str, state: State) -> Outcome:
         if done := ended_from(run, fresh := inspect_stream(stream), stream):
@@ -2411,7 +2442,7 @@ async def follow(id: str, effect: Effect, state: State) -> Outcome | None:
 
 
 @contextmanager
-def watched(spool: BinaryIO) -> Iterator[Callable[[], Awaitable[None]]]:
+def watched(spool: BinaryIO | int) -> Iterator[Callable[[], Awaitable[None]]]:
     loop, queue, changed = asyncio.get_running_loop(), select.kqueue(), asyncio.Event()
     notes = select.KQ_NOTE_WRITE | select.KQ_NOTE_EXTEND
     queue.control([select.kevent(spool, select.KQ_FILTER_VNODE, select.KQ_EV_ADD | select.KQ_EV_CLEAR, notes)], 0)
@@ -2428,6 +2459,47 @@ def watched(spool: BinaryIO) -> Iterator[Callable[[], Awaitable[None]]]:
         queue.close()
 
 
+@asynccontextmanager
+async def exit_watch(pid: int | None, target: Path) -> AsyncIterator[asyncio.Future[None] | None]:
+    if not isinstance(pid, int) or pid <= 0:
+        yield None
+        return
+    loop, handle, fd, armed = asyncio.get_running_loop(), None, -1, False
+    gone: asyncio.Future[None] = loop.create_future()
+
+    def close() -> None:
+        nonlocal handle, fd
+        if fd >= 0:
+            loop.remove_reader(fd)
+        if handle is not None:
+            os.close(handle) if isinstance(handle, int) else handle.close()
+        handle, fd = None, -1
+
+    try:
+        if all(hasattr(select, a) for a in ("kqueue", "KQ_FILTER_PROC", "KQ_NOTE_EXIT")):
+            handle = select.kqueue()
+            ev = select.kevent(pid, select.KQ_FILTER_PROC, select.KQ_EV_ADD | select.KQ_EV_ONESHOT, select.KQ_NOTE_EXIT)
+            handle.control([ev], 0)
+            fd = handle.fileno()
+            loop.add_reader(fd, lambda: handle.control(None, 1, 0) and (loop.remove_reader(fd), gone.done() or gone.set_result(None)))
+            armed = True
+        elif hasattr(os, "pidfd_open"):
+            handle = fd = os.pidfd_open(pid, 0)
+            loop.add_reader(fd, lambda: (loop.remove_reader(fd), gone.done() or gone.set_result(None)))
+            armed = True
+    except (OSError, NotImplementedError) as err:
+        close()
+        if isinstance(err, ProcessLookupError):
+            gone.set_result(None)
+    try:
+        if armed and not await ours(pid, target):
+            close()
+            gone.done() or gone.set_result(None)
+        yield gone if armed or gone.done() else None
+    finally:
+        close()
+
+
 async def appended(
     spool: BinaryIO,
     run: Run,
@@ -2437,13 +2509,14 @@ async def appended(
     head: Mapping[str, Any] | None = None,
     stream: Path | None = None,
     start_at: int = 0,
+    gone: asyncio.Future[None] | None = None,
 ) -> Outcome | None:
     is_pi = (h := head or {}).get("driver") == pi.DRIVER
     loop, tr, paid = asyncio.get_running_loop(), pi.Translator() if is_pi else codex.Translator(), {}
     emit, reported, since, start = PROGRESS.get(), run.progress, loop.time(), max(offset, start_at)
     pos, held, resident = start_at, b"", is_pi and isinstance(h.get("resident"), str)
     meta, result, exited, progress = dict[str, Any](), None, None, None
-    settled_sent, consumed, sent_consumed = False, set(), set(run.inbox[: run.read])
+    settled_sent, tries, settle_at, consumed, sent_consumed = False, 0, 0.0, set(), set(run.inbox[: run.read])
     if head:
         tr.translate(head)
     spool.seek(start_at)
@@ -2471,9 +2544,12 @@ async def appended(
                         break
                 case _ if pos > start:
                     progress = summary(event) or progress
-        if result and not exited and not settled_sent and is_pi and not resident:
-            settled_sent = True
-            await host_driver(h, target := stream or Path(spool.name)).settle(target, h)
+        if result and not exited and not settled_sent and is_pi and not resident and loop.time() >= settle_at:
+            if await host_driver(h, target := stream or Path(spool.name)).settle(target, h):
+                settled_sent = True
+            else:
+                tries += 1
+                settle_at = loop.time() + min(SETTLE_BASE * (2 ** min(tries - 1, 5)), SETTLE_CAP)
         if not exited and resident and stream is not None:
             tail = pi.span_lines(stream)[1]
             if tail and tail[-1].get("type") == "ccu.exit":
@@ -2482,15 +2558,32 @@ async def appended(
             ex = meta | exited | ({"consumed": sorted(consumed)} if consumed else {})
             if done := ended_from(run, (h, 0, result, ex, None, paid, pos), stream or Path(spool.name)):
                 return done
+        if gone is not None and gone.done():
+            return None
         fresh_consumed = consumed - sent_consumed
         dirty = bool(fresh_consumed) or (bool(progress) and progress != reported)
         window = min(STEP, ALIVE) if dirty else ALIVE
+        retrying = bool(result and not exited and not settled_sent and is_pi and not resident)
         try:
-            idle_now = result or (pos <= start and not fresh_consumed)
-            if (due := None if idle_now else since + window - loop.time()) is not None and due <= 0:
+            idle = result or (pos <= start and not fresh_consumed)
+            due = max(0.0, settle_at - loop.time()) if retrying else None if idle else since + window - loop.time()
+            if not retrying and due is not None and due <= 0:
                 raise TimeoutError
-            await asyncio.wait_for(wake(), due)
+            if gone is None:
+                await asyncio.wait_for(wake(), due)
+            else:
+                w = asyncio.ensure_future(wake())
+                try:
+                    done, _ = await asyncio.wait((w, gone), timeout=due, return_when=asyncio.FIRST_COMPLETED)
+                    if not done:
+                        raise TimeoutError
+                    w.result() if w in done else None
+                finally:
+                    w.cancel()
+                    await asyncio.gather(w, return_exceptions=True)
         except TimeoutError:
+            if retrying:
+                continue
             step = ({"progress": progress} if progress and progress != reported else {}) | (
                 {"consumed": sorted(consumed)} if fresh_consumed else {}
             )

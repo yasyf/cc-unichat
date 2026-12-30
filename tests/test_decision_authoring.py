@@ -395,3 +395,8 @@ def test_sourced_decision_page_passes_and_unsourced_is_refused_before_send(
         assert chk.exit_code == 2 and expected in chk.output
         assert snd.exit_code == 2 and expected in snd.output
 
+
+def test_lint_accepts_stated_no_applet_reason() -> None:
+    prose = {"title": CARD["title"], "blocks": [{"kind": "text", "text": "Only one path applies here."}]}
+    assert any("--no-applet" in p for p in lint.check(CARD, prose))
+    assert lint.check(CARD, prose, no_applet="Binary policy signoff") == []

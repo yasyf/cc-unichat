@@ -1,5 +1,5 @@
 import * as React from "react";
-import { Badge, Button, Card, CardContent, CardHeader, CardTitle, ChevronIcon, Collapsible, CollapsibleContent, CollapsibleTrigger, ITEM_CLS, LIST_CLS, ROW_CLS } from "./ui";
+import { Badge, Button, Card, CardContent, CardHeader, CardTitle, ChevronIcon, Collapsible, CollapsibleContent, CollapsibleTrigger, Input, ITEM_CLS, LIST_CLS, ROW_CLS, Textarea } from "./ui";
 import { createRequestId, isPositiveInt, nonEmptyText, revealNextFrame } from "./types";
 
 export interface AskPayload { drive: string; action: "ask"; value: string; request_id: string; lane: string; }
@@ -14,7 +14,6 @@ export type ActionStatus = { kind: StatusTone; text: string; draft?: string } | 
 type ActionPhase = "idle" | "busy" | "retry" | "done";
 type ActionOutcome = "ok" | "conflict" | "retry" | "idle" | "clear";
 
-const FIELD_CLS = "w-full min-w-0 rounded-md border border-input bg-background px-2.5 py-1.5 text-sm text-foreground placeholder:text-muted-foreground outline-none focus-visible:border-ring focus-visible:ring-2 focus-visible:ring-ring";
 const STATUS_CLS: Record<StatusTone, string> = {
   pending: "text-muted-foreground",
   ok: "text-emerald-700 dark:text-emerald-300",
@@ -93,9 +92,9 @@ function MessageComposerForm({
       onSubmit={(ev) => { ev.preventDefault(); onSubmit(); }}
     >
       {targetLabel && <p className="question-target m-0 text-xs font-medium text-muted-foreground [overflow-wrap:anywhere]">{targetLabel}</p>}
-      <textarea
+      <Textarea
         ref={inputRef} id={inputId} rows={2} value={value} readOnly={readOnly} disabled={phase === "busy"}
-        className={`${inputClass} min-h-14 resize-y ${FIELD_CLS}`} aria-label={ariaLabel} placeholder={placeholder}
+        className={`${inputClass} min-h-14 min-w-0 resize-y bg-background px-2.5 py-1.5`} aria-label={ariaLabel} placeholder={placeholder}
         onChange={(ev) => onChange(ev.target.value)}
       />
       <div className="flex flex-wrap items-center justify-between gap-2">
@@ -265,7 +264,7 @@ export function StopWorkerControl({
         </div>
       ) : (
         <form className="stop-confirm-form flex flex-col gap-1.5" onSubmit={(ev) => { ev.preventDefault(); void confirm(); }}>
-          <input type="text" className={`stop-reason-input text-xs ${FIELD_CLS}`} value={reason} disabled={phase === "busy"} aria-label={`Reason to stop ${title}`} placeholder="Reason (optional)" onChange={(ev) => setReason(ev.target.value)} />
+          <Input type="text" className="stop-reason-input bg-background px-2.5 md:h-8 md:text-xs" value={reason} disabled={phase === "busy"} aria-label={`Reason to stop ${title}`} placeholder="Reason (optional)" onChange={(ev) => setReason(ev.target.value)} />
           <div className="flex items-center justify-end gap-1.5">
             <Button type="button" variant="ghost" size="xs" className="stop-cancel-btn" disabled={phase === "busy"} onClick={() => { setOpen(false); setPhase("idle"); }}>Cancel</Button>
             <Button type="submit" variant="destructive" size="xs" className="stop-confirm-btn" disabled={phase === "busy"}>
@@ -370,9 +369,9 @@ function QuestionList({ questions, showScope, resolveTitle }: { questions: reado
         <li key={q.request_id} className={`question-item ${ITEM_CLS}`} data-request-id={q.request_id} data-about={q.about ?? undefined}>
           <div className={ROW_CLS}>
             {showScope
-              ? <Badge variant={q.about ? "secondary" : "outline"} className="question-scope max-w-full whitespace-normal [overflow-wrap:anywhere]">{q.about ? `About: ${resolveTitle(q.about)}` : "General"}</Badge>
+              ? <Badge variant={q.about ? "secondary" : "outline"} className="question-scope">{q.about ? `About: ${resolveTitle(q.about)}` : "General"}</Badge>
               : <span className="text-xs font-semibold text-muted-foreground">Question</span>}
-            <Badge variant={q.reply ? "ok" : "waiting"} className="question-reply-state">{q.reply ? "Replied" : "Waiting for reply"}</Badge>
+            <Badge variant={q.reply ? "ok" : "waiting"} nowrap className="question-reply-state">{q.reply ? "Replied" : "Waiting for reply"}</Badge>
           </div>
           <p className="question-text m-0 text-[0.8125rem] leading-snug font-medium whitespace-pre-line text-foreground [overflow-wrap:anywhere]">{q.text}</p>
           {q.reply && <p className="question-reply m-0 rounded-sm border border-emerald-200 bg-emerald-50/70 px-2 py-1.5 text-[0.8125rem] leading-snug whitespace-pre-line text-foreground [overflow-wrap:anywhere] dark:border-emerald-800/70 dark:bg-emerald-950/40">{q.reply}</p>}
@@ -448,7 +447,7 @@ export function QuestionsCard({
     <Card id="questions-card" role="region" aria-labelledby="questions-heading" hidden={hidden} className="rail-card questions-card min-w-0 gap-3! p-4! shadow-xs">
       <CardHeader className="rail-header flex flex-row items-center justify-between gap-2 p-0">
         <CardTitle className="m-0"><h2 id="questions-heading" className="rail-title m-0 text-sm font-semibold tracking-tight">Questions</h2></CardTitle>
-        {cardQuestions.length > 0 && <Badge variant="secondary" className="questions-count tabular-nums">{cardQuestions.length}</Badge>}
+        {cardQuestions.length > 0 && <Badge variant="secondary" nowrap className="questions-count tabular-nums">{cardQuestions.length}</Badge>}
       </CardHeader>
       <CardContent className="flex min-w-0 flex-col gap-2.5 p-0">
         <QuestionList questions={cardQuestions} showScope resolveTitle={resolveTitle} />

@@ -253,7 +253,19 @@ def applet_problems(applet: dict[str, Json], labels: list[str]) -> Iterator[str]
         yield f"applet's top level runs {parsed.top}; put its controls first and one aria-live result directly after"
 
 
-def check(card: dict[str, Json], page: dict[str, Json]) -> list[str]:
+def applet_error(page: Mapping[str, Any], no_applet: str | None = None) -> str | None:
+    if isinstance(no_applet, str) and no_applet.strip():
+        return None
+    for b in (b for b in page.get("blocks") or () if isinstance(b, Mapping)):
+        if b.get("kind") == "custom" and isinstance(c := b.get("code"), str) and c.strip():
+            return None
+        arch = None if b.get("fold") or b.get("kind") != "diagram" else b.get("arch")
+        if isinstance(arch, Mapping) and isinstance(st := arch.get("stories"), list | tuple) and len(st) >= 2:
+            return None
+    return "decision pages need an interactive applet (custom code or unfolded multi-story arch) or --no-applet REASON"
+
+
+def check(card: dict[str, Json], page: dict[str, Json], *, no_applet: str | None = None) -> list[str]:
     picks = [b for b in card.get("blocks", []) if b.get("kind") == "options"]
     if len(picks) != 1:
         return ["card needs exactly one options block"]
@@ -269,9 +281,9 @@ def check(card: dict[str, Json], page: dict[str, Json]) -> list[str]:
     for compare in (b for b in blocks if b.get("kind") == "compare"):
         if (titles := [o.get("title") for o in compare.get("options", [])]) != labels:
             problems.append(f"compare titles {titles} must be the card labels, in card order")
-    if not (applets := [b for b in blocks if b.get("kind") == "custom"]):
-        problems.append("page needs a custom applet that lets him try each option")
-    problems += [p for applet in applets for p in applet_problems(applet, labels)]
+    if err := applet_error(page, no_applet):
+        problems.append(err)
+    problems += [p for b in blocks if b.get("kind") == "custom" for p in applet_problems(b, labels)]
     problems += number_audit(page)[1]
     seen: dict[str, str] = {}
     for where, doc in (("card", card), ("page", page)):
@@ -288,4 +300,7 @@ def check(card: dict[str, Json], page: dict[str, Json]) -> list[str]:
 
 
 if __name__ == "__main__":
-    sys.exit("\n".join(check(*(json.loads(Path(p).read_text()) for p in sys.argv[1:3]))) or None)
+    if len(a := sys.argv[1:]) not in (2, 4) or (len(a) == 4 and a[2] != "--no-applet"):
+        sys.exit("usage: lint.py CARD PAGE [--no-applet REASON]")
+    docs = (json.loads(Path(p).read_text()) for p in a[:2])
+    sys.exit("\n".join(check(*docs, no_applet=a[3] if len(a) == 4 else None)) or None)

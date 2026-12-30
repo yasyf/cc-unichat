@@ -138,7 +138,10 @@ def prepare(
         except drive.DriveError as error:
             return str(error)
         return {k: v for k, v in data.items() if k in ("run", "ledger") and v is not None} | {"plan": plan}
-    return why if (rule := reduce.RULES.get(kind)) and (why := rule(subjects, subject, data)) is not None else data
+    if (rule := reduce.RULES.get(kind)) and (why := rule(subjects, subject, data)) is not None:
+        return why
+    target = data.get("page") or subject
+    return (kind == "page" and pages.decision_applet_error(data, target, data.get("no_applet"))) or data
 
 
 async def draw_visuals(raw: Mapping[str, Any]) -> list[str]:
@@ -401,12 +404,14 @@ def _peer_closed(writer: asyncio.StreamWriter) -> bool:
         return True
 
 
-def _transcript_args(request: Mapping[str, Any], data: Mapping[str, Any]) -> tuple[int, bool, bool] | str:
-    after = request.get("after", data.get("after", 0))
+def _transcript_args(request: Mapping[str, Any], data: Mapping[str, Any]) -> tuple[int, bool, bool, frozenset[str] | None] | str:
+    after, raw_w = request.get("after", data.get("after", 0)), request.get("workers", data.get("workers"))
     if isinstance(after, bool) or not isinstance(after, int) or after < 0:
         return "after must be a non-negative integer"
     wait, follow = request.get("wait", data.get("wait", False)), request.get("follow_turn", data.get("follow_turn", False))
-    return (after, wait, follow) if isinstance(wait, bool) and isinstance(follow, bool) else "wait and follow_turn must be booleans"
+    if not (isinstance(wait, bool) and isinstance(follow, bool)):
+        return "wait and follow_turn must be booleans"
+    return (after, wait, follow, frozenset(raw_w) if raw_w is not None else None) if raw_w is None or (isinstance(raw_w, list) and all(isinstance(x, str) for x in raw_w)) else "workers must be a list of strings"
 
 
 async def _first(*coros: Awaitable[Any]) -> None:
@@ -480,7 +485,7 @@ async def _handle_socket(
 def drive_ask(state: State, drive: str = "") -> Ask | None:
     if isinstance(r := state.subjects.get(drive), Ask) and r.mail and isinstance(state.subjects.get(r.lane or ""), Lane):
         return r
-    found = (a for a in ((state[i] for i in state.linked("ask_mail_any", "")) if isinstance(state, State) else state.of(Ask)) if isinstance(a, Ask) and a.mail and a.lane and isinstance(state.subjects.get(a.lane), Lane))
+    found = (a for i in state.linked("ask_mail_any", "") if isinstance(a := state[i], Ask) and a.mail and a.lane and isinstance(state.subjects.get(a.lane), Lane))
     return max(found, key=lambda a: (a.parent is None, a.open, hosts.seq(a.id)), default=None)
 
 
@@ -855,7 +860,7 @@ class Daemon:
             self.resume()
         return server
 
-    def _coord_turns(self, lane: str | None) -> list[tuple[int, str]]:
+    def coord_turns(self, lane: str | None) -> list[tuple[int, str]]:
         if not lane:
             return []
         if self._coord_ref is not self.state.subjects:
@@ -885,7 +890,7 @@ class Daemon:
                 return {"refused": "after_run must be a string"}
             live = sorted((r for r in self.state.live(Run) if r.role != "judge"), key=lambda r: (hosts.seq(r.id), r.id))
             coord_lane = drv.lane if (drv := drive_ask(self.state, self.drive)) else None
-            turns = self._coord_turns(coord_lane)
+            turns = self.coord_turns(coord_lane)
             sliced = turns[(i := bisect.bisect_right(turns, (hosts.seq(after_run), after_run))) : i + COORD_RUNS] if after_run else turns[-COORD_RUNS:]
             return {
                 "workers": [{"run": r.id, "role": r.role, "lane": r.lane or spend.lane_of(self.state, r.id), "about": r.about, "progress": r.progress} for r in live],
@@ -1021,7 +1026,7 @@ class Daemon:
             if (raw is None or isinstance(raw, Mapping)) and not isinstance(parsed := _transcript_args(request, raw or {}), str) and parsed[1]:
                 if (rdr := reader or self.reader) is None:
                     return {"refused": "transcript reader is unavailable"}
-                return await rdr.wait_transcript(self.drive or None, request.get("subject", ""), parsed[0], parsed[2])
+                return await rdr.wait_transcript(self.drive or None, request.get("subject", ""), parsed[0], parsed[2], parsed[3])
         if self.ready and request["kind"] in ("say", "decide"):
             if self._is_paused():
                 return {"refused": f"drive {self.drive} is paused"}

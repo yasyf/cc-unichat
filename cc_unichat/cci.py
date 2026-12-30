@@ -8,7 +8,7 @@ from pathlib import Path
 from typing import Any
 
 from . import hosts
-from .changes import REPOS, named, spawned
+from .changes import REPOS, RUN_URL, named, spawned
 from .daemon import Daemon, Drives
 from .effects import Executor, Outcome, executor
 from .intake import CCU, CONNECT, Follower, active_drives
@@ -44,6 +44,8 @@ def github(record: Mapping[str, Any]) -> tuple[str, dict[str, Any]] | None:
             found = {"review": {"login": attrs["reviewer"], "state": outcome.upper(), "head": head}}
         case _:
             found = {"head": head, "check": {attrs["check"]: outcome}}
+            if m := RUN_URL.match(record["refs"].get("url") or ""):
+                found["run"] = m[1]
     repo = attrs.get("repo") or prs[0].rpartition("#")[0]
     return repo, {"guid": record["id"], "event": EVENTS[record["topic"]], "numbers": numbers, **found}
 

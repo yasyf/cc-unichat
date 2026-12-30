@@ -59,6 +59,28 @@ def test_a_record_reaches_only_a_change_it_names_and_a_pull_record_moves_its_hea
     assert story.state[PR].title == "fix: the flake"
 
 
+def test_a_cci_actions_check_record_extracts_run_id_and_closes_scoped_pending_job() -> None:
+    story = built(verdict="pending")
+    story.state = story.state.put(
+        replace(story.state[PR], checks={"check / check": "in_progress"}, runs={"55": "check"})
+    )
+    rec = record("check", "success", {"check": "check", "id": "99", "repo": "o/r"})
+    rec["fields"]["commit"] = H1
+    rec["refs"]["url"] = "https://github.com/o/r/actions/runs/55/job/99"
+    parsed = cci.github(rec)
+    assert parsed == (
+        "o/r",
+        {"guid": "github:check", "event": "check_run", "numbers": [7], "head": H1}
+        | {"check": {"check": "success"}, "run": "55"},
+    )
+    daemon = Recorder(story.state)
+    cci.take(daemon, rec)
+    kind, subject, data = daemon.submitted[0]
+    assert story(kind, subject, **data) == [Effect("change.grade", {"change": PR, "head": H1})]
+    assert story.state[PR].checks == {"check / check": "success"}
+    assert Repo("o/r", {}).gate(story.state[PR]) == "green"
+
+
 def test_a_trunk_ejection_of_a_queued_change_is_a_failed_landing_at_its_queued_head() -> None:
     state = built().state
     ejected = {"drive": "trunk", "refs": {"prs": [PR]}, "text": f"{PR} failed in Trunk's merge queue: CONFLICT"}
@@ -1190,9 +1212,7 @@ async def test_cross_drive_addressed_record_delivers_once_with_reply_isolation_a
         waiters.add(ev)
         drop_conns.append(drop)
         try:
-            req_line = (await reader.readline()).decode().strip()
-            while (line := await reader.readline()) and line != b"\r\n":
-                pass
+            req_line = (await reader.readuntil(b"\r\n\r\n")).split(b"\r\n", 1)[0].decode()
             qs = parse_qs(urlsplit(req_line.split(" ", 2)[1]).query)
             drv = qs.get("drive", [""])[0]
             since = int(qs["since"][0]) if "since" in qs else None
@@ -1216,7 +1236,7 @@ async def test_cross_drive_addressed_record_delivers_once_with_reply_isolation_a
                     p.cancel()
                 for t in done:
                     t.result()
-        except (ConnectionError, asyncio.CancelledError):
+        except (ConnectionError, asyncio.IncompleteReadError, asyncio.CancelledError):
             pass
         finally:
             waiters.discard(ev)
@@ -1316,21 +1336,13 @@ async def test_cross_drive_addressed_record_delivers_once_with_reply_isolation_a
         return st, dr
 
     async def close_drives(st: log.DriveLog, dr: Drives) -> None:
-        for dm in dr.daemons.values():
-            if dm.timer is not None:
-                dm.timer.cancel()
-            for t in list(dm.running):
-                t.cancel()
-            if dm.running:
-                await asyncio.gather(*dm.running, return_exceptions=True)
-        for t in list(dr.tasks):
-            t.cancel()
+        await dr.close()
         st.db.close()
 
-    def all_up(dr: Drives) -> bool:
+    def all_up(dr: Drives, drives: tuple[str, ...] = ("ask-a", "ask-b", "ask-c")) -> bool:
         return all(
-            (f := dr.daemons[did].state.subjects.get(sid)) is not None and f.up is not None
-            for did in ("ask-a", "ask-b", "ask-c")
+            (f := dr.daemons[did].state.subjects.get(sid)) is not None and f.up == clock[0]
+            for did in drives
             for sid in ("cci:ccu", f"cci:ccu-{did}")
         )
 
@@ -1434,16 +1446,10 @@ async def test_cross_drive_addressed_record_delivers_once_with_reply_isolation_a
 
         # 6. Restart from SQLite: cursors & Heard markers persist, paused B stays silent, resume delivers queued once.
         reqs.clear()
+        clock[0] += 1.0
         s2, d2 = await open_drives()
         try:
-            await wait_for(
-                lambda: all(
-                    (f := d2.daemons[did].state.subjects.get(sid)) is not None and f.up is not None
-                    for did in ("ask-a", "ask-c")
-                    for sid in ("cci:ccu", f"cci:ccu-{did}")
-                )
-            )
-            await asyncio.sleep(0.05)
+            await wait_for(lambda: all_up(d2, ("ask-a", "ask-c")))
             assert {("ccu-ask-a", "609"), ("ccu-ask-c", "600"), ("ccu", "607")} <= set(reqs)
             assert len(started) == 3 and d2.store.paused("ask-b")
             assert "seq" in d2.answer({"drive": "ask-b", "kind": "drive.resumed", "subject": "ask-b", "data": {}})

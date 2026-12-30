@@ -78,7 +78,8 @@ def surface_standing_words(evt: ch.PostToolUseEvent) -> ch.HookResult | None:
     txt = f'"seq": {m[1]}' if kind == "cci.record" and (m := re.search(r"#(\d+)", out)) else f'"{run}"' if run else ""
     tail = ("--after", str(n - 1), "--before", str(n + 1)) if n else ("--text", txt) if txt else ()
     qs = [(kind, *tail, "--limit", "1"), *((k, "--limit", "10000") for k in ("ruling", "decision.answered", "decide"))]
-    raw = [call([ccu, "log", "--kind", *q], timeout=5, throw=False) or "" for q in qs] if tail else ["", "", "", ""]
+    env = {"CCU_RUN": str(run)}
+    raw = [call([ccu, "log", "--kind", *q], timeout=5, env=env, throw=False) or "" for q in qs] if tail else [""] * 4
     posted, rs, ans, decs = ([json.loads(x) for x in s.splitlines() if x.strip()] for s in raw)
     got = pick(json.dumps(posted[-1]["data"]), candidates(rs, ans, decs), evt) if posted else None
     if not got or not evt.ctx.s.unseen([got["id"]], scope="standing"):

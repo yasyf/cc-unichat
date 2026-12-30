@@ -115,6 +115,35 @@ def test_cli_decide_correct_sends_field_correction_and_drops_replace(monkeypatch
     assert sent[-1] == ("decide", "lane-a", {"doc": doc, "opens": True})
 
 
+def test_cli_tell_operator_blocker_and_ordinary_mail(monkeypatch: pytest.MonkeyPatch) -> None:
+    import ccu
+
+    sent: list[dict[str, Any]] = []
+
+    def fake_wire(request: dict[str, Any], _home: Path = ccu.HOME, _url: str | None = None) -> str:
+        sent.append(dict(request))
+        return json.dumps({"seq": len(sent)})
+
+    monkeypatch.setattr(ccu, "wire", fake_wire)
+    monkeypatch.setenv("CCU_RUN", "run-1")
+    blocker = CliRunner().invoke(main, ["tell", "--operator", "--blocker", "blocked on approval"])
+    assert blocker.exit_code == 0 and json.loads(blocker.output) == {"seq": 1}
+    ordinary = CliRunner().invoke(main, ["tell", "--operator", "routine update"])
+    assert ordinary.exit_code == 0 and json.loads(ordinary.output) == {"seq": 2}
+    assert sent == [
+        {
+            "kind": "tell",
+            "subject": "run-1",
+            "data": {"run": "run-1", "text": "blocked on approval", "operator": True, "kind": "blocker"},
+        },
+        {
+            "kind": "tell",
+            "subject": "run-1",
+            "data": {"run": "run-1", "text": "routine update", "operator": True},
+        },
+    ]
+
+
 def test_cli_sim_fails_when_no_scenarios_match(tmp_path: Path) -> None:
     result = CliRunner().invoke(main, ["sim", str(tmp_path)])
     assert result.exit_code == 2 and "no scenarios" in result.output

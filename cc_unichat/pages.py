@@ -424,7 +424,15 @@ def decision_numbers(raw: Mapping[str, Any]) -> list[dict[str, Any]] | None:
     return entries
 
 
-def check(raw: Mapping[str, Any], *, allow_live: bool = False) -> None:
+def decision_applet_error(raw: Mapping[str, Any], target: str | None, no_applet: str | None = None) -> str | None:
+    if not (isinstance(target, str) and target.startswith(("page-dec-", "dec-"))):
+        return None
+    return _decision_lint().applet_error(raw, no_applet)
+
+
+def check(
+    raw: Mapping[str, Any], *, allow_live: bool = False, page: str | None = None, no_applet: str | None = None
+) -> None:
     """Refuse a page document that neither cc-ui nor this drive's own kinds can draw, naming the first problem."""
     if not (isinstance(raw, Mapping) and isinstance(raw.get("title"), str) and raw["title"].strip()):
         raise doc.DocError('a page is {"title": ..., "blocks": [...]} with at least one block')
@@ -446,7 +454,7 @@ def check(raw: Mapping[str, Any], *, allow_live: bool = False) -> None:
     ids = [b["id"] for b in raw["blocks"] if "id" in b]
     if dup := next((id for i, id in enumerate(ids) if id in ids[:i]), None):
         raise doc.DocError(f"duplicate block id {dup!r}")
-    if not allow_live and (why := live_list_error(raw)):
+    if why := (None if allow_live else live_list_error(raw)) or decision_applet_error(raw, page, no_applet):
         raise doc.DocError(why)
     decision_numbers(raw)
 

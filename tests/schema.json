@@ -376,6 +376,10 @@
       "default": true,
       "type": "str"
     },
+    "check_at": {
+      "default": true,
+      "type": "Mapping[str, float]"
+    },
     "checks": {
       "default": true,
       "type": "Mapping[str, str]"
@@ -395,6 +399,10 @@
     "fresh": {
       "default": true,
       "type": "bool"
+    },
+    "gh_at": {
+      "default": true,
+      "type": "float"
     },
     "graded": {
       "default": true,
@@ -496,6 +504,10 @@
       "default": true,
       "type": "str | None"
     },
+    "reread": {
+      "default": true,
+      "type": "float"
+    },
     "reviewed": {
       "default": true,
       "type": "tuple[Mapping[str, str], ...]"
@@ -503,6 +515,10 @@
     "run": {
       "default": true,
       "type": "str | None"
+    },
+    "runs": {
+      "default": true,
+      "type": "Mapping[str, str]"
     },
     "scope": {
       "default": true,

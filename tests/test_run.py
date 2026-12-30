@@ -8,6 +8,7 @@ import re
 import select
 import shlex
 import shutil
+import signal
 import stat
 import subprocess
 import sys
@@ -15,7 +16,7 @@ import threading
 import time
 import tomllib
 from collections.abc import Callable, Iterator, Mapping
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from dataclasses import replace
 from pathlib import Path
 from typing import Any
@@ -6599,8 +6600,10 @@ async def test_stopping_a_live_run_emits_one_stopped_ended_event_and_a_dead_open
     os.killpg(lost_pid, 9)
     await until_true(lambda: not run.living(lost_pid))
     gate.touch()
-    deadline = server.state[lost_run_id].wait.deadline
-    server.submit("deadline.fired", lost_run_id, {"deadline": deadline})
+    if hasattr(os, "pidfd_open") or hasattr(select, "kqueue"):
+        await until_true(lambda: not server.state[lost_run_id].open)
+    elif (wait := server.state[lost_run_id].wait) is not None:
+        server.submit("deadline.fired", lost_run_id, {"deadline": wait.deadline})
     await settle(server)
 
     [lost] = kinds(server, "run.ended", lost_run_id)
@@ -10194,3 +10197,147 @@ async def test_remote_pi_sets_hook_packs_waits_for_get_state_and_verifies_git_pa
         if server.timer:
             server.timer.cancel()
         server.log.db.close()
+
+
+@pytest.mark.usefixtures("quiet_meta")
+async def test_remote_pi_settle_retries_on_failure_and_recovers_running_step_on_restart(
+    fakes: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    monkeypatch.setattr(run, "SETTLE_BASE", 0.05)
+    monkeypatch.setitem(PROFILES["role"], "builder", {**PROFILES["role"]["builder"], "model": "pi:neon"})
+
+    gate = tmp_path / "gate"
+    gate.mkdir()
+    fake_pi = fakes.parent / "bin" / "pi"
+    fake_pi.write_text(
+        f"#!{sys.executable}\n"
+        "import json, os, sys\n"
+        "def emit(obj):\n"
+        "    sys.stdout.write(json.dumps(obj) + '\\n')\n"
+        "    sys.stdout.flush()\n"
+        "buf = bytearray()\n"
+        "while chunk := os.read(0, 65536):\n"
+        "    buf.extend(chunk)\n"
+        "    while (nl := buf.find(b'\\n')) != -1:\n"
+        "        raw = bytes(buf[:nl]).removesuffix(b'\\r')\n"
+        "        del buf[: nl + 1]\n"
+        "        if not raw:\n"
+        "            continue\n"
+        "        req = json.loads(raw)\n"
+        "        rid, kind = req.get('id', ''), req.get('type')\n"
+        "        if kind == 'get_state':\n"
+        "            emit({'id': rid, 'type': 'response', 'command': 'get_state', 'success': True,\n"
+        "                'data': {'sessionId': 'sess-settle'}})\n"
+        "        elif kind == 'prompt':\n"
+        "            emit({'id': rid, 'type': 'response', 'command': 'prompt', 'success': True,\n"
+        "                'data': {'disposition': 'started'}})\n"
+        "            emit({'type': 'message_end', 'message': {'role': 'assistant', 'model': 'gemini-4-neon',\n"
+        "                'stopReason': 'stop', 'content': [{'type': 'text', 'text': 'RETRY-OK'}],\n"
+        "                'usage': {'input': 5, 'output': 3, 'cacheRead': 0, 'cacheWrite': 0}}})\n"
+        "            emit({'type': 'agent_settled', 'aborted': False})\n"
+    )
+    fake_pi.chmod(0o755)
+    wrap_cc_remote(
+        fakes,
+        'if args[:2] == ["pool", "claim"]:\n'
+        '    print(json.dumps({"workspace": "w-1", "machine": "bx_1", "allocation": "warm"}))\n'
+        "    sys.exit(0)\n"
+        'if args[:1] == ["step"] and "--" in args and any("kill -USR1" in a for a in args):\n'
+        f"    g = pathlib.Path({str(gate)!r})\n"
+        '    with (g / "settle_calls").open("a") as f:\n'
+        '        f.write("1\\n")\n'
+        '    if (fp := g / "fail_settle").is_file():\n'
+        '        if fp.read_text().strip() == "once":\n'
+        "            fp.unlink()\n"
+        '        sys.stderr.write("boat step failed authorization: bearer sk-secret1234567890\\n")\n'
+        "        sys.exit(1)\n",
+    )
+
+    server1 = daemon(run.HOME)
+    server2 = None
+    try:
+        server1.submit("owner.said", "C1/1.0", {"text": "settle retry and restart", "channel": "C1"})
+        await settle(server1)
+
+        # 1. First settle fails (logged safely without secrets), retry succeeds and ends OK.
+        (gate / "fail_settle").write_text("once")
+        t1 = f"task-{server1.submit('task', 'ask-1', {'brief': 'retry settle', 'role': 'builder'}).seq}"
+        await settle(server1)
+        [r1] = [r for r in server1.state.of(Run) if r.about == t1]
+        assert r1.outcome == "ok" and r1.result == "RETRY-OK" and server1.state[t1].outcome == "ok"
+        assert r1.stream is not None
+        stream1 = Path(r1.stream)
+        head1 = run.header(stream1)[0]
+        assert stream1.read_text().count('"agent_settled"') == 1 and stream1.read_text().count('"ccu.exit"') == 1
+        assert (ex1 := run.inspect_stream(stream1)[3]) is not None and ex1["code"] == 0
+        assert len((gate / "settle_calls").read_text().splitlines()) == 2
+        err = capsys.readouterr().err
+        assert "ccu: settle failed" in err and "sk-secret1234567890" not in err
+        child1 = pi.ccu_pid(stream1)
+        assert child1 is not None and not pi.alive(child1) and not Path(head1["fifo"]).parent.exists()
+
+        # 2. Daemon restarts while settled step is still running: sync sends no signal;
+        # follow rereads result from zero, fails first signal, retries and ends OK.
+        (gate / "fail_settle").write_text("always")
+        (gate / "settle_calls").unlink()
+        t2 = f"task-{server1.submit('task', 'ask-1', {'brief': 'restart settled', 'role': 'builder'}).seq}"
+        await until_true(
+            lambda: (gate / "settle_calls").is_file()
+            and any(
+                r.about == t2 and r.stream is not None and run.inspect_stream(Path(r.stream))[2] is not None
+                for r in server1.state.live(Run)
+            )
+        )
+        [r2] = [r for r in server1.state.live(Run) if r.about == t2]
+        assert r2.stream is not None
+        stream2 = Path(r2.stream)
+        head2 = run.header(stream2)[0]
+        step2, fifo2, child2 = head2["step"], Path(head2["fifo"]), pi.ccu_pid(stream2)
+
+        pending = list(server1.running)
+        for task in pending:
+            task.cancel()
+        await asyncio.gather(*pending, return_exceptions=True)
+        if server1.timer:
+            server1.timer.cancel()
+        await run.WATCHER.close()
+        server1.log.db.close()
+
+        assert run.inspect_stream(stream2)[2] is not None and run.inspect_stream(stream2)[3] is None
+        assert not (fakes / "steps" / step2 / "exit").is_file()
+        assert child2 is not None and pi.alive(child2)
+
+        (gate / "settle_calls").unlink()
+        assert (await run.BOX_HOST.sync(r2, stream2, run.inspect_stream(stream2)))[0] == "run.alive"
+        assert not (gate / "settle_calls").exists()
+        await run.WATCHER.close()
+
+        (gate / "fail_settle").write_text("once")
+        capsys.readouterr()
+        server2 = daemon(run.HOME)
+        server2.started()
+        server2.resume()
+        await settle(server2)
+
+        done2 = server2.state[r2.id]
+        assert done2.outcome == "ok" and done2.result == "RETRY-OK" and server2.state[t2].outcome == "ok"
+        text2 = stream2.read_text()
+        assert text2.count('"agent_settled"') == 1 and text2.count('"ccu.exit"') == 1
+        assert (ex2 := run.inspect_stream(stream2)[3]) is not None and ex2["code"] == 0
+        assert len((gate / "settle_calls").read_text().splitlines()) == 2
+        err2 = capsys.readouterr().err
+        assert "ccu: settle failed" in err2 and "sk-secret1234567890" not in err2
+        await until_true(lambda: not pi.alive(child2) and not fifo2.parent.exists())
+        assert await run.BOX_HOST.settle(stream2, head2) is True
+        assert stream2.read_text().count('"ccu.exit"') == 1
+    finally:
+        await run.WATCHER.close()
+        for p in (fakes / "steps").glob("*/pid"):
+            with suppress(OSError, ValueError):
+                os.killpg(int(p.read_text().strip()), signal.SIGTERM)
+        for srv in (server2, server1):
+            if srv is not None:
+                if srv.timer:
+                    srv.timer.cancel()
+                with suppress(Exception):
+                    srv.log.db.close()
