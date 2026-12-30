@@ -77,12 +77,12 @@ PUBLIC_ENV = (
 Spool = tuple[Mapping[str, Any], int, Any, Any, str | None, dict[Any, tuple[float, dict[str, int]]], int]
 
 
-def warm_run(state: State, about: str, now: float, *, since: float = 0.0) -> Run | None:
-    ended = [r for r in state.of(Run) if r.about == about and r.finished]
-    r = max(ended, key=lambda run: run.finished, default=None)
-    window = codex.WARM if r and codex.is_codex(r.model or "") else WARM
-    ok = r and r.outcome == "ok" and r.session and now - r.finished < window and (r.started or 0.0) >= since
-    return r if ok else None
+def warm_run(state: State, about: str, now: float, *, since: float = 0.0, driver: str | None = None) -> Run | None:
+    r = max((x for x in state.of(Run) if x.about == about and x.finished), key=lambda x: x.finished or 0, default=None)
+    if not (r and r.finished and r.outcome == "ok" and r.session and (r.driver == pi.DRIVER) == (driver == pi.DRIVER)):
+        return None
+    window = codex.WARM if r.driver != pi.DRIVER and codex.is_codex(r.model or "") else WARM
+    return r if now - r.finished < window and (r.started or 0.0) >= since else None
 
 
 def live_runs(state: State) -> dict[str, Run]:
@@ -1235,7 +1235,7 @@ async def start_local_pi(
         events_only = last is not None and not curated_fresh and sent_run == last.id and bool(live_meta or resume_sid)
         prior_sent = prev if events_only else None
     else:
-        prior = warm_run(state, data["about"], time.time()) if resuming else None
+        prior = warm_run(state, data["about"], time.time(), driver=pi.DRIVER) if resuming else None
         resume_sid = prior.session if prior else None
 
     current, body = await prepare_prompt(
