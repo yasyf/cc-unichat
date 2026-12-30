@@ -1470,18 +1470,18 @@ async def test_startup_and_hourly_recovery_redelivers_only_absent_events_without
     monkeypatch.setattr(webhook, "found", lambda: None)
 
     def seed(store: DriveLog, dr: str, lane: str, num: int, sha: str, updated_at: float | None = None) -> None:
-        st, _ = store.append(dr, State(), 98000.0, "lane.configured", lane, {"channel": f"C-{dr}"})
-        st, _ = store.append(dr, st, 98010.0, "owner.said", f"C-{dr}/1.0", {"text": dr, "channel": f"C-{dr}"})
+        st, _ = store.of(dr).append(State(), 98000.0, "lane.configured", lane, {"channel": f"C-{dr}"})
+        st, _ = store.of(dr).append(st, 98010.0, "owner.said", f"C-{dr}/1.0", {"text": dr, "channel": f"C-{dr}"})
         ask_id = f"ask-{st.seq}"
-        st, _ = store.append(dr, st, 98020.0, "judge.answered", ask_id, {"question": "route", "lane": lane, "channel": f"C-{dr}"})
-        st, _ = store.append(dr, st, 98030.0, "task", ask_id, {"brief": "work", "role": "implement"})
+        st, _ = store.of(dr).append(st, 98020.0, "judge.answered", ask_id, {"question": "route", "lane": lane, "channel": f"C-{dr}"})
+        st, _ = store.of(dr).append(st, 98030.0, "task", ask_id, {"brief": "work", "role": "implement"})
         pr_id = f"acme/app#{num}"
-        st, _ = store.append(dr, st, 98040.0, "change.reported", pr_id, {"run": f"run-{st.seq}", "head": sha, "ready": False})
+        st, _ = store.of(dr).append(st, 98040.0, "change.reported", pr_id, {"run": f"run-{st.seq}", "head": sha, "ready": False})
         read_data: dict[str, Any] = {"asked": sha, "head": sha, "title": dr, "body": "", "state": "open", "base": "main", "branch": dr, "files": ["a.py"], "comments": [], "checks": {}}
         if updated_at is not None:
             read_data["updated_at"] = updated_at
-        st, _ = store.append(dr, st, 98050.0, "change.read", pr_id, read_data)
-        st, _ = store.append(dr, st, 98060.0, "change.graded", pr_id, {"head": sha, "read": sha, "kind": None, "verdict": "pending"})
+        st, _ = store.of(dr).append(st, 98050.0, "change.read", pr_id, read_data)
+        st, _ = store.of(dr).append(st, 98060.0, "change.graded", pr_id, {"head": sha, "read": sha, "kind": None, "verdict": "pending"})
         store.db.execute("delete from outbox where drive = ?", (dr,))
         store.db.commit()
 
@@ -1627,8 +1627,8 @@ async def test_startup_and_hourly_recovery_redelivers_only_absent_events_without
         assert (ch10.head, ch10.title, ch10.status, ch10.checks["ci"]) == (H2, "newer", "open", "success")
         assert {"g-logged", "g-chk-ok", "g-missed-old", "g-old-chk"} <= ch10.heard
         assert (ch20.status, ch20.wait) == ("closed", None)
-        assert [e.data["guid"] for e in store.events("drive-b") if e.kind == "github"] == ["g-missed-close"]
-        assert "g-missed-close" not in {e.data["guid"] for e in store.events("drive-a") if e.kind == "github"}
+        assert [e.data["guid"] for e in store.of("drive-b").events() if e.kind == "github"] == ["g-missed-close"]
+        assert "g-missed-close" not in {e.data["guid"] for e in store.of("drive-a").events() if e.kind == "github"}
 
         # Newer recovered close delivery closes #10 cleanly.
         deliver_signed(drives, "pull_request", "g-hourly-close", pr_payload(10, H2, "newer", "closed", "2025-12-29T17:50:00Z", "closed"))
