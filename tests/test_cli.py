@@ -5,10 +5,16 @@ import contextlib
 import json
 import os
 import re
+import sqlite3
 import subprocess
+import sys
 import threading
 import time
+import urllib.request
+import zlib
+from dataclasses import replace
 from pathlib import Path
+from types import MappingProxyType
 from typing import Any
 
 import click
@@ -16,13 +22,14 @@ import httpx
 import pytest
 from click.testing import CliRunner
 
+from ccu import ro
 from cc_unichat import changes, cli, config, drive, effects, intake, pages, run, spend, web
 from cc_unichat.changes import Approval, Change
 from cc_unichat.cli import main
-from cc_unichat.daemon import NAMELESS, STARTING, Daemon
+from cc_unichat.daemon import NAMELESS, STARTING, Daemon, Drives
 from cc_unichat.effects import Outcome
-from cc_unichat.log import Log
-from cc_unichat.model import OWNER, Ask, Decision, Effect, Lane, Run, State, Task, Wait, until
+from cc_unichat.log import DriveLog, Log
+from cc_unichat.model import OWNER, Ask, Decision, Effect, Lane, Post, Run, State, Subject, Task, Wait, until
 from tests.test_reduce import Story
 from tests.test_spend import lane
 
@@ -78,26 +85,31 @@ def test_owner_usage_page_line_states_the_glance_and_scope_shapes_the_validator_
     assert not page_line.endswith("...")
     for token in (
         '"glance": {"tone": plain|info|good|warn|bad, "status", "next"}',
-        '"items" or "scope" ask:<ask id>|lane:',
+        "self-filling live list blocks are refused",
     ):
         assert token in page_line
     glance = {"tone": "plain", "status": "Checking", "next": "Rank"}
-    page = {"title": "Map", "glance": glance, "blocks": [{"kind": "tasks", "scope": "ask:ask-8800"}]}
+    page = {"title": "Map", "glance": glance, "blocks": [{"kind": "tasks", "tasks": [{"title": "Rank", "state": "todo"}]}]}
     pages.check(page)
     pages.check(page | {"glance": glance | {"tone": "info"}})
-    bare_scope = page | {"blocks": [{"kind": "tasks", "scope": "ask-8800"}]}
-    for bad in (page | {"glance": glance | {"tone": "urgent"}}, bare_scope):
+    live_scope = page | {"blocks": [{"kind": "tasks", "scope": "ask:ask-8800"}]}
+    for bad in (page | {"glance": glance | {"tone": "urgent"}}, live_scope):
         with pytest.raises(ValueError):
             pages.check(bad)
+    with pytest.raises(ValueError, match="write static items or a link to the drive list instead"):
+        pages.check(live_scope)
 
 
-def test_cli_decide_replace_sends_replaces_in_event_data(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_cli_decide_correct_sends_field_correction_and_drops_replace(monkeypatch: pytest.MonkeyPatch) -> None:
     sent: list[tuple[str, str, dict[str, Any]]] = []
     monkeypatch.setattr(cli, "rpc", lambda kind, subject, **data: sent.append((kind, subject, data)) or {"seq": 9})
     doc = {"title": "Which?", "blocks": [{"kind": "options", "options": [{"label": "a"}, {"label": "b"}]}]}
-    result = CliRunner().invoke(main, ["decide", "ask-1", json.dumps(doc), "--replace", "dec-3"])
+    args = ["decide", "ask-1", json.dumps("Fixed."), "--correct", "dec-3", "--field", "/blocks/1/text"]
+    result = CliRunner().invoke(main, args)
     assert result.exit_code == 0 and json.loads(result.output) == {"seq": 9, "decision": "dec-3"}
-    assert sent == [("decide", "ask-1", {"doc": doc, "replaces": "dec-3"})]
+    assert sent == [("decide", "ask-1", {"correct": "dec-3", "field": "/blocks/1/text", "value": "Fixed."})]
+    assert CliRunner().invoke(main, ["decide", "ask-1", json.dumps(doc), "--replace", "dec-3"]).exit_code == 2
+    assert CliRunner().invoke(main, ["decide", "ask-1", json.dumps("x"), "--correct", "dec-3"]).exit_code == 2
     opened = CliRunner().invoke(main, ["decide", "lane-a", json.dumps(doc)])
     assert opened.exit_code == 0 and json.loads(opened.output) == {"seq": 9, "decision": "dec-9"}
     assert sent[-1] == ("decide", "lane-a", {"doc": doc, "opens": True})
@@ -225,9 +237,12 @@ def test_cli_ledger_forwards_on_action_verbs_and_lane(monkeypatch: pytest.Monkey
 
 def test_cli_steer_ledger_and_supersede_brief_preserve_provenance_and_order(monkeypatch: pytest.MonkeyPatch) -> None:
     events: list[tuple[str, Any]] = []
-    monkeypatch.setattr(
-        cli, "rpc", lambda kind, subject, **data: events.append(("rpc", (kind, subject, data))) or {"seq": 9}
-    )
+
+    def fake_rpc(kind: str, subject: str, **data: Any) -> dict[str, Any]:
+        events.append(("rpc", (kind, subject, data)))
+        return {"id": subject, "mail": "ccu-ask-1", "operator": "operator"} if kind == "show" else {"seq": 9}
+
+    monkeypatch.setattr(cli, "rpc", fake_rpc)
     monkeypatch.setattr(
         cli,
         "subprocess",
@@ -242,6 +257,7 @@ def test_cli_steer_ledger_and_supersede_brief_preserve_provenance_and_order(monk
     plain = runner.invoke(main, ["steer", "lane-a", "Check PR #12"])
     assert plain.exit_code == 0 and plain.output == ""
     assert events == [
+        ("rpc", ("show", "lane-a", {})),
         (
             "cci",
             (
@@ -249,13 +265,13 @@ def test_cli_steer_ledger_and_supersede_brief_preserve_provenance_and_order(monk
                     "cci",
                     "post",
                     "--drive",
-                    "ccu",
+                    "ccu-ask-1",
                     "--lane",
                     "operator",
                     "--kind",
                     "note",
                     "--to",
-                    "lane-a@ccu",
+                    "lane-a@ccu-ask-1",
                     "Check PR #12",
                 ],
                 True,
@@ -264,8 +280,8 @@ def test_cli_steer_ledger_and_supersede_brief_preserve_provenance_and_order(monk
     ]
 
     events.clear()
-    with_ledger = runner.invoke(main, ["steer", "lane-a@ccu", "Use DAG dispatch", "--ledger", "Operator: use DAG"])
-    assert with_ledger.exit_code == 0 and with_ledger.output == ""
+    explicit = runner.invoke(main, ["steer", "lane-a@ccu-ask-2", "Use DAG dispatch", "--ledger", "Operator: use DAG"])
+    assert explicit.exit_code == 0 and explicit.output == ""
     assert events == [
         ("rpc", ("lane.configured", "lane-a", {"ledger": "Operator: use DAG"})),
         (
@@ -275,13 +291,13 @@ def test_cli_steer_ledger_and_supersede_brief_preserve_provenance_and_order(monk
                     "cci",
                     "post",
                     "--drive",
-                    "ccu",
+                    "ccu-ask-2",
                     "--lane",
                     "operator",
                     "--kind",
                     "note",
                     "--to",
-                    "lane-a@ccu",
+                    "lane-a@ccu-ask-2",
                     "Use DAG dispatch",
                 ],
                 True,
@@ -303,6 +319,7 @@ def test_cli_steer_ledger_and_supersede_brief_preserve_provenance_and_order(monk
     )
     assert superseded.exit_code == 0 and superseded.output == ""
     assert events == [
+        ("rpc", ("show", "lane-a", {})),
         (
             "rpc",
             ("lane.configured", "lane-a", {"brief": "", "fresh": True, "ledger": "Operator: withdrew serial brief"}),
@@ -314,13 +331,13 @@ def test_cli_steer_ledger_and_supersede_brief_preserve_provenance_and_order(monk
                     "cci",
                     "post",
                     "--drive",
-                    "ccu",
+                    "ccu-ask-1",
                     "--lane",
                     "operator",
                     "--kind",
                     "note",
                     "--to",
-                    "lane-a@ccu",
+                    "lane-a@ccu-ask-1",
                     "Withdraw serial brief",
                 ],
                 True,
@@ -335,6 +352,7 @@ def test_cli_steer_ledger_and_supersede_brief_preserve_provenance_and_order(monk
     )
     assert replaced.exit_code == 0 and replaced.output == ""
     assert events == [
+        ("rpc", ("show", "lane-a", {})),
         (
             "rpc",
             (
@@ -350,13 +368,13 @@ def test_cli_steer_ledger_and_supersede_brief_preserve_provenance_and_order(monk
                     "cci",
                     "post",
                     "--drive",
-                    "ccu",
+                    "ccu-ask-1",
                     "--lane",
                     "operator",
                     "--kind",
                     "note",
                     "--to",
-                    "lane-a@ccu",
+                    "lane-a@ccu-ask-1",
                     "Switch to DAG",
                 ],
                 True,
@@ -367,14 +385,19 @@ def test_cli_steer_ledger_and_supersede_brief_preserve_provenance_and_order(monk
     events.clear()
     fresh_only = runner.invoke(main, ["steer", "lane-a", "Reset", "--fresh", "--ledger", "Operator: fresh"])
     assert fresh_only.exit_code == 0 and fresh_only.output == ""
-    assert events[0] == ("rpc", ("lane.configured", "lane-a", {"fresh": True, "ledger": "Operator: fresh"}))
-    assert events[1][0] == "cci" and events[1][1][0][-1] == "Reset"
+    assert events[1] == ("rpc", ("lane.configured", "lane-a", {"fresh": True, "ledger": "Operator: fresh"}))
+    assert events[2][0] == "cci" and events[2][1][0][-1] == "Reset"
 
     events.clear()
     cleared_brief = runner.invoke(main, ["steer", "lane-a", "Clear", "--brief", ""])
     assert cleared_brief.exit_code == 0 and cleared_brief.output == ""
-    assert events[0] == ("rpc", ("lane.configured", "lane-a", {"brief": "", "fresh": True}))
-    assert events[1][0] == "cci" and events[1][1][0][-1] == "Clear"
+    assert events[1] == ("rpc", ("lane.configured", "lane-a", {"brief": "", "fresh": True}))
+    assert events[2][0] == "cci" and events[2][1][0][-1] == "Clear"
+
+    events.clear()
+    monkeypatch.setattr(cli, "rpc", lambda kind, subject, **data: {"id": subject})
+    no_drive = runner.invoke(main, ["steer", "lane-orphan", "Hello"])
+    assert no_drive.exit_code == 1 and "works in no drive" in no_drive.output and events == []
 
     events.clear()
 
@@ -432,29 +455,26 @@ def test_cli_change_normalizes_pr_urls_and_keeps_usage_unchanged(monkeypatch: py
 async def test_budget_released_remote_run_gets_ccu_url_at_startup(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    log = Log(tmp_path / "log.db")
-    state, now = State(), time.time()
+    store = DriveLog(tmp_path / "log.db")
+    events, state, now = store.of("ask-2"), State(), time.time()
     for kind, subject, data in (
-        ("budget.configured", spend.BUDGET, spend.DEFAULT | {"ceilings": {"0": 10.0, "1": 10.0, "2": 1.0}}),
+        ("budget.configured", spend.BUDGET, spend.DEFAULT | {"scoped": True}),
         ("owner.said", "C1/1.0", {"text": "build it", "channel": "C1"}),
         ("judge.answered", "ask-2", {"question": "route", "lane": "lane-a", "channel": "C1"}),
-        ("run.alive", "run-3", {"dollars": 1.0}),
         ("task", "ask-2", {"brief": "ship it"}),
     ):
-        state, _ = log.append(state, now, kind, subject, data)
-    assert [r.id for r in state.live(Run) if r.held is not None] == ["run-5"]
-    log.db.execute("delete from outbox")
-    log.db.close()
+        state, _ = events.append(state, now, kind, subject, data)
+    run_id = next(r.id for r in state.live(Run) if r.about == "task-4")
+    store.db.execute("delete from outbox where kind != 'run.start' or json_extract(data, '$.run') != ?", (run_id,))
+    store.db.close()
 
-    (tmp_path / "config.toml").write_text(
-        'owner = "U1"\n[remote]\ncommand = ["cc-remote"]\n[budget.ceilings]\n"0" = 10.0\n"1" = 10.0\n"2" = 100.0\n'
-    )
+    (tmp_path / "config.toml").write_text('owner = "U1"\n[remote]\ncommand = ["cc-remote"]\n')
 
     seen: list[list[str]] = []
     launched = asyncio.Event()
     servers: list[asyncio.Server] = []
-    daemons: list[Daemon] = []
-    real_start, real_daemon = asyncio.start_server, cli.Daemon
+    hosts_list: list[Drives] = []
+    real_start, real_drives = asyncio.start_server, cli.Drives
 
     async def start_server(callback: Any, host: Any, port: Any, **kw: Any) -> asyncio.Server:
         server = await real_start(callback, host, 0, **kw)
@@ -469,7 +489,7 @@ async def test_budget_released_remote_run_gets_ccu_url_at_startup(
         if argv[1:3] == ("pool", "claim"):
             return json.dumps({"workspace": "w-1", "machine": "m-1"}).encode()
         if argv[1:3] == ("step", "--detach"):
-            if "CCU_RUN=run-5" in argv:
+            if f"CCU_RUN={run_id}" in argv:
                 seen.append(list(argv))
                 launched.set()
             return json.dumps({"pid": "12345"}).encode()
@@ -478,7 +498,7 @@ async def test_budget_released_remote_run_gets_ccu_url_at_startup(
     def fake_detach(
         argv: list[str], stream: Path, body: bytes, gate: Path, env: Any, trees: Any, record: Any = None
     ) -> int:
-        if "CCU_RUN=run-5" in argv:
+        if f"CCU_RUN={run_id}" in argv:
             seen.append(argv)
             launched.set()
         return 12345
@@ -486,15 +506,16 @@ async def test_budget_released_remote_run_gets_ccu_url_at_startup(
     async def subscribed(id: str, effect: Effect, state: State) -> tuple[str, str, dict[str, Any]]:
         return "transport.up", intake.TRANSPORT, {"attempt": effect.data["attempt"]}
 
-    def make_daemon(*args: Any, **kw: Any) -> Daemon:
-        daemon = real_daemon(*args, **kw)
-        daemons.append(daemon)
-        return daemon
+    def make_drives(*args: Any, **kw: Any) -> Drives:
+        drives = real_drives(*args, **kw)
+        hosts_list.append(drives)
+        return drives
 
     monkeypatch.setattr(cli, "HOME", tmp_path)
     monkeypatch.setattr(run, "HOME", tmp_path)
     monkeypatch.setattr(cli, "EXECUTORS", {"run.start": run.start})
-    monkeypatch.setattr(cli, "Daemon", make_daemon)
+    monkeypatch.setattr(cli, "Drives", make_drives)
+    monkeypatch.setattr(cli, "install_ui", lambda *_: asyncio.sleep(0))
     monkeypatch.setattr(changes, "REPOS", {})
     monkeypatch.setattr(effects, "URL", None)
     monkeypatch.setattr(intake, "subscriber", lambda *_: subscribed)
@@ -503,6 +524,7 @@ async def test_budget_released_remote_run_gets_ccu_url_at_startup(
     monkeypatch.setattr(run, "keyed", lambda *_, **__: asyncio.sleep(0))
     monkeypatch.setattr(run, "detach", fake_detach)
     monkeypatch.setattr(asyncio, "start_server", start_server)
+    monkeypatch.setenv("CCU_LOG_LOCK", str(tmp_path / "log.lock"))
 
     task = asyncio.create_task(cli.serve())
     try:
@@ -511,18 +533,19 @@ async def test_budget_released_remote_run_gets_ccu_url_at_startup(
         task.cancel()
         with contextlib.suppress(asyncio.CancelledError):
             await task
-        for daemon in daemons:
-            pending = list(daemon.running)
+        for drives in hosts_list:
+            pending = [*(t for dm in drives.daemons.values() for t in dm.running), *drives.tasks]
             for running_task in pending:
                 running_task.cancel()
             await asyncio.gather(*pending, return_exceptions=True)
-            if daemon.timer:
-                daemon.timer.cancel()
-            daemon.log.db.close()
+            for dm in drives.daemons.values():
+                if dm.timer:
+                    dm.timer.cancel()
+            drives.store.db.close()
         for server in servers:
             server.close()
 
-    assert {"CCU_RUN=run-5", f"CCU_URL=http://box:{web.PORT}/"} <= set(seen[0])
+    assert {f"CCU_RUN={run_id}", "CCU_DRIVE=ask-2", f"CCU_URL=http://box:{web.PORT}/"} <= set(seen[0])
 
 
 @pytest.mark.anyio
@@ -624,7 +647,7 @@ async def test_cli_fails_loudly_when_daemon_drops_the_request(tmp_path: Path, mo
         await writer.wait_closed()
 
     async with await asyncio.start_unix_server(drop, tmp_path / "ccu.sock"):
-        result = await asyncio.to_thread(CliRunner().invoke, cli.main, ["show"])
+        result = await asyncio.to_thread(CliRunner().invoke, cli.main, ["problem", "boom"])
     assert result.exit_code == 1
     assert "daemon dropped the request" in result.output
 
@@ -656,7 +679,7 @@ async def test_context_put_by_overrides_caller_run(tmp_path: Path, monkeypatch: 
 
 
 @pytest.mark.anyio
-async def test_cli_show_prints_live_summary_and_json_returns_raw_hosts(
+async def test_cli_show_prints_attention_all_prints_every_row_and_json_returns_raw_hosts(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setattr(cli, "HOME", tmp_path)
@@ -731,26 +754,35 @@ async def test_cli_show_prints_live_summary_and_json_returns_raw_hosts(
         ),
         Approval(id=app_id, wait=OWNER, ask="ask-1", lane="lane-a", doc={"title": "", "blocks": []}, change=pr_id),
     )
+    daemon.log.persist(State(), daemon.state, {}, full=True)
+    monkeypatch.setattr(ro, "now_fn", lambda: 1000.0)
     try:
         async with await daemon.listen(tmp_path / "ccu.sock"):
             bare = await asyncio.to_thread(CliRunner().invoke, cli.main, ["show"])
+            full = await asyncio.to_thread(CliRunner().invoke, cli.main, ["show", "--all"])
             raw = await asyncio.to_thread(CliRunner().invoke, cli.main, ["show", "--json"])
             one = await asyncio.to_thread(CliRunner().invoke, cli.main, ["show", "dec-6"])
             listed = await asyncio.to_thread(CliRunner().invoke, cli.main, ["show", "--list"])
     finally:
         daemon.log.db.close()
 
-    assert bare.exit_code == 0 and not bare.output.lstrip().startswith("{")
+    assert bare.exit_code == 0 and bare.output == (
+        "Waiting on you (2):\n  dec-6  decision  lane-a  Pick runner\n"
+        "  yasyf/cc-unichat#42  pr  lane-a  Fix show output\n"
+        "Holds (1):\n  1 run held for spend\nBlocked: none\nFaults: none\n"
+        "Quiet: 1 running, 1 ready to start, 0 waiting on other work, 2 open lanes; `ccu show --all` lists every row.\n"
+    )
+    assert full.exit_code == 0 and not full.output.lstrip().startswith("{")
     for absent in ("run-1", "run-2", "dec-7", "Old choice", "lane-idle"):
-        assert absent not in bare.output
-    assert "Lanes (1):\n  lane-a  waiting:" in bare.output
-    assert "Running (1):\n  run-3  builder  lane-a  5m  sprite-7 (pool-7)" in bare.output
-    assert "Queued (2):" in bare.output
-    assert "  task-4  implement  lane-a  Add live summary" in bare.output
-    assert "  run-5  research  lane-a  held (spend, task-5)" in bare.output
-    assert "Open cards (2):" in bare.output
-    assert "  dec-6  decision  lane-a  Pick runner" in bare.output
-    assert "  yasyf/cc-unichat#42  pr  lane-a  Fix show output" in bare.output
+        assert absent not in full.output
+    assert "Lanes (1):\n  lane-a  waiting:" in full.output
+    assert "Running (1):\n  run-3  builder  lane-a  5m  sprite-7 (pool-7)" in full.output
+    assert "Queued (2):" in full.output
+    assert "  task-4  implement  lane-a  Add live summary" in full.output
+    assert "  run-5  research  lane-a  held (spend, task-5)" in full.output
+    assert "Open cards (2):" in full.output
+    assert "  dec-6  decision  lane-a  Pick runner" in full.output
+    assert "  yasyf/cc-unichat#42  pr  lane-a  Fix show output" in full.output
 
     assert raw.exit_code == 0
     assert json.loads(raw.output) == spend.hosts(daemon.state, 1000.0)
@@ -775,6 +807,8 @@ async def test_cli_spend_prints_a_short_summary_and_json_returns_the_full_rollup
         story("run.ended", f"run-{story.state.seq}", outcome="ok", dollars=float(n), model="opus")
     daemon = Daemon(Log(tmp_path / "log.db"), {}, now=lambda: 0.0)
     daemon.state = story.state
+    daemon.log.persist(State(), daemon.state, {}, full=True)
+    monkeypatch.setattr(ro, "now_fn", lambda: 0.0)
     try:
         async with await daemon.listen(tmp_path / "ccu.sock"):
             bare = await asyncio.to_thread(CliRunner().invoke, cli.main, ["spend"])
@@ -806,7 +840,7 @@ async def test_cli_spend_prints_a_short_summary_and_json_returns_the_full_rollup
 
 
 @pytest.mark.anyio
-async def test_cli_log_prints_the_rows_a_subject_kind_text_and_range_pick_oldest_first(
+async def test_cli_log_prints_the_rows_a_subject_kind_and_range_pick_oldest_first(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setattr(cli, "HOME", tmp_path)
@@ -824,7 +858,6 @@ async def test_cli_log_prints_the_rows_a_subject_kind_text_and_range_pick_oldest
 
             every = await logged("--kind", "reacted")
             about = await logged("run-1", "--limit", "2")
-            said = await logged("--text", "TimeoutError(4)")
             ranged = await logged("--after", str(every[1]["seq"]), "--before", str(every[4]["seq"]))
             none = await logged("--kind", "owner.said")
     finally:
@@ -832,9 +865,56 @@ async def test_cli_log_prints_the_rows_a_subject_kind_text_and_range_pick_oldest
 
     assert [e["data"]["error"] for e in every] == [f"TimeoutError({n})" for n in range(1, 6)]
     assert [e["data"]["error"] for e in about] == ["TimeoutError(3)", "TimeoutError(5)"]
-    assert [e["subject"] for e in said] == ["run-0"]
     assert [e["data"]["error"] for e in ranged] == ["TimeoutError(3)", "TimeoutError(4)"]
     assert none == []
+
+
+@pytest.mark.anyio
+async def test_reads_print_what_the_program_prints_without_loading_it(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    home = tmp_path / "cc-unichat"
+    home.mkdir()
+    monkeypatch.setattr(cli, "HOME", home)
+    for name in ("CCU_URL", "CCU_RUN", "CCU_RUN_FILE", "CCU_DRIVE"):
+        monkeypatch.delenv(name, raising=False)
+
+    async def started(id: str, effect: Effect, state: State) -> Outcome:
+        return "run.started", effect.data["run"], {"host": "sim"}
+
+    daemon = Daemon(Log(home / "log.db"), {"run.start": started})
+    daemon.submit("budget.configured", spend.BUDGET, spend.DEFAULT)
+    daemon.submit("lane.configured", "lane-a", {"model": "opus"})
+    daemon.submit("lane.asked", "lane-a", {"text": "review PR"})
+    for n in range(1, 4):
+        daemon.submit("reacted", f"run-{n % 2}", {"error": f"TimeoutError({n})"})
+    while pending := [t for t in daemon.running if not t.done()]:
+        await asyncio.gather(*pending)
+    owner = next(r.id for r in daemon.state.live(Run) if r.lane == "lane-a" and r.role == "owner")
+    only = "import sys, ccu; ccu.main(); sys.exit(any(m.startswith('cc_unichat') for m in sys.modules))"
+    env = {k: v for k, v in os.environ.items() if not k.startswith("CCU_")} | {"XDG_STATE_HOME": str(tmp_path)}
+    reads = [["show"], ["show", "--all"], ["show", "--list"], ["show", "lane-a", "--json"], ["spend"], ["spend", "--json"], ["inbox"]]
+    reads += [["log", "--kind", "reacted", "--limit", "2"], ["log", "run-1", "--text", "TimeoutError(3)"]]
+    try:
+        async with await daemon.listen(home / "ccu.sock"):
+            await asyncio.to_thread(CliRunner().invoke, cli.main, ["inbox"], env={"CCU_RUN": owner})
+            for argv in reads:
+                thin = await asyncio.to_thread(
+                    subprocess.run,
+                    [sys.executable, "-c", only, *argv],
+                    env=env | {"CCU_RUN": owner},
+                    capture_output=True,
+                    text=True,
+                )
+                full = await asyncio.to_thread(CliRunner().invoke, cli.main, argv, env={"CCU_RUN": owner})
+                assert (thin.returncode, thin.stdout) == (full.exit_code, full.stdout), (argv, thin.stderr)
+    finally:
+        for running_task in (pending := list(daemon.running)):
+            running_task.cancel()
+        await asyncio.gather(*pending, return_exceptions=True)
+        if daemon.timer is not None:
+            daemon.timer.cancel()
+        daemon.log.db.close()
 
 
 @pytest.mark.anyio
@@ -883,6 +963,9 @@ async def test_cli_task_and_say_validate_and_pass_eta(tmp_path: Path, monkeypatc
 async def test_missing_bun_tallies_defect_and_leaves_daemon_serving(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    store = DriveLog(tmp_path / "log.db")
+    store.append("ask-1", State(), 1.0, "lane.configured", "lane-a", {"channel": "C1"})
+    store.db.close()
     (tmp_path / "config.toml").write_text('owner = "U1"\n')
     site = tmp_path / "site"
     site.mkdir()
@@ -890,9 +973,9 @@ async def test_missing_bun_tallies_defect_and_leaves_daemon_serving(
     (site / "bun.lock").write_text("")
 
     servers: list[asyncio.Server] = []
-    daemons: list[Daemon] = []
+    hosts_list: list[Drives] = []
     defect_seen = asyncio.Event()
-    real_start, real_daemon = asyncio.start_server, cli.Daemon
+    real_start, real_drives = asyncio.start_server, cli.Drives
 
     async def start_server(callback: Any, host: Any, port: Any, **kw: Any) -> asyncio.Server:
         server = await real_start(callback, host, 0, **kw)
@@ -912,33 +995,35 @@ async def test_missing_bun_tallies_defect_and_leaves_daemon_serving(
         assert len(servers) >= 2 and (tmp_path / "ccu.sock").exists()
         raise FileNotFoundError("bun")
 
-    def make_daemon(*args: Any, **kw: Any) -> Daemon:
-        daemon = real_daemon(*args, **kw)
+    def make_drives(*args: Any, **kw: Any) -> Drives:
+        drives = real_drives(*args, **kw)
 
-        def watch(before: State, after: State, event: Any) -> None:
+        def watch(_dr: str, before: State, after: State, event: Any) -> None:
             if "effect.failed:ui.install" in after.defects:
                 defect_seen.set()
 
-        daemon.watchers.append(watch)
-        daemons.append(daemon)
-        return daemon
+        drives.watchers.append(watch)
+        hosts_list.append(drives)
+        return drives
 
     monkeypatch.setattr(cli, "HOME", tmp_path)
     monkeypatch.setattr(cli, "EXECUTORS", {"judge": fake_judge})
-    monkeypatch.setattr(cli, "Daemon", make_daemon)
+    monkeypatch.setattr(cli, "Drives", make_drives)
     monkeypatch.setattr(changes, "REPOS", {})
     monkeypatch.setattr(intake, "subscriber", lambda *_: subscribed)
     monkeypatch.setattr(web, "tailscale", no_tailscale)
     monkeypatch.setattr(pages, "SITE", site)
     monkeypatch.setattr(pages, "MODULES", tmp_path / "ui/node_modules")
-    monkeypatch.setattr(pages.anyio, "run_process", missing_bun)
+    monkeypatch.setattr(pages, "_run_bun", missing_bun)
     monkeypatch.setattr(asyncio, "start_server", start_server)
+    monkeypatch.setenv("CCU_LOG_LOCK", str(tmp_path / "log.lock"))
 
     task = asyncio.create_task(cli.serve())
     try:
         await asyncio.wait_for(defect_seen.wait(), 5.0)
-        assert daemons[0].state.defects["effect.failed:ui.install"] == 1
-        failed = [e.data["error"] for e in daemons[0].log.events() if e.subject == "ui.install"]
+        dm = hosts_list[0].daemons["ask-1"]
+        assert dm.state.defects["effect.failed:ui.install"] == 1
+        failed = [e.data["error"] for e in dm.log.events() if e.subject == "ui.install"]
         assert failed == ["FileNotFoundError('bun')"]
         port = servers[0].sockets[0].getsockname()[1]
         reader, writer = await asyncio.open_connection("127.0.0.1", port)
@@ -947,20 +1032,21 @@ async def test_missing_bun_tallies_defect_and_leaves_daemon_serving(
         raw = await reader.read()
         writer.close()
         assert raw.startswith(b"HTTP/1.1 200 OK")
-        shown = await asyncio.to_thread(CliRunner().invoke, cli.main, ["show"])
+        shown = await asyncio.to_thread(CliRunner().invoke, cli.main, ["show"], env={"CCU_DRIVE": "ask-1"})
         assert shown.exit_code == 0
     finally:
         task.cancel()
         with contextlib.suppress(asyncio.CancelledError):
             await task
-        for daemon in daemons:
-            pending = list(daemon.running)
+        for drives in hosts_list:
+            pending = [*(t for dm in drives.daemons.values() for t in dm.running), *drives.tasks]
             for running_task in pending:
                 running_task.cancel()
             await asyncio.gather(*pending, return_exceptions=True)
-            if daemon.timer:
-                daemon.timer.cancel()
-            daemon.log.db.close()
+            for dm in drives.daemons.values():
+                if dm.timer:
+                    dm.timer.cancel()
+            drives.store.db.close()
         for server in servers:
             server.close()
 
@@ -1067,11 +1153,12 @@ async def test_cli_show_returns_full_task_brief_and_run_result(tmp_path: Path, m
 async def test_slack_intake_acks_during_slow_replay_and_applies_once_in_order_while_refusing_tools(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    log = Log(tmp_path / "log.db")
-    state, _ = log.append(State(), 1.0, "owner.said", "https://acme.slack.com/archives/C1/p0", {"text": "before"})
-    log.db.execute("delete from outbox")
-    log.db.execute("delete from state")
-    log.db.close()
+    store = DriveLog(tmp_path / "log.db")
+    sa, _ = store.append("ask-a", State(), 1.0, "lane.configured", "lane-a", {"channel": "C1"})
+    store.append("ask-a", sa, 1.1, "transport.start", intake.TRANSPORT, {})
+    sb, _ = store.append("ask-b", State(), 1.2, "lane.configured", "lane-b", {"channel": "C2"})
+    store.append("ask-b", sb, 1.3, "transport.start", intake.TRANSPORT, {})
+    store.db.close()
 
     (tmp_path / "config.toml").write_text('owner = "U1"\n')
     sock_path = tmp_path / "t.sock"
@@ -1130,34 +1217,22 @@ async def test_slack_intake_acks_during_slow_replay_and_applies_once_in_order_wh
 
     slack_server = await asyncio.start_unix_server(slack_handle, sock_path)
 
-    replay_entered, release_replay = threading.Event(), threading.Event()
-    real_replay, real_start, real_daemon = cli.replay_remembering_sent, asyncio.start_server, cli.Daemon
+    real_start, real_drives = asyncio.start_server, cli.Drives
     servers: list[asyncio.Server] = []
-    daemons: list[Daemon] = []
-    transport_up, f4_applied = asyncio.Event(), asyncio.Event()
-
-    def slow_replay(replay_log: Log) -> State:
-        replay_entered.set()
-        release_replay.wait(timeout=10.0)
-        return real_replay(replay_log)
+    hosts_list: list[Drives] = []
+    f4_applied = asyncio.Event()
 
     async def start_server(callback: Any, host: Any, port: Any, **kw: Any) -> asyncio.Server:
         server = await real_start(callback, host, 0, **kw)
         servers.append(server)
         return server
 
-    def make_daemon(*args: Any, **kw: Any) -> Daemon:
-        daemon = real_daemon(*args, **kw)
-
-        def watch(before: State, after: State, event: Any) -> None:
-            if event.kind == "transport.up":
-                transport_up.set()
-            if event.data.get("frame") == "f-4":
-                f4_applied.set()
-
-        daemon.watchers.append(watch)
-        daemons.append(daemon)
-        return daemon
+    def make_drives(*args: Any, **kw: Any) -> Drives:
+        drives = real_drives(*args, **kw)
+        drives.daemons["ask-a"].ready = False
+        drives.watchers.append(lambda dr, _b, _a, ev: f4_applied.set() if dr == "ask-a" and ev.data.get("frame") == "f-4" else None)
+        hosts_list.append(drives)
+        return drives
 
     async def noop(id: str, effect: Effect, state: State) -> Outcome:
         if effect.kind == "react":
@@ -1169,13 +1244,14 @@ async def test_slack_intake_acks_during_slow_replay_and_applies_once_in_order_wh
         return "run.ended", effect.data["run"], {"outcome": "ok"}
 
     monkeypatch.setattr(cli, "HOME", tmp_path)
-    monkeypatch.setattr(cli, "replay_remembering_sent", slow_replay)
     monkeypatch.setattr(cli, "EXECUTORS", {"react": noop, "title": noop, "judge": noop, "run.start": noop})
-    monkeypatch.setattr(cli, "Daemon", make_daemon)
+    monkeypatch.setattr(cli, "Drives", make_drives)
+    monkeypatch.setattr(cli, "install_ui", lambda *_: asyncio.sleep(0))
     monkeypatch.setattr(changes, "REPOS", {})
     monkeypatch.setattr(intake, "SOCKET", sock_path)
     monkeypatch.setattr(web, "tailscale", lambda: asyncio.sleep(0, result=None))
     monkeypatch.setattr(asyncio, "start_server", start_server)
+    monkeypatch.setenv("CCU_LOG_LOCK", str(tmp_path / "log.lock"))
 
     async def call_sock(request: dict[str, Any]) -> dict[str, Any]:
         reader, writer = await asyncio.open_unix_connection(str(tmp_path / "ccu.sock"))
@@ -1187,28 +1263,31 @@ async def test_slack_intake_acks_during_slow_replay_and_applies_once_in_order_wh
 
     task = asyncio.create_task(cli.serve())
     try:
-        # All three frames are acked while replay is still blocked.
+        # All three frames are acked into ask-a's inbox while ask-a is not ready.
         await asyncio.wait_for(batch_acked.wait(), 5.0)
-        assert await asyncio.to_thread(replay_entered.wait, 5.0)
-        assert not release_replay.is_set()
         assert acks == ["f-1", "f-2", "f-3"]
-        assert daemons and not daemons[0].ready
+        dm_a = hosts_list[0].daemons["ask-a"]
+        assert not dm_a.ready
 
-        # Mid-replay tool calls over both ccu.sock and HTTP /ccu get a clear starting-up refusal.
-        assert await call_sock({"kind": "show", "subject": "", "data": {}}) == {"refused": STARTING}
-        assert await call_sock({"kind": "ruling", "subject": "x", "data": {"words": "y"}}) == {"refused": STARTING}
+        # While ask-a is not ready, tool calls over ccu.sock and HTTP get a clear starting-up refusal.
+        assert await call_sock({"drive": "ask-a", "kind": "show", "subject": "", "data": {}}) == {"refused": STARTING}
+        assert await call_sock({"drive": "ask-a", "kind": "ruling", "subject": "x", "data": {"words": "y"}}) == {"refused": STARTING}
         web_port = servers[0].sockets[0].getsockname()[1]
         async with httpx.AsyncClient() as client:
-            r = await client.post(f"http://127.0.0.1:{web_port}/ccu", json={"kind": "show", "subject": "", "data": {}})
+            r = await client.post(
+                f"http://127.0.0.1:{web_port}/ccu",
+                json={"drive": "ask-a", "kind": "show", "subject": "", "data": {}},
+            )
             assert r.status_code == 403 and r.json() == {"refused": STARTING}
-            r = await client.get(f"http://127.0.0.1:{web_port}/history?before=0")
+            r = await client.get(f"http://127.0.0.1:{web_port}/history?drive=ask-a&before=0")
             assert r.status_code == 503 and r.json() == {"error": STARTING}
             with pytest.raises(httpx.RemoteProtocolError):
-                await client.get(f"http://127.0.0.1:{web_port}/stream")
+                await client.get(f"http://127.0.0.1:{web_port}/stream?drive=ask-a")
 
-        # Release replay, wait for post-replay transport, then deliver a fourth frame.
-        release_replay.set()
-        await asyncio.wait_for(transport_up.wait(), 5.0)
+        # Mark ask-a ready, flush queued frames, then deliver a fourth frame.
+        dm_a.ready = True
+        dm_a.started()
+        dm_a.resume()
         frames.append(
             {
                 "id": "f-4",
@@ -1223,36 +1302,35 @@ async def test_slack_intake_acks_during_slow_replay_and_applies_once_in_order_wh
         more.set()
         await asyncio.wait_for(after_acked.wait(), 5.0)
         await asyncio.wait_for(f4_applied.wait(), 5.0)
-        daemon = daemons[0]
-        assert daemon.ready
-        assert daemon.log.queued() == []
+        assert dm_a.ready
+        assert dm_a.log.queued() == []
 
-        # Verify queued events were applied exactly once, in order, after replay.
-        framed = [(e.kind, e.data["frame"]) for e in daemon.log.events() if "frame" in e.data]
+        # Verify queued events were applied exactly once, in order, after becoming ready.
+        framed = [(e.kind, e.data["frame"]) for e in dm_a.log.events() if "frame" in e.data]
         assert framed == [
             ("owner.said", "f-1"),
             ("owner.said", "f-2"),
             ("owner.edited", "f-3"),
             ("owner.said", "f-4"),
         ]
-        by_src = {a.source: a.words for a in daemon.state.of(Ask)}
+        by_src = {a.source: a.words for a in dm_a.state.of(Ask)}
         assert by_src[link1] == "first edited"
         assert by_src[link2] == "second"
         assert by_src[link4] == "after replay"
-        assert "seq" in await call_sock({"kind": "ruling", "subject": "x", "data": {"words": "y"}})
+        assert "seq" in await call_sock({"drive": "ask-a", "kind": "ruling", "subject": "x", "data": {"words": "y"}})
     finally:
-        release_replay.set()
         task.cancel()
         with contextlib.suppress(asyncio.CancelledError):
             await task
-        for daemon in daemons:
-            pending = list(daemon.running)
+        for drives in hosts_list:
+            pending = [*(t for dm in drives.daemons.values() for t in dm.running), *drives.tasks]
             for running_task in pending:
                 running_task.cancel()
             await asyncio.gather(*pending, return_exceptions=True)
-            if daemon.timer:
-                daemon.timer.cancel()
-            daemon.log.db.close()
+            for dm in drives.daemons.values():
+                if dm.timer:
+                    dm.timer.cancel()
+            drives.store.db.close()
         for server in servers:
             server.close()
         slack_server.close()
@@ -1263,6 +1341,13 @@ async def test_slack_intake_acks_during_slow_replay_and_applies_once_in_order_wh
 async def test_slack_messages_acked_before_crash_mid_replay_survive_without_loss_or_duplication(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    store = DriveLog(tmp_path / "log.db")
+    sa, _ = store.append("ask-a", State(), 1.0, "lane.configured", "lane-a", {"channel": "C1"})
+    store.append("ask-a", sa, 1.1, "transport.start", intake.TRANSPORT, {})
+    sb, _ = store.append("ask-b", State(), 1.2, "lane.configured", "lane-b", {"channel": "C2"})
+    store.append("ask-b", sb, 1.3, "transport.start", intake.TRANSPORT, {})
+    store.db.close()
+
     (tmp_path / "config.toml").write_text('owner = "U1"\n')
     sock_path = tmp_path / "t.sock"
     link1 = "https://acme.slack.com/archives/C1/p1100000"
@@ -1277,7 +1362,9 @@ async def test_slack_messages_acked_before_crash_mid_replay_survive_without_loss
 
     async def slack_handle(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
         try:
-            assert json.loads(await reader.readline()) == {"op": "subscribe"}
+            if not (hello := await reader.readline()):
+                return
+            assert json.loads(hello) == {"op": "subscribe"}
             writer.write(b'{"ok":true}\n')
             await writer.drain()
             for sent in [f for f in frames if f["id"] not in acks]:
@@ -1299,26 +1386,24 @@ async def test_slack_messages_acked_before_crash_mid_replay_survive_without_loss
 
     slack_server = await asyncio.start_unix_server(slack_handle, sock_path)
 
-    release_first = threading.Event()
-    real_replay, real_start, real_daemon = cli.replay_remembering_sent, asyncio.start_server, cli.Daemon
+    hold_a = True
+    real_start, real_drives = asyncio.start_server, cli.Drives
     servers: list[asyncio.Server] = []
-    daemons: list[Daemon] = []
+    hosts_list: list[Drives] = []
     c3_applied = asyncio.Event()
-
-    def blocking_replay(replay_log: Log) -> State:
-        release_first.wait(timeout=10.0)
-        return real_replay(replay_log)
 
     async def start_server(callback: Any, host: Any, port: Any, **kw: Any) -> asyncio.Server:
         server = await real_start(callback, host, 0, **kw)
         servers.append(server)
         return server
 
-    def make_daemon(*args: Any, **kw: Any) -> Daemon:
-        daemon = real_daemon(*args, **kw)
-        daemon.watchers.append(lambda _b, _a, ev: c3_applied.set() if ev.data.get("frame") == "c-3" else None)
-        daemons.append(daemon)
-        return daemon
+    def make_drives(*args: Any, **kw: Any) -> Drives:
+        drives = real_drives(*args, **kw)
+        if hold_a:
+            drives.daemons["ask-a"].ready = False
+        drives.watchers.append(lambda dr, _b, _a, ev: c3_applied.set() if dr == "ask-a" and ev.data.get("frame") == "c-3" else None)
+        hosts_list.append(drives)
+        return drives
 
     async def noop(id: str, effect: Effect, state: State) -> Outcome:
         if effect.kind == "react":
@@ -1331,14 +1416,15 @@ async def test_slack_messages_acked_before_crash_mid_replay_survive_without_loss
 
     monkeypatch.setattr(cli, "HOME", tmp_path)
     monkeypatch.setattr(cli, "EXECUTORS", {"react": noop, "title": noop, "judge": noop, "run.start": noop})
-    monkeypatch.setattr(cli, "Daemon", make_daemon)
+    monkeypatch.setattr(cli, "Drives", make_drives)
+    monkeypatch.setattr(cli, "install_ui", lambda *_: asyncio.sleep(0))
     monkeypatch.setattr(changes, "REPOS", {})
     monkeypatch.setattr(intake, "SOCKET", sock_path)
     monkeypatch.setattr(web, "tailscale", lambda: asyncio.sleep(0, result=None))
     monkeypatch.setattr(asyncio, "start_server", start_server)
+    monkeypatch.setenv("CCU_LOG_LOCK", str(tmp_path / "log.lock"))
 
-    # First run: ack c-1 and c-2 during replay, then crash before replay finishes.
-    monkeypatch.setattr(cli, "replay_remembering_sent", blocking_replay)
+    # First run: ack c-1 and c-2 into ask-a's durable inbox while not ready, then crash before applying.
     first = asyncio.create_task(cli.serve())
     try:
         await asyncio.wait_for(first_acked.wait(), 5.0)
@@ -1347,31 +1433,30 @@ async def test_slack_messages_acked_before_crash_mid_replay_survive_without_loss
         first.cancel()
         with contextlib.suppress(asyncio.CancelledError):
             await first
-        release_first.set()
-        for d in daemons:
-            d.log.db.close()
-        daemons.clear()
+        for dr in hosts_list:
+            dr.store.db.close()
+        hosts_list.clear()
         for s in servers:
             s.close()
         servers.clear()
 
-    # Verify durability: c-1 and c-2 are in inbox on disk and not yet in events.
-    probe = Log(tmp_path / "log.db")
-    assert [data["frame"] for *_, data in probe.queued()] == ["c-1", "c-2"]
-    assert probe.events() == []
+    # Verify durability: c-1 and c-2 are in ask-a's inbox on disk and not yet in events.
+    probe = DriveLog(tmp_path / "log.db")
+    assert [data["frame"] for *_, data in probe.of("ask-a").queued()] == ["c-1", "c-2"]
+    assert [e for e in probe.events("ask-a") if e.kind == "owner.said"] == []
     probe.db.close()
 
-    # Second run: simulate c-2 redelivered (unacked at crash) + new c-3; replay completes normally.
+    # Second run: simulate c-2 redelivered (unacked at crash) + new c-3; ask-a starts ready and drains once.
+    hold_a = False
     acks.remove("c-2")
     frames.append(
         {"id": "c-3", "kind": "message", "user": "U1", "channel": "C1", "ts": "3.0", "link": link3, "text": "three"}
     )
-    monkeypatch.setattr(cli, "replay_remembering_sent", real_replay)
     second = asyncio.create_task(cli.serve())
     try:
         await asyncio.wait_for(second_acked.wait(), 5.0)
         await asyncio.wait_for(c3_applied.wait(), 5.0)
-        daemon = daemons[0]
+        daemon = hosts_list[0].daemons["ask-a"]
         assert daemon.ready
         assert daemon.log.queued() == []
         asks = [(a.source, a.words) for a in daemon.state.of(Ask)]
@@ -1380,14 +1465,15 @@ async def test_slack_messages_acked_before_crash_mid_replay_survive_without_loss
         second.cancel()
         with contextlib.suppress(asyncio.CancelledError):
             await second
-        for daemon in daemons:
-            pending = list(daemon.running)
+        for drives in hosts_list:
+            pending = [*(t for dm in drives.daemons.values() for t in dm.running), *drives.tasks]
             for running_task in pending:
                 running_task.cancel()
             await asyncio.gather(*pending, return_exceptions=True)
-            if daemon.timer:
-                daemon.timer.cancel()
-            daemon.log.db.close()
+            for dm in drives.daemons.values():
+                if dm.timer:
+                    dm.timer.cancel()
+            drives.store.db.close()
         for server in servers:
             server.close()
         slack_server.close()
@@ -1445,6 +1531,7 @@ async def test_show_change_shortens_prs_and_comments_while_json_and_task_run_sta
         Run(id="run-1", wait=None, role="builder", about="task-1", lane="lane-a", outcome="ok", result=long_result),
         change,
     )
+    daemon.log.persist(State(), daemon.state, {}, full=True)
     try:
         async with await daemon.listen(tmp_path / "ccu.sock"):
             short_pr = await asyncio.to_thread(CliRunner().invoke, cli.main, ["show", pr_id])
@@ -1675,26 +1762,34 @@ async def test_cli_startup_shallow_budget_merge_keeps_partial_ceilings_fallback_
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     db = tmp_path / "log.db"
-    seed = Log(db)
-    old_cfg = {"ceilings": {"2": 3500.0}, "meta": 0.15, "zone": "UTC", "caps": 10}
-    seed.append(State(), 100.0, "budget.configured", spend.BUDGET, old_cfg)
-    raw_row = json.loads(seed.db.execute("select data from subjects where id = ?", (spend.BUDGET,)).fetchone()[0])
+    seed = DriveLog(db)
+    old_cfg = {"ceilings": {"2": 3500.0}, "meta": 0.15, "zone": "UTC", "caps": 10, "scoped": True}
+    seed.append("drive-old", State(), 100.0, "budget.configured", spend.BUDGET, old_cfg)
+    raw_row = json.loads(
+        seed.db.execute("select data from subjects where drive = 'drive-old' and id = ?", (spend.BUDGET,)).fetchone()[0]
+    )
     raw_row.pop("drive", None)
     raw_row.pop("meta_base", None)
-    saved_schema = json.loads(seed.db.execute("select value from state where key = 'schema'").fetchone()[0])
+    saved_schema = json.loads(
+        seed.db.execute("select value from state where drive = 'drive-old' and key = 'schema'").fetchone()[0]
+    )
     saved_schema["Budget"].pop("drive", None)
     saved_schema["Budget"].pop("meta_base", None)
     with seed.db:
-        seed.db.execute("update subjects set data = ? where id = ?", (json.dumps(raw_row), spend.BUDGET))
-        seed.db.execute("update state set value = ? where key = 'schema'", (json.dumps(saved_schema),))
+        seed.db.execute(
+            "update subjects set data = ? where drive = 'drive-old' and id = ?", (json.dumps(raw_row), spend.BUDGET)
+        )
+        seed.db.execute(
+            "update state set value = ? where drive = 'drive-old' and key = 'schema'", (json.dumps(saved_schema),)
+        )
     seed.db.close()
 
     (tmp_path / "config.toml").write_text('owner = "U1"\n\n[budget]\nceilings = { "2" = 3500 }\n')
 
     servers: list[asyncio.Server] = []
-    daemons: list[Daemon] = []
-    transport_up = asyncio.Event()
-    real_start, real_daemon = asyncio.start_server, cli.Daemon
+    hosts_list: list[Drives] = []
+    ready: asyncio.Future[Drives] = asyncio.get_running_loop().create_future()
+    real_start, real_drives = asyncio.start_server, cli.Drives
 
     async def start_server(callback: Any, host: Any, port: Any, **kw: Any) -> asyncio.Server:
         server = await real_start(callback, host, 0, **kw)
@@ -1704,35 +1799,40 @@ async def test_cli_startup_shallow_budget_merge_keeps_partial_ceilings_fallback_
     async def no_tailscale() -> None:
         return None
 
-    async def no_ui(daemon: Daemon) -> None:
+    async def no_ui(drives: Drives) -> None:
         return None
 
     async def noop(id: str, effect: Effect, state: State) -> Outcome | None:
         return None
 
-    async def subscribed(id: str, effect: Effect, state: State) -> tuple[str, str, dict[str, Any]]:
-        return "transport.up", intake.TRANSPORT, {"attempt": effect.data["attempt"]}
+    async def on_webhook(d: Drives, *_: Any) -> contextlib.AbstractAsyncContextManager[None]:
+        if not ready.done():
+            ready.set_result(d)
+        return contextlib.nullcontext()
 
-    def make_daemon(*args: Any, **kw: Any) -> Daemon:
-        daemon = real_daemon(*args, now=lambda: 100.0, **kw)
-        daemon.watchers.append(lambda _b, _a, ev: transport_up.set() if ev.kind == "transport.up" else None)
-        daemons.append(daemon)
-        return daemon
+    def make_drives(*args: Any, **kw: Any) -> Drives:
+        drives = real_drives(*args, now=lambda: 100.0, **kw)
+        hosts_list.append(drives)
+        return drives
 
     monkeypatch.setattr(cli, "HOME", tmp_path)
     monkeypatch.setattr(cli, "EXECUTORS", dict.fromkeys(cli.EXECUTORS, noop))
-    monkeypatch.setattr(cli, "Daemon", make_daemon)
+    monkeypatch.setattr(cli, "Drives", make_drives)
     monkeypatch.setattr(cli, "install_ui", no_ui)
+    monkeypatch.setattr(cli.webhook, "listen", on_webhook)
     monkeypatch.setattr(changes, "REPOS", {})
     monkeypatch.setattr(intake, "SOCKET", tmp_path / "missing.sock")
-    monkeypatch.setattr(intake, "subscriber", lambda *_: subscribed)
+    monkeypatch.setattr(intake, "subscriber", lambda *_: noop)
     monkeypatch.setattr(web, "tailscale", no_tailscale)
     monkeypatch.setattr(asyncio, "start_server", start_server)
+    monkeypatch.setenv("CCU_LOG_LOCK", str(tmp_path / "log.lock"))
 
     task = asyncio.create_task(cli.serve())
     try:
-        await asyncio.wait_for(transport_up.wait(), 5.0)
-        daemon = daemons[0]
+        drives = await asyncio.wait_for(ready, 5.0)
+        assert drives.daemons["drive-old"].state[spend.BUDGET].ceilings == {"2": 3500.0}
+        assert drives.answer({"kind": "lane.configured", "subject": "lane-a", "data": {"channel": "C0"}}).get("drive") == "lane-a"
+        daemon = drives.daemons["lane-a"]
         plan = daemon.state[spend.BUDGET]
         assert plan.ceilings == {"2": 3500.0} and plan.drive is None and plan.meta_base is None
 
@@ -1762,25 +1862,912 @@ async def test_cli_startup_shallow_budget_merge_keeps_partial_ceilings_fallback_
         raise_pri = next(r for r in daemon.state.live(spend.Raise) if r.key == "1")
         assert raise_pri.amount == 3500.0 and raise_pri.label == "Raise $3,500 today"
 
-        while pending := [t for t in daemon.running if not t.done()]:
+        while pending := [*(t for dm in drives.daemons.values() for t in dm.running if not t.done()), *(t for t in drives.tasks if not t.done())]:
             await asyncio.gather(*pending)
         assert not daemon.state.defects
-        reopened = Log(db)
+        reopened = DriveLog(db)
         try:
-            assert reopened.replay() == daemon.state
+            assert reopened.load("lane-a") == daemon.state
         finally:
             reopened.db.close()
     finally:
         task.cancel()
         with contextlib.suppress(asyncio.CancelledError):
             await task
-        for daemon in daemons:
-            pending = list(daemon.running)
+        for drives in hosts_list:
+            pending = [*(t for dm in drives.daemons.values() for t in dm.running), *drives.tasks]
             for running_task in pending:
                 running_task.cancel()
             await asyncio.gather(*pending, return_exceptions=True)
-            if daemon.timer:
-                daemon.timer.cancel()
-            daemon.log.db.close()
+            for dm in drives.daemons.values():
+                if dm.timer:
+                    dm.timer.cancel()
+            drives.store.db.close()
         for server in servers:
             server.close()
+
+
+def test_scoped_cli_daemon_and_index_refuse_legacy_single_log_and_index_drive_log(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    legacy = tmp_path / "log.db"
+    with contextlib.closing((db := Log(legacy)).db):
+        db.append(State(), 1.0, "owner.said", "C1/1.0", {"text": "legacy", "channel": "C1"})
+    drives = tmp_path / "drives.db"
+    with contextlib.closing((store := DriveLog(drives)).db):
+        store.append("ask-1", State(), 1.0, "lane.configured", "lane-a", {"channel": "C1"})
+    (tmp_path / "config.toml").write_text('owner = "U1"\n')
+    monkeypatch.setattr(cli, "HOME", tmp_path)
+    monkeypatch.setattr(cli, "remember_secrets", lambda: asyncio.sleep(0, result=[]))
+    monkeypatch.setenv("CCU_LOG_LOCK", str(tmp_path / "log.lock"))
+
+    runner = CliRunner()
+    bad_idx = runner.invoke(cli.main, ["index", str(legacy)])
+    assert bad_idx.exit_code == 1 and "legacy single-log DB" in bad_idx.output
+    ok_idx = runner.invoke(cli.main, ["index", str(drives)])
+    assert ok_idx.exit_code == 0 and ok_idx.output.startswith("indexed ")
+    bad_daemon = runner.invoke(cli.main, ["daemon"])
+    assert bad_daemon.exit_code == 1 and "legacy single-log DB" in bad_daemon.output
+
+
+@pytest.mark.anyio
+async def test_local_cli_without_socket_and_dashboard_read_committed_state_while_writer_loop_is_stalled(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    home = tmp_path / "cc-unichat"
+    home.mkdir()
+    monkeypatch.setattr(cli, "HOME", home)
+    for name in ("CCU_URL", "CCU_RUN", "CCU_RUN_FILE", "CCU_DRIVE"):
+        monkeypatch.delenv(name, raising=False)
+
+    async def noop(id: str, effect: Effect, state: State) -> Outcome:
+        return None
+
+    store = DriveLog(home / "log.db")
+    drives = Drives(store, dict.fromkeys(("run.start", "title", "publish", "judge", "react"), noop))
+    daemon = drives.open("drive-a")
+    daemon.submit("budget.configured", spend.BUDGET, spend.DEFAULT | {"scoped": True})
+    daemon.submit("lane.configured", "lane-a", {"model": "opus"})
+    daemon.submit("lane.asked", "lane-a", {"text": "wal reader check"})
+    ask_id = next(a.id for a in daemon.state.of(Ask) if a.lane == "lane-a")
+    daemon.submit("ask.title", ask_id, {"title": "Before paused writer"})
+    daemon.submit("ruling", "lane-a", {"words": "wal-probe-token stays indexed", "source": ask_id})
+    while pending := [t for t in daemon.running if not t.done()]:
+        await asyncio.gather(*pending)
+
+    assert not (home / "ccu.sock").exists()
+    env = {k: v for k, v in os.environ.items() if not k.startswith("CCU_")} | {
+        "XDG_STATE_HOME": str(tmp_path),
+        "CCU_DRIVE": "drive-a",
+    }
+
+    def run_cli(*argv: str) -> subprocess.CompletedProcess[str]:
+        return subprocess.run(
+            [sys.executable, "-c", "import ccu; ccu.main()", *argv],
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=15.0,
+        )
+
+    # 1. Real CLI reads saved tables directly via SQLite mode=ro with ccu.sock completely absent.
+    for argv in (
+        ("show", ask_id),
+        ("show",),
+        ("show", "--all"),
+        ("show", "--list"),
+        ("spend",),
+        ("spend", "--json"),
+        ("log", "--kind", "ruling"),
+        ("log", "--text", "wal-probe-token"),
+    ):
+        res = await asyncio.to_thread(run_cli, *argv)
+        assert res.returncode == 0, (argv, res.stderr)
+    assert json.loads((await asyncio.to_thread(run_cli, "show", ask_id)).stdout)["title"] == "Before paused writer"
+    assert json.loads((await asyncio.to_thread(run_cli, "show", "--list")).stdout)["lane-a"] == "Lane open"
+    assert "wal-probe-token" in (await asyncio.to_thread(run_cli, "log", "--text", "wal-probe-token")).stdout
+
+    # 2. Dashboard worker serves reads while writer event loop is stalled in BEGIN IMMEDIATE.
+    channel = web.Web(drives)
+    urls = await channel.listen(port=0)
+    base = urls[0].rstrip("/")
+
+    def get_json(path: str) -> dict[str, Any]:
+        req = urllib.request.Request(f"{base}{path}", headers={"X-CCU-Token": channel.token})
+        with urllib.request.urlopen(req, timeout=10.0) as resp:
+            assert resp.status == 200
+            return json.loads(resp.read().decode())
+
+    def get_stream_snapshot() -> dict[str, Any]:
+        req = urllib.request.Request(f"{base}/stream?drive=drive-a", headers={"X-CCU-Token": channel.token})
+        with urllib.request.urlopen(req, timeout=10.0) as resp:
+            assert resp.status == 200
+            gz, buf = zlib.decompressobj(31), bytearray()
+            while b"\n\n" not in buf:
+                chunk = resp.read1(4096)
+                assert chunk
+                buf.extend(gz.decompress(chunk))
+            block = bytes(buf).partition(b"\n\n")[0]
+            line = next(ln for ln in block.split(b"\n") if ln.startswith(b"data: "))
+            return json.loads(line.removeprefix(b"data: "))
+
+    try:
+        assert get_json("/api/drives/drive-a")["name"] == "Before paused writer"
+
+        locked_ev, writer_entering, release_ev = threading.Event(), threading.Event(), threading.Event()
+        loop_unblocked = threading.Event()
+        holder_info: dict[str, Any] = {}
+        probe_info: dict[str, Any] = {}
+        writer_loop = asyncio.get_running_loop()
+
+        def hold_write_lock() -> None:
+            conn = sqlite3.connect(home / "log.db", isolation_level=None, timeout=30.0)
+            try:
+                conn.execute("begin immediate")
+                locked_ev.set()
+                release_ev.wait(timeout=15.0)
+                holder_info["released_at"] = time.perf_counter()
+                conn.execute("rollback")
+            finally:
+                if conn.in_transaction:
+                    conn.execute("rollback")
+                conn.close()
+
+        def probe_during_stall() -> None:
+            try:
+                assert writer_entering.wait(timeout=10.0)
+                writer_loop.call_soon_threadsafe(loop_unblocked.set)
+                cli_res = run_cli("show", ask_id)
+                assert cli_res.returncode == 0, cli_res.stderr
+                probe_info["cli_title"] = json.loads(cli_res.stdout)["title"]
+                probe_info["drive_name"] = get_json("/api/drives/drive-a")["name"]
+                probe_info["history_ok"] = isinstance(get_json("/history?drive=drive-a").get("history"), list)
+                snap = get_stream_snapshot()
+                probe_info["stream_name"] = snap["view"]["name"]
+                probe_info["reads_end"] = time.perf_counter()
+                probe_info["loop_still_blocked"] = not loop_unblocked.is_set()
+            except BaseException as exc:
+                probe_info["error"] = exc
+            finally:
+                release_ev.set()
+
+        holder = threading.Thread(target=hold_write_lock, daemon=True)
+        probe = threading.Thread(target=probe_during_stall, daemon=True)
+        holder.start()
+        assert await asyncio.to_thread(locked_ev.wait, 10.0)
+        probe.start()
+        writer_entering.set()
+        # Synchronously stall the writer event loop waiting on SQLite's BEGIN IMMEDIATE lock.
+        daemon.submit("ask.title", ask_id, {"title": "After paused writer"})
+        await asyncio.to_thread(probe.join, 15.0)
+        await asyncio.to_thread(holder.join, 15.0)
+
+        assert "error" not in probe_info, repr(probe_info.get("error"))
+        assert probe_info["loop_still_blocked"] is True
+        assert probe_info["reads_end"] < holder_info["released_at"]
+        assert probe_info["cli_title"] == "Before paused writer"
+        assert probe_info["drive_name"] == "Before paused writer"
+        assert probe_info["history_ok"] is True
+        assert probe_info["stream_name"] == "Before paused writer"
+
+        # Immediately after writer commits and releases, both CLI and dashboard see fresh committed state.
+        after_cli = await asyncio.to_thread(run_cli, "show", ask_id)
+        assert after_cli.returncode == 0 and json.loads(after_cli.stdout)["title"] == "After paused writer"
+        assert (await asyncio.to_thread(get_json, "/api/drives/drive-a"))["name"] == "After paused writer"
+        after_snap = await asyncio.to_thread(get_stream_snapshot)
+        assert after_snap["view"]["name"] == "After paused writer"
+    finally:
+        await channel.close()
+        for running_task in (pending := list(daemon.running)):
+            running_task.cancel()
+        await asyncio.gather(*pending, return_exceptions=True)
+        if daemon.timer is not None:
+            daemon.timer.cancel()
+        store.db.close()
+
+
+@pytest.mark.anyio
+async def test_local_cli_reads_defer_remote_transport_imports_and_keep_http_wire(tmp_path: Path) -> None:
+    state = tmp_path / "state #?% 1"
+    home = state / "cc-unichat"
+    home.mkdir(parents=True)
+    log = Log(home / "log.db")
+    st, _ = log.append(State(), 1.0, "budget.configured", spend.BUDGET, spend.DEFAULT)
+    st, _ = log.append(st, 2.0, "lane.configured", "lane-a", {"model": "opus"})
+    st, _ = log.append(st, 3.0, "lane.asked", "lane-a", {"text": "check deferred imports"})
+    ask_id = next(a.id for a in st.of(Ask) if a.lane == "lane-a")
+    log.db.close()
+
+    env = {k: v for k, v in os.environ.items() if not k.startswith("CCU_")} | {"XDG_STATE_HOME": str(state)}
+    guard = (
+        "import sys, ccu; ccu.main(); "
+        "bad = {'urllib.request', 'urllib.error', 'http.client', 'ssl', 'socket'}; "
+        "hit = sorted((bad & sys.modules.keys()) | {m for m in sys.modules if m.startswith('cc_unichat')}); "
+        "sys.exit(f'unexpected imports: {hit}' if hit else 0)"
+    )
+    for argv in (("show",), ("show", ask_id), ("spend",), ("log", "--limit", "2")):
+        res = await asyncio.to_thread(
+            subprocess.run, [sys.executable, "-c", guard, *argv], env=env, capture_output=True, text=True, timeout=15.0
+        )
+        assert res.returncode == 0, (argv, res.stderr)
+
+    replies = [
+        (200, json.dumps({"id": ask_id, "words": "from-http"}).encode()),
+        (403, json.dumps({"refused": "remote-denied"}).encode()),
+    ]
+
+    async def handle(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        clen = 0
+        while (line := await reader.readline()) and line not in (b"\r\n", b"\n"):
+            if line.lower().startswith(b"content-length:"):
+                clen = int(line.split(b":", 1)[1].strip())
+        if clen:
+            await reader.readexactly(clen)
+        code, body = replies.pop(0)
+        head = (
+            f"HTTP/1.1 {code} OK\r\nContent-Type: application/json\r\n"
+            f"Content-Length: {len(body)}\r\nConnection: close\r\n\r\n"
+        )
+        writer.write(head.encode() + body)
+        await writer.drain()
+        writer.close()
+        await writer.wait_closed()
+
+    server = await asyncio.start_server(handle, "127.0.0.1", 0)
+    try:
+        url = f"http://127.0.0.1:{server.sockets[0].getsockname()[1]}"
+        ok = await asyncio.to_thread(
+            subprocess.run,
+            [sys.executable, "-c", "import ccu; ccu.main()", "show", ask_id],
+            env=env | {"CCU_URL": url},
+            capture_output=True,
+            text=True,
+            timeout=15.0,
+        )
+        assert ok.returncode == 0 and json.loads(ok.stdout) == {"id": ask_id, "words": "from-http"}
+        denied = await asyncio.to_thread(
+            subprocess.run,
+            [sys.executable, "-c", "import ccu; ccu.main()", "show", ask_id],
+            env=env | {"CCU_URL": url},
+            capture_output=True,
+            text=True,
+            timeout=15.0,
+        )
+        assert denied.returncode != 0 and "Error: remote-denied" in denied.stderr
+    finally:
+        server.close()
+        await server.wait_closed()
+
+
+def test_direct_ask_show_matches_daemon_and_uses_indexed_plans(tmp_path: Path) -> None:
+    db_path = tmp_path / "log.db"
+    log = Log(db_path)
+    st, _ = log.append(State(), 1.0, "budget.configured", spend.BUDGET, spend.DEFAULT)
+    st = st.put(
+        Lane(id="lane-a", wait=OWNER, channel="C1"),
+        Ask(id="ask-1", wait=OWNER, words="main ask", source="ask-1", lane="lane-a"),
+        Ask(id="ask-child-open", wait=OWNER, words="open child", source="ask-child-open", lane="lane-a", parent="ask-1"),
+        Ask(id="ask-child-closed", wait=None, words="closed child", source="ask-child-closed", lane="lane-a", parent="ask-1"),
+        Ask(id="ask-sub", wait=OWNER, words="derived", source="ask-1", lane="lane-a"),
+        Decision(id="dec-open", wait=OWNER, ask="ask-1", lane="lane-a", doc={"title": "pick"}),
+        Decision(id="dec-withdrawn", wait=None, ask="ask-1", lane="lane-a", doc={"title": "drop"}, closed="withdrawn"),
+        Task(id="task-10", wait=until("run-10"), ask="ask-1", lane="lane-a", brief="running task", role="implement", needs={"eta": 1_700_009_000.0}),
+        Run(id="run-10", wait=Wait(deadline=1_700_005_000.0), role="implement", about="task-10", lane="lane-a", host="box-1", progress="working", started=1_700_000_100.0, stepped=1_700_000_200.0),
+        Task(id="task-11", wait=until("run-11"), ask="ask-1", lane="lane-a", brief="held task", role="implement"),
+        Run(id="run-11", wait=until("slot"), role="implement", about="task-11", lane="lane-a", held={"reason": "slot"}),
+        Task(id="task-12", wait=OWNER, ask="ask-child-open", lane="lane-a", brief="queued child task", role="implement"),
+        Task(id="task-13", wait=OWNER, ask="ask-child-closed", lane="lane-a", brief="closed child task", role="implement"),
+        Task(id="task-14", wait=OWNER, ask="ask-1", lane="lane-a", brief="parent task", role="parent"),
+        Task(id="task-15", wait=Wait(deadline=1_700_005_000.0), ask="ask-1", lane="lane-a", brief="scheduled task", role="implement"),
+        Task(id="task-16", wait=None, ask="ask-1", lane="lane-a", brief="failed dep", role="implement", outcome="failed"),
+        Task(id="task-17", wait=OWNER, ask="ask-1", lane="lane-a", brief="blocked on many", role="implement", after=("task-10", "task-12", "task-16", "dec-open", "dec-withdrawn")),
+        Task(id="task-18", wait=OWNER, ask="ask-1", lane="lane-a", brief="blocked on blocked", role="implement", after=("task-17",)),
+        *(Task(id=f"task-hist-{i}", wait=None, ask=f"ask-hist-{i // 5}", lane="lane-hist", brief="old", outcome="ok") for i in range(400)),
+        Post(id="post-1", wait=None, about="ask-1", channel="C1", doc={"title": "first", "blocks": [{"kind": "text", "text": "initial update"}]}, at=1_700_000_300.0, ref="r-1", lands=1_700_008_000.0),
+        Post(id="post-2", wait=None, about="ask-child-closed", channel="C1", doc={"title": "child update", "blocks": [{"kind": "text", "text": "child progress"}]}, at=1_700_000_400.0, ref="r-2"),
+        Post(id="post-3", wait=None, about="task-10", channel="C1", doc={"title": "task update", "blocks": [{"kind": "text", "text": "worker progress"}]}, at=1_700_000_500.0, ref="r-3", lands=1_700_009_500.0),
+        # Newer non-qualifying posts must all be skipped without losing post-3.
+        Post(id="post-3.thread", wait=None, about="ask-1", channel="C1", doc={"title": "thread", "blocks": [{"kind": "text", "text": "t"}]}, at=1_700_000_510.0, ref="r-t"),
+        Post(id="post-4", wait=None, about="ask-1", channel="C1", doc={"title": "draft", "blocks": [{"kind": "text", "text": "d"}]}, at=1_700_000_520.0, ref="r-d", draft=True),
+        Post(id="post-5", wait=None, about="ask-1", channel="C1", doc={"title": "gone", "blocks": [{"kind": "text", "text": "g"}]}, at=1_700_000_530.0, ref="r-g", gone=True),
+        Post(id="post-6", wait=None, about="ask-1", channel="C1", doc={"title": "returned", "blocks": [{"kind": "text", "text": "r"}]}, at=1_700_000_540.0, ref="r-r", returned=("redo",)),
+        Post(id="post-7", wait=None, about="ask-1", channel="C1", doc={"title": "unref", "blocks": [{"kind": "text", "text": "u"}]}, at=1_700_000_550.0, ref=None),
+        Post(id="post-8", wait=None, about="dec-open", channel="C1", doc={"title": "decision card", "blocks": [{"kind": "text", "text": "c"}]}, at=1_700_000_560.0, ref="r-dec"),
+    )
+    daemon = Daemon(log, {})
+    try:
+        daemon.finish(State(st.subjects, st.seq + 1))
+
+        def check_parity(sid: str) -> dict[str, Any]:
+            expected = json.loads(json.dumps(daemon.answer({"kind": "show", "subject": sid}), default=sorted))
+            actual = json.loads(json.dumps(ro.read_request(db_path, "show", sid, {}), default=sorted))
+            assert actual == expected
+            return actual
+
+        # 1. Recent-post path (< 256 trailing posts) matches daemon show exactly.
+        got = check_parity("ask-1")
+        assert [r["task"] for r in got["running"]] == ["task-10", "task-11", "task-12", "task-17", "task-18"]
+        assert got["last_told"]["post"] == "post-3" and "lands" in got["last_told"]
+        by_task = {r["task"]: r for r in got["running"]}
+        assert by_task["task-17"]["blocked_by"] == {
+            "task-10": "running",
+            "task-12": "queued",
+            "task-16": "failed",
+            "dec-open": "open",
+            "dec-withdrawn": "withdrawn",
+        }
+        assert by_task["task-18"]["blocked_by"] == {"task-17": "blocked"}
+        assert "running" not in check_parity("ask-sub")
+
+        # 2. Historical-post path (>= 256 trailing irrelevant posts on other asks) still finds post-3 without truncation.
+        st2 = st.put(
+            *(Post(id=f"post-other-{i}", wait=None, about=f"ask-hist-{i % 50}", channel="C2", doc={"title": "other", "blocks": [{"kind": "text", "text": "o"}]}, at=1_700_001_000.0 + i, ref=f"ro-{i}") for i in range(300))
+        )
+        daemon.finish(State(st2.subjects, st.seq + 2))
+        got2 = check_parity("ask-1")
+        assert got2["last_told"]["post"] == "post-3"
+
+        # 3. Verify actual query plans avoid full table / subjects_kind scans on open rows and ask posts.
+        with sqlite3.connect(f"file:{db_path}?mode=ro", uri=True) as qdb:
+            open_plan = " | ".join(r[3] for r in qdb.execute("explain query plan select data from subjects indexed by subjects_open where json_valid(data) and json_extract(data, '$.wait') is not null and kind = 'Task' and json_extract(data, '$.lane') = 'lane-a' and json_extract(data, '$.ask') in ('ask-1')"))
+            assert "subjects_open" in open_plan and "subjects_kind" not in open_plan and "SCAN subjects " not in open_plan
+            about_plan = " | ".join(r[3] for r in qdb.execute("explain query plan select rowid, id, data from subjects where json_valid(data) and json_extract(data, '$.about') is not null and json_extract(data, '$.about') = 'ask-1' and kind = 'Post' and rowid > 0 order by rowid desc"))
+            assert "subjects_about" in about_plan and "TEMP B-TREE" not in about_plan
+            join_plan = " | ".join(r[3] for r in qdb.execute("explain query plan select p.rowid, p.id, p.data from subjects s cross join subjects p on json_valid(p.data) and json_extract(p.data, '$.about') is not null and json_extract(p.data, '$.about') = '' || s.id and p.kind = 'Post' where json_valid(s.data) and json_extract(s.data, '$.ask') is not null and json_extract(s.data, '$.ask') = 'ask-1' and s.kind not in ('Decision','Approval','PastQueue','Raise') and p.rowid > 0 order by p.rowid desc"))
+            assert "subjects_ask" in join_plan and "subjects_about" in join_plan
+    finally:
+        daemon.log.db.close()
+
+
+def test_daily_and_open_all_ro_reads_use_bounded_indexes_and_match_canonical_results(tmp_path: Path) -> None:
+    zone, at = "America/Los_Angeles", 1_700_050_000.0
+    start, end = spend.bounds(at, zone)
+
+    def build(name: str, n_closed: int) -> tuple[Path, State, list[str], list[str]]:
+        plan = spend.Budget(
+            id=spend.BUDGET,
+            wait=Wait(deadline=end),
+            ceilings={"0": 5000.0, "1": 3000.0, "2": 3500.0},
+            meta=0.15,
+            zone=zone,
+            drive=1000.0,
+        )
+        subjects: list[Subject] = [
+            plan,
+            Ask(id="ask-old-drive", wait=None, words="Old closed drive", source="C0/0", lane="lane-old"),
+            Run(
+                id="run-before-midnight",
+                wait=None,
+                role="owner",
+                about="ask-old-drive",
+                lane="lane-old",
+                started=start - 60.0,
+                finished=start - 0.001,
+                dollars=99.0,
+                outcome="ok",
+            ),
+            Change(
+                id="acme/repo#1",
+                wait=None,
+                repo="acme/repo",
+                number=1,
+                ask="ask-old-drive",
+                lane="lane-old",
+                head="h1",
+                active=start - 0.001,
+                status="merged",
+            ),
+            Post(id="post-before", wait=None, about="ask-old-drive", channel="C0", doc={"title": "old"}, at=start - 0.001, done=True),
+        ]
+        for i in range(n_closed):
+            ts = start - 10.0 - i * 0.001
+            subjects.extend(
+                (
+                    Task(
+                        id=f"task-hist-{i}",
+                        wait=None,
+                        ask="ask-old-drive",
+                        lane="lane-old",
+                        brief="old",
+                        role="implement",
+                        needs={"node": "work"} if i % 4 == 0 else {},
+                        outcome="ok",
+                    ),
+                    Run(
+                        id=f"run-hist-{i}",
+                        wait=None,
+                        role="owner",
+                        about="ask-old-drive",
+                        lane="lane-old",
+                        started=ts - 10.0,
+                        finished=ts,
+                        dollars=5.0,
+                        outcome="ok",
+                    ),
+                    Change(
+                        id=f"acme/repo#{100 + i}",
+                        wait=None,
+                        repo="acme/repo",
+                        number=100 + i,
+                        ask="ask-old-drive",
+                        lane="lane-old",
+                        head=f"h{i}",
+                        active=ts,
+                        status="merged",
+                    ),
+                    Post(id=f"post-hist-{i}", wait=None, about="ask-old-drive", channel="C0", doc={"title": "h"}, at=ts, done=True),
+                )
+            )
+        # Interleave open subjects and today's runs in non-index rowid order (lane-z before lane-a; late finished before midnight).
+        subjects.extend(
+            (
+                Lane(id="lane-z", wait=OWNER, channel="C1"),
+                Ask(id="ask-drive", wait=until("task-w1"), words="Synthetic drive", source="C1/1", lane="lane-z"),
+                Task(
+                    id="task-w1",
+                    wait=until("run-open-1"),
+                    ask="ask-drive",
+                    lane="lane-z",
+                    brief="work item",
+                    role="implement",
+                    needs={"node": "work"},
+                ),
+                Run(
+                    id="run-fin-late-row-early",
+                    wait=None,
+                    role="owner",
+                    about="ask-drive",
+                    lane="lane-z",
+                    started=start + 10.0,
+                    finished=end - 0.001,
+                    dollars=7.0,
+                    tokens={"m/in": 10},
+                    outcome="ok",
+                ),
+                Run(
+                    id="run-open-1",
+                    wait=Wait(deadline=at + 600.0),
+                    role="owner",
+                    about="task-w1",
+                    lane="lane-z",
+                    started=start - 3600.0,
+                    finished=None,
+                    dollars=12.5,
+                    tokens={"m/in": 20},
+                ),
+                Run(
+                    id="run-fin-midnight",
+                    wait=None,
+                    role="implement",
+                    about="task-w1",
+                    lane="lane-z",
+                    started=start - 30.0,
+                    finished=start,
+                    dollars=4.0,
+                    stream="s1",
+                    outcome="ok",
+                ),
+                Lane(id="lane-a", wait=OWNER, channel="C2"),
+                Run(
+                    id="run-held-1",
+                    wait=until(spend.BUDGET),
+                    role="implement",
+                    about="task-w1",
+                    lane="lane-z",
+                    held={"run": "run-held-1"},
+                    dollars=50.0,
+                ),
+                Run(
+                    id="run-next-midnight",
+                    wait=None,
+                    role="owner",
+                    about="ask-drive",
+                    lane="lane-z",
+                    started=end - 30.0,
+                    finished=end,
+                    dollars=33.0,
+                    outcome="ok",
+                ),
+                Run(
+                    id="run-tomorrow",
+                    wait=None,
+                    role="owner",
+                    about="ask-drive",
+                    lane="lane-z",
+                    started=end + 10.0,
+                    finished=end + 60.0,
+                    dollars=44.0,
+                    outcome="ok",
+                ),
+                Change(
+                    id="acme/repo#2",
+                    wait=None,
+                    repo="acme/repo",
+                    number=2,
+                    ask="ask-drive",
+                    lane="lane-z",
+                    head="h2",
+                    active=start,
+                    status="merged",
+                ),
+                Change(
+                    id="acme/repo#3",
+                    wait=None,
+                    repo="acme/repo",
+                    number=3,
+                    ask="ask-drive",
+                    lane="lane-z",
+                    head="h3",
+                    active=end,
+                    status="merged",
+                ),
+                Post(id="post-midnight", wait=None, about="ask-drive", channel="C1", doc={"title": "done"}, at=start, done=True),
+                Post(id="post-next-midnight", wait=None, about="ask-drive", channel="C1", doc={"title": "done2"}, at=end, done=True),
+            )
+        )
+        state = State(MappingProxyType({s.id: s for s in subjects}), 100)
+        db_path = tmp_path / f"{name}.db"
+        log = Log(db_path)
+        try:
+            with log.db:
+                log.persist(State(), state, {}, full=True)
+        finally:
+            log.db.close()
+        open_order = [s.id for s in subjects if s.open]
+        run_order = ["run-fin-late-row-early", "run-open-1", "run-fin-midnight", "run-held-1", "run-next-midnight", "run-tomorrow"]
+        return db_path, state, open_order, run_order
+
+    def measure(db_path: Path, state: State, open_order: list[str], run_order: list[str]) -> tuple[dict[str, int], list[str]]:
+        db = sqlite3.connect(f"{db_path.resolve().as_uri()}?mode=ro", uri=True, isolation_level=None)
+        traced: list[str] = []
+        ticks: dict[str, int] = {}
+        try:
+            assert list(ro._open(db)) == open_order
+            assert [r["id"] for r in ro._runs_today(db, start)] == run_order
+
+            def run_counted(label: str, fn: Any) -> Any:
+                n = [0]
+                db.set_trace_callback(traced.append)
+                db.set_progress_handler(lambda: n.__setitem__(0, n[0] + 1) or 0, 1)
+                try:
+                    return fn()
+                finally:
+                    db.set_progress_handler(None, 0)
+                    db.set_trace_callback(None)
+                    ticks[label] = n[0]
+
+            got_spend = run_counted("spend", lambda: ro.read_spend(db, at, spend.PROFILES))
+            got_hosts = run_counted("hosts", lambda: ro.read_show(db, "", {"json": True}, at, spend.PROFILES))
+            got_summary = run_counted("summary", lambda: ro.read_show(db, "", {}, at, spend.PROFILES))
+            got_all = run_counted("all", lambda: ro.read_show(db, "", {"full": True}, at, spend.PROFILES))
+
+            assert got_spend == spend.summary(state, at)
+            assert got_hosts == spend.hosts(state, at)
+            assert got_summary == {"text": spend.attention(state)}
+            assert got_all == {"text": spend.live(state, at)}
+            assert got_spend["dollars"] == 23.5
+            assert got_spend["released"] == 1 and got_spend["held"] == ["run-held-1"]
+            assert [x["run"] for x in got_spend["local"]] == ["run-fin-late-row-early", "run-open-1", "run-next-midnight"]
+            assert got_spend["per_merged_change"] == 23.5 and got_spend["per_answered_ask"] == 23.5
+            assert got_spend["ceilings"]["drive Synthetic drive (ask-drive)"] == [23.5, 1000.0]
+
+            plans: list[str] = []
+            for sql in dict.fromkeys(q for q in traced if "from subjects" in q.lower()):
+                plan = [r[3] for r in db.execute("EXPLAIN QUERY PLAN " + sql).fetchall()]
+                plans.extend(plan)
+                assert not any(step == "SCAN subjects" for step in plan), (sql, plan)
+                if "kind = 'Raise'" not in sql:
+                    assert not any("subjects_kind" in step for step in plan), (sql, plan)
+            return ticks, plans
+        finally:
+            db.close()
+
+    small_ticks, _ = measure(*build("small", 20))
+    large_ticks, plans = measure(*build("large", 2_000))
+    for label in ("spend", "hosts", "summary", "all"):
+        assert large_ticks[label] <= small_ticks[label] * 2, (label, small_ticks[label], large_ticks[label])
+    joined = "\n".join(plans)
+    for idx in ("subjects_open", "subjects_run_finished", "subjects_work", "subjects_merged", "subjects_done_post"):
+        assert idx in joined, (idx, plans)
+
+
+def test_direct_reader_open_card_and_ask_order_parity_with_daemon(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(cli, "HOME", tmp_path)
+    monkeypatch.delenv("CCU_URL", raising=False)
+    monkeypatch.setattr(ro, "now_fn", lambda: 1000.0)
+    open_pr, closed_pr = "yasyf/cc-unichat#77", "yasyf/cc-unichat#78"
+    task_z = Task(id="task-100.z", wait=OWNER, ask="ask-100", lane="lane-a", brief="Tied z", after=("dec-11",))
+    task_a = Task(
+        id="task-100.a", wait=OWNER, ask="ask-100", lane="lane-a", brief="Tied a", after=("dec-11", "dec-12")
+    )
+    task_m = Task(id="task-100.m", wait=OWNER, ask="ask-100", lane="lane-a", brief="Tied m", after=("dec-10",))
+    live = State().put(
+        Lane(id="lane-a", wait=OWNER, channel="C1"),
+        Ask(id="ask-100", wait=OWNER, lane="lane-a", words="Tie and card parity", source="ask-100"),
+        Decision(id="dec-10", wait=None, ask="ask-100", lane="lane-a", answer="Ship", doc={"title": "Answered dep"}),
+        Decision(id="dec-11", wait=None, ask="ask-100", lane="lane-a", closed="withdrawn", doc={"title": "Gone dep"}),
+        Change(
+            id=closed_pr,
+            wait=None,
+            repo="yasyf/cc-unichat",
+            number=78,
+            ask="ask-100",
+            lane="lane-a",
+            head="h78",
+            active=800.0,
+            status="closed",
+            title="Closed red PR",
+            checks={"ci": "failure"},
+        ),
+        Approval(
+            id="dec-12",
+            wait=None,
+            ask="ask-100",
+            lane="lane-a",
+            answer="Ship",
+            doc={"title": "Closed PR approval"},
+            change=closed_pr,
+        ),
+        Decision(id="dec-200", wait=OWNER, ask="ask-100", lane="lane-a", doc={"title": "Open choice", "blocks": []}),
+        Change(
+            id=open_pr,
+            wait=until("dec-201"),
+            repo="yasyf/cc-unichat",
+            number=77,
+            ask="ask-100",
+            lane="lane-a",
+            head="h77",
+            active=900.0,
+            title="Open PR card",
+            approval="dec-201",
+        ),
+        Approval(id="dec-201", wait=OWNER, ask="ask-100", lane="lane-a", doc={"title": "", "blocks": []}, change=open_pr),
+        task_z,
+        task_a,
+        task_m,
+    )
+    # Touch task_z after creation to exercise in-memory State.active vs SQLite rowid order.
+    live = live.put(replace(task_z, title="Tied z updated"))
+    daemon = Daemon(Log(tmp_path / "log.db"), {}, now=lambda: 1000.0)
+    daemon.state = live
+    daemon.log.persist(State(), daemon.state, {}, full=True)
+    committed = Daemon(Log(tmp_path / "log.db"), {}, now=lambda: 1000.0)
+    try:
+        runner = CliRunner()
+        bare = runner.invoke(main, ["show"])
+        full = runner.invoke(main, ["show", "--all"])
+        asked = runner.invoke(main, ["show", "ask-100"])
+        listed = runner.invoke(main, ["show", "--list", "ask-100"])
+        assert all(r.exit_code == 0 for r in (bare, full, asked, listed))
+
+        for source in (daemon, committed):
+            assert bare.output.rstrip("\n") == source.answer({"kind": "show", "subject": "", "data": {}})["text"]
+            assert (
+                full.output.rstrip("\n")
+                == source.answer({"kind": "show", "subject": "", "data": {"full": True}})["text"]
+            )
+            want_ask = json.loads(
+                json.dumps(source.answer({"kind": "show", "subject": "ask-100", "data": {}}), default=sorted)
+            )
+            got_ask = json.loads(asked.output)
+            assert got_ask == want_ask
+            assert [row["task"] for row in got_ask["running"]] == [row["task"] for row in want_ask["running"]]
+            want_list = source.answer({"kind": "show", "subject": "ask-100", "data": {"list": True}})
+            assert list(json.loads(listed.output).items()) == list(want_list.items())
+
+        # Closed dependencies used for blockers never leak into waiting/open cards; all open cards remain.
+        waiting_section = bare.output.split("Holds:")[0]
+        open_cards_section = full.output.split("Open cards ")[1]
+        assert "Waiting on you (2):" in waiting_section
+        assert open_cards_section.startswith("(2):\n")
+        for kept in ("dec-200", "Open choice", open_pr, "Open PR card"):
+            assert kept in waiting_section and kept in open_cards_section
+        for closed_tok in ("dec-10", "Answered dep", "dec-11", "Gone dep", "dec-12", "Closed PR approval", closed_pr):
+            assert closed_tok not in waiting_section and closed_tok not in open_cards_section
+        assert "Faults: none" in bare.output
+        assert (
+            "Blocked (2):\n"
+            "  task-100.a  builder  lane-a  blocked by dec-11 (withdrawn)\n"
+            "  task-100.z  builder  lane-a  blocked by dec-11 (withdrawn)\n"
+        ) in bare.output
+        assert [row["task"] for row in json.loads(asked.output)["running"]] == [
+            "task-100.a",
+            "task-100.m",
+            "task-100.z",
+        ]
+        assert json.loads(asked.output)["running"][0]["blocked_by"] == {"dec-11": "withdrawn"}
+
+        # Even if a task is closed and reopened in memory (changing active order), show ASK order stays identical.
+        reopened = live.put(replace(task_z, wait=None)).put(replace(task_z, title="Tied z updated", wait=OWNER))
+        daemon.state = reopened
+        want_reopened = json.loads(
+            json.dumps(daemon.answer({"kind": "show", "subject": "ask-100", "data": {}}), default=sorted)
+        )
+        assert json.loads(asked.output) == want_reopened
+    finally:
+        committed.log.db.close()
+        daemon.log.db.close()
+
+
+def test_cli_help_and_errors_defer_cc_unichat_imports() -> None:
+    guard = (
+        "import sys, ccu\n"
+        "try:\n"
+        "    ccu.main()\n"
+        "except SystemExit as e:\n"
+        "    code = e.code if isinstance(e.code, int) else 0\n"
+        "else:\n"
+        "    code = 0\n"
+        "bad = {'httpx', 'asyncio', 'jsonschema', 'spawnllm'}\n"
+        "if sys.argv[1:] == ['--help']:\n"
+        "    bad.add('ccu.ro')\n"
+        "hit = sorted((bad & sys.modules.keys()) | {m for m in sys.modules if m.startswith('cc_unichat')})\n"
+        "if hit:\n"
+        "    sys.stderr.write(f'unexpected imports: {hit}\\n')\n"
+        "    sys.exit(99)\n"
+        "sys.exit(code)\n"
+    )
+    cases = (
+        (["--help"], 0),
+        (["--version"], 0),
+        (["show", "--help"], 0),
+        (["task", "--help"], 0),
+        (["drive", "check", "--help"], 0),
+        (["return-preflight", "--help"], 0),
+        (["no-such-cmd"], 2),
+    )
+    for argv, want_rc in cases:
+        ran = subprocess.run([sys.executable, "-c", guard, *argv], capture_output=True, text=True, timeout=15.0)
+        assert ran.returncode == want_rc, (argv, ran.stderr)
+        if argv in (["--help"], ["show", "--help"]):
+            assert "Waiting work, or one subject as JSON." in ran.stdout
+            assert "Print waiting work" not in ran.stdout
+    for argv in (["--help"], ["return-preflight", "--help"]):
+        mod_ran = subprocess.run([sys.executable, "-m", "cc_unichat", *argv], capture_output=True, text=True, timeout=15.0)
+        assert mod_ran.returncode == 0, mod_ran.stderr
+    assert "return-preflight" in cli.main.commands and {"handover", "serve"}.isdisjoint(cli.main.commands)
+
+
+@pytest.mark.anyio
+async def test_serve_event_driven_wal_checkpoint_and_shutdown(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import threading
+
+    store_init = DriveLog(tmp_path / "log.db")
+    store_init.db.execute("insert into state values ('ask-1', 'seq', '1')")
+    store_init.db.execute("insert into events values (1, 'ask-1', 1.0, 'owner.said', 'C1/1', '{\"text\":\"hello\"}')")
+    store_init.db.execute("insert into state values ('ask-1', 'search.below', '2')")
+    store_init.db.commit()
+    store_init.db.close()
+    (tmp_path / "config.toml").write_text('owner = "U1"\n')
+
+    seen: dict[str, Any] = {}
+    steps: list[None] = []
+    ready: asyncio.Future[Any] = asyncio.get_running_loop().create_future()
+    real_start = asyncio.start_server
+    servers: list[asyncio.Server] = []
+    orig_step = cli.WalCheckpointer._step
+
+    def traced_step(self: cli.WalCheckpointer) -> None:
+        orig_step(self)
+        steps.append(None)
+
+    async def start_server(callback: Any, host: Any, port: Any, **kw: Any) -> asyncio.Server:
+        server = await real_start(callback, host, 0, **kw)
+        servers.append(server)
+        return server
+
+    async def noop(*_: Any, **__: Any) -> None:
+        return None
+
+    async def on_webhook(running: Any, *_: Any) -> contextlib.AbstractAsyncContextManager[None]:
+        seen["autockpt"] = int(running.store.db.execute("pragma wal_autocheckpoint").fetchone()[0])
+        seen["ckpt_alive"] = sum(1 for t in threading.enumerate() if t.name == "ccu-wal-checkpoint" and t.is_alive())
+        if not ready.done():
+            ready.set_result(running)
+        return contextlib.nullcontext()
+
+    monkeypatch.setattr(cli, "HOME", tmp_path)
+    monkeypatch.setattr(cli, "WAL_CHECKPOINT_INTERVAL", 0.02)
+    monkeypatch.setattr(cli.WalCheckpointer, "_step", traced_step)
+    monkeypatch.setattr(cli, "EXECUTORS", dict.fromkeys(cli.EXECUTORS, noop))
+    monkeypatch.setattr(cli, "install_ui", noop)
+    monkeypatch.setattr(cli.webhook, "listen", on_webhook)
+    monkeypatch.setattr(changes, "REPOS", {})
+    monkeypatch.setattr(intake, "SOCKET", tmp_path / "missing.sock")
+    monkeypatch.setattr(intake, "subscriber", lambda *_: noop)
+    monkeypatch.setattr(web, "tailscale", noop)
+    monkeypatch.setattr(asyncio, "start_server", start_server)
+    monkeypatch.setenv("CCU_LOG_LOCK", str(tmp_path / "log.lock"))
+
+    task = asyncio.create_task(cli.serve())
+    try:
+        running = await asyncio.wait_for(ready, 5.0)
+        assert seen["autockpt"] == 0 and seen["ckpt_alive"] == 1
+        assert running.store.on_commit is not None
+
+        async def wait_steps(above: int) -> None:
+            deadline = asyncio.get_running_loop().time() + 2.0
+            while len(steps) <= above:
+                assert asyncio.get_running_loop().time() < deadline, steps
+                await asyncio.sleep(0.01)
+
+        # Startup kick runs once, then idle produces zero further checkpoint polling.
+        await wait_steps(0)
+        idle_n = len(steps)
+        await asyncio.sleep(0.12)
+        assert len(steps) == idle_n, "idle checkpointer should not poll"
+
+        # Actual append and search backfill each kick checkpointing.
+        running.open("ask-1").submit("owner.said", "web/1", {"text": "kick append"})
+        await wait_steps(idle_n)
+        n_append = len(steps)
+        assert running.store.fill(steps=1) >= 1
+        await wait_steps(n_append)
+
+        task.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await task
+    finally:
+        if not task.done():
+            task.cancel()
+            with contextlib.suppress(BaseException):
+                await task
+        for server in servers:
+            server.close()
+            await server.wait_closed()
+    assert not any(t.name == "ccu-wal-checkpoint" and t.is_alive() for t in threading.enumerate())
+
+
+@pytest.mark.anyio
+async def test_wal_checkpointer_fails_loudly_and_stops_serving(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    import sqlite3
+    import threading
+
+    DriveLog(tmp_path / "log.db").db.close()
+    (tmp_path / "config.toml").write_text('owner = "U1"\n')
+    real_start = asyncio.start_server
+    servers: list[asyncio.Server] = []
+
+    async def start_server(callback: Any, host: Any, port: Any, **kw: Any) -> asyncio.Server:
+        server = await real_start(callback, host, 0, **kw)
+        servers.append(server)
+        return server
+
+    async def noop(*_: Any, **__: Any) -> None:
+        return None
+
+    async def on_webhook(*_: Any) -> contextlib.AbstractAsyncContextManager[None]:
+        return contextlib.nullcontext()
+
+    def always_fail(self: cli.WalCheckpointer) -> None:
+        raise sqlite3.OperationalError("persistent checkpoint failure")
+
+    monkeypatch.setattr(cli, "HOME", tmp_path)
+    monkeypatch.setattr(cli, "WAL_CHECKPOINT_INTERVAL", 0.01)
+    monkeypatch.setattr(cli.WalCheckpointer, "_step", always_fail)
+    monkeypatch.setattr(cli, "EXECUTORS", dict.fromkeys(cli.EXECUTORS, noop))
+    monkeypatch.setattr(cli, "install_ui", noop)
+    monkeypatch.setattr(cli.webhook, "listen", on_webhook)
+    monkeypatch.setattr(changes, "REPOS", {})
+    monkeypatch.setattr(intake, "SOCKET", tmp_path / "missing.sock")
+    monkeypatch.setattr(intake, "subscriber", lambda *_: noop)
+    monkeypatch.setattr(web, "tailscale", noop)
+    monkeypatch.setattr(asyncio, "start_server", start_server)
+    monkeypatch.setenv("CCU_LOG_LOCK", str(tmp_path / "log.lock"))
+
+    try:
+        with pytest.raises(sqlite3.OperationalError, match="persistent checkpoint failure"):
+            await asyncio.wait_for(cli.serve(), 5.0)
+    finally:
+        for server in servers:
+            server.close()
+            await server.wait_closed()
+    err = capsys.readouterr().err
+    assert "persistent checkpoint failure" in err and err.count("wal checkpoint failed") == 1
+    assert not any(t.name == "ccu-wal-checkpoint" and t.is_alive() for t in threading.enumerate())

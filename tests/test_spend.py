@@ -2,15 +2,20 @@ from __future__ import annotations
 
 import time
 from collections import defaultdict
+from dataclasses import replace
 from datetime import datetime
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
 import pytest
 
+from cc_unichat import hosts as host_mod
 from cc_unichat import judge, run
+from cc_unichat.changes import Change
 from cc_unichat.hosts import JOB, LOCAL, META, local, queued
-from cc_unichat.model import OWNER, Ask, Effect, Event, Lane, Run, State, Task, until
+from cc_unichat.model import (
+    OWNER, Ask, Decision, Effect, Event, Hold, Lane, Run, State, Subject, Subjects, Task, Wait, until,
+)
 from cc_unichat.spend import (
     BUDGET,
     DEFAULT,
@@ -18,12 +23,15 @@ from cc_unichat.spend import (
     Budget,
     Raise,
     age,
+    attention,
     bounds,
+    clock,
     gate,
     hosts,
     lane_of,
     live,
     model_of,
+    record,
     stopped,
     summary,
     today,
@@ -330,6 +338,55 @@ def test_show_counts_the_hosts_released_today_and_lists_local_runs() -> None:
     assert [r["run"] for r in shown["local"]] == ["run-2"]
 
 
+def test_attention_lists_what_waits_and_counts_quiet_work_from_the_kept_open_index() -> None:
+    cards = [
+        Decision(id=f"dec-{i}", wait=OWNER, ask="ask-1", lane="lane-a", doc={"title": f"Pick {i}"}) for i in range(12)
+    ]
+    state = State().put(
+        Lane(id="lane-a", wait=OWNER, channel="C1"),
+        *cards,
+        Decision(id="dec-old", wait=None, ask="ask-1", lane="lane-a", doc={"title": "Answered"}, answer="Yes"),
+        Task(id="task-1", wait=None, ask="ask-1", lane="lane-a", brief="Base", outcome="failed"),
+        Task(id="task-2", wait=OWNER, ask="ask-1", lane="lane-a", brief="On base", after=("task-1",)),
+        Task(id="task-3", wait=OWNER, ask="ask-1", lane="lane-a", brief="Ready"),
+        Task(id="task-4", wait=OWNER, ask="ask-1", lane="lane-a", brief="After ready", after=("task-3",)),
+        Run(id="run-7", wait=Wait(deadline=900.0), role="builder", about="task-7", lane="lane-a"),
+        Run(id="run-8", wait=until(BUDGET), role="builder", about="task-8", lane="lane-a", held={"run": "run-8"}),
+        Run(id="run-9", wait=until("slot"), role="builder", about="task-9", lane="lane-a", held={"run": "run-9"}),
+        Hold(id="hold-box", wait=Wait(deadline=1800.0), why="box quota"),
+        Change(
+            id="o/r#5",
+            wait=OWNER,
+            repo="o/r",
+            number=5,
+            ask="ask-1",
+            lane="lane-a",
+            head="abc",
+            active=1.0,
+            checks={"ci": "failure", "lint": "success"},
+        ),
+    )
+    assert attention(state) == "\n".join(
+        [
+            "Waiting on you (12):",
+            *(f"  dec-{i}  decision  lane-a  Pick {i}" for i in sorted(range(12), key=str)[:10]),
+            "  +2 more",
+            "Holds (2):",
+            f"  hold-box  box quota, frees {clock(state, 1800.0)}",
+            "  1 run held for spend",
+            "Blocked (1):",
+            "  task-2  builder  lane-a  blocked by task-1 (failed)",
+            "Faults (1):",
+            "  o/r#5  lane-a  red: ci",
+            "Quiet: 1 running, 2 ready to start, 1 waiting on other work, 1 open lanes;"
+            " `ccu show --all` lists every row.",
+        ]
+    )
+    later = state.put(replace(cards[0], wait=None), cards[1]).drop("task-4")
+    open_s = {s.id: s for s in later.live(Subject)}
+    assert open_s == {k: s for k, s in later.subjects.items() if s.open} and "dec-0" not in open_s
+
+
 def test_live_summary_reports_empty_state_and_formats_ages() -> None:
     assert live(State(), 1000.0) == "Lanes: none\nRunning: none\nQueued: none\nOpen cards: none"
     ages = (age(None, 100.0), age(55.0, 100.0), age(100.0, 820.0), age(0.0, 3900.0))
@@ -512,19 +569,18 @@ def test_spend_and_web_share_one_ask_attribution_including_page_rewrites_and_che
     assert ask_of(state, dec_page) == "ask-1"
     assert ask_of(state, "page-lane-a") is None
 
-    view = web.project(state, story.at)
-    by_ask = view["cost"]["by"]["ask"]
+    cost = summary(state, story.at)
+    by_ask = cost["by"]["ask"]
     assert by_ask["ask-1"] == pytest.approx(0.20 + 0.12 + 0.15)
     assert by_ask[ask2] == pytest.approx(0.25)
     assert by_ask["unknown"] == pytest.approx(0.30 + 0.40)
-    assert sum(by_ask.values()) == pytest.approx(view["cost"]["dollars"])
-    assert view["cost"]["by"]["lane"]["lane-a"] == pytest.approx(view["cost"]["dollars"])
+    assert sum(by_ask.values()) == pytest.approx(cost["dollars"])
+    assert cost["by"]["lane"]["lane-a"] == pytest.approx(cost["dollars"])
 
-    rows = {r["id"]: r for r in view["runs"]}
-    assert rows[turn1]["ask"] == "ask-1"
-    assert rows[turn2]["ask"] == ask2
-    assert rows["run-multi"]["ask"] is None
-    assert rows["run-multi"]["for_title"] == pages.lane_name(state, "lane-a")
+    names = web.lane_names(state)
+    assert web.about_title(state, turn1, names)[0] == "ask-1"
+    assert web.about_title(state, turn2, names)[0] == ask2
+    assert web.about_title(state, "run-multi", names) == (None, pages.lane_name(state, "lane-a"))
 
 
 def test_steered_drive_start_attributes_first_coordinator_wake_only_when_creating_sole_ask() -> None:
@@ -1460,7 +1516,7 @@ def test_explicit_owner_answers_undo_and_replay_are_preserved(tmp_path: Path) ->
 
 def test_drives_isolate_other_spend_holds_raises_and_names_each_drive() -> None:
     from cc_unichat.sim.grade import dangling, stalled
-    from cc_unichat.spend import brief
+    from ccu import brief
 
     story = Story()
     story("budget.configured", BUDGET, ceilings=CAPPED, meta=0.15, zone=NY, caps=10)
@@ -1600,7 +1656,7 @@ def test_gate_run_scans_stay_flat_as_held_runs_grow(monkeypatch: pytest.MonkeyPa
 
     one = run_gate(1)
     sixteen = run_gate(15, extra_slot_held=True)
-    assert sixteen == one == (2, 1)
+    assert sixteen == one == (0, 0)
 
 
 def test_gate_mixed_pass_preserves_holds_midpass_releases_and_raises() -> None:
@@ -1811,3 +1867,190 @@ def test_separate_drive_other_and_meta_base_ceilings_preserve_raises_and_saved_s
         assert ceiling(cur, "meta", next_day) == 525.0
     assert not state.defects
     log.db.close()
+
+
+def test_gate_bounds_to_open_work_current_day_and_held_ancestry(monkeypatch: pytest.MonkeyPatch) -> None:
+    day1 = datetime(2026, 3, 7, 12, 0, tzinfo=ZoneInfo(NY)).timestamp()
+    old_at = day1 - 3 * 86400
+    old_day, cur_day, next_day = today(old_at, NY), today(day1, NY), bounds(day1, NY)[1]
+    history = [
+        Lane(id="lane-old", wait=OWNER, channel="C9"),
+        Ask(id="ask-old", wait=None, lane="lane-old", words="old drive", source="C9/1.0"),
+        *(
+            Task(
+                id=f"task-old-{i}",
+                wait=None,
+                ask="ask-old",
+                lane="lane-old",
+                brief="old",
+                outcome="ok",
+                needs={"node": "work"} if i == 0 else {},
+                after=(f"task-old-{i - 1}",) if i else (),
+            )
+            for i in range(80)
+        ),
+        *(
+            Run(
+                id=f"run-old-{i}",
+                wait=None,
+                role="builder",
+                about=f"task-old-{i}",
+                lane="lane-old",
+                dollars=99.0,
+                outcome="ok",
+                finished=old_at,
+            )
+            for i in range(80)
+        ),
+        *(
+            Raise(
+                id=f"dec-old-{i}",
+                wait=OWNER if i == 0 else None,
+                ask="ask-old",
+                lane="lane-old",
+                doc={},
+                key="2",
+                day=old_day,
+                amount=1.0,
+                label="Raise $1 today",
+                answer=None if i == 0 else "Raise $1 today",
+            )
+            for i in range(40)
+        ),
+    ]
+    current = [
+        Budget(id=BUDGET, wait=Wait(deadline=next_day), ceilings=CAPPED, meta=0.15, zone=NY, caps=1),
+        Lane(id="lane-a", wait=OWNER, channel="C1"),
+        Ask(id="ask-cur", wait=OWNER, lane="lane-a", words="cur drive", source="C1/1.0"),
+        Task(id="task-10", wait=None, ask="ask-cur", lane="lane-a", brief="root", outcome="ok", needs={"node": "work"}),
+        Task(id="task-11", wait=None, ask="ask-cur", lane="lane-a", brief="mid", outcome="ok", after=("task-10",)),
+        Run(
+            id="run-10",
+            wait=None,
+            role="builder",
+            about="task-10",
+            lane="lane-a",
+            dollars=0.5,
+            outcome="ok",
+            finished=day1,
+        ),
+    ]
+    base = replace(State().put(*history, *current), seq=100)
+
+    gen_calls: list[set[str]] = []
+    real_gens = host_mod.generations
+
+    def bounded_gens(state: State, tasks: object = None) -> dict[str, int]:
+        assert tasks is not None, "unbounded generations() scan"
+        items = list(tasks)  # type: ignore[arg-type]
+        gen_calls.append({t.id for t in items})
+        return real_gens(state, items)
+
+    def fail_scan(*_: object, **__: object) -> object:
+        raise AssertionError("unrelated history scanned via State.of")
+
+    monkeypatch.setattr(State, "of", fail_scan)
+    monkeypatch.setattr(host_mod, "generations", bounded_gens)
+
+    # 1. Early return ignores old raises (even an open raise from a prior day) with zero scans.
+    s0, eff0 = gate(base, base, Event(101, day1, "run.alive", "run-10", {}), [])
+    assert s0 is base and eff0 == [] and gen_calls == []
+
+    # 2. Held starts compute generations only for held task ancestry, starting deeper task-13 before task-12.
+    t_shallow = Task(id="task-12", wait=until("run-12"), ask="ask-cur", lane="lane-a", brief="shallow")
+    t_deep = Task(id="task-13", wait=until("run-13"), ask="ask-cur", lane="lane-a", brief="deep", after=("task-11",))
+    h12 = {"run": "run-12", "role": "builder", "about": "task-12", "lane": "lane-a"}
+    h13 = {"run": "run-13", "role": "builder", "about": "task-13", "lane": "lane-a"}
+    r_shallow = Run(id="run-12", wait=until(BUDGET), role="builder", about="task-12", lane="lane-a", held=h12)
+    r_deep = Run(id="run-13", wait=until(BUDGET), role="builder", about="task-13", lane="lane-a", held=h13)
+    s1, eff1 = gate(base, base.put(t_shallow, t_deep, r_shallow, r_deep), Event(102, day1, "task", "task-13", {}), [])
+    assert [e.data["run"] for e in eff1 if e.kind == "run.start"] == ["run-13"]
+    assert s1["run-13"].held is None and s1["run-12"].held is not None and s1["run-12"].wait == until("run-13")
+    assert gen_calls == [{"task-12", "task-13"}]
+
+    # 3. Current-day ceiling holds run-12, posts and redraws today's Raise, then releases once raised.
+    s2 = s1.put(
+        replace(s1["run-13"], wait=None, outcome="ok", dollars=0.5, finished=day1),
+        replace(s1["task-13"], wait=None, outcome="ok"),
+    )
+    s3, eff3 = gate(s1, s2, Event(103, day1, "run.ended", "run-13", {}), [])
+    assert s3["run-12"].held is not None and s3["run-12"].wait == until(BUDGET)
+    raise_cur = next(r for r in s3.live(Raise) if r.key == "ask-cur")
+    assert raise_cur.day == cur_day and any(e.kind == "publish" for e in eff3)
+
+    s4 = s3.put(
+        Run(
+            id="run-14",
+            wait=None,
+            role="builder",
+            about="task-10",
+            lane="lane-a",
+            dollars=0.25,
+            outcome="ok",
+            finished=day1,
+        )
+    )
+    s5, _ = gate(s3, s4, Event(104, day1, "run.ended", "run-14", {}), [])
+    assert "$1.25" in s5[raise_cur.id].doc["blocks"][0]["happened"]
+
+    s6 = s5.put(replace(s5[raise_cur.id], wait=None, answer=raise_cur.label))
+    s7, eff7 = gate(s5, s6, Event(105, day1, "decision.answered", raise_cur.id, {}), [])
+    assert [e.data["run"] for e in eff7 if e.kind == "run.start"] == ["run-12"] and s7["run-12"].held is None
+
+    # 4. Day rollover across DST midnight clears prior-day spend/raises and releases run-12 without scanning history.
+    s_roll, eff_roll = gate(s3, s3, Event(106, next_day, "deadline.fired", BUDGET, {}), [])
+    assert [e.data["run"] for e in eff_roll if e.kind == "run.start"] == ["run-12"] and s_roll["run-12"].held is None
+
+
+def test_record_bounds_session_peers_to_matching_session(monkeypatch: pytest.MonkeyPatch) -> None:
+    unrelated = [
+        Run(
+            id=f"run-other-{i}",
+            wait=None,
+            role="builder",
+            about=f"task-{i}",
+            lane="lane-old",
+            session=f"sess-other-{i}",
+            dollars=9.0,
+            tokens={"opus/input": 900},
+            outcome="ok",
+            started=float(i),
+            finished=float(i + 1),
+        )
+        for i in range(1, 101)
+    ]
+    r1 = Run(
+        id="run-1",
+        wait=None,
+        role="builder",
+        about="task-a",
+        lane="lane-a",
+        session="sess-1",
+        dollars=1.0,
+        tokens={"opus/input": 100},
+        outcome="ok",
+        started=1.0,
+        finished=2.0,
+    )
+    r2 = Run(id="run-2", wait=Wait(deadline=60.0), role="builder", about="task-a", lane="lane-a", started=3.0)
+    r3 = Run(
+        id="run-3", wait=None, role="builder", about="task-a", lane="lane-a", outcome="ok", started=5.0, finished=6.0
+    )
+    before = State().put(*unrelated, r1, r2, r3)
+    assert before.subjects.links == Subjects(dict(before.subjects)).links
+
+    def fail_scan(*_: object, **__: object) -> object:
+        raise AssertionError("unrelated history traversed")
+
+    monkeypatch.setattr(State, "of", fail_scan)
+    monkeypatch.setattr(Subjects, "values", fail_scan)
+
+    ended = before.put(replace(r2, wait=None, outcome="ok", finished=4.0))
+    ev = Event(200, 4.0, "run.ended", "run-2", {"dollars": 2.5, "tokens": {"opus/input": 250}, "session": "sess-1"})
+    after, _ = record(before, ended, ev, [])
+    assert after["run-2"].dollars == 1.5 and after["run-2"].tokens == {"opus/input": 150}
+    assert after.subjects.links == Subjects(dict(after.subjects)).links
+
+    late = {"dollars": 4.0, "tokens": {"opus/input": 400}, "session": "sess-1"}
+    after2, _ = record(after, after, Event(201, 7.0, "run.usage", "run-3", late), [])
+    assert after2["run-3"].dollars == 1.5 and after2["run-3"].tokens == {"opus/input": 150}

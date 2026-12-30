@@ -31,7 +31,7 @@ dev = [
 ]
 
 [project.scripts]
-ccu = "cc_unichat.cli:main"
+ccu = "ccu:main"
 
 [project.urls]
 Homepage = "https://github.com/yasyf/cc-unichat"
@@ -44,7 +44,7 @@ requires = ["uv_build>=0.11,<0.12"]
 build-backend = "uv_build"
 
 [tool.uv.build-backend]
-module-name = "cc_unichat"
+module-name = ["cc_unichat", "ccu"]
 module-root = ""
 
 [tool.pytest.ini_options]

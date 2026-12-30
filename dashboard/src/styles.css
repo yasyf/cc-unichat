@@ -1,0 +1,58 @@
+@import "cc-ui/shadcn/styles.css";
+@source "./";
+
+:root {
+  --warn-bg: oklch(0.968 0.03 75);
+  --warn-border: oklch(0.83 0.085 72);
+  --warn-fg: oklch(0.35 0.095 60);
+}
+
+.dark,
+[data-theme="dark"] {
+  --warn-bg: oklch(0.26 0.045 70);
+  --warn-border: oklch(0.46 0.09 70);
+  --warn-fg: oklch(0.94 0.05 80);
+}
+
+@media (prefers-color-scheme: dark) {
+  :root {
+    --warn-bg: oklch(0.26 0.045 70);
+    --warn-border: oklch(0.46 0.09 70);
+    --warn-fg: oklch(0.94 0.05 80);
+  }
+}
+
+body {
+  margin: 0;
+  overflow-x: hidden;
+}
+
+.pb-custom-host {
+  min-width: 0;
+}
+
+.pb-custom-frame {
+  display: block;
+  width: 100%;
+  border: 0;
+  background: transparent;
+}
+
+cc-page {
+  --cc-bg: var(--background);
+  --cc-paper: var(--card);
+  --cc-panel: var(--muted);
+  --cc-ink: var(--foreground);
+  --cc-ink-2: var(--foreground);
+  --cc-muted: var(--muted-foreground);
+  --cc-line: var(--border);
+  --cc-warn-soft: var(--warn-bg);
+  --cc-warn: var(--warn-fg);
+  display: block;
+  min-width: 0;
+  max-width: 100%;
+}
+
+[hidden] {
+  display: none !important;
+}

@@ -24,7 +24,7 @@ from .doc import MANUAL, Doc, clean_title, title_rules, usable_title
 from .effects import Outcome, executor, wait
 from .model import OWNER, Ask, Decision, Effect, Event, Lane, Run, State, Subject, Task, dashboard, until
 from .pages import Page, answered_card, option_labels, page_title, run_titled
-from .reduce import AFTER, MAIN, Result, on, owning, unanswered
+from .reduce import AFTER, Result, drive_root_lane, on, owning, unanswered
 from .speak import flat, problems
 
 MODEL, JEV_DOLLARS_PER_TOKEN = "jev-1.14.0", 0.042 / 1_000_000
@@ -134,12 +134,13 @@ OPENS = Pick(
 def routed(state: State, data: Mapping[str, Any], answers: Answers) -> dict[str, Any]:
     if "answers" in answers:
         return {"answers": answers["answers"], "channel": data["channel"]}
+    default = drive_root_lane(state.subjects)
     priorities = [key.removeprefix("priority.") for key, yes in answers.items() if key.startswith("priority.") and yes]
-    project, opened, new = answers.get("project", MAIN), answers.get("opens", "none"), f"lane-{data['about']}"
+    project, opened, new = answers.get("project", default), answers.get("opens", "none"), f"lane-{data['about']}"
     opens = {}
     if opened == "priority":
         priorities, opens = [new, *priorities], {new: 1}
-    elif opened == "project" and project == MAIN:
+    elif opened == "project" and project == default:
         project, opens = new, {new: 2}
     lane = (priorities or [project])[0]
     return {"lane": lane, "project": project, "priorities": priorities, "opens": opens, "channel": data["channel"]}
@@ -153,7 +154,8 @@ def route(state: State, data: Mapping[str, Any]) -> tuple[dict[str, Any], Questi
         q = doc.title or (f"Merge “{state[card.change].title}”?" if isinstance(card, Approval) else "")
         opts = [o.label for o in doc.options.options] if doc.options else []
         return {"message": msg.words, "card": {"question": q, "options": opts}}, {"answers": ANSWERS}
-    lanes = {MAIN: Lane(id=MAIN, wait=OWNER, channel=dashboard(MAIN))} | {
+    default = drive_root_lane(state.subjects)
+    lanes = {default: Lane(id=default, wait=OWNER, channel=dashboard(default))} | {
         ln.id: ln for ln in state.of(Lane) if ln.stopped is None
     }
     live = [a for a in state.live(Ask) if a.id != msg.id]
@@ -165,10 +167,10 @@ def route(state: State, data: Mapping[str, Any]) -> tuple[dict[str, Any], Questi
         | ({"title": ln.title} if ln.title else {})
         for k, ln in lanes.items()
     }
-    projects = {MAIN: "No other project fits, or the message is about the work as a whole."} | {
+    projects = {default: "No other project fits, or the message is about the work as a whole."} | {
         k: f"The project in `lanes.{k}` (`channel`, `page` title and `asks`)."
         for k, ln in lanes.items()
-        if ln.rank >= 2 and k != MAIN
+        if ln.rank >= 2 and k != default
     }
     questions: Questions = {"opens": OPENS}
     if len(projects) > 1:
@@ -396,21 +398,34 @@ def unfinished(s: Subject, state: State) -> bool:
 
 
 def titling(before: State, after: State, event: Event, effects: list[Effect]) -> Result:
-    was, subs = before.subjects, after.subjects.values()
-    changed = [s for s in subs if s is not (p := was.get(s.id)) and (t := raw(s, after)) and t != raw(p, before)]
+    was, subs = before.subjects, after.subjects
+    changed = [
+        s
+        for i in after.changed(before)
+        if (s := subs.get(i)) is not None and (t := raw(s, after)) and t != raw(was.get(i), before)
+    ]
     stale_out: list[Subject] = []
     if event.kind == "daemon.started":
         seen = set(event.data.get("titling", ()))
-        stale = sorted((s for s in subs if stale_title(s, after)), key=title_order, reverse=True)
+        uncurrent = (subs[i] for d in subs.digests if d != TITLE_DIGEST for i in after.linked("title_stale", d))
+        stale = sorted((s for s in uncurrent if stale_title(s, after)), key=title_order, reverse=True)
         inflight = event.data.get("retitling", 0)
-        retry = sorted((s for s in subs if s.id not in seen and unfinished(s, after)), key=title_order, reverse=True)
+        retry = sorted(
+            (s for i in after.linked("title_bad", TITLE_DIGEST) if i not in seen and unfinished(s := subs[i], after)),
+            key=title_order,
+            reverse=True,
+        )
         stale_out = ([s for s in stale if s.id not in seen] + retry)[: max(0, RETITLE_INFLIGHT - inflight)]
         if mark := [s for s in stale if s.id in seen] + [s for s in stale_out if s.title_digest != TITLE_DIGEST]:
             after = after.put(*(replace(s, title_digest=TITLE_DIGEST) for s in mark))
     elif event.kind == "titled" and event.data.get("stale"):
         seen = set(event.data.get("titling", ()))
         cands = (
-            s for s in subs if isinstance(s, Ask | Task | Run) and s.title_digest != TITLE_DIGEST and s.id not in seen
+            subs[i]
+            for d in subs.digests
+            if d != TITLE_DIGEST
+            for i in after.linked("title_stale", d)
+            if i not in seen
         )
         if more := next((s for s in sorted(cands, key=title_order, reverse=True) if stale_title(s, after)), None):
             after = after.put(replace(more, title_digest=TITLE_DIGEST))

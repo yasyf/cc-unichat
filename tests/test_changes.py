@@ -2071,7 +2071,7 @@ async def test_historical_old_format_conflict_and_successive_holds_match_between
         holder=None,
         marked=H1,
     )
-    pre_upgrade_state = State(state.subjects | {FREE: pre_upgrade_change}, seq, state.defects)
+    pre_upgrade_state = State({**state.subjects, FREE: pre_upgrade_change}, seq, state.defects)
     events.persist(state, pre_upgrade_state, {}, full=True)
 
     saved_conflict = Log(db_old_conflict).replay()
@@ -2186,7 +2186,7 @@ async def test_historical_old_format_conflict_and_successive_holds_match_between
         marked=None,
         holder=second_holder,
     )
-    hstate = State(hstate.subjects | {FREE: held_by_second}, seq_takeover, hstate.defects)
+    hstate = State({**hstate.subjects, FREE: held_by_second}, seq_takeover, hstate.defects)
     hlog.persist(State(), hstate, {}, full=True)
     hstate, hnow = append_ev(hlog, hstate, hnow, "run.ended", first_holder, {"outcome": "ok"})
     assert not hstate[first_holder].open and hstate[second_holder].open
@@ -2782,9 +2782,10 @@ async def test_failing_subprocess_executors_carry_command_output(
         await slack.cc_slack("send", "--channel", "C1", "--text", "hi")
 
     with pytest.raises(RuntimeError, match="cci stdout fail"):
-        told = {"about": "ask-1", "lane": "lane-meta", "kind": "owner", "text": "hi"}
+        told = {"about": "ask-1", "lane": "lane-meta", "kind": "owner", "text": "hi", "mail": "ccu-ask-1"}
+        told |= {"operator": "operator@ccu-ask-1"}
         await meta.tell("1.0", Effect("operator.tell", told), State())
-    lane = {"about": "run-1", "lane": "lane-a", "text": "hi", "to": "stall-fx"}
+    lane = {"about": "run-1", "lane": "lane-a", "text": "hi", "to": "stall-fx", "mail": "ccu-ask-1"}
     refused = {"text": "cci did not deliver to stall-fx: cci stdout fail"}
     assert await meta.tell("1.0", Effect("operator.tell", lane), State()) == ("operator.told", "run-1", refused)
 

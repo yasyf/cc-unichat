@@ -1,0 +1,15 @@
+name: perf-eval-integration
+
+on:
+  push:
+    branches:
+      - daemon-integration
+
+concurrency:
+  group: perf-eval-integration-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  perf:
+    name: perf-eval
+    uses: ./.github/workflows/perf-eval.yml

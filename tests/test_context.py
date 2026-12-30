@@ -5,6 +5,7 @@ import json
 import os
 import re
 import subprocess
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
@@ -17,7 +18,22 @@ from cc_unichat.changes import REPOS, Change, Repo
 from cc_unichat.daemon import TOOLS, Daemon
 from cc_unichat.effects import Outcome, Refused
 from cc_unichat.log import Log
-from cc_unichat.model import Decision, Effect, Event, Lane, Record, Ruling, State, until
+from cc_unichat.model import (
+    OWNER,
+    Ask,
+    Decision,
+    Effect,
+    Event,
+    Lane,
+    Record,
+    Ruling,
+    Run,
+    State,
+    Subjects,
+    Task,
+    Wait,
+    until,
+)
 from cc_unichat.reduce import RULES, reduce
 from cc_unichat.sim.grade import dangling, stalled
 from tests.test_cci import record, served
@@ -315,18 +331,22 @@ def test_webhook_and_cci_submit_context_merged_for_context_repos(monkeypatch: py
     body = json.dumps(merged_docs).encode()
     recorder = Recorder(State())
     assert webhook.take(recorder, KEY, headers(body), body) == 200
+    assert recorder.submitted == []
+    recorder.flush()
     assert recorder.submitted == [("context.merged", "o/docs", {"commit": "deadbeef", "number": 7})]
 
     open_docs = {**PULL, "repository": {"full_name": "o/docs"}}
     open_body = json.dumps(open_docs).encode()
     recorder2 = Recorder(State())
     assert webhook.take(recorder2, KEY, headers(open_body), open_body) == 200
+    recorder2.flush()
     assert recorder2.submitted == []
 
     merged_other = {**merged_docs, "repository": {"full_name": "o/other"}}
     other_body = json.dumps(merged_other).encode()
     recorder3 = Recorder(State())
     assert webhook.take(recorder3, KEY, headers(other_body), other_body) == 200
+    recorder3.flush()
     assert recorder3.submitted == []
 
     cci_rec = Recorder(State())
@@ -734,9 +754,9 @@ def test_deviation_in_fresh_or_ask_closed_lane_creates_answerable_decision_card(
     )
     assert threads.bound(state, "C1", "1") == ("lane-fresh", None, dec)
 
-    board = web.project(state, 6.0)
-    assert [row["id"] for row in board["queue"]] == ["dec-3"]
-    assert board["queue"][0]["ask"] is None
+    board = web.drive_detail("lane-fresh", state, 6.0, {"history": [], "more": None})
+    assert [row["id"] for row in board["decisions"]] == ["dec-3"]
+    assert board["decisions"][0]["ask"] is None
 
     state, _ = log.append(state, 6.0, "owner.said", "web/1", {"text": "Why this option?", "about": "dec-3"})
     assert state["ask-6"].lane == "lane-fresh"
@@ -920,16 +940,10 @@ def test_context_page_shows_chunk_progress_qualifying_deviation_cards_and_open_e
         ],
     )
     assert "page-lane-store" in state.subjects
-    view = pages.view(state, "page-lane-store", 0.0)
-    assert view["title"] == "store-v2"
-    by_kind = {block["kind"]: view["rows"][block["id"]] for block in view["blocks"]}
-    assert [i["id"] for i in by_kind["cards"]["items"]] == ["store-v2/DV-lane-store-01"]
-    assert [i["id"] for i in by_kind["live"]["items"]] == ["store-v2/EC-parser-01"]
-    assert [(i["id"], i["status"]) for i in by_kind["progress"]["items"]] == [
-        ("store-v2/CH01", "working"),
-        ("store-v2/CH02", "done"),
-    ]
-    assert sum(i["status"] == "done" for i in by_kind["progress"]["items"]) == 1
+    assert pages.page_title(state, state["page-lane-store"]) == "store-v2"
+    assert state["store-v2/DV-lane-store-01"].open and not state["store-v2/DV-lane-store-02"].open
+    assert state["store-v2/EC-parser-01"].status == "open"
+    assert (state["store-v2/CH01"].status, state["store-v2/CH02"].status) == ("open", "done")
 
     doc = {**DEC_DOC, "about": "store-v2/DV-lane-store-01"}
     state, _ = replay(
@@ -941,11 +955,8 @@ def test_context_page_shows_chunk_progress_qualifying_deviation_cards_and_open_e
             (5.0, "decide", "ask-3", {"doc": doc}),
         ],
     )
-    after_view = pages.view(state, "page-lane-store", 0.0)
-    after = {block["kind"]: after_view["rows"][block["id"]] for block in after_view["blocks"]}
-    assert [i["id"] for i in after["waits"]["items"]] == ["dec-5"]
-    assert [i["id"] for i in after["live"]["items"]] == ["store-v2/EC-parser-01"]
-    assert sum(i["status"] == "done" for i in after["progress"]["items"]) == 1
+    after_detail = web.drive_detail("ask-3", state, 5.0, {"history": [], "more": None})
+    assert [d["id"] for d in after_detail["decisions"]] == ["dec-5"]
     assert dangling(state) == [] and stalled(state) == []
 
 
@@ -1216,6 +1227,7 @@ def test_red_check_on_daemon_pr_marks_record_failed_and_wakes_lane(
     green_hook = json.dumps({"repository": {"full_name": "o/docs"}, "check_run": green_run}).encode()
     rec_green = Recorder(state)
     assert webhook.take(rec_green, KEY, headers(green_hook, event="check_run"), green_hook) == 200
+    rec_green.flush()
     assert rec_green.submitted == []
 
     red_hook = json.dumps(
@@ -1223,6 +1235,8 @@ def test_red_check_on_daemon_pr_marks_record_failed_and_wakes_lane(
     ).encode()
     rec_hook = Recorder(state)
     assert webhook.take(rec_hook, KEY, headers(red_hook, event="check_run"), red_hook) == 200
+    assert rec_hook.submitted == []
+    rec_hook.flush()
     assert len(rec_hook.submitted) == 1
     hk, hs, hd = rec_hook.submitted[0]
     assert (hk, hs, hd["id"], hd["path"], hd["pr"], hd["lane"]) == (
@@ -1785,6 +1799,7 @@ def test_check_failed_fires_only_for_required_non_cancelled_checks(
         ).encode()
         rec_hook, rec_cci = Recorder(state), Recorder(state)
         assert webhook.take(rec_hook, KEY, headers(hook_body, event="check_run"), hook_body) == 200
+        rec_hook.flush()
         cci.take(rec_cci, record("check", conclusion, {"check": name, "repo": "o/docs"}, prs=("o/docs#491",)))
         return rec_hook.submitted, rec_cci.submitted
 
@@ -2821,7 +2836,6 @@ async def test_reapplying_lane_context_preserves_existing_ruling_dates_and_proje
     state, _ = log.append(state, 301.0, kb, sb, db)
     assert state["ruling-store-v2/RL001"].at == 100.0
     assert run.projection_diff(before, run.projection(state, "lane-store")) == {}
-    assert web.citation(state, state["ruling-store-v2/RL001"])["at"] == 100.0
 
     (proj / "rulings/RL001-pure.md").write_text(
         "---\nid: RL001\nkind: ruling\nstatus: ruled\nsource: chat Dec 8\n---\n# Pure\n> Keep every parser pass pure.\n"
@@ -3041,6 +3055,8 @@ def test_closed_unmerged_context_pr_clears_pending_records_via_webhook_and_cci(
     ).encode()
     rec_hook = Recorder(state)
     assert webhook.take(rec_hook, KEY, headers(closed_body), closed_body) == 200
+    assert rec_hook.submitted == []
+    rec_hook.flush()
     assert len(rec_hook.submitted) == 1
     hk, hs, hd = rec_hook.submitted[0]
     assert (hk, hs, hd["op"], hd["pr"], hd["ids"]) == (
@@ -3067,6 +3083,7 @@ def test_closed_unmerged_context_pr_clears_pending_records_via_webhook_and_cci(
 
     rec_again = Recorder(state)
     assert webhook.take(rec_again, KEY, headers(closed_body), closed_body) == 200
+    rec_again.flush()
     assert rec_again.submitted == []
 
 
@@ -3612,6 +3629,7 @@ async def test_context_put_cut_reply_retry(tmp_path: Path, monkeypatch: pytest.M
     monkeypatch.setattr(context, "HOME", tmp_path)
     monkeypatch.setattr(context, "gh", fake_gh)
     monkeypatch.setattr(cli, "EXECUTORS", ops)
+    monkeypatch.setenv("CCU_DRIVE", "lane-store")
     cut: list[dict[str, Any]] = []
 
     def cut_write(self: asyncio.StreamWriter, data: bytes) -> None:
@@ -3621,9 +3639,9 @@ async def test_context_put_cut_reply_retry(tmp_path: Path, monkeypatch: pytest.M
 
     (rec := tmp_path / "note.md").write_text("---\nkind: chunk\nstatus: open\n---\n# Cut reply probe\n")
     put_cmd = ("context", "put", str(rec), "--lane", "lane-store")
-    async with served() as daemon:
+    async with served() as drives:
         await ccu("lane", "lane-store", "--context", "o/docs:context/store-v2")
-        while pending := [t for t in daemon.running if not t.done()]:
+        while pending := [t for dm in drives.daemons.values() for t in dm.running if not t.done()]:
             await asyncio.gather(*pending)
         assert json.loads(await ccu("show", "lane-store", "--json"))["indexed"]
         a, b = json.loads(await ccu(*put_cmd)), json.loads(await ccu(*put_cmd))
@@ -3644,3 +3662,137 @@ async def test_context_put_cut_reply_retry(tmp_path: Path, monkeypatch: pytest.M
         if len(seqs) > 1 or len(recs) > 3 or len(prs) > 3:
             raise DuplicatePut(f"defects-16: expected {want}, got {got}")
         assert got == want
+
+
+def test_deviations_and_filed_bound_to_relevant_changes_without_history_walks(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    filler = [
+        Lane(id="lane-old", wait=OWNER, channel="C9", context="o/docs:context/old"),
+        *(
+            Record(
+                id=f"old/DV-lane-old-{i:02d}",
+                wait=None,
+                kind="deviation",
+                path=f"context/old/lanes/lane-old/DV-{i:02d}.md",
+                title=f"Old {i}",
+                status="open" if i < 20 else "ruled",
+                cites=("CH01",),
+                lane="lane-old",
+                commit="c0",
+                repo="o/docs",
+            )
+            for i in range(60)
+        ),
+        *(
+            Decision(
+                id=f"dec-old-{i}",
+                wait=OWNER if i < 5 else None,
+                ask=None,
+                lane="lane-old",
+                doc={"title": f"Old {i}", "blocks": [{"kind": "text", "text": "unrelated"}]},
+            )
+            for i in range(40)
+        ),
+        *(
+            Run(
+                id=f"run-old-{i}",
+                wait=None,
+                role="research",
+                about=f"task-old-{i}",
+                lane="lane-old",
+                outcome="ok",
+                finished=float(i),
+                result="old research",
+            )
+            for i in range(80)
+        ),
+    ]
+    base = State().put(
+        *filler,
+        Lane(id="lane-a", wait=OWNER, channel="C1", context="o/docs:context/proj"),
+        Ask(id="ask-1", wait=OWNER, lane="lane-a", words="research", source="C1/1.0"),
+        Task(id="task-1", wait=until("run-100"), ask="ask-1", lane="lane-a", brief="Investigate", role="research"),
+        Run(id="run-100", wait=Wait(deadline=99.0), role="research", about="task-1", lane="lane-a", started=50.0),
+    )
+    assert base.subjects.links == Subjects(dict(base.subjects)).links
+
+    def fail_scan(*_: Any, **__: Any) -> Any:
+        raise AssertionError("unrelated history traversed")
+
+    monkeypatch.setattr(State, "of", fail_scan)
+    monkeypatch.setattr(Subjects, "values", fail_scan)
+
+    # 1. Unrelated event does not scan deviations or open decisions.
+    s_noop, _ = context.deviations(base, base, Event(101, 51.0, "run.alive", "run-100", {}), [])
+    assert s_noop is base
+
+    # 2. Qualifying deviation opens wait on its lane, binds to citing decision, reverts on answer, and closes with lane.
+    dev_id = "proj/DV-lane-a-01"
+    dev = Record(
+        id=dev_id,
+        wait=None,
+        kind="deviation",
+        path="context/proj/lanes/lane-a/DV-lane-a-01.md",
+        title="Copy tokens",
+        status="open",
+        cites=("CH01:AC1",),
+        lane="lane-a",
+        commit="c1",
+        repo="o/docs",
+    )
+    s1, _ = context.deviations(base, base.put(dev), Event(102, 52.0, "context.indexed", "o/docs", {}), [])
+    assert s1[dev_id].wait == until("lane-a")
+
+    dec = Decision(id="dec-103", wait=OWNER, ask="ask-1", lane="lane-a", doc={"title": "Rule?", "about": dev_id})
+    s2, _ = context.deviations(s1, s1.put(dec), Event(103, 53.0, "decide", "ask-1", {}), [])
+    assert s2[dev_id].wait == until("dec-103")
+
+    s3, _ = context.deviations(
+        s2, s2.put(replace(dec, wait=None, answer="Allow")), Event(104, 54.0, "decision.answered", "dec-103", {}), []
+    )
+    assert s3[dev_id].wait == until("lane-a")
+
+    # 3. Non-qualifying deviation becomes qualifying when its cited ruling record lands.
+    dev2_id = "proj/DV-lane-a-02"
+    dev2 = Record(
+        id=dev2_id,
+        wait=None,
+        kind="deviation",
+        path="context/proj/lanes/lane-a/DV-lane-a-02.md",
+        title="Cite custom rule",
+        status="open",
+        cites=("proj/custom-rule",),
+        lane="lane-a",
+        commit="c2",
+        repo="o/docs",
+    )
+    s4, _ = context.deviations(s3, s3.put(dev2), Event(105, 55.0, "context.indexed", "o/docs", {}), [])
+    assert not s4[dev2_id].open
+    rule = Record(
+        id="proj/custom-rule",
+        wait=None,
+        kind="ruling",
+        path="context/proj/rulings/custom.md",
+        title="Rule",
+        status="open",
+        lane="lane-a",
+        commit="c3",
+        repo="o/docs",
+    )
+    s5, _ = context.deviations(s4, s4.put(rule), Event(106, 56.0, "context.indexed", "o/docs", {}), [])
+    assert s5[dev2_id].wait == until("lane-a")
+
+    # 4. Closing the lane clears open deviation waits via dev_lane link.
+    s6, _ = context.deviations(
+        s5, s5.put(replace(s5["lane-a"], wait=None)), Event(107, 57.0, "lane.stopped", "lane-a", {}), []
+    )
+    assert not s6[dev_id].open and not s6[dev2_id].open
+    assert s6.subjects.links == Subjects(dict(s6.subjects)).links
+
+    # 5. context.filed on run.ended resolves latest_run via run_of link without scanning unrelated runs.
+    end_ev = Event(108, 58.0, "run.ended", "run-100", {"outcome": "ok", "result": "Found cause."})
+    s_filed, eff_filed = context.filed(base, end_ev)
+    file_effs = [e for e in eff_filed if e.kind == "context.file"]
+    assert len(file_effs) == 1 and file_effs[0].data["run"] == "run-100"
+    assert s_filed.subjects.links == Subjects(dict(s_filed.subjects)).links

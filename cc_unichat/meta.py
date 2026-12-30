@@ -1,14 +1,61 @@
 from __future__ import annotations
 
+import re
+from collections.abc import Mapping
+from contextvars import ContextVar
 from dataclasses import dataclass, replace
+from typing import Any
 
-from .changes import Change, spawned
+from . import config
+from .changes import spawned
 from .effects import Outcome, executor, wait
-from .hosts import META, seq
-from .model import OWNER, Ask, Effect, Event, Lane, State, Subject, Task, Wait, dashboard
-from .reduce import AFTER, HANDLERS, JUDGE_LEASE, WAKE, Result, child_of, deliver, on, schedule, settle
+from .hosts import DRIVE, META, reachable, seq
+from .model import OWNER, Ask, Effect, Event, Lane, Run, State, Subject, Task, Wait, dashboard
+from .reduce import AFTER, HANDLERS, JUDGE_LEASE, WAKE, Result, deliver, drive_of, lane_of, mail, on, schedule, settle
 
 BLOCKING, REPORTED, BUS_DOWN, RETELL, tell_wait = "ask.", "reported: ", 75, 30.0, wait
+ALERT_KINDS = frozenset(("problem", "fault", "unclaimed"))
+ALERT_TTL = "336h"
+ALERT_SUMMARY = {"problem": "Problem reported", "fault": "Repeated fault", "unclaimed": "Unclaimed event"}
+ALERT_KEYS = {
+    "problem": ("drive", "run", "lane", "ask", "origin", "about", "seq"),
+    "fault": ("drive", "run", "lane", "ask", "origin", "defect", "seen", "seq"),
+    "unclaimed": ("frame", "event_kind", "channel", "lane"),
+}
+SAFE_TOKEN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:#/@-]{0,127}$")
+MAILBOX: ContextVar[str | None] = ContextVar("ccu_fault_mailbox", default=None)
+
+
+@dataclass(frozen=True, kw_only=True)
+class Alert(Subject):
+    category: str
+    at: float
+    fields: Mapping[str, Any]
+
+
+def _safe_val(value: Any) -> str | int | None:
+    if isinstance(value, int) and not isinstance(value, bool):
+        return value
+    if isinstance(value, str) and SAFE_TOKEN.fullmatch(s := value.strip()):
+        return s
+    return None
+
+
+def alert_fields(kind: str, data: Mapping[str, Any]) -> dict[str, Any]:
+    out: dict[str, Any] = {}
+    for key in ALERT_KEYS.get(kind, ()):
+        raw = data.get(key)
+        if key == "drive" and not raw and kind != "unclaimed":
+            raw = DRIVE.get()
+        if (val := _safe_val(raw)) is not None:
+            out[key] = val
+    return out
+
+
+def alert_text(kind: str, data: Mapping[str, Any]) -> str:
+    summary = ALERT_SUMMARY[kind]
+    refs = ", ".join(f"{k}={v}" for k, v in alert_fields(kind, data).items())
+    return f"[{kind}] {summary} ({refs})" if refs else f"[{kind}] {summary}"
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -17,9 +64,21 @@ class Defect(Subject):
     tasked: int = 0
     ask: str | None = None
 
+    def edges(self) -> set[tuple[str, str]]:
+        out = super().edges()
+        if not self.signatures:
+            return out
+        out.update(("defect_sig", s) for i, s in enumerate(self.signatures) if not i or s.startswith(REPORTED))
+        if any(i and not s.startswith(REPORTED) for i, s in enumerate(self.signatures)):
+            out.add(("defect_stray", ""))
+        if not self.open:
+            out.add(("cluster", ""))
+            out.add(("defect_asked", "") if self.ask else ("defect_free", ""))
+        return out
+
 
 def clusters(state: State) -> list[Defect]:
-    return [d for d in state.of(Defect) if d.signatures and not d.open]
+    return [state[did] for did in sorted(state.linked("cluster", ""), key=state.subjects.ordinal)]
 
 
 def count(state: State, defect: Defect) -> int:
@@ -29,12 +88,10 @@ def count(state: State, defect: Defect) -> int:
 def detach(state: State, event: Event, defect: Defect, pre: int, origin: int = 0) -> Result:
     if count(state, defect) <= pre or not (isinstance(ask := state.subjects.get(defect.ask or ""), Ask) and ask.open):
         return state, []
-    asks = {ask.id}
-    while extra := {a.id for a in state.of(Ask) if a.parent in asks and a.id not in asks}:
-        asks |= extra
-    if ask.front is not None or any(s.open and child_of(s) in asks for s in state.subjects.values()):
+    if ask.front is not None:
         return state, []
-    if not any(c.ask in asks and c.status == "merged" for c in state.of(Change)):
+    asks = reachable((ask.id,), lambda aid: state.linked("ask_parent", aid))
+    if any(state.linked("child", aid) for aid in asks) or not any(state.linked("merged", aid) for aid in asks):
         return state, []
     state = state.put(detached := replace(defect, ask=None, tasked=pre))
     if earns(state, detached) or not (origin or event.kind == "problem") or ask.lane not in state.subjects:
@@ -49,9 +106,47 @@ def earns(state: State, defect: Defect) -> bool:
     return defect.ask is None and count(state, defect) - defect.tasked >= (1 if blocking else 2)
 
 
+def isolated(state: State) -> bool:
+    return bool(DRIVE.get()) or getattr(state.subjects.get("budget"), "scoped", False)
+
+
+def fault_mail(
+    state: State, event: Event, *, about: str, kind: str, text: str, extra: Mapping[str, Any] | None = None
+) -> Effect:
+    run_id = run if isinstance(run := event.data.get("run"), str) and run else ""
+    found = drive_of(state.subjects, event.subject) or drive_of(state.subjects, run_id)
+    if found is None and (ids := state.linked("ask_mail", "") or state.linked("ask_mail_any", "")):
+        found = max((state[i] for i in ids), key=lambda a: (a.open, seq(a.id)))
+    lane = (
+        lane_of(state, event.subject)
+        or lane_of(state, run_id)
+        or (found.lane if found and found.lane else None)
+        or next(iter(sorted(state.linked("lane", ""), key=state.subjects.ordinal)), None)
+        or DRIVE.get()
+        or "daemon"
+    )
+    dr = DRIVE.get() or (d if isinstance(d := event.data.get("drive"), str) and d else "") or (found.id if found else "")
+    box = found.mail if found and found.mail else (f"ccu-{dr}" if dr else "ccu")
+    raw = MAILBOX.get()
+    if raw is None:
+        raw = (config.settings().get("faults") or {}).get("mailbox", "")
+    op = raw.strip() if isinstance(raw, str) and raw.strip() else f"{(found.operator if found else None) or 'operator'}@{box}"
+    corr = {k: v for k, v in (("drive", dr), ("ask", found.id if found else ""), ("run", run_id)) if v}
+    if isinstance(r := state.subjects.get(run_id), Run) and r.about and r.about != corr.get("ask"):
+        corr["origin"] = r.about
+    if event.subject and event.subject not in ("problem", about):
+        corr["subject"] = event.subject
+    refs = ", ".join(f"{k}={v}" for k, v in (*corr.items(), ("lane", lane), ("seq", event.seq)))
+    payload = {"about": about, "lane": lane, "kind": kind, "text": f"{text} ({refs})", "mail": box, "operator": op}
+    return Effect("operator.tell", payload | {"seq": event.seq, **corr, **(extra or {})})
+
+
 def earn(state: State, event: Event, defect: Defect) -> Result:
-    total = count(state, defect)
-    seen = total - defect.tasked
+    seen = (total := count(state, defect)) - defect.tasked
+    if isolated(state):
+        extra = {"defect": defect.id, "signatures": list(defect.signatures), "seen": seen}
+        effect = fault_mail(state, event, about=defect.id, kind="fault", text=ALERT_SUMMARY["fault"], extra=extra)
+        return state.put(replace(defect, tasked=total, ask=f"mail-{event.seq}.{defect.id}")), [effect]
     words = (
         f"The defect {', '.join(defect.signatures)} happened {seen} times. Find its cause in the log, which `ccu log`"
         " reads from any host, and make the whole class impossible, removing the patches it made necessary."
@@ -66,30 +161,47 @@ def earn(state: State, event: Event, defect: Defect) -> Result:
 
 
 def tallied(before: State, state: State, event: Event, effects: list[Effect]) -> Result:
-    kept = {s for d in state.of(Defect) for i, s in enumerate(d.signatures) if not i or s.startswith(REPORTED)}
-    strays = {s for d in state.of(Defect) for s in d.signatures} - kept
-    for d in [d for d in state.of(Defect) if strays.intersection(d.signatures)]:
-        trimmed = replace(d, signatures=tuple(s for s in d.signatures if s not in strays))
-        state = state.put(replace(trimmed, tasked=min(d.tasked, count(state, trimmed))))
-    for n, signature in enumerate(s for s in state.defects if s not in kept):
+    strays: set[str] = set()
+    if stray_ids := state.linked("defect_stray", ""):
+        strays = {
+            s
+            for did in stray_ids
+            for i, s in enumerate(state[did].signatures)
+            if i and not s.startswith(REPORTED) and not state.linked("defect_sig", s)
+        }
+        if strays:
+            trimmed = [
+                replace(t, tasked=min(d.tasked, count(state, t)))
+                for did in sorted(stray_ids, key=state.subjects.ordinal)
+                if strays.intersection((d := state[did]).signatures)
+                for t in (replace(d, signatures=tuple(s for s in d.signatures if s not in strays)),)
+            ]
+            state = state.put(*trimmed) if trimmed else state
+    for n, signature in enumerate(s for s in state.defects if not state.linked("defect_sig", s)):
         reported, seen = signature.startswith(REPORTED), state.defects[signature] if signature in strays else 0
         wait = Wait(deadline=event.at + JUDGE_LEASE) if reported else None
         defect = Defect(id=f"defect-{event.seq}.{n}", wait=wait, signatures=(signature,), tasked=seen)
-        named = {d.id: d.signatures[0] for d in clusters(state)}
+        named = {d.id: d.signatures[0] for d in clusters(state)} if reported else {}
         judge = {"question": "defect", "about": defect.id, "defect": signature, "clusters": named}
         state, effects = state.put(defect), [*effects, *([Effect("judge", judge)] if reported else [])]
-    for d in [d for d in clusters(state) if d.ask] if before.defects is not state.defects else ():
-        state, more = detach(state, event, d, count(before, d))
-        effects = [*effects, *more]
-    fixed = [d for d in clusters(state) if d.ask and (ask := state.subjects.get(d.ask)) and not ask.open]
+    if before.defects is not state.defects:
+        for d in [state[did] for did in sorted(state.linked("defect_asked", ""), key=state.subjects.ordinal)]:
+            state, more = detach(state, event, d, count(before, d))
+            effects = [*effects, *more]
+    fixed = [
+        d
+        for did in sorted(state.linked("defect_asked", ""), key=state.subjects.ordinal)
+        if (ask := state.subjects.get((d := state[did]).ask or "")) and not ask.open
+    ]
     state = state.put(*(replace(d, ask=None, tasked=count(state, d)) for d in fixed)) if fixed else state
-    for defect in [d for d in clusters(state) if earns(state, d)]:
+    for defect in [
+        d
+        for did in sorted(state.linked("defect_free", ""), key=state.subjects.ordinal)
+        if earns(state, d := state[did])
+    ]:
         state, more = earn(state, event, defect)
         effects = [*effects, *more]
     return state, effects
-
-
-AFTER.append(tallied)
 
 
 def forwarded(before: State, after: State, event: Event, effects: list[Effect]) -> Result:
@@ -97,23 +209,46 @@ def forwarded(before: State, after: State, event: Event, effects: list[Effect]) 
     ask, was = after.subjects.get(id), before.subjects.get(id)
     if event.kind not in ("owner.said", "judge.answered") or not isinstance(ask, Ask) or ask.lane != META:
         return after, effects
-    if getattr(was, "lane", None) == META:
+    drive = drive_of(after.subjects, ask.id) or drive_of(after.subjects, META)
+    if getattr(was, "lane", None) == META or drive is None:
         return after, effects
     text = f"The owner wrote to lane-meta ({ask.id}): “{ask.words}” {ask.source}"
-    return after, [*effects, Effect("operator.tell", {"about": ask.id, "lane": META, "kind": "owner", "text": text})]
+    return after, [*effects, mail(drive, ask.id, META, text, kind="owner")]
 
 
-AFTER.append(forwarded)
+AFTER.extend([tallied, forwarded])
 
 
 @executor("operator.tell")
 async def tell(id: str, effect: Effect, state: State) -> Outcome:
-    data = effect.data
-    argv = ["--drive", "ccu", "--lane", data["lane"], "--kind", data.get("kind", "report"), "--id", f"ccu-{id}"]
-    argv += ["--to", data.get("to", "operator@ccu"), "--path", "-"]
-    while (posted := await spawned("cci", "post", *argv, stdin=data["text"], warned=True))[0] == BUS_DOWN:
-        await tell_wait(RETELL)  # cci stored nothing; the same --id lands the tell once its bus answers
+    data, box, op = effect.data, effect.data.get("mail"), effect.data.get("operator")
+    if not box or (not data.get("to") and not op):
+        found = drive_of(state.subjects, data.get("about")) or drive_of(state.subjects, data.get("lane"))
+        if found is None and (works := {t.ask for t in state.of(Task) if t.needs.get("node") == "work"}):
+            found = next((a for a in state.of(Ask) if a.id in works and a.lane == data.get("lane")), None)
+        box = box or (found.mail or f"ccu-{found.id}" if isinstance(found, Ask) else "ccu")
+        op = op or f"{(found.operator if isinstance(found, Ask) else None) or 'operator'}@{box}"
+    raw_kind = data.get("kind")
+    if raw_kind in ALERT_KINDS:
+        kind, text = "report", alert_text(raw_kind, data)
+        scope = "" if raw_kind == "unclaimed" else (data.get("drive") or DRIVE.get() or box.removeprefix("ccu-"))
+        post_id = f"ccu-{scope}-{id}" if scope else f"ccu-{id}"
+    else:
+        kind, text, post_id = raw_kind or "report", data["text"], f"ccu-{id}"
+    argv = ["--drive", box, "--lane", data["lane"], "--kind", kind, "--id", post_id]
+    if raw_kind in ALERT_KINDS:
+        argv += ["--ttl", ALERT_TTL]
+    argv += ["--to", data.get("to") or op, "--path", "-"]
+    try:
+        while (posted := await spawned("cci", "post", *argv, stdin=text, warned=True))[0] == BUS_DOWN:
+            await tell_wait(RETELL)  # cci stored nothing; the same --id lands the tell once its bus answers
+    except OSError:
+        if raw_kind not in ALERT_KINDS or "to" in data:
+            raise
+        posted = (1, "")
     code, said = posted
+    if code and raw_kind in ALERT_KINDS and "to" not in data:
+        return "alert.refused", post_id, {"category": raw_kind, "fields": alert_fields(raw_kind, data)}
     if code and "to" not in data:
         raise RuntimeError(f"cci post: {said.strip() or f'exited {code}'}")
     how = "did not deliver to {}:" if code else "stored the tell to {} and said:"
@@ -121,9 +256,21 @@ async def tell(id: str, effect: Effect, state: State) -> Outcome:
     return "operator.told", data["about"], told
 
 
+@on("alert.refused")
+def refused_alert(state: State, event: Event) -> Result:
+    return state.put(Alert(id=event.subject, wait=None, at=event.at, **event.data)), []
+
+
 HANDLERS["operator.told"] = lambda state, event: HANDLERS["tell"](state, event) if "text" in event.data else (state, [])
-HANDLERS["problem"] = lambda state, event: (state.defect(f"{REPORTED}{event.data['words']}"), [])
 HANDLERS["tool.refused"] = lambda state, event: (state.defect(event.data["signature"]), [])
+
+
+@on("problem")
+def reported(state: State, event: Event) -> Result:
+    words = event.data["words"]
+    if isolated(state):
+        return state, [fault_mail(state, event, about=f"problem-{event.seq}", kind="problem", text=ALERT_SUMMARY["problem"], extra={"words": words})]
+    return state.defect(f"{REPORTED}{words}"), []
 
 
 def joined(state: State, event: Event, defect: Defect, cluster: str) -> Result:

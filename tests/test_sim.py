@@ -126,7 +126,7 @@ async def test_a_live_table_with_no_runner_fails_by_name() -> None:
     assert (await live.run('[[bogus]]\nname = "x"\n', 1))[0] == ["no runner for [[bogus]]"]
 
 
-async def test_fronted_patches_pictures_loads_target_repo_rules_and_checks_page(
+async def test_fronted_loads_only_the_configured_sim_repo_patches_pictures_and_checks_page(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     def git(*argv: str) -> None:
@@ -156,8 +156,7 @@ async def test_fronted_patches_pictures_loads_target_repo_rules_and_checks_page(
         seen["home"] = run.HOME
         seen["xdg"] = Path(os.environ["XDG_STATE_HOME"]) / "cc-unichat"
         seen["pictures"] = picture.PICTURES
-        seen["plugin"] = type(changes.REPOS["o/r"]).__name__
-        seen["rules"] = changes.REPOS["o/r"].rules()
+        seen["repos"] = {name: (type(r).__name__, r.rules()) for name, r in changes.REPOS.items()}
         if send_page:
             page = {"title": "Drive", "blocks": [{"kind": "text", "text": "Nothing is running."}]}
             req = {"kind": "page", "subject": "lane-main", "data": {"run": effect.data["run"], **page}}
@@ -167,7 +166,10 @@ async def test_fronted_patches_pictures_loads_target_repo_rules_and_checks_page(
         assert "seq" in await dial(run.HOME / "ccu.sock", said)
         return "run.ended", effect.data["run"], {"outcome": "ok"}
 
-    monkeypatch.setattr(config, "target", lambda: ("o/r", tmp_path, "deadbeef"))
+    (machine := tmp_path / "home/unichat/config.toml").parent.mkdir(parents=True)
+    machine.write_text(f'[sim]\nrepo = "o/r"\nclone = "{tmp_path}"\n')
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "home"))
+    monkeypatch.setattr(config, "target", lambda: ("o/target", tmp_path, "deadbeef"))
     fakes = {"judge": fake_judge, "title": fake_title, "run.start": fake_start}
     for kind, fn in fakes.items():
         monkeypatch.setitem(EXECUTORS, kind, fn)
@@ -175,13 +177,17 @@ async def test_fronted_patches_pictures_loads_target_repo_rules_and_checks_page(
     assert await live.fronted({"name": "status", "said": "status?", "answer_s": 30}) == []
     assert seen["home"] == seen["xdg"] and seen["home"] != prod_home
     assert seen["pictures"] == seen["home"] / "pictures" and seen["pictures"] != prod_pictures
-    assert (seen["plugin"], seen["rules"]) == ("Target", "target repo rules")
+    assert seen["repos"] == {"o/r": ("Target", "target repo rules")}
     assert "o/r" not in changes.REPOS and run.HOME == prod_home and picture.PICTURES == prod_pictures
 
     toml = '[[front]]\nname = "drive"\nsaid = "how is the drive going"\npage = true\nanswer_s = 30\n'
     assert await live.run(toml, 2) == (["drive: page", "drive: page"], "")
     send_page = True
     assert await live.run(toml, 1) == ([], "")
+
+    machine.unlink()
+    assert await live.fronted({"name": "status", "said": "status?", "answer_s": 30}) == []
+    assert seen["repos"] == {}
 
 
 async def test_a_missing_expected_id_fails_the_check_without_raising(tmp_path: Path) -> None:
@@ -342,3 +348,225 @@ async def test_prefix_tokens_reads_bedrock_usage_with_no_iterations(monkeypatch:
     monkeypatch.setattr(spawnllm, "run", fake_run)
     monkeypatch.setattr(ClaudeCliBackend, "accounting", lambda self, raw: (None, next(totals) | {"iterations": []}))
     assert await live.prefix_tokens() == 80
+
+
+async def test_cli_shown_serves_scoped_dashboard_routes_links_and_isolated_preview(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import contextlib
+    import re
+    from urllib.parse import quote
+
+    import httpx
+
+    from cc_unichat import cli, web
+    from cc_unichat.daemon import Drives
+
+    prod_home = tmp_path / "prod-home"
+    prod_home.mkdir()
+    monkeypatch.setattr(cli, "HOME", prod_home)
+
+    web_hosts: list[Any] = []
+    real_web = web.Web
+
+    def spy_web(daemon: Any, *a: Any, **kw: Any) -> Any:
+        web_hosts.append(daemon)
+        return real_web(daemon, *a, **kw)
+
+    monkeypatch.setattr(web, "Web", spy_web)
+
+    async def start_shown(scenario: Scenario, home: Path) -> tuple[asyncio.Task[None], str]:
+        ready: asyncio.Future[str] = asyncio.get_running_loop().create_future()
+
+        def capture_echo(msg: Any = "", **kw: Any) -> None:
+            text = str(msg)
+            if text.startswith("dashboard: ") and not ready.done():
+                ready.set_result(text.removeprefix("dashboard: ").split()[0])
+
+        monkeypatch.setattr(cli.click, "echo", capture_echo)
+        task = asyncio.create_task(cli.shown(scenario, home, 0))
+        return task, await asyncio.wait_for(ready, 10.0)
+
+    # 1. Multi-lane dashboard scenario serves scoped Drives/Web with all decisions, visuals, approvals, and pages.
+    dash_home = tmp_path / "dash"
+    dash_home.mkdir()
+    dash_scenario = Scenario.load(Path(__file__).parent.parent / "scenarios/dashboard.toml")
+    t1, base1 = await start_shown(dash_scenario, dash_home)
+    try:
+        assert len(web_hosts) == 1 and isinstance(web_hosts[0], Drives)
+        async with httpx.AsyncClient(base_url=base1) as client:
+            root_html = await client.get("/")
+            assert root_html.status_code == 200 and "one-drive dashboard" in root_html.text
+            drives_res = await client.get("/api/drives")
+            assert drives_res.status_code == 200
+            by_id = {d["id"]: d for d in drives_res.json()["drives"]}
+            assert {"ask-1", "ask-21", "ask-32"} <= set(by_id)
+            assert any(k.endswith(".defect-41.0") for k in by_id)
+
+            inc = (await client.get("/api/drives/ask-21")).json()
+            assert len(inc["decisions"]) == 1
+            inc_dec_id = inc["decisions"][0]["id"]
+            assert inc["decisions"][0]["title"] == "Roll staging back to yesterday's release?"
+            assert inc["decisions"][0]["recommended"] == "Rotate the secret"
+
+            bg = (await client.get("/api/drives/ask-32")).json()
+            assert [d["id"] for d in bg["decisions"]] == ["dec-36"]
+            assert any(b.get("kind") == "visual" and b.get("visual") == "chart" for b in bg["decisions"][0]["card_blocks"])
+            assert any(r["id"] == "run-37" for r in bg["running"])
+
+            q = (await client.get("/api/drives/ask-1")).json()
+            assert len(q["approvals"]) == 1 and q["approvals"][0]["id"] == "acme/queue#412"
+            app_id = q["approvals"][0]["approval"]
+            app_res = await client.get(f"/api/drives/ask-1/lanes/lane-queue/approval?id={quote(app_id, safe='')}")
+            assert app_res.status_code == 200 and app_res.json()["actions"] == ["approve", "hold"]
+
+            for pid in (f"page-{inc_dec_id}", "page-dec-36"):
+                pg_res = await client.get(f"/api/pages/{pid}")
+                assert pg_res.status_code == 200 and '<script type="application/json" id="ccu-page">' in pg_res.text
+        assert list(prod_home.iterdir()) == []
+    finally:
+        t1.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await t1
+
+    # 2. Scenario with authored page + inline page/URL links resolves links and isolates preview writes.
+    link_home = tmp_path / "links"
+    link_home.mkdir()
+    linked = Scenario(
+        name="linked",
+        events=[{"kind": "owner.said", "subject": "C1/1.0", "data": {"text": "review rollout", "channel": "C1"}}],
+        judge=[{"lane": "lane-notes", "channel": "C1"}],
+        turns=[
+            {
+                "role": "owner",
+                "calls": [
+                    {
+                        "kind": "page",
+                        "subject": "lane-notes",
+                        "data": {
+                            "page": "page-lane-notes",
+                            "title": "Rollout Notes",
+                            "blocks": [{"kind": "text", "text": "Canary metrics are green."}],
+                        },
+                    },
+                    {
+                        "kind": "decide",
+                        "subject": "ask-1",
+                        "data": {
+                            "doc": {
+                                "title": "Proceed with rollout?",
+                                "blocks": [
+                                    {
+                                        "kind": "text",
+                                        "text": "See {page-lane-notes|rollout notes} and {https://example.com/spec|spec}.",
+                                    },
+                                    {
+                                        "kind": "options",
+                                        "options": [{"label": "Ship"}, {"label": "Hold"}],
+                                        "recommended": "Ship",
+                                        "reason": "Canary metrics are green.",
+                                    },
+                                ],
+                            }
+                        },
+                    },
+                ],
+            }
+        ],
+    )
+    t2, base2 = await start_shown(linked, link_home)
+    try:
+        assert len(web_hosts) == 2 and isinstance(web_hosts[1], Drives)
+        orig_log_bytes = (link_home / "log.db").read_bytes()
+        async with httpx.AsyncClient(base_url=base2) as client:
+            tok_m = re.search(r'<meta name="ccu-token" content="([^"]+)">', (await client.get("/")).text)
+            assert tok_m is not None
+            token = tok_m[1]
+            detail = (await client.get("/api/drives/ask-1")).json()
+            dec = detail["decisions"][0]
+            assert dec["links"]["page-lane-notes"] == "/api/pages/page-lane-notes?drive=ask-1"
+            assert dec["links"]["https://example.com/spec"] == "https://example.com/spec"
+            pg_html = await client.get("/api/pages/page-lane-notes")
+            assert pg_html.status_code == 200 and "Rollout Notes" in pg_html.text and "Canary metrics are green." in pg_html.text
+
+            ans = await client.post(
+                "/api/answers",
+                headers={"X-CCU-Token": token, "Origin": base2.rstrip("/")},
+                json={
+                    "drive": "ask-1",
+                    "id": dec["id"],
+                    "option_id": dec["options"][0]["id"],
+                    "revision": dec["revision"],
+                    "request_id": "sim-preview-req-1",
+                },
+            )
+            assert ans.status_code == 200 and ans.json()["saved"] is True and ans.json()["label"] == "Ship"
+        assert (link_home / "log.db").read_bytes() == orig_log_bytes
+        assert list(prod_home.iterdir()) == []
+    finally:
+        t2.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await t2
+
+
+async def test_live_shot_captures_scoped_drive_dashboard_with_visuals_and_links(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from cc_unichat.daemon import Drives
+
+    seen_hosts: list[Any] = []
+    seen_captures: list[tuple[str, str, str]] = []
+    real_web, real_capture = live.Web, picture.capture
+
+    def spy_web(daemon: Any, *a: Any, **kw: Any) -> Any:
+        seen_hosts.append(daemon)
+        return real_web(daemon, *a, **kw)
+
+    async def spy_capture(url: str, profile: Path, **kw: Any) -> tuple[str, bytes]:
+        dom, png = await real_capture(url, profile, **kw)
+        seen_captures.append((url, kw.get("wait", ""), dom))
+        return dom, png
+
+    monkeypatch.setattr(live, "Web", spy_web)
+    monkeypatch.setattr(picture, "capture", spy_capture)
+
+    arch = {
+        "arch": 1,
+        "name": "handover",
+        "title": "Dual-write during handover",
+        "nodes": [
+            {"id": "api", "kind": "service", "name": "API", "role": "Handles writes"},
+            {"id": "new", "kind": "store", "name": "New store", "role": "Stores claims", "medium": "disk"},
+        ],
+        "edges": [{"from": "api", "to": "new", "kind": "sync", "label": "writes"}],
+    }
+    doc = {
+        "title": "Move claims writes to the new store?",
+        "blocks": [
+            {"kind": "story", "happened": "Shadow writes passed parity.", "matters": "Cutover unblocks retirement."},
+            {"kind": "text", "text": "Review {https://example.com/runbook|the cutover runbook} before picking."},
+            {"kind": "visual", "visual": "arch", "caption": "Write path", "source": json.dumps(arch)},
+            {
+                "kind": "options",
+                "recommended": "Dual-write",
+                "reason": "Reversible during verification.",
+                "options": [
+                    {"label": "Dual-write", "detail": "Write both stores briefly."},
+                    {"label": "Cut over", "detail": "Switch immediately."},
+                ],
+            },
+        ],
+    }
+
+    out = await live.shot(doc, tmp_path, "page-dec-3")
+    assert out == tmp_path / "shot.png" and out.is_file()
+    assert out.read_bytes().startswith(b"\x89PNG\r\n\x1a\n")
+    assert len(seen_hosts) == 1 and isinstance(seen_hosts[0], Drives)
+    assert len(seen_captures) == 1
+    url, wait_expr, dom = seen_captures[0]
+    assert url.endswith("#/drives/ask-1") and wait_expr == live.SCOPED_READY
+    m = picture.DRAWN.search(dom)
+    assert m is not None and picture.SIZE.fullmatch(m[1]) is not None
+    assert "Move claims writes to the new store?" in dom
+    assert "<cc-page" in dom and 'data-cc-page="dashboard"' in dom
+    assert "Dual-write" in dom and "Cut over" in dom

@@ -3,7 +3,11 @@ from __future__ import annotations
 import json
 import re
 from collections.abc import Callable, Collection, Iterable, Mapping
+from contextvars import ContextVar
 from typing import Any
+
+from ccu.ro import BOX, JOB, META, dep_depths, role_host, seq
+from ccu.ro import HOLD_BOX as HOLD_BOX
 
 from . import config
 from .model import Decision, Lane, Run, State, Task
@@ -11,11 +15,12 @@ from .model import Decision, Lane, Run, State, Task
 PROFILES = config.settings()
 CAPS = {int(rank): cap for rank, cap in PROFILES["caps"].items()}
 LOCAL, BOXES = PROFILES["hosts"]["local"], PROFILES["hosts"]["boxes"]
-META, JOB, BOX, HOLD_BOX = "lane-meta", "job", "box", "hold-box"
 EVIDENCE_CHARS = 200_000
 VALID_REPO = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*/[A-Za-z0-9][A-Za-z0-9._-]*$")
 VALID_REF = re.compile(r"^[A-Za-z0-9._/][A-Za-z0-9._/@~^+-]*$")
 Slots = dict[str | None, list[tuple[str, Task | None]]]
+SLOT_COUNTS: ContextVar[Any] = ContextVar("ccu_slot_counts", default=None)
+DRIVE: ContextVar[str] = ContextVar("ccu_drive", default="")
 
 
 def reachable(starts: Iterable[str], adj: Callable[[str], Iterable[str]]) -> set[str]:
@@ -70,19 +75,13 @@ def deps(task: Task) -> tuple[str, ...]:
     return tuple(dict.fromkeys(d for d in task.after if isinstance(d, str) and d))
 
 
-def generations(state: State) -> dict[str, int]:
-    memo: dict[str, int] = {}
-
-    def depth(tid: str, stack: frozenset[str] = frozenset()) -> int:
-        if tid in memo:
-            return memo[tid]
-        if not isinstance(t := state.subjects.get(tid), Task) or tid in stack:
-            return 0
-        nxt = stack | {tid}
-        g = max((depth(d, nxt) + 1 for d in deps(t) if isinstance(state.subjects.get(d), Task)), default=0)
-        return memo.setdefault(tid, g)
-
-    return {t.id: depth(t.id) for t in state.of(Task)}
+def generations(state: State, tasks: Iterable[Task] | None = None) -> dict[str, int]:
+    return dep_depths(
+        (t.id for t in (state.of(Task) if tasks is None else tasks)),
+        lambda tid: (d for d in deps(t) if isinstance(state.subjects.get(d), Task))
+        if isinstance(t := state.subjects.get(tid), Task)
+        else (),
+    )
 
 
 def run_fenced(state: State, run: Run) -> bool:
@@ -91,7 +90,11 @@ def run_fenced(state: State, run: Run) -> bool:
 
 def latest_run(state: State, task_id: str) -> Run | None:
     fence = t.needs.get("fence_seq", 0) if isinstance(t := state.subjects.get(task_id), Task) else 0
-    runs = (r for r in state.of(Run) if r.about == task_id and r.role != "judge" and r.finished is not None)
+    runs = (
+        r
+        for rid in sorted(state.linked("run_of", task_id), key=state.subjects.ordinal)
+        if (r := state[rid]).role != "judge" and r.finished is not None
+    )
     return max((r for r in runs if seq(r.id) >= fence), key=lambda r: (r.finished or 0.0, seq(r.id)), default=None)
 
 
@@ -136,7 +139,8 @@ def blocked_by(state: State, task: Task) -> dict[str, str]:
             if isinstance(s := state.subjects[d], Decision):
                 out[d] = "open"
             else:
-                out[d] = "running" if d in state.running_about else "blocked" if any(blockers(state, s)) else "queued"
+                busy = any(state[rid].held is None for rid in state.linked("run_about", d))
+                out[d] = "running" if busy else "blocked" if any(blockers(state, s)) else "queued"
     return out
 
 
@@ -157,18 +161,25 @@ def task_order(gens: Mapping[str, int], task: Task) -> tuple[int, int, int, int]
 
 
 def teardowns(state: State, lane_id: str) -> set[tuple[str, str]]:
-    works = [t for t in state.of(Task) if t.lane == lane_id and t.needs.get("node") == "work"]
-    ran = {r.about for r in state.of(Run) if r.role != "judge" and (r.started is not None or r.stream)}
-    return {(t.ask, d) for t in works if t.id in ran and not t.needs.get("dropped") and (d := t.needs.get("teardown"))}
+    return {
+        (state[tid].ask, state[tid].needs["teardown"])
+        for tid in state.linked("teardown_work", lane_id)
+        if any(
+            (r := state[rid]).role != "judge" and (r.started is not None or r.stream)
+            for rid in state.linked("run_of", tid)
+        )
+    }
 
 
 def queued(state: State) -> list[Task]:
     busy = {r.about for r in state.live(Run) if r.role != "judge" and not run_fenced(state, r)}
-    stopped, gens = {ln.id for ln in state.of(Lane) if ln.stopped is not None}, generations(state)
     live = [t for t in state.live(Task) if t.id not in busy]
-    tds = {k for lid in stopped & {t.lane for t in live} for k in teardowns(state, lid)}
-    live = [t for t in live if t.lane not in stopped or (t.ask, t.needs.get("item")) in tds]
-    waiting = [t for t in live if runnable(state, t)]
+    lanes = [ln for i in {t.lane for t in live} if isinstance(ln := state.subjects.get(i), Lane)]
+    stopped = {ln.id for ln in lanes if ln.stopped is not None}
+    paused = {ln.id for ln in lanes if ln.paused is not None}
+    tds = {k for lid in stopped for k in teardowns(state, lid)}
+    live = [t for t in live if t.lane not in paused and (t.lane not in stopped or (t.ask, t.needs.get("item")) in tds)]
+    gens = generations(state, waiting := [t for t in live if runnable(state, t)])
     return sorted(waiting, key=lambda t: (t.rank, t.lane == META, *task_order(gens, t), t.id))
 
 
@@ -221,10 +232,6 @@ def dep_evidence(state: State, task: Task, *, inline: bool = True) -> list[dict[
     return rows
 
 
-def seq(id: str) -> int:
-    return int(head) if (head := id.split("-")[1].split(".")[0] if "-" in id else "").isdigit() else 0
-
-
 def pool_cap(state: State, task: Task, pool: str) -> int:
     budget, lane = state.subjects.get("budget"), state.subjects.get(task.lane)
     repo_name = task.repo or (lane.context.partition(":")[0] if isinstance(lane, Lane) and lane.context else None)
@@ -232,7 +239,8 @@ def pool_cap(state: State, task: Task, pool: str) -> int:
     if repo_name and isinstance(over := rc.get(repo_name), Mapping) and pool in over:
         return int(over[pool])
     if pool == "jobs":
-        return int(jc) if (jc := getattr(budget, "job_caps", None)) is not None else BOXES
+        base = int(jc) if (jc := getattr(budget, "job_caps", None)) is not None else BOXES
+        return s.cap("job", base) if (s := SLOT_COUNTS.get()) else base
     caps = getattr(budget, "caps", None)
     return caps if isinstance(caps, int) else int(caps[str(task.rank)]) if caps else CAPS[task.rank]
 
@@ -243,7 +251,10 @@ def drive_key(task: Task) -> int | None:
 
 def occupancy(state: State, runs: Iterable[Run] | None = None, *, exclude: str | None = None) -> Slots:
     occ: Slots = {}
-    for r in (r for r in (state.live(Run) if runs is None else runs) if r.held is None and r.id != exclude):
+    live = (
+        (state[i] for i in sorted(state.linked("live_run", ""), key=state.subjects.ordinal)) if runs is None else runs
+    )
+    for r in (r for r in live if r.held is None and r.id != exclude):
         if r.role == JOB:
             occ.setdefault(None, []).append((r.id, t if isinstance(t := state.subjects.get(r.about), Task) else None))
         if capped(r.role) and isinstance(t := state.subjects.get(r.about), Task) and t.role != JOB:
@@ -266,9 +277,7 @@ def capped(role: str) -> bool:
 
 
 def host(run: Run) -> str | None:
-    if run.role == JOB:
-        return "local" if run.host == "local" else BOX
-    return PROFILES["role"].get(run.role, {}).get("host")
+    return role_host(run.role, run.host, PROFILES["role"])
 
 
 def local(run: Run) -> bool:
@@ -276,25 +285,22 @@ def local(run: Run) -> bool:
 
 
 def boxed(subject: Task | Run) -> bool:
-    if isinstance(subject, Run):
-        return host(subject) in ("remote", BOX)
-    if subject.role == JOB:
-        return subject.needs.get("host") != "local"
-    return PROFILES["role"].get(subject.role, {}).get("host") == "remote"
+    run_host = subject.host if isinstance(subject, Run) else subject.needs.get("host")
+    return role_host(subject.role, run_host, PROFILES["role"]) in ("remote", BOX)
 
 
 def lane_caps(state: State, lane: Lane) -> dict[str, Any]:
-    live = [r for r in state.live(Run) if r.held is None]
+    live = [state[rid] for rid in sorted(state.linked("live_run", ""), key=state.subjects.ordinal)]
     occ, t = occupancy(state, live), Task(id="", wait=None, ask="", lane=lane.id, brief="", rank=lane.rank)
+    s, j_cap = SLOT_COUNTS.get(), pool_cap(state, t, "jobs")
+    j_in = s.count("job") if s else len(occ.get(None, ()))
+    l_in = s.count("local") if s else sum(1 for r in live if local(r))
+    l_cap = s.cap("local") if s else PROFILES["hosts"]["local"]
     return {
         "agents": {"in_use": len(occ.get(lane.id, ())), "cap": pool_cap(state, t, "agents"), "scope": "lane"},
-        "jobs": {"in_use": len(occ.get(None, ())), "cap": pool_cap(state, t, "jobs"), "scope": "shared"},
-        "local": {"in_use": sum(1 for r in live if local(r)), "cap": PROFILES["hosts"]["local"], "scope": "machine"},
+        "jobs": {"in_use": j_in, "cap": s.cap("job", j_cap) if s else j_cap, "scope": "shared"},
+        "local": {"in_use": l_in, "cap": l_cap, "scope": "machine"},
     }
-
-
-def holds(run: Run) -> bool:
-    return host(run) in ("remote", BOX)
 
 
 def parse_json(raw: bytes | str) -> dict[str, Any]:

@@ -14,7 +14,7 @@ from fnmatch import fnmatchcase
 from pathlib import Path
 from typing import Any
 
-from . import doc, reduce
+from . import doc, pi, reduce
 from .effects import HOME, executor
 from .hosts import PROFILES
 from .model import OWNER, Decision, Effect, Event, Post, Run, State, Subject, Task, Undo, Wait
@@ -61,9 +61,11 @@ PR_REPO = r"[A-Za-z0-9][A-Za-z0-9._-]*/(?:\.[A-Za-z0-9_-]|[A-Za-z0-9_-])[A-Za-z0
 PR_URL = re.compile(rf"https://github\.com/({PR_REPO})/pull/([1-9]\d*)/?")
 PR_ID = re.compile(rf"{PR_REPO}#[1-9]\d*")
 CHANGE_ID = re.compile(rf"{PR_REPO}#[1-9]\d*(?:\.[1-9]\d*)?")
-REPORT_KEYS = ("run", "head", "port_of", "lead", "staging", "stored", "ready", "why", "past_queue")
+REPORT_KEYS = ("run", "head", "port_of", "lead", "staging", "stored", "ready", "why", "past_queue", "request_id")
 PR_HINT = "expected owner/repo#number or https://github.com/owner/repo/pull/number"
 MERGES: dict[str, str] = {}
+DRIVE_NOTES: dict[str, tuple[tuple[Path, ...], tuple[str, ...]]] = {}
+HEX_ID_RE = re.compile(r"\b[0-9a-fA-F]{7,40}\b")
 NO_CLONE = f"{{}} has no clone under [repos] in {HOME}/config.toml; use --host box"
 
 
@@ -80,6 +82,7 @@ class Change(Subject):
     head: str
     active: float
     run: str | None = None
+    request_id: str | None = None
     title: str = ""
     body: str = ""
     status: str = "open"
@@ -151,10 +154,24 @@ class Change(Subject):
             return f"GitHub reads it {self.status}"
         return self.why if not self.ready else f"Merges without your tap: {self.kind}" if self.kind else None
 
+    def edges(self) -> set[tuple[str, str]]:
+        out = super().edges()
+        if self.status == "merged" and self.ask:
+            out.add(("merged", self.ask))
+        if self.approval:
+            out.add(("change_approval", self.approval))
+        return out
+
 
 @dataclass(frozen=True, kw_only=True)
 class Approval(Decision):
     change: str
+
+    def edges(self) -> set[tuple[str, str]]:
+        out = super().edges()
+        if self.closed is not None and not any(k == "closed_ref" for k, _ in out):
+            out.add(("closed_approval", self.change))
+        return out
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -243,11 +260,7 @@ def push_guard(home: Path | None = None, prior: str = "") -> str:
     if home is not None:
         path = home.resolve() / "pre-push"
         if not (path.is_file() and os.access(path, os.R_OK | os.X_OK) and path.read_bytes() == PRE_PUSH.encode()):
-            path.parent.mkdir(parents=True, exist_ok=True)
-            tmp = path.with_name(f".{path.name}.{os.getpid()}")
-            tmp.write_text(PRE_PUSH)
-            tmp.chmod(0o755)
-            tmp.replace(path)
+            pi.write_atomic(path, PRE_PUSH, mode=0o755)
         cmd = shlex.quote(str(path))
     quoted = "'" + cmd.replace("'", r"'\''") + "'"
     return f"{prior.strip()} 'hook.ccu-history.event'='pre-push' 'hook.ccu-history.command'={quoted}".strip()
@@ -332,11 +345,60 @@ async def plugin(name: str, clone: Path) -> Repo:
     return made(name, config, clone)
 
 
+async def _load_drive_notes(
+    notes: Any, repos: Mapping[str, Repo]
+) -> dict[str, tuple[tuple[Path, ...], tuple[str, ...]]]:
+    if notes is None:
+        return {}
+    if not isinstance(notes, Mapping) or set(notes) - {"drives"}:
+        raise ValueError("[notes] invalid config")
+    if (drives := notes.get("drives")) is None:
+        return {}
+    if not isinstance(drives, Mapping):
+        raise ValueError("[notes.drives] must be a table")
+    out: dict[str, tuple[tuple[Path, ...], tuple[str, ...]]] = {}
+    for drive_id, cfg in drives.items():
+        if not isinstance(drive_id, str) or not drive_id.strip():
+            raise ValueError("[notes.drives] drive key must be a nonblank string")
+        if not isinstance(cfg, Mapping) or set(cfg) - {"repos", "standing"}:
+            raise ValueError(f"[notes.drives.{drive_id}] invalid config")
+        raw_repos, raw_standing = cfg.get("repos", []), cfg.get("standing", [])
+        if not isinstance(raw_repos, list) or not isinstance(raw_standing, list):
+            raise ValueError(f"[notes.drives.{drive_id}] repos and standing must be lists")
+        paths: list[Path] = []
+        for item in raw_repos:
+            if not isinstance(item, str) or not (s := item.strip()):
+                raise ValueError(f"[notes.drives.{drive_id}] repos entries must be nonblank strings")
+            cand = r.clone if (r := repos.get(s)) and r.clone else Path(s).expanduser()
+            if not cand.is_absolute():
+                raise ValueError(f"[notes.drives.{drive_id}] repo path must be absolute")
+            try:
+                resolved = cand.resolve(strict=True)
+            except OSError as error:
+                raise ValueError(f"[notes.drives.{drive_id}] repo path does not exist") from error
+            cmd = ("git", "-C", str(resolved), "rev-parse", "--show-toplevel")
+            code, top = await spawned(*cmd) if resolved.is_dir() else (1, "")
+            if code != 0 or not (root := top.rstrip("\r\n")) or Path(root).resolve() != resolved:
+                raise ValueError(f"[notes.drives.{drive_id}] repo path is not a git repository root")
+            paths.append(resolved)
+        standing: list[str] = []
+        for item in raw_standing:
+            if not isinstance(item, str) or not HEX_ID_RE.fullmatch(s := item.strip()):
+                raise ValueError(f"[notes.drives.{drive_id}] standing entries must be 7-40 hex answer IDs")
+            standing.append(s.lower())
+        out[drive_id] = (tuple(dict.fromkeys(paths)), tuple(dict.fromkeys(standing)))
+    return out
+
+
 async def load(config: Path) -> None:
     raw = tomllib.loads(config.read_text()) if config.exists() else {}
-    REPOS.update({n: await plugin(n, Path(c).expanduser()) for n, c in raw.get("repos", {}).items()})
+    loaded = {n: await plugin(n, Path(c).expanduser()) for n, c in raw.get("repos", {}).items()}
+    notes = await _load_drive_notes(raw.get("notes"), loaded)
+    REPOS.update(loaded)
     MERGES.clear()
     MERGES.update(raw.get("merge", {}))
+    DRIVE_NOTES.clear()
+    DRIVE_NOTES.update(notes)
 
 
 def named(state: State, repo: str, facts: Mapping[str, Any]) -> list[Change]:
@@ -473,7 +535,7 @@ def advance(state: State, event: Event, change: Change, effects: list[Effect], t
             post_id = f"post-{id}.{event.seq}"
             old = [p for p in state.of(Post) if p.about == id and not (p.gone or p.folded)]
             state, folded = fold_posts(state, event, old, post_id)
-            fresh = Approval(id=id, wait=OWNER, ask=change.ask, lane=change.lane, doc=body, change=change.id)
+            fresh = Approval(id=id, wait=OWNER, ask=change.ask, lane=change.lane, doc=body, change=change.id, run=change.run, request_id=change.request_id)
             state = reduce.put_decision(state, event, fresh)
             state, posted = publish(state, event, addressed(state, event, post_id, id, body))
             change, effects, updated = replace(change, approval=id), [*effects, *folded, *posted], id
@@ -597,7 +659,7 @@ def apply_report(
         change, judged = moved(change, data["head"], event)
         change, effects = replace(change, head_seq=seq), [*judged, read(change)]
     bound = data.get("head", change.head) == change.head
-    new = [k for k in ("lead", "staging", "stored") if k in data and (seq >= change.head_seq or not getattr(change, k))]
+    new = [k for k in ("lead", "staging", "stored", "request_id") if k in data and (seq >= change.head_seq or not getattr(change, k))]
     extra: dict[str, Any] = {k: tuple(data[k]) if k == "stored" else data[k] for k in new}
     if bound and "ready" in data and seq >= change.ready_seq:
         clear = {"queued": None, "holder": None} if data["ready"] else {"marked": None, "holder": data.get("run")}
@@ -630,7 +692,7 @@ def reported(state: State, event: Event) -> Result:
         return state, [Effect("change.read", {"change": found.id, "head": data["head"], "report": report})]
     task, (name, _, number) = state[state[r := data["run"]].about], id.partition("#")
     kw = {"id": id, "wait": None, "repo": name, "number": int(number), "ask": task.ask, "lane": task.lane}
-    found = Change(**kw, head=data["head"], active=event.at, run=r, port_of=data.get("port_of"), head_seq=event.seq)
+    found = Change(**kw, head=data["head"], active=event.at, run=r, request_id=data.get("request_id"), port_of=data.get("port_of"), head_seq=event.seq)
     return apply_report(state, event, found, data)
 
 
@@ -890,7 +952,9 @@ def tapped(state: State, event: Event) -> Result:
     stale = approved and not (change.verdict == "green" and change.fresh)
     change, follow = judge(change, event) if scope else (change, [read(change)] if stale else [])
     state, drawn = redraw(state, event, approval.id)
-    return advance(state, event, change, [*drawn, *follow], tell=answer != APPROVE)
+    state, origin = reduce.mail_origin(state, approval, event)
+    tell = answer != APPROVE and not (origin is not None and origin.id == state[change.lane].run)
+    return advance(state, event, change, [*drawn, *follow], tell=tell)
 
 
 @on("decision.undone")

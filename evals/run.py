@@ -131,7 +131,7 @@ CCU_BOOL_FLAGS: dict[str, frozenset[str]] = {
 }
 CCU_VALUE_FLAGS: dict[str, frozenset[str]] = {
     "say": frozenset({"--to", "--withdraws", "--eta", "--ledger"}),
-    "decide": frozenset({"--replace", "--ledger"}),
+    "decide": frozenset({"--item", "--correct", "--field", "--ledger"}),
     "page": frozenset({"--page"}),
     "task": frozenset({"--at", "--eta", "--role", "--repo", "--effort", "--advances", "--pick", "--ledger"}),
     "ask": frozenset({"--parent", "--from", "--deliverable", "--ledger"}),

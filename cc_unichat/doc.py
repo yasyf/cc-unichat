@@ -1,13 +1,12 @@
 from __future__ import annotations
 
 import inspect
+import json
 import re
 from collections.abc import Iterator, Mapping
 from dataclasses import dataclass
 from functools import lru_cache
 from typing import Any, Literal, get_args
-
-from .effects import Refused
 
 REF = re.compile(r"\{([^{}|\s]+)\|([^{}]+)\}")
 MARKDOWN_LINK = re.compile(r"\[([^\]\n]+)\]\([^)\s]+\)")
@@ -82,8 +81,24 @@ BLOCK_FIELDS: dict[str, tuple[tuple[str, ...], str]] = {
 }
 
 
+class Refused(Exception):
+    """A failure the same effect meets again however often it runs: it is reported once and never retried."""
+
+
 class DocError(Refused, ValueError):
     pass
+
+
+def doc_refs(raw: Mapping[str, Any]) -> tuple[str, ...]:
+    try:
+        return tuple(dict.fromkeys(Doc.of(raw).refs))
+    except DocError:
+        return ()
+
+
+def doc_cited(raw: Mapping[str, Any]) -> tuple[str, ...]:
+    about = (raw["about"],) if isinstance(raw.get("about"), str) and raw["about"] else ()
+    return tuple(dict.fromkeys((*about, *(target for target, _ in REF.findall(json.dumps(raw))))))
 
 
 @dataclass(frozen=True)
@@ -249,3 +264,43 @@ def check_options(raw: Mapping[str, Any], reasons: bool = False) -> None:
                     raise DocError(f"an option takes only label, detail, cost and quiet, not {bad}: {o!r}")
             if reasons and b.get("recommended") is not None and not str(b.get("reason") or "").strip():
                 raise DocError("a recommended option needs a reason explaining why")
+
+
+def _index(token: str, length: int, pointer: str) -> int:
+    if not (token == "0" or (token.isascii() and token.isdigit() and not token.startswith("0"))):
+        raise DocError(f"field {pointer!r}: invalid list index {token!r}")
+    if (i := int(token)) >= length:
+        raise DocError(f"field {pointer!r}: index {i} out of range")
+    return i
+
+
+def patch_field(raw: Mapping[str, Any], pointer: str, value: Any) -> dict[str, Any]:
+    if not isinstance(pointer, str) or not pointer.startswith("/"):
+        raise DocError("field must be a JSON Pointer starting with '/' (e.g. /blocks/1/text)")
+    parts = pointer[1:].split("/")
+    if any("~" in p.replace("~0", "").replace("~1", "") for p in parts):
+        raise DocError(f"invalid JSON Pointer escape in {pointer!r}")
+    if (tokens := [p.replace("~1", "/").replace("~0", "~") for p in parts]) == ["blocks"]:
+        raise DocError("cannot replace /blocks wholesale; point to one field inside a block")
+    out: Any = json.loads(json.dumps(raw))
+    cur: Any = out
+    for i, tok in enumerate(tokens):
+        if isinstance(cur, dict) and tok in cur:
+            key: str | int = tok
+        elif isinstance(cur, list):
+            key = _index(tok, len(cur), pointer)
+        else:
+            raise DocError(f"field {pointer!r} does not exist")
+        if i + 1 == len(tokens):
+            cur[key] = json.loads(json.dumps(value))
+        else:
+            cur = cur[key]
+    return out
+
+
+def patch_decide(raw: Mapping[str, Any], pointer: str, value: Any) -> dict[str, Any]:
+    patched = patch_field(raw, pointer, value)
+    if not Doc.of(patched).options:
+        raise DocError("a decision carries one options block: the buttons the owner taps")
+    check_options(patched, reasons=True)
+    return patched

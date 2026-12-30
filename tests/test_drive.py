@@ -11,7 +11,7 @@ import pytest
 from click.testing import CliRunner
 
 from cc_unichat import changes, cli, drive, hosts, pages, pi, run, spend
-from cc_unichat.daemon import START_PREP, Daemon
+from cc_unichat.daemon import START_PREP, Daemon, logged
 from cc_unichat.effects import Outcome
 from cc_unichat.log import Log
 from cc_unichat.model import OWNER, Ask, Decision, Effect, Event, Hold, Run, State, Task, until
@@ -8289,7 +8289,7 @@ async def test_card_check_ask_requires_passed_item_json_and_blocks_bypasses(
             return json.dumps({"card": card, "page": page})
 
         expect_routes = (
-            f"ccu decide {ask_id} --item ITEM [--replace DEC]",
+            f"ccu decide {ask_id} --item ITEM",
             "ccu ask lane-a WORDS then ccu decide NEW_ASK DOC",
         )
 
@@ -8352,18 +8352,20 @@ async def test_card_check_ask_requires_passed_item_json_and_blocks_bypasses(
             dec_id = json.loads(posted.output)["decision"]
             assert daemon.state[dec_id].doc == card_v1
 
-            # Freehand replace rewrite is refused even after pass; --item --replace updates in place with c2's JSON.
-            bad_rep = await asyncio.to_thread(
-                runner.invoke, cli.main, ["decide", ask_id, json.dumps(rewrite), "--replace", dec_id]
+            # Full replacement is refused (--replace dropped on CLI and replaces refused on RPC);
+            # single-field --correct updates only the named field in place.
+            assert runner.invoke(cli.main, ["decide", ask_id, "--item", "c2", "--replace", dec_id]).exit_code == 2
+            assert "full replacement" in daemon.answer(
+                {"kind": "decide", "subject": ask_id, "data": {"item": "c2", "replaces": dec_id}}
+            )["refused"]
+            corrected = await asyncio.to_thread(
+                runner.invoke,
+                cli.main,
+                ["decide", ask_id, json.dumps("Aligned card v1 (fixed)?"), "--correct", dec_id, "--field", "/title"],
             )
-            assert bad_rep.exit_code != 0
-            check_two_line_refusal(bad_rep.output.removeprefix("Error: "))
-
-            replaced = await asyncio.to_thread(
-                runner.invoke, cli.main, ["decide", ask_id, "--item", "c2", "--replace", dec_id]
-            )
-            assert replaced.exit_code == 0, replaced.output
-            assert json.loads(replaced.output)["decision"] == dec_id and daemon.state[dec_id].doc == card_v2
+            assert corrected.exit_code == 0, corrected.output
+            assert json.loads(corrected.output)["decision"] == dec_id
+            assert daemon.state[dec_id].doc == card_v1 | {"title": "Aligned card v1 (fixed)?"}
     finally:
         for t in list(daemon.running):
             t.cancel()
@@ -8484,8 +8486,8 @@ async def test_boat_start_window_hold_waits_until_frees_at_and_recovers_jobs_and
         await settle_running(daemon)
         assert len(claims) == 1 and not daemon.state.defects and daemon.state[w1].needs.get("reworks", 0) == 0
 
-        t_st, t_why, _, t_att = pages.task_info(daemon.state, daemon.state[jbox], jbox_runs, at=now[0])
-        assert t_st == "held" and t_why and "limit 924" in t_why and "frees" in t_why and not t_att
+        t_why = pages.held_on(daemon.state, daemon.state[jbox].wait.until, now[0])
+        assert t_why and "limit 924" in t_why and "frees" in t_why and all(r.outcome == "held" for r in jbox_runs)
         live_text = spend.live(daemon.state, now[0])
         assert hosts.HOLD_BOX in live_text and "limit 924" in live_text and "frees" in live_text
         proj = run.projection(daemon.state, "lane-a")
@@ -8496,7 +8498,7 @@ async def test_boat_start_window_hold_waits_until_frees_at_and_recovers_jobs_and
         while owner_run := daemon.state["lane-a"].run:
             daemon.submit("run.ended", owner_run, {"outcome": "ok", "result": "noted"})
             await settle_running(daemon)
-        summaries = pages.ask_summaries(daemon.state, pages.runs_by(daemon.state), now[0])
+        summaries = pages.ask_summaries(daemon.state, None, now[0])
         ask_st, ask_why = pages.ask_status(daemon.state[ask_id], summaries)
         assert ask_st == "held" and ask_why and "limit 924" in ask_why and "frees" in ask_why
 
@@ -8732,7 +8734,7 @@ async def test_remote_claim_interrupted_before_reply_replays_same_step_across_re
         assert [json.loads(raw) for raw in header_path.read_text().splitlines()] == [head]
         assert r1.open and r1.held is None and (r1.stream, r1.host, r1.workspace) == (str(header_path), "bx_1", "ws-1")
         assert r1.attach == ["cc-remote", "attach", "ws-1"] and header_path.with_suffix(".step").exists()
-        assert len(restarted.answer({"kind": "log", "subject": run1, "data": {"of": "run.started"}})["events"]) == 1
+        assert len(logged(restarted.log, s, run1, {"of": "run.started"})["events"]) == 1
         assert not (restarted.log.pending() or s.defects or dangling(s) or stalled(s))
     finally:
         await close(restarted)

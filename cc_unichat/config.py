@@ -15,7 +15,10 @@ from pathlib import Path, PurePosixPath
 from typing import Any
 from zoneinfo import available_timezones
 
+from ccu.ro import merged, user_dir
+
 SLOT, GRAMMAR = re.compile(r"\{\{(\w+)\}\}"), re.compile(r"grammars/[\w-]+\.js")
+MAILBOX = re.compile(r"[\w.:/-]+(?:@[\w.-]+)?")
 LAYERS = ("cc_unichat/profiles.toml", ".claude/unichat/config.toml")
 SECRET_TIMEOUT = 10.0
 KEYS: dict[str, str] = {}
@@ -23,15 +26,6 @@ SETTINGS: dict[str, Any] = {}
 
 
 class ConfigError(Exception): ...
-
-
-def user_dir() -> Path:
-    return Path(os.environ.get("XDG_CONFIG_HOME", Path.home() / ".config")) / "unichat"
-
-
-def merged(base: Mapping[str, Any], over: Mapping[str, Any]) -> dict[str, Any]:
-    deeper = {k: merged(base[k], v) for k, v in over.items() if isinstance(v, dict) and isinstance(base.get(k), dict)}
-    return dict(base) | dict(over) | deeper
 
 
 def parsed(path: Path | str, text: str | None = None) -> dict[str, Any]:
@@ -105,7 +99,7 @@ def layers() -> tuple[list[dict[str, Any]], list[str]]:
             tables.append(read())
         except ConfigError as error:
             tables, problems = [*tables, {}], [*problems, str(error)]
-    tables[1].pop("secrets", None), tables[2].pop("repo", None)
+    tables[1].pop("secrets", None), tables[1].pop("webhook", None), tables[2].pop("repo", None)
     return tables, problems
 
 
@@ -165,6 +159,8 @@ def problems() -> list[str]:
     ]
     if (zone := every["budget"]["zone"]) not in available_timezones():
         out.append(f"{where('budget', 'zone')}: [budget] zone {zone!r} is no IANA time zone")
+    if (box := every["faults"].get("mailbox", "")) != "" and not (isinstance(box, str) and MAILBOX.fullmatch(box)):
+        out.append(f"{where('faults', 'mailbox')}: [faults] mailbox {box!r} is no cci mailbox")
     return list(dict.fromkeys(out))
 
 
@@ -187,14 +183,11 @@ async def secret(name: str, *, fresh: bool = False) -> str | None:
         return None
     try:
         code, said = await asyncio.wait_for(changes.spawned(*command), SECRET_TIMEOUT)
+        why = f"exit {code}" if code else "" if (value := said.strip()) else "empty output"
     except (OSError, TimeoutError, subprocess.TimeoutExpired, UnicodeDecodeError) as error:
-        secret_failed(name, command, type(error).__name__)
-        return None
-    if code:
-        secret_failed(name, command, f"exit {code}")
-        return None
-    if not (value := said.strip()):
-        secret_failed(name, command, "empty output")
+        why, value = type(error).__name__, ""
+    if why:
+        secret_failed(name, command, why)
         return None
     KEYS[name] = value
     return value
@@ -202,7 +195,10 @@ async def secret(name: str, *, fresh: bool = False) -> str | None:
 
 def kept() -> set[str]:
     kept = {n for n, s in settings()["secrets"].items() if isinstance(s, Mapping) and s.get("inherit") is False}
-    return kept | {settings()["title"]["key_env"], "ANTHROPIC_API_KEY"}
+    wh = w if isinstance(w := settings().get("webhook"), Mapping) else {}
+    hook = {n for k in ("token_secret", "secret_name") if isinstance(n := wh.get(k), str) and n}
+    base = {settings()["title"]["key_env"], "ANTHROPIC_API_KEY", "GITHUB_WEBHOOK_TOKEN", "GITHUB_WEBHOOK_SECRET"}
+    return kept | hook | base
 
 
 def described() -> str:
