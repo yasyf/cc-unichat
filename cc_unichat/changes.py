@@ -27,11 +27,11 @@ RED = frozenset({"failure", "error", "cancelled", "timed_out", "action_required"
 GREEN = frozenset({"success", "neutral", "skipped"})
 CONFIG, PLUGIN = ".claude/unichat/config.toml", ".claude/unichat/plugin.py"
 PRE_PUSH = """#!/bin/sh
-export GIT_NO_REPLACE_OBJECTS=1
+export GIT_NO_REPLACE_OBJECTS=1 GIT_NO_LAZY_FETCH=1
 shallow=$(git rev-parse --path-format=absolute --git-path shallow)
 [ -f "$shallow" ] || shallow=/dev/null
-tips=$(while read -r _ sha _ _; do case $sha in (*[!0]*) echo "$sha" ;; esac; done)
-roots=$(echo "$tips" | git rev-list --max-parents=0 --stdin | grep -vxFf "$shallow")
+revs=$(while read -r _ sha _ old; do case $sha in (*[!0]*) echo "$sha" && git cat-file -e "$old" && echo "^$old" ;; esac; done)
+roots=$(echo "$revs" | git rev-list --max-parents=0 --stdin | grep -vxFf "$shallow")
 [ -n "$roots" ] || exit 0
 git fetch -q --no-tags --no-write-fetch-head "$2" "+HEAD:refs/ccu/push-check-$$" </dev/null 2>/dev/null || {
   heads=$(git ls-remote --heads "$2" </dev/null) && [ -z "$heads" ] && exit 0
