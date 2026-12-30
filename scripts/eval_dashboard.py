@@ -1342,106 +1342,17 @@ def approve_pr_on_page(
     }
 
 
-_TRIAL_CTRL_SEL = (
-    "button, [role='button'], [role='tab'], [role='radio'], [role='switch'], [role='checkbox'], "
-    "input[type='checkbox'], input[type='radio'], summary"
-)
-_TRIAL_STATE_KEYS = (
-    "aria_pressed",
-    "aria_selected",
-    "aria_checked",
-    "aria_expanded",
-    "data_state",
-    "checked",
-    "details_open",
-)
-_TRIAL_STATE_JS = """(body, arg) => {
-  const sel = arg.sel, idx = arg.idx;
-  const visible = (el) => {
-    if (!el || !el.isConnected || el.disabled || !el.getClientRects().length) return false;
-    const r = el.getBoundingClientRect(), s = getComputedStyle(el);
-    return r.width > 0 && r.height > 0 && s.visibility !== "hidden" && s.display !== "none";
-  };
-  const stateOf = (el) => ({
-    tag: el.tagName,
-    text: (el.textContent || "").replace(/\\s+/g, " ").trim(),
-    aria_pressed: el.getAttribute("aria-pressed"),
-    aria_selected: el.getAttribute("aria-selected"),
-    aria_checked: el.getAttribute("aria-checked"),
-    aria_expanded: el.getAttribute("aria-expanded"),
-    data_state: el.getAttribute("data-state"),
-    checked: "checked" in el ? Boolean(el.checked) : null,
-    details_open: el.tagName === "SUMMARY" ? Boolean(el.closest("details")?.open) : null,
-  });
-  const nodes = Array.from(document.querySelectorAll(sel));
-  const controls = nodes.map(stateOf);
-  const rank = (el) => {
-    if (
-      el.getAttribute("aria-pressed") === "false"
-      || el.getAttribute("aria-selected") === "false"
-      || el.getAttribute("aria-checked") === "false"
-      || ((el.type === "checkbox" || el.type === "radio") && !el.checked)
-    ) return 0;
-    if (
-      el.getAttribute("aria-pressed") === "true"
-      || el.getAttribute("aria-selected") === "true"
-      || el.getAttribute("aria-checked") === "true"
-      || ((el.type === "checkbox" || el.type === "radio") && el.checked)
-    ) return 2;
-    return 1;
-  };
-  const candidates = nodes
-    .map((el, i) => (visible(el) ? [rank(el), i] : null))
-    .filter(Boolean)
-    .sort((a, b) => a[0] - b[0] || a[1] - b[1])
-    .map((pair) => pair[1]);
-  const live = Array.from(document.querySelectorAll("[aria-live]"))
-    .map((n) => (n.textContent || "").replace(/\\s+/g, " ").trim());
-  return {
-    candidates,
-    target: typeof idx === "number" && idx >= 0 && idx < controls.length ? controls[idx] : null,
-    controls,
-    live,
-  };
-}"""
-
-
-def _browser_build_info(browser: Browser, *, source: str, executable_path: str | None = None) -> dict[str, Any]:
-    info: dict[str, Any] = {
-        "source": source,
-        "name": getattr(getattr(browser, "browser_type", None), "name", "chromium"),
-        "version": getattr(browser, "version", None),
-        "product": None,
-        "revision": None,
-        "user_agent": None,
-        "executable_path": executable_path,
-    }
-    try:
-        cdp = browser.new_browser_cdp_session()
-        try:
-            ver = cdp.send("Browser.getVersion") or {}
-        finally:
-            cdp.detach()
-        if isinstance(ver, dict):
-            info["product"] = ver.get("product")
-            info["revision"] = ver.get("revision")
-            info["user_agent"] = ver.get("userAgent")
-    except Exception:
-        pass
-    return info
-
-
 def _launch_chromium(playwright: Any) -> tuple[Browser, dict[str, Any]]:
     """Prefer Playwright bundled Chromium over PATH while keeping default browser isolation unchanged."""
     try:
         browser = playwright.chromium.launch(headless=True)
-        return browser, _browser_build_info(browser, source="playwright_bundled")
+        return browser, {"source": "playwright_bundled", "version": browser.version}
     except Exception:
         exe = shutil.which("google-chrome") or shutil.which("chromium") or shutil.which("chromium-browser")
         if not exe:
             raise
         browser = playwright.chromium.launch(headless=True, executable_path=exe)
-        return browser, _browser_build_info(browser, source="path_fallback", executable_path=exe)
+        return browser, {"source": "path_fallback", "version": browser.version}
 
 
 def _verify_trial_and_native_receipt(
@@ -1451,6 +1362,7 @@ def _verify_trial_and_native_receipt(
     decision: dict[str, Any],
     *,
     is_mobile: bool | None = None,
+    timeout_ms: int = 2000,
 ) -> dict[str, Any]:
     calls: list[dict[str, str]] = getattr(store, "calls")
     calls_before = len(calls)
@@ -1459,43 +1371,36 @@ def _verify_trial_and_native_receipt(
     interaction = "tap" if use_tap else "click"
     page.locator("iframe.pb-custom-frame").first.scroll_into_view_if_needed()
     frame = page.frame_locator("iframe.pb-custom-frame")
-    frame_body = frame.locator("body")
-    initial = frame_body.evaluate(_TRIAL_STATE_JS, {"sel": _TRIAL_CTRL_SEL, "idx": None})
-    candidates: list[int] = list(initial.get("candidates") or [])
-    assert candidates, "No visible enabled trial controls found in iframe.pb-custom-frame"
 
-    controls_loc = frame.locator(_TRIAL_CTRL_SEL)
-    trial_change: dict[str, Any] | None = None
-    attempts: list[dict[str, Any]] = []
-    for ctrl_idx in candidates[:3]:
-        before = frame_body.evaluate(_TRIAL_STATE_JS, {"sel": _TRIAL_CTRL_SEL, "idx": ctrl_idx})
-        ctrl = controls_loc.nth(ctrl_idx)
-        ctrl.tap() if use_tap else ctrl.click()
-        time.sleep(0.05)
-        assert len(calls) == calls_before, f"Trial control must never submit an answer: {calls}"
-        after = frame_body.evaluate(_TRIAL_STATE_JS, {"sel": _TRIAL_CTRL_SEL, "idx": ctrl_idx})
-        target_before, target_after = before.get("target"), after.get("target")
-        has_attr_state = isinstance(target_before, dict) and any(
-            target_before.get(k) is not None for k in _TRIAL_STATE_KEYS
-        )
-        controls_changed = target_before != target_after or before.get("controls") != after.get("controls")
-        live_changed = before.get("live") != after.get("live")
-        changed = controls_changed if has_attr_state else (controls_changed or live_changed)
-        attempt = {
-            "index": ctrl_idx,
-            "before": target_before,
-            "after": target_after,
-            "controls_changed": controls_changed,
-            "live_changed": live_changed,
-        }
-        attempts.append(attempt)
-        if changed:
-            trial_change = attempt
+    buttons = frame.locator("button[data-option]:not([disabled])")
+    if buttons.count() == 0:
+        buttons = frame.locator("button[aria-pressed]:not([disabled])")
+    trial_btn = None
+    for i in range(buttons.count()):
+        cand = buttons.nth(i)
+        if cand.is_visible() and cand.get_attribute("aria-pressed") == "false":
+            trial_btn = cand
             break
-    assert trial_change is not None, (
-        f"Trial {interaction} did not change control state after trying {len(attempts)} control(s): {attempts}"
+    assert trial_btn is not None, "No visible enabled unpressed trial option found in iframe.pb-custom-frame"
+
+    trial_option = trial_btn.get_attribute("data-option")
+    trial_label = (trial_option or trial_btn.inner_text()).strip()
+    pressed_same = (
+        frame.locator(f"button[data-option={json.dumps(trial_option)}][aria-pressed='true']:not([disabled])").first
+        if trial_option
+        else trial_btn.locator("xpath=self::*[@aria-pressed='true']")
     )
+    trial_btn.tap() if use_tap else trial_btn.click()
+    try:
+        pressed_same.wait_for(state="visible", timeout=timeout_ms)
+    except Exception as exc:
+        raise AssertionError(
+            f"Trial {interaction} did not press {trial_label!r} "
+            f"(aria-pressed remained {trial_btn.get_attribute('aria-pressed')!r})"
+        ) from exc
+    time.sleep(0.05)
     trial_no_submit = len(calls) == calls_before
+    assert trial_no_submit, f"Trial control must never submit an answer: {calls}"
 
     target_opt = recommended_option(decision) or decision["options"][0]
     target_option_id = target_opt["id"]
@@ -1514,9 +1419,8 @@ def _verify_trial_and_native_receipt(
     return picked | {
         "store_call_recorded": True,
         "trial_interaction": interaction,
-        "trial_control_state_changed": True,
-        "trial_control_before": trial_change["before"],
-        "trial_control_after": trial_change["after"],
+        "trial_control": trial_label,
+        "trial_control_pressed": True,
         "trial_interaction_did_not_submit": trial_no_submit,
     }
 
