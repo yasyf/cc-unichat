@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import json
+import sqlite3
 import time
 import weakref
 import zlib
@@ -914,6 +915,126 @@ async def test_a_builders_ccu_change_over_the_tailnet_route_creates_the_change_a
         assert "no open remote run for pool-other" in refused.output
     finally:
         server.close()
+        cleanup_drives(store, drives)
+
+
+@pytest.mark.anyio
+async def test_cross_drive_pr_report_refuses_cleanly_over_remote_web_thread_and_preserves_local(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    async def noop(id: str, effect: Effect, state: State) -> Outcome:
+        return "reacted", id, {}
+
+    executors = {k: noop for k in ("react", "judge", "run.start", "run.follow", "host.release", "change.read", "title")}
+    store, drives, da = make_drives(tmp_path, executors, name="log.db", drive="drive-a")
+    db = drives.open("drive-b")
+    da.submit("owner.said", "C1/1.0", {"text": "fix a", "channel": "C1"})
+    da.submit("judge.answered", "ask-1", {"question": "route", "lane": "lane-a", "channel": "C1"})
+    da.submit("task", "ask-1", {"brief": "work a", "role": "builder"})
+    run_a = next(r.id for r in da.state.of(Run) if r.role == "builder")
+    da.submit("run.started", run_a, {"stream": "/s/a.jsonl", "pid": 1, "host": "m-a", "workspace": "pool-a"})
+
+    db.submit("owner.said", "C2/2.0", {"text": "fix b", "channel": "C2"})
+    ask_b = f"ask-{db.state.seq}"
+    db.submit("judge.answered", ask_b, {"question": "route", "lane": "lane-b", "channel": "C2"})
+    db.submit("task", ask_b, {"brief": "work b", "role": "builder"})
+    run_b = next(r.id for r in db.state.of(Run) if r.role == "builder")
+    db.submit("run.started", run_b, {"stream": "/s/b.jsonl", "pid": 2, "host": "m-b", "workspace": "pool-b"})
+    db.submit("task", ask_b, {"brief": "local b", "role": "find"})
+    local_b = next(r.id for r in db.state.of(Run) if r.role == "find")
+    db.submit("run.started", local_b, {"stream": "/s/lb.jsonl", "pid": 3, "host": "local"})
+    for d in (da, db):
+        while pending := [t for t in d.running if not t.done()]:
+            await asyncio.gather(*pending)
+
+    peer = ["pool-a"]
+
+    async def fake_run(*args: str) -> str | None:
+        node = {"Name": f"{peer[0]}.example.invalid."}
+        return json.dumps({"Node": node, "UserProfile": {"LoginName": "tagged-devices"}})
+
+    for k in ("CCU_RUN", "CCU_RUN_FILE", "CCU_DRIVE", "CCU_URL"):
+        monkeypatch.delenv(k, raising=False)
+    monkeypatch.setattr(web, "run", fake_run)
+    monkeypatch.setattr(cli, "HOME", tmp_path)
+
+    channel = web.Web(drives)
+    await channel.listen(0)
+    assert channel._thread is not None and channel._thread.is_alive()
+    assert channel._loop is not None and channel._loop is not asyncio.get_running_loop()
+
+    async def bind_remote() -> int:
+        srv = await asyncio.start_server(lambda r, w: channel.handle(r, w, False), "127.0.0.1", 0)
+        channel._servers.append(srv)
+        return srv.sockets[0].getsockname()[1]
+
+    rport = await asyncio.wrap_future(asyncio.run_coroutine_threadsafe(bind_remote(), channel._loop))
+    sock_srv = await drives.listen(tmp_path / "ccu.sock")
+    monkeypatch.setenv("CCU_URL", f"http://127.0.0.1:{rport}/")
+    try:
+        res_a = await asyncio.to_thread(
+            CliRunner().invoke, cli.main, ["change", PR, "--head", H1, "--hold", "owner-a hold"]
+        )
+        assert res_a.exit_code == 0, res_a.output
+        while pending := [t for t in da.running if not t.done()]:
+            await asyncio.gather(*pending)
+        assert (da.state[PR].ask, da.state[PR].lane, da.state[PR].head, da.state[PR].why) == (
+            "ask-1", "lane-a", H1, "owner-a hold"
+        )
+
+        peer[0] = "pool-b"
+        da_seq, db_seq, db_evs = da.state.seq, db.state.seq, len(db.log.events())
+        res_b = await asyncio.to_thread(
+            CliRunner().invoke, cli.main, ["change", PR, "--head", H2, "--hold", "drive-b hold"]
+        )
+        assert res_b.exit_code == 1 and f"{PR} belongs to another drive" in res_b.output
+        assert all(leak not in res_b.output for leak in ("drive-a", "lane-a", "ask-1", "owner-a hold", run_a, H1))
+        assert (da.state.seq, da.state[PR].head, da.state[PR].why, store.owner(PR)) == (
+            da_seq, H1, "owner-a hold", "drive-a"
+        )
+        assert PR not in db.state.subjects and (db.state.seq, len(db.log.events())) == (db_seq, db_evs)
+        assert not store.db.in_transaction
+
+        with pytest.raises(sqlite3.IntegrityError, match="another drive"), store.db:
+            store.persist("drive-b", db.state, db.state.put(da.state[PR]), {})
+        assert not store.db.in_transaction
+
+        def fail_unrelated(*args: Any, **kwargs: Any) -> Any:
+            raise sqlite3.IntegrityError("UNIQUE constraint failed: events.seq")
+
+        with monkeypatch.context() as mp, pytest.raises(sqlite3.IntegrityError, match="UNIQUE constraint failed"):
+            mp.setattr(db.log, "append", fail_unrelated)
+            db.answer({"kind": "change.reported", "subject": PR, "data": {"run": run_b, "head": H2}}, local=False)
+
+        pr_b = f"{PR.partition('#')[0]}#99"
+        res_ok = await asyncio.to_thread(
+            CliRunner().invoke, cli.main, ["change", pr_b, "--head", H2, "--hold", "drive-b own"]
+        )
+        assert res_ok.exit_code == 0, res_ok.output
+        while pending := [t for t in db.running if not t.done()]:
+            await asyncio.gather(*pending)
+        assert (db.state[pr_b].lane, db.state[pr_b].head, db.state[pr_b].why, store.owner(pr_b)) == (
+            "lane-b", H2, "drive-b own", "drive-b"
+        )
+
+        monkeypatch.delenv("CCU_URL")
+        loc_ok = await asyncio.to_thread(
+            CliRunner().invoke, cli.main, ["change", PR, "--hold", "local terminal hold"]
+        )
+        assert loc_ok.exit_code == 0, loc_ok.output
+        assert da.state[PR].why == "local terminal hold"
+
+        monkeypatch.setenv("CCU_RUN", local_b)
+        monkeypatch.setenv("CCU_DRIVE", "drive-b")
+        loc_ref = await asyncio.to_thread(
+            CliRunner().invoke, cli.main, ["change", PR, "--head", H2, "--hold", "local cross"]
+        )
+        assert loc_ref.exit_code == 1 and f"{PR} belongs to another drive" in loc_ref.output
+        assert "dropped" not in loc_ref.output and "drive-a" not in loc_ref.output
+    finally:
+        sock_srv.close()
+        await sock_srv.wait_closed()
+        await channel.close()
         cleanup_drives(store, drives)
 
 

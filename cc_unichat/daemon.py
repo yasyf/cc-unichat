@@ -6,6 +6,7 @@ import hashlib
 import json
 import re
 import socket
+import sqlite3
 import time
 from collections.abc import Awaitable, Callable, Collection, Mapping, Sequence
 from contextlib import nullcontext, suppress
@@ -45,7 +46,7 @@ def prepare(
     state: State, kind: str, subject: str, data: Mapping[str, Any], *, local: bool = False, base_seq: int | None = None
 ) -> str | Mapping[str, Any]:
     if kind not in TOOLS:
-        return kind
+        return kind or "unknown kind"
     subjects = state.subjects
     run, lane = (r := subjects.get(data.get("run"))), r.lane if isinstance(r, Run) else None
     if local and isinstance(run, Run) and hosts.host(run) == "remote":
@@ -564,14 +565,8 @@ class Daemon:
         return self._commit(lambda before, at: self.log.append_batch(before, at, rows))
 
     def append(
-        self,
-        kind: str,
-        subject: str,
-        data: Mapping[str, Any],
-        done: str | None,
-        queued: int | None,
-        *,
-        build: Callable[[int], Mapping[str, Any]] | None = None,
+        self, kind: str, subject: str, data: Mapping[str, Any], done: str | None, queued: int | None,
+        *, build: Callable[[int], Mapping[str, Any]] | None = None,
     ) -> State:
         def write(before: State, at: float) -> tuple[State, list[tuple[str, Effect]], list[Event]]:
             ev_data = data
@@ -971,7 +966,7 @@ class Daemon:
             return {"refused": ev_data}
         trial = Event(next_seq, self.now(), ev_kind, subject, json.loads(json.dumps(ev_data)))
         try:  # a call its handler cannot apply is refused to the caller, not logged and lost as a defect
-            reduce.applied(self.state, trial)
+            after, _ = reduce.applied(self.state, trial)
         except Exception as error:  # still tallied, so a handler bug earns its fix
             detail = f"{type(error).__name__}: {error}"
             if not check:
@@ -991,7 +986,14 @@ class Daemon:
             committed[0] = rebuilt
             return rebuilt
 
-        state = self.append(kind, subject, ev_data, None, None, build=_build_start if kind == "drive.started" else None)
+        build = _build_start if kind == "drive.started" else None
+        try:
+            state = self.append(kind, subject, ev_data, None, None, build=build)
+        except sqlite3.IntegrityError as error:
+            if self.drive and "belongs to another drive" in str(error):
+                hit = self.log.foreign_subject(self.state, after)
+                return {"refused": f"{hit or subject} belongs to another drive"}
+            raise
         if isinstance(op := state.subjects.get(f"ctx-op-{state.seq}"), context.Pending) and op.record:
             more = {"records": [{"id": i, "path": p} for i, p in op.records]} if len(op.records) > 1 else {}
             return {"seq": state.seq, "id": op.record, "path": op.path, **more}

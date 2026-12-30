@@ -2342,7 +2342,8 @@ class Web:
                     else:
                         dm, err = self._dm(dr)
                         if err or dm is None:
-                            reply = err
+                            msg = f"drive {dr} is inert" if self._is_inert(dr) else f"unknown drive {dr}"
+                            reply = response(403, json.dumps({"refused": msg}).encode(), cache="no-store")
                         elif path == "/box":
                             await self._on_writer(dm.wait_ready())
                             with self._ro_drives() as ro_store:
