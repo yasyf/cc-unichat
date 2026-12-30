@@ -49,14 +49,16 @@ STOP_TIMEOUT, KILL_TIMEOUT = 10.0, 5.0
 SYNTH_SECRET = b"0123456789abcdef" * 4
 
 RESPONSE_GATED_METRICS = (
-    "burst median ms", "sustained median ms", "response median ms", "response p99 ms",
+    "burst median ms", "pre-restart median ms", "redelivery median ms",
+    "sustained median ms", "response median ms", "response p99 ms",
 )
 RESPONSE_REPORTED_METRICS = (
     "burst cold ms", "burst max ms", "pre-restart max ms", "restart cold ms",
     "redelivery max ms", "sustained cold ms", "sustained max ms", "response max ms",
+    "response misses",
 )
 RESPONSE_METRICS = (*RESPONSE_GATED_METRICS, *RESPONSE_REPORTED_METRICS)
-ACCEPT_LATENCY_METRICS = (*RESPONSE_METRICS, "search max ms")
+ACCEPT_LATENCY_METRICS = (*(m for m in RESPONSE_METRICS if m.endswith(" ms")), "search max ms")
 ZERO_METRICS = (
     "missing samples", "skipped samples", "lost effects", "duplicate effects", "search errors", "raw leaked",
 )
@@ -549,8 +551,10 @@ def measure(
                 ("burst cold ms", burst.cold_ms),
                 ("burst median ms", statistics.median(burst.latencies) if burst.latencies else None),
                 ("burst max ms", max(burst.latencies) if burst.latencies else None),
+                ("pre-restart median ms", statistics.median(pre.latencies) if pre.latencies else None),
                 ("pre-restart max ms", max(pre.latencies) if pre.latencies else None),
                 ("restart cold ms", restart_cold.cold_ms),
+                ("redelivery median ms", statistics.median(redelivery.latencies) if redelivery.latencies else None),
                 ("redelivery max ms", max(redelivery.latencies) if redelivery.latencies else None),
                 ("sustained cold ms", sustained.cold_ms),
                 ("sustained median ms", statistics.median(sustained.latencies) if sustained.latencies else None),
@@ -569,6 +573,7 @@ def measure(
                 "burst measured": float(len(burst.latencies)),
                 "sustained scheduled": float(sustained.scheduled),
                 "sustained measured": float(len(sustained.latencies)),
+                "response misses": float(sum(v > ACCEPT_MS for v in all_lat)),
                 "missing samples": float(sum(p.missing for _, p in phases)),
                 "skipped samples": float(burst.skipped + sustained.skipped),
                 "restart ms": restart_ms,
