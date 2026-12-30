@@ -3,8 +3,8 @@
 The history is generated, never copied from a real log. Each drive opens asks from owner messages, routes
 them, runs a task that heartbeats, puts a decision to the owner, takes the answer and posts the result; the
 last few asks of every drive stay open on their decision. A scale of 1 is 820,000 events over 24 drives,
-and both grow with the scale. The base build folds the history into its saved state once, and each build
-then starts on its own copy of that one file, as an install starts on the state the previous one saved.
+and both grow with the scale. The candidate build folds the history into its saved state once, and each
+build then starts on its own copy of that one file.
 Each result names the build it ran as the digest of the package its interpreter imports, so a run that
 times the wrong build, or the same build twice, can be refused.
 
@@ -23,7 +23,7 @@ that fails on any individual read/write acknowledgment over 100 ms or any missin
 startup and delivery completion distinct from acknowledgments.
 
 Commands:
-    BASE_PYTHON evals/perf.py fixture OUT.db [--scale 1]    history plus the base build's saved state
+    PYTHON evals/perf.py fixture OUT.db [--scale 1]         history plus the candidate build's saved state
     python3 evals/perf.py measure CCU FIXTURE OUT.json      one build's numbers; CCU is its ccu executable
     python3 evals/perf.py compare BASE.json CANDIDATE.json  prints both, exits 1 on a regression
     python3 evals/perf.py accept CANDIDATE.json             prints per-op maxima/misses, exits 1 on failure

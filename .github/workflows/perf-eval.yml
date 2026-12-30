@@ -58,8 +58,8 @@ jobs:
         run: |
           for scale in $SCALES; do
             fix="$RUNNER_TEMP/perf-$scale.db"
-            echo "[$(date -u +%T)] scale=$scale: building fixture with the pinned base"
-            "$RUNNER_TEMP/base-env/bin/python" evals/perf.py fixture "$fix" --scale "$scale"
+            echo "[$(date -u +%T)] scale=$scale: building fixture with the candidate"
+            "$RUNNER_TEMP/candidate-env/bin/python" evals/perf.py fixture "$fix" --scale "$scale"
             for build in base candidate; do
               echo "[$(date -u +%T)] scale=$scale: measuring $build"
               python3 evals/perf.py measure "$RUNNER_TEMP/$build-env/bin/ccu" "$fix" "$RUNNER_TEMP/perf-$build-$scale.json"
