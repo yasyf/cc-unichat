@@ -120,24 +120,33 @@ CARRY_SCRIPT = (
     "import json, sys\n"
     "from pathlib import Path\n"
     "from cc_unichat import log\n"
-    "if not (hasattr(log, 'carry') and hasattr(log, 'DriveLog')):\n"
+    "if not hasattr(log, 'DriveLog'):\n"
     "    raise SystemExit(3)\n"
     "import cc_unichat.cli\n"
-    "from cc_unichat import model\n"
     "src, dst = Path(sys.argv[1]), Path(sys.argv[2])\n"
-    "legacy, store = log.Log(src), log.DriveLog(dst)\n"
-    "try:\n"
-    "    state = log.read_state(legacy)\n"
-    "    by_lane = {}\n"
-    "    for a in state.of(model.Ask):\n"
-    "        if a.lane:\n"
-    "            by_lane.setdefault(a.lane, []).append(a)\n"
-    "    lanes = {ln: min(asks, key=lambda a: (not a.open, a.id)).id for ln, asks in sorted(by_lane.items())}\n"
-    "    log.carry(legacy, store, lanes)\n"
-    "    store.db.execute('pragma wal_checkpoint(truncate)')\n"
-    "finally:\n"
-    "    legacy.db.close()\n"
-    "    store.db.close()\n"
+    "if hasattr(log, 'carry'):\n"
+    "    from cc_unichat import model\n"
+    "    legacy, store = log.Log(src), log.DriveLog(dst)\n"
+    "    try:\n"
+    "        state = log.read_state(legacy)\n"
+    "        by_lane = {}\n"
+    "        for a in state.of(model.Ask):\n"
+    "            if a.lane:\n"
+    "                by_lane.setdefault(a.lane, []).append(a)\n"
+    "        lanes = {ln: min(asks, key=lambda a: (not a.open, a.id)).id for ln, asks in sorted(by_lane.items())}\n"
+    "        log.carry(legacy, store, lanes)\n"
+    "        store.db.execute('pragma wal_checkpoint(truncate)')\n"
+    "    finally:\n"
+    "        legacy.db.close()\n"
+    "        store.db.close()\n"
+    "else:\n"
+    "    from cc_unichat.sim import scoped_store\n"
+    "    store = scoped_store(src, dst)\n"
+    "    try:\n"
+    "        lanes = {lid: dr for dr, lid in store.db.execute(\"select drive, id from subjects where kind = 'Lane'\")}\n"
+    "        store.db.execute('pragma wal_checkpoint(truncate)')\n"
+    "    finally:\n"
+    "        store.db.close()\n"
     "print(json.dumps(lanes))\n"
 )
 
@@ -336,7 +345,7 @@ def fixture(path: Path, scale: float, *, legacy: bool = False) -> None:
     rows = ((seq, *row[:4]) for seq, row in enumerate(events(scale, end=end), 1))
     subjects = dict(sorted(((k, v) for got, _ in parts for k, v in got.items()), key=lambda kv: born(kv[0])))
     defects = sum((Counter(got) for _, got in parts), Counter())
-    scoped = not legacy and hasattr(log_mod, "DriveLog") and hasattr(log_mod, "carry")
+    scoped = not legacy and hasattr(log_mod, "DriveLog")
     legacy_path = path.parent / f".{path.name}.legacy.{os.getpid()}.db" if scoped else path
     try:
         log = log_mod.Log(legacy_path)
@@ -349,23 +358,33 @@ def fixture(path: Path, scale: float, *, legacy: bool = False) -> None:
             log.db.execute("pragma wal_checkpoint(truncate)")
             if scoped:
                 import cc_unichat.cli  # noqa: F401
-                from cc_unichat import model
 
-                state = log_mod.read_state(log)
-                by_lane: dict[str, list[Any]] = {}
-                for ask in state.of(model.Ask):
-                    if ask.lane:
-                        by_lane.setdefault(ask.lane, []).append(ask)
-                lanes = {ln: min(asks, key=lambda a: (not a.open, a.id)).id for ln, asks in sorted(by_lane.items())}
                 for ext in ("", "-wal", "-shm"):
                     Path(f"{path}{ext}").unlink(missing_ok=True)
-                store = log_mod.DriveLog(path)
-                try:
-                    log_mod.carry(log, store, lanes)
-                    store.fill()
-                    store.db.execute("pragma wal_checkpoint(truncate)")
-                finally:
-                    store.db.close()
+                if hasattr(log_mod, "carry"):
+                    from cc_unichat import model
+
+                    state = log_mod.read_state(log)
+                    by_lane: dict[str, list[Any]] = {}
+                    for ask in state.of(model.Ask):
+                        if ask.lane:
+                            by_lane.setdefault(ask.lane, []).append(ask)
+                    lanes = {ln: min(asks, key=lambda a: (not a.open, a.id)).id for ln, asks in sorted(by_lane.items())}
+                    store = log_mod.DriveLog(path)
+                    try:
+                        log_mod.carry(log, store, lanes)
+                        store.fill()
+                        store.db.execute("pragma wal_checkpoint(truncate)")
+                    finally:
+                        store.db.close()
+                else:
+                    from cc_unichat.sim import scoped_store
+
+                    store = scoped_store(legacy_path, path)
+                    try:
+                        store.db.execute("pragma wal_checkpoint(truncate)")
+                    finally:
+                        store.db.close()
         finally:
             log.db.close()
     finally:

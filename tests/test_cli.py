@@ -1917,26 +1917,19 @@ async def test_cli_startup_shallow_budget_merge_keeps_partial_ceilings_fallback_
             server.close()
 
 
-def test_scoped_cli_daemon_and_index_refuse_legacy_single_log_and_index_drive_log(
+def test_scoped_cli_daemon_refuses_legacy_single_log_without_index_command(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     legacy = tmp_path / "log.db"
     with contextlib.closing((db := Log(legacy)).db):
         db.append(State(), 1.0, "owner.said", "C1/1.0", {"text": "legacy", "channel": "C1"})
-    drives = tmp_path / "drives.db"
-    with contextlib.closing((store := DriveLog(drives)).db):
-        store.append("ask-1", State(), 1.0, "lane.configured", "lane-a", {"channel": "C1"})
     (tmp_path / "config.toml").write_text('owner = "U1"\n')
     monkeypatch.setattr(cli, "HOME", tmp_path)
     monkeypatch.setattr(cli, "remember_secrets", lambda: asyncio.sleep(0, result=[]))
     monkeypatch.setenv("CCU_LOG_LOCK", str(tmp_path / "log.lock"))
 
-    runner = CliRunner()
-    bad_idx = runner.invoke(cli.main, ["index", str(legacy)])
-    assert bad_idx.exit_code == 1 and "legacy single-log DB" in bad_idx.output
-    ok_idx = runner.invoke(cli.main, ["index", str(drives)])
-    assert ok_idx.exit_code == 0 and ok_idx.output.startswith("indexed ")
-    bad_daemon = runner.invoke(cli.main, ["daemon"])
+    assert "index" not in cli.main.commands
+    bad_daemon = CliRunner().invoke(cli.main, ["daemon"])
     assert bad_daemon.exit_code == 1 and "legacy single-log DB" in bad_daemon.output
 
 
@@ -2741,7 +2734,6 @@ async def test_serve_event_driven_wal_checkpoint_and_shutdown(
     store_init = DriveLog(tmp_path / "log.db")
     store_init.db.execute("insert into state values ('ask-1', 'seq', '1')")
     store_init.db.execute("insert into events values (1, 'ask-1', 1.0, 'owner.said', 'C1/1', '{\"text\":\"hello\"}')")
-    store_init.db.execute("insert into state values ('ask-1', 'search.below', '2')")
     store_init.db.commit()
     store_init.db.close()
     (tmp_path / "config.toml").write_text('owner = "U1"\n')
@@ -2803,11 +2795,11 @@ async def test_serve_event_driven_wal_checkpoint_and_shutdown(
         await asyncio.sleep(0.12)
         assert len(steps) == idle_n, "idle checkpointer should not poll"
 
-        # Actual append and search backfill each kick checkpointing.
+        # Actual append and direct DriveLog transaction each kick checkpointing.
         running.open("ask-1").submit("owner.said", "web/1", {"text": "kick append"})
         await wait_steps(idle_n)
         n_append = len(steps)
-        assert running.store.fill(steps=1) >= 1
+        running.store.receive_delivery("org/repo", "guid-kick", {"kind": "push"})
         await wait_steps(n_append)
 
         task.cancel()
