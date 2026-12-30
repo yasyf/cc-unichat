@@ -226,8 +226,8 @@ def index_rows(state: State, ctx: str) -> list[str]:
         groups.setdefault((r.kind, r.status), []).append(r)
     rows: list[str] = []
     for (kind, status), recs in groups.items():
-        p = os.path.commonprefix([r.id[:-1] for r in recs]) if len(recs) > 1 else ""
-        p = p[: cut + 1] if (cut := max(p.rfind("/"), p.rfind("-"))) >= 0 else ""
+        p = os.path.commonprefix([r.id[:-1] for r in recs])
+        p = p[: max(p.rfind("/"), p.rfind("-")) + 1]
         if len(recs) > 1:
             rows.append(f"[{kind} {status}] {p}<id>:")
         for r in recs:
