@@ -2743,7 +2743,7 @@ async def test_decision_with_page_delivers_rendered_picture_preserving_buttons_l
     assert next(b for b in buttons(edit_blocks) if b["text"]["text"] == "Open page")["url"] == pages.url(f"page-{dec_id}")
     assert actions(edit_blocks)[:2] == [(f"ccu:{dec_id}:0", "Group commit"), (f"ccu:{dec_id}:1", "Async flush")]
     assert seen_sources and all(secret not in src and applet_marker not in src for _, src in seen_sources)
-    assert any("Authorization: Bearer …" in src for _, src in seen_sources)
+    assert any("Authorization: Bearer …" in json.dumps(json.loads(src), ensure_ascii=False) for _, src in seen_sources)
 
     # 3. Idempotent republish sends no duplicate edit.
     again = await channel.publish(story.state[post_id], story.state)
