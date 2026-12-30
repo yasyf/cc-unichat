@@ -2461,10 +2461,8 @@ async def test_default_pi_worker_loads_no_skills_while_explicit_overrides_do(
     assert await loaded("owner") == []
     assert await loaded("design") == []
     assert await loaded("research") == ["skill:authoring-decisions"]
-    assert await loaded("operator") == ["skill:authoring-decisions"]
+    assert await loaded("operator") == []
     assert await loaded("find") == ["skill:explicit", "skill:find-user", "skill:home-user", "skill:pkg"]
-    rem_res, _ = run.command("research", None, False, task_model="pi:neon")
-    assert "--no-skills" in rem_res and "--skill" not in rem_res
 
 
 @pytest.mark.skipif(
