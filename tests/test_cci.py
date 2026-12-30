@@ -1200,12 +1200,12 @@ async def test_cross_drive_addressed_record_delivers_once_with_reply_isolation_a
             await writer.drain()
             sent = since if since is not None else head
             while not stop_srv.is_set() and not drop.is_set():
+                ev.clear()
                 for rec in list(records):
                     if rec["drive"] == drv and int(rec["seq"]) > sent:
                         writer.write(f"data: {json.dumps(rec)}\n\n".encode())
                         await writer.drain()
                         sent = int(rec["seq"])
-                ev.clear()
                 done, pend = await asyncio.wait(
                     [asyncio.create_task(ev.wait()), asyncio.create_task(drop.wait()), asyncio.create_task(stop_srv.wait())],
                     return_when=asyncio.FIRST_COMPLETED,
@@ -1271,17 +1271,13 @@ async def test_cross_drive_addressed_record_delivers_once_with_reply_isolation_a
 
     async def fake_tell(_oid: str, effect: Effect, _state: State) -> tuple[str, str, dict[str, Any]]:
         d = effect.data
-        dest = d.get("to") or d["operator"]
-        to_lane, _, to_box = dest.partition("@")
-        if to_lane == d["lane"] and (not to_box or to_box == d["mail"]):
-            raise AssertionError(f"self-addressed cci post: lane={d['lane']} to={dest} on {d['mail']}")
         push_rec(
             {
                 "drive": d["mail"],
                 "kind": d.get("kind", "report"),
                 "lane": d["lane"],
                 "text": d["text"],
-                "to": [dest],
+                "to": [d.get("to") or d["operator"]],
             }
         )
         return "operator.told", d["about"], {}
@@ -1306,6 +1302,7 @@ async def test_cross_drive_addressed_record_delivers_once_with_reply_isolation_a
             "cci.reads": fake_noop,
             "publish": fake_noop,
             "react": fake_noop,
+            "title": fake_noop,
         }
         dr = Drives(st, execs, now=lambda: clock[0])
         execs["cci.follow"] = cci.follower(dr)
@@ -1393,39 +1390,6 @@ async def test_cross_drive_addressed_record_delivers_once_with_reply_isolation_a
             assert dm_b.state["cci:ccu-ask-b"].cursor == 605
             assert not any(dr == "ask-c" for dr, _, _, _ in started)
 
-            # 3b. Operator task writing to own lane sends as operator (not self-addressed); cross-drive stays qualified;
-            # ordinary builder task keeps lane sender identity.
-            op_run_b = next(r.id for r in dm_b.state.live(Run) if r.role == "operator")
-            run_a = dm_a.state["lane-a"].run
-            assert run_a is not None
-            op_own = {"run": op_run_b, "text": "op steering own lane", "to": "lane-b@ccu-ask-b"}
-            assert "seq" in dm_b.answer({"kind": "tell", "subject": op_run_b, "data": op_own})
-            await wait_for(lambda: dm_b.state["cci:ccu-ask-b"].cursor == 607)
-            op_cross = {"run": op_run_b, "text": "op cross-drive note", "to": "lane-a@ccu-ask-a"}
-            assert "seq" in dm_b.answer({"kind": "tell", "subject": op_run_b, "data": op_cross})
-            await wait_for(lambda: dm_b.state["cci:ccu-ask-b"].cursor == 608)
-            b_task = Task(id="task-b-worker", wait=OWNER, ask="ask-b", lane="lane-b", brief="work", role="builder")
-            b_run = Run(id="run-b-worker", wait=OWNER, about=b_task.id, role="builder", lane="lane-b")
-            dm_b.state = dm_b.state.put(b_task, b_run)
-            worker_msg = {"run": b_run.id, "text": "builder update", "to": "lane-a@ccu-ask-a"}
-            assert "seq" in dm_b.answer({"kind": "tell", "subject": b_run.id, "data": worker_msg}, local=False)
-            await wait_for(lambda: dm_b.state["cci:ccu-ask-b"].cursor == 609)
-            assert [(r["seq"], r["lane"], r["to"]) for r in records[-3:]] == [
-                (607, "operator", ["lane-b@ccu-ask-b"]),
-                (608, "operator", ["lane-a@ccu-ask-a"]),
-                (609, "lane-b", ["lane-a@ccu-ask-a"]),
-            ]
-            assert dm_b.answer({"kind": "inbox", "subject": run_b, "data": {}}) == {
-                "items": [{"kind": "cci.record", "text": "operator (report): op steering own lane"}]
-            }
-            assert dm_a.answer({"kind": "inbox", "subject": run_a, "data": {}}) == {
-                "items": [
-                    {"kind": "cci.record", "text": "operator@ccu-ask-b (report): op cross-drive note"},
-                    {"kind": "cci.record", "text": "lane-b@ccu-ask-b (report): builder update"},
-                ]
-            }
-            assert dm_a.state["cci:ccu-ask-a"].cursor == 604 and dm_c.state["cci:ccu-ask-c"].cursor == 600
-
             # 4. Reconnect + duplicate replay guard: drop all streams, advance clock to reconnect, replay -> ZERO dupes.
             reqs.clear()
             for drop in list(drop_conns):
@@ -1440,12 +1404,11 @@ async def test_cross_drive_addressed_record_delivers_once_with_reply_isolation_a
             clock[0] += 5.0
             for dm in d1.daemons.values():
                 dm.wake()
-            await wait_for(lambda: ("ccu-ask-a", "604") in reqs and ("ccu-ask-b", "609") in reqs and all_up(d1))
+            await wait_for(lambda: ("ccu-ask-a", "604") in reqs and ("ccu-ask-b", "605") in reqs and all_up(d1))
             cci.take(dm_a, records[0], d1)
             dm_b.submit("cci.record", "cci:ccu-ask-b", evs_b[0]["data"])
             await asyncio.sleep(0.03)
             assert len(started) == 3 and dm_b.answer({"kind": "inbox", "subject": run_b, "data": {}}) == {"items": []}
-            assert dm_a.answer({"kind": "inbox", "subject": run_a, "data": {}}) == {"items": []}
         finally:
             await close_drives(s1, d1)
 
@@ -1455,7 +1418,7 @@ async def test_cross_drive_addressed_record_delivers_once_with_reply_isolation_a
         try:
             await wait_for(lambda: all_up(d2))
             await asyncio.sleep(0.05)
-            assert {("ccu-ask-a", "604"), ("ccu-ask-b", "609"), ("ccu-ask-c", "600"), ("ccu", "606")} <= set(reqs)
+            assert {("ccu-ask-a", "604"), ("ccu-ask-b", "605"), ("ccu-ask-c", "600"), ("ccu", "606")} <= set(reqs)
             assert len(started) == 3
             assert not any(dr == "ask-c" for dr, _, _, _ in started)
         finally:

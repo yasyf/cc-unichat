@@ -1660,15 +1660,11 @@ HANDLERS["judge:checkback_note"] = lambda s, e: (advise(s, e) if s[e.subject].op
 
 @on("tell")
 def tell(state: State, event: Event) -> Result:
-    run = state[event.subject]
-    lane, drive = state[run.lane], drive_of(state.subjects, event.subject)
+    lane, drive = state[state[event.subject].lane], drive_of(state.subjects, event.subject)
     state = state.put(replace(state[done], wait=None)) if (done := event.data.get("done")) else state
     if event.data.get("operator") or "to" in event.data:
         to = {"to": event.data["to"]} if "to" in event.data else {}
-        task = state.subjects.get(run.about)
-        is_op = isinstance(task, Task) and task.role == "operator" and run.role == "operator"
-        sender = (drive.operator or "operator") if is_op and "to" in event.data else lane.id
-        return state, [mail(drive, event.subject, sender, event.data["text"], **to)]
+        return state, [mail(drive, event.subject, lane.id, event.data["text"], **to)]
     return deliver(state, lane.id, event, wake=False, live=True), []
 
 
