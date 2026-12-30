@@ -376,6 +376,10 @@
       "default": true,
       "type": "str"
     },
+    "check_at": {
+      "default": true,
+      "type": "Mapping[str, float]"
+    },
     "checks": {
       "default": true,
       "type": "Mapping[str, str]"
@@ -503,6 +507,10 @@
     "run": {
       "default": true,
       "type": "str | None"
+    },
+    "runs": {
+      "default": true,
+      "type": "Mapping[str, str]"
     },
     "scope": {
       "default": true,

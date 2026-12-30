@@ -8,7 +8,9 @@ import shlex
 import tomllib
 import types
 from collections.abc import Mapping
+from contextlib import suppress
 from dataclasses import dataclass, field, replace
+from datetime import datetime
 from difflib import SequenceMatcher
 from fnmatch import fnmatchcase
 from pathlib import Path
@@ -59,6 +61,7 @@ OWN = (
 REPOS: dict[str, Repo] = {}
 PR_REPO = r"[A-Za-z0-9][A-Za-z0-9._-]*/(?:\.[A-Za-z0-9_-]|[A-Za-z0-9_-])[A-Za-z0-9._-]*"
 PR_URL = re.compile(rf"https://github\.com/({PR_REPO})/pull/([1-9]\d*)/?")
+RUN_URL = re.compile(rf"https://github\.com/{PR_REPO}/actions/runs/(\d+)/job/\d+")
 PR_ID = re.compile(rf"{PR_REPO}#[1-9]\d*")
 CHANGE_ID = re.compile(rf"{PR_REPO}#[1-9]\d*(?:\.[1-9]\d*)?")
 REPORT_KEYS = ("run", "head", "port_of", "lead", "staging", "stored", "ready", "why", "past_queue", "request_id")
@@ -93,6 +96,8 @@ class Change(Subject):
     read: str | None = None
     comments: tuple[str, ...] = ()
     checks: Mapping[str, str] = field(default_factory=dict)
+    runs: Mapping[str, str] = field(default_factory=dict)
+    check_at: Mapping[str, float] = field(default_factory=dict)
     reviewed: tuple[Mapping[str, str], ...] = ()
     lead: Mapping[str, str] = field(default_factory=dict)
     staging: str = ""
@@ -447,8 +452,10 @@ def binds(change: Change, data: Mapping[str, Any]) -> bool:
 
 def moved(change: Change, head: str, event: Event) -> tuple[Change, list[Effect]]:
     lead = {k: v for k, v in change.lead.items() if k in ("headline", "why")}
-    change = replace(change, head=head, checks={}, files=(), verdict=None, fresh=False, past=None, faithful=None)
-    change = replace(change, lead=lead, tap=None if change.held else change.tap)
+    change = replace(
+        change, head=head, checks={}, runs={}, check_at={}, files=(), verdict=None, fresh=False, past=None
+    )
+    change = replace(change, faithful=None, lead=lead, tap=None if change.held else change.tap)
     return (change, []) if change.approved is None and not change.scope or change.judging else judge(change, event)
 
 
@@ -705,6 +712,18 @@ def delivered(state: State, event: Event) -> Result:
     return state, effects
 
 
+def iso_ts(v: Any) -> float | None:
+    with suppress(TypeError, ValueError):
+        return datetime.fromisoformat(v).timestamp() if v else None
+    return None
+
+
+def stale_check(change: Change, k: str, v: str, ts: float | None) -> bool:
+    if ts is None or not (prev := change.check_at.get(k, 0.0)):
+        return False
+    return ts < prev or ts == prev and change.checks.get(k) in (GREEN | RED) and v not in (GREEN | RED)
+
+
 def heard(state: State, event: Event, change: Change) -> Result:
     data, effects, tell = event.data, [], False
     if data["guid"] in change.heard:
@@ -724,12 +743,23 @@ def heard(state: State, event: Event, change: Change) -> Result:
             review = data["review"]
             change, tell = replace(change, reviewed=(*change.reviewed, review)), review["state"] == "CHANGES_REQUESTED"
         case "check_run" | "status" if data["head"] == change.head:
-            red = data["event"] == "check_run" and set(data["check"].values()) & RED
-            admin = red and setting(change.repo, "admin_merge", False)
-            seen = admin and change.read == change.head and all(change.checks.get(k) == "unrun" for k in data["check"])
-            if not seen:
-                change = replace(change, checks={**change.checks, **data["check"]}, fresh=False)
-                effects = [(read if admin else grade)(change)] if change.read == change.head else []
+            if not (change.branch and data.get("branch") not in (None, change.branch)):
+                rid, ts = data.get("run"), data.get("updated_at")
+                scope = (change.runs.get(rid) or f"#{rid}") if rid else None
+                fresh = {
+                    k: v
+                    for name, v in data["check"].items()
+                    if not stale_check(change, k := f"{scope} / {name}" if scope else name, v, ts)
+                }
+                red = data["event"] == "check_run" and set(fresh.values()) & RED
+                admin = red and setting(change.repo, "admin_merge", False)
+                seen = not fresh or (
+                    admin and change.read == change.head and all(change.checks.get(k) == "unrun" for k in fresh)
+                )
+                if not seen:
+                    chk_at = {**change.check_at, **{k: ts for k in fresh}} if ts is not None else change.check_at
+                    change = replace(change, checks={**change.checks, **fresh}, check_at=chk_at, fresh=False)
+                    effects = [(read if admin else grade)(change)] if change.read == change.head else []
         case "issue_comment":
             change = replace(change, comments=(*change.comments, data["comment"]))
     return advance(state, event, change, effects, tell)
@@ -742,7 +772,15 @@ def apply_read(
     if data["head"] != change.head:
         change, effects = moved(change, data["head"], event)
         change = replace(change, head_seq=event.seq if head_seq is None else head_seq)
-    f = {k: data[k] for k in ("title", "body", "base", "branch")} | {"checks": data["checks"], "read": data["head"]}
+    ca, checks, check_at = data.get("check_at") or {}, {}, {}
+    for k, v in data["checks"].items():
+        ct = ca.get(k)
+        stale = stale_check(change, k, v, ct)
+        checks[k] = change.checks[k] if stale else v
+        if (t := change.check_at[k] if stale else ct) is not None:
+            check_at[k] = t
+    f = {k: data[k] for k in ("title", "body", "base", "branch")}
+    f |= {"checks": checks, "check_at": check_at, "runs": data.get("runs", {}), "read": data["head"]}
     f |= {k: data[k] for k in ("node", "home") if k in data}
     f |= {"status": data["state"], "files": tuple(data["files"]), "comments": tuple(data["comments"]), "fresh": False}
     change = replace(change, **f)
@@ -983,8 +1021,10 @@ def untapped(state: State, event: Event) -> Result:
 PULL = (
     "... on PullRequest { id repository { nameWithOwner } title body state headRefOid baseRefName headRefName"
     " comments(first: 100) { nodes { body } } files(first: 100) { totalCount nodes { path } } commits(last: 1) {"
-    " nodes { commit { statusCheckRollup { contexts(first: 100) { nodes { ... on CheckRun { name conclusion status"
-    " detailsUrl checkSuite { updatedAt branch { name } } } ... on StatusContext { context state } } } } } } } }"
+    " nodes { commit { checkSuites(first: 100) { nodes { branch { name } workflowRun { databaseId"
+    " workflow { name } } } } statusCheckRollup { contexts(first: 100) { nodes { ... on CheckRun { name conclusion"
+    " status completedAt startedAt detailsUrl checkSuite { updatedAt branch { name } workflowRun { databaseId"
+    " workflow { name } } } } ... on StatusContext { context state createdAt } } } } } } } }"
 )
 
 
@@ -1020,9 +1060,15 @@ async def reading(id: str, effect: Effect, state: State) -> tuple[str, str, Mapp
     out = {"asked": effect.data["head"], "head": pr["headRefOid"], "title": pr["title"], "body": pr["body"]}
     out |= {"state": pr["state"].lower(), "base": pr["baseRefName"], "branch": pr["headRefName"], "files": files}
     out |= {"comments": [c["body"] for c in pr["comments"]["nodes"]], "node": pr["id"], "home": home}
-    nodes = (pr["commits"]["nodes"][0]["commit"]["statusCheckRollup"] or {}).get("contexts", {}).get("nodes", [])
-    raw = [c for c in nodes if c.get("checkSuite", {}).get("branch") in (None, {"name": pr["headRefName"]})]
-    zero, checks, admin = set(), {}, setting(change.repo, "admin_merge", False)
+    commit, own = pr["commits"]["nodes"][0]["commit"], (None, {"name": pr["headRefName"]})
+    nodes = (commit.get("statusCheckRollup") or {}).get("contexts", {}).get("nodes", [])
+    raw = [c for c in nodes if (c.get("checkSuite") or {}).get("branch") in own]
+    runs = {
+        str(wr["databaseId"]): wf
+        for s in (commit.get("checkSuites") or {}).get("nodes", [])
+        if (wr := s.get("workflowRun")) and s.get("branch") in own and (wf := (wr.get("workflow") or {}).get("name"))
+    }
+    zero, checks, check_at, admin = set(), {}, {}, setting(change.repo, "admin_merge", False)
     for run in sorted({job[0] for c in raw if (job := unrun(home, c))}) if admin else ():
         try:
             jobs = json.loads(await gh("api", f"repos/{home}/actions/runs/{run}/jobs?per_page=100", "--jq", ".jobs"))
@@ -1030,11 +1076,23 @@ async def reading(id: str, effect: Effect, state: State) -> tuple[str, str, Mapp
             continue
         zero |= {j["id"] for j in jobs if isinstance(j.get("steps"), list) and not j["steps"]}
     for check in raw:
-        name = check.get("name") or check["context"]
+        name, suite = check.get("name") or check["context"], check.get("checkSuite") or {}
+        wr = suite.get("workflowRun") or {}
+        wf = (wr.get("workflow") or {}).get("name")
+        if wf and wr.get("databaseId") is not None:
+            runs[str(wr["databaseId"])] = wf
+        key = f"{wf} / {name}" if wf else name
         at = (check.get("conclusion") or check.get("status") or check["state"]).lower()
         at = "unrun" if (job := unrun(home, check)) and job[1] in zero else at
-        checks[name] = max(rank(at, check.get("checkSuite", {})), checks.get(name, ()))
-    return "change.read", change.id, out | {"checks": {n: r[-1] for n, r in checks.items()}} | extra
+        best = max(rank(at, suite), checks.get(key, ()))
+        if best != checks.get(key, ()):
+            checks[key] = best
+            raw_t = check.get("completedAt") or check.get("startedAt") or best[1] or check.get("createdAt")
+            if (ct := iso_ts(raw_t)) is not None:
+                check_at[key] = ct
+    out |= {"checks": {n: r[-1] for n, r in checks.items()}, "runs": runs}
+    out |= {"check_at": check_at} if check_at else {}
+    return "change.read", change.id, out | extra
 
 
 @executor("change.grade")

@@ -1371,14 +1371,21 @@ def test_a_queued_change_that_turns_red_or_moves_head_is_still_withdrawn(first: 
 
 
 def pulled(
-    query: str, home: str, rollup: list[dict] | None = None, files: tuple[str, ...] = (), node: str = "PR_7"
+    query: str,
+    home: str,
+    rollup: list[dict] | None = None,
+    files: tuple[str, ...] = (),
+    node: str = "PR_7",
+    suites: list[dict] | None = None,
 ) -> str:
     """The GraphQL answer for one pull request, as the change read asks for it."""
     pr = {"id": node, "repository": {"nameWithOwner": home}, "title": "t", "body": "", "state": "OPEN"}
     pr |= {"headRefOid": H1, "baseRefName": "main", "headRefName": "fix", "comments": {"nodes": []}}
     pr |= {"files": {"totalCount": len(files), "nodes": [{"path": f} for f in files]}}
-    checks = {"statusCheckRollup": {"contexts": {"nodes": rollup}} if rollup else None}
-    pr |= {"commits": {"nodes": [{"commit": checks}]}}
+    commit: dict[str, object] = {"statusCheckRollup": {"contexts": {"nodes": rollup}} if rollup else None}
+    if suites is not None:
+        commit["checkSuites"] = {"nodes": suites}
+    pr |= {"commits": {"nodes": [{"commit": commit}]}}
     return json.dumps({"data": {"pr": pr} if "node(id:" in query else {"r": {"pr": pr}}})
 
 
@@ -1391,7 +1398,12 @@ def free_repo_profile(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setitem(PROFILES, "repos", {f"{FREE.split('/')[0]}/*": {"approval": False, "admin_merge": True}})
 
 
-def rollup_gh(monkeypatch: pytest.MonkeyPatch, rollup: list[dict], jobs: dict[str, object]) -> list[tuple[str, ...]]:
+def rollup_gh(
+    monkeypatch: pytest.MonkeyPatch,
+    rollup: list[dict],
+    jobs: dict[str, object],
+    suites: list[dict] | None = None,
+) -> list[tuple[str, ...]]:
     calls: list[tuple[str, ...]] = []
 
     async def fake_gh(*argv: str) -> str:
@@ -1401,7 +1413,7 @@ def rollup_gh(monkeypatch: pytest.MonkeyPatch, rollup: list[dict], jobs: dict[st
                 repo = {"auto": False, "squash": True, "rebase": False, "merge": False}
                 node = {"mergeable": "MERGEABLE", "mergeStateStatus": "BLOCKED", "repository": repo}
                 return json.dumps({"data": {"node": node}})
-            return pulled(argv[-1], "yasyf/cc-unichat", rollup=rollup, files=("cc_unichat/changes.py",))
+            return pulled(argv[-1], "yasyf/cc-unichat", rollup=rollup, files=("cc_unichat/changes.py",), suites=suites)
         if argv[0] == "api" and "/jobs" in argv[1]:
             run = argv[1].split("/runs/")[1].split("/")[0]
             if isinstance(found := jobs[run], Exception):
@@ -3166,3 +3178,211 @@ async def test_a_refused_landing_is_not_left_queued_and_says_why(monkeypatch: py
     queued = (change.queued, after[0].get("queued"), after[1].get("queued"))
     if any(q is not None for q in queued) or H1 not in text or error not in text:
         raise RefusedLandingQueued(f"queued={change.queued!r} exposed={exposed!r}")
+
+
+def scoped_check(
+    name: str,
+    wf: str,
+    conclusion: str | None,
+    run_id: int,
+    job_id: int,
+    updated: str,
+    *,
+    branch: str = "fix",
+    started: str | None = None,
+    completed: str | None = None,
+) -> dict:
+    wr = {"databaseId": run_id, "workflow": {"name": wf}}
+    node = {
+        "name": name,
+        "conclusion": conclusion,
+        "status": "COMPLETED" if conclusion else "IN_PROGRESS",
+        "detailsUrl": f"{ACTIONS}/{run_id}/job/{job_id}",
+        "checkSuite": {"updatedAt": updated, "branch": {"name": branch}, "workflowRun": wr},
+    }
+    if started:
+        node["startedAt"] = started
+    if completed:
+        node["completedAt"] = completed
+    return node
+
+
+def check_hook(
+    name: str,
+    status: str,
+    conclusion: str | None,
+    *,
+    run_id: int | None = None,
+    branch: str = "fix",
+    started_at: str | None = None,
+    completed_at: str | None = None,
+) -> dict:
+    cr: dict[str, object] = {
+        "name": name,
+        "status": status,
+        "conclusion": conclusion,
+        "head_sha": H1,
+        "check_suite": {"head_branch": branch},
+        "pull_requests": [{"number": 201}],
+    }
+    if run_id is not None:
+        cr["details_url"] = f"{ACTIONS}/{run_id}/job/{run_id}1"
+    if started_at:
+        cr["started_at"] = started_at
+    if completed_at:
+        cr["completed_at"] = completed_at
+    found = webhook.facts("check_run", {"check_run": cr})
+    assert found is not None
+    return {"event": "check_run", **found}
+
+
+async def regrade(story: Story, pr: str = FREE) -> list[Effect]:
+    out = await changes.grading("g", Effect("change.grade", {"change": pr, "head": H1}), story.state)
+    return story(*out[:2], **out[2])
+
+
+@pytest.mark.anyio
+async def test_same_name_jobs_across_workflows_and_same_id_rerun(monkeypatch: pytest.MonkeyPatch) -> None:
+    t1, t2 = "2026-12-30T03:23:00Z", "2026-12-30T03:24:00Z"
+    # GraphQL: two workflows with `test` in both updatedAt orders always grade red.
+    for mac_ts, ci_ts in ((t2, t1), (t1, t2)):
+        rollup = [
+            scoped_check("test", "macOS", "SKIPPED", 10, 1, mac_ts, completed=mac_ts),
+            scoped_check("test", "CI", "FAILURE", 20, 2, ci_ts, completed=ci_ts),
+        ]
+        rollup_gh(monkeypatch, rollup, {"20": [{"id": 2, "steps": [{"n": 1}]}]})
+        story = free_story()
+        story("change.reported", FREE, run="run-4", head=H1)
+        await read_and_grade(story)
+        assert story.state[FREE].checks == {"macOS / test": "skipped", "CI / test": "failure"}
+        assert story.state[FREE].verdict == "red"
+
+    # Webhooks: both arrival orders (macOS skipped vs CI failed) grade red even before CI jobs were read.
+    suites = [
+        {"branch": {"name": "fix"}, "workflowRun": {"databaseId": 10, "workflow": {"name": "macOS"}}},
+        {"branch": {"name": "fix"}, "workflowRun": {"databaseId": 20, "workflow": {"name": "CI"}}},
+    ]
+    mac = check_hook("test", "completed", "skipped", run_id=10, completed_at=t2)
+    ci_fail = check_hook("test", "completed", "failure", run_id=20, completed_at=t1)
+    for seeded, order in ((suites, (mac, ci_fail)), (suites, (ci_fail, mac)), (None, (ci_fail, mac))):
+        rollup_gh(monkeypatch, [], {}, suites=seeded)
+        story = free_story()
+        story("change.reported", FREE, run="run-4", head=H1)
+        await read_and_grade(story)
+        for i, ev in enumerate(order, 1):
+            story("github", "yasyf/cc-unichat", guid=f"c{i}", **ev)
+        await regrade(story)
+        assert story.state[FREE].verdict == "red"
+        if seeded:
+            assert story.state[FREE].checks == {"macOS / test": "skipped", "CI / test": "failure"}
+        else:
+            assert story.state[FREE].checks == {"#20 / test": "failure", "#10 / test": "skipped"}
+
+    # Real same-id rerun (run 20, newer attempt) reopens then grades green; foreign branch ignored.
+    rollup_gh(monkeypatch, [], {}, suites=suites)
+    story = free_story()
+    story("change.reported", FREE, run="run-4", head=H1)
+    await read_and_grade(story)
+    story("github", "yasyf/cc-unichat", guid="m1", **mac)
+    story("github", "yasyf/cc-unichat", guid="f1", **ci_fail)
+    await regrade(story)
+    assert story.state[FREE].verdict == "red"
+    other = check_hook("test", "completed", "failure", run_id=99, branch="other", completed_at="2026-12-30T03:27:00Z")
+    assert story("github", "yasyf/cc-unichat", guid="other", **other) == []
+    t3, t4 = "2026-12-30T03:25:00Z", "2026-12-30T03:26:00Z"
+    story("github", "yasyf/cc-unichat", guid="r1", **check_hook("test", "in_progress", None, run_id=20, started_at=t3))
+    await regrade(story)
+    assert story.state[FREE].verdict == "pending"
+    story(
+        "github",
+        "yasyf/cc-unichat",
+        guid="r2",
+        **check_hook("test", "completed", "success", run_id=20, completed_at=t4),
+    )
+    await regrade(story)
+    assert story.state[FREE].checks == {"macOS / test": "skipped", "CI / test": "success"}
+    assert story.state[FREE].verdict == "green"
+
+    # GraphQL same-workflow rerun from failure to success and unrun handling stay green.
+    rollup = [
+        scoped_check("test", "CI", "FAILURE", 20, 2, t1, completed=t1),
+        scoped_check("test", "CI", "SUCCESS", 20, 3, t4, completed=t4),
+        scoped_check("lint", "Unrun", "FAILURE", 30, 301, t2, completed=t2),
+    ]
+    rollup_gh(monkeypatch, rollup, {"20": [{"id": 2, "steps": [{"n": 1}]}], "30": [{"id": 301, "steps": []}]})
+    await read_and_grade(story)
+    assert story.state[FREE].checks == {"CI / test": "success", "Unrun / lint": "unrun"}
+    assert story.state[FREE].verdict == "green"
+
+
+@pytest.mark.anyio
+async def test_reversed_check_deliveries_and_stale_reads_do_not_regress_finished_checks(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    t0, t1, t2 = "2026-12-30T03:45:58Z", "2026-12-30T03:46:00Z", "2026-12-30T03:47:00Z"
+    suites = [{"branch": {"name": "fix"}, "workflowRun": {"databaseId": 20, "workflow": {"name": "CI"}}}]
+    rollup_gh(monkeypatch, [], {}, suites=suites)
+    story = free_story()
+    story("change.reported", FREE, run="run-4", head=H1)
+    await read_and_grade(story)
+
+    # Observed yasyf/cc-ui sequence: finished delivery arrives before in_progress (older and tied).
+    sock_done = check_hook("Socket Security: Project Report", "completed", "success", completed_at=t1)
+    ci_done = check_hook("test", "completed", "success", run_id=20, completed_at=t1)
+    story("github", "yasyf/cc-unichat", guid="s1", **sock_done)
+    story("github", "yasyf/cc-unichat", guid="c1", **ci_done)
+    await regrade(story)
+    assert story.state[FREE].verdict == "green"
+
+    for i, ev in enumerate(
+        (
+            check_hook("Socket Security: Project Report", "in_progress", None, started_at=t0),
+            check_hook("Socket Security: Project Report", "in_progress", None, started_at=t1),
+            check_hook("test", "in_progress", None, run_id=20, started_at=t0),
+            check_hook("test", "in_progress", None, run_id=20, started_at=t1),
+        ),
+        1,
+    ):
+        assert story("github", "yasyf/cc-unichat", guid=f"late{i}", **ev) == []
+    assert story.state[FREE].checks == {"Socket Security: Project Report": "success", "CI / test": "success"}
+
+    # Stale read carrying older in_progress snapshots keeps both checks finished.
+    stale_rollup = [
+        {"name": "Socket Security: Project Report", "conclusion": None, "status": "IN_PROGRESS", "startedAt": t0},
+        scoped_check("test", "CI", None, 20, 2, t0, started=t0),
+    ]
+    rollup_gh(monkeypatch, stale_rollup, {}, suites=suites)
+    await read_and_grade(story)
+    assert story.state[FREE].checks == {"Socket Security: Project Report": "success", "CI / test": "success"}
+    assert story.state[FREE].verdict == "green"
+
+    # Real same-id rerun with a newer timestamp reopens the scoped check.
+    rerun = check_hook("test", "in_progress", None, run_id=20, started_at=t2)
+    effects = story("github", "yasyf/cc-unichat", guid="r1", **rerun)
+    assert Effect("change.grade", {"change": FREE, "head": H1}) in effects
+    await regrade(story)
+    assert story.state[FREE].checks["CI / test"] == "in_progress" and story.state[FREE].verdict == "pending"
+
+
+@pytest.mark.anyio
+async def test_filtered_repo_gate_ignores_unrequired_scoped_actions_checks(monkeypatch: pytest.MonkeyPatch) -> None:
+    class FilteredRepo(Repo):
+        def gate(self, change: Change) -> str:
+            req = {k: v for k, v in change.checks.items() if k in self.config["required"]}
+            return super().gate(replace(change, checks=req))
+
+    plug = FilteredRepo("yasyf/cc-unichat", {"required": ["buildkite/test"]})
+    monkeypatch.setitem(changes.REPOS, "yasyf/cc-unichat", plug)
+    rollup = [
+        {"context": "buildkite/test", "state": "SUCCESS", "createdAt": "2026-12-30T03:25:00Z"},
+        scoped_check("test", "CI", None, 20, 2, "2026-12-30T03:25:00Z", started="2026-12-30T03:25:00Z"),
+        scoped_check("check", "PR Events", "FAILURE", 30, 3, "2026-12-30T03:25:00Z", completed="2026-12-30T03:25:00Z"),
+    ]
+    rollup_gh(monkeypatch, rollup, {"30": [{"id": 3, "steps": [{"n": 1}]}]})
+    story = free_story()
+    story("change.reported", FREE, run="run-4", head=H1)
+    await read_and_grade(story)
+    assert story.state[FREE].checks["buildkite/test"] == "success"
+    assert story.state[FREE].checks["CI / test"] == "in_progress"
+    assert story.state[FREE].checks["PR Events / check"] == "failure"
+    assert story.state[FREE].verdict == "green"
