@@ -564,7 +564,7 @@ async def _run_real_daemon_kill_and_restart(
 
         check_log = DriveLog(home / "log.db")
         try:
-            events = check_log.events("lane-a")
+            events = check_log.of("lane-a").events()
             ended_outcomes = [e.data.get("outcome") for e in events if e.kind == "run.ended"]
             assert "lost" not in ended_outcomes
             ds_seqs = [e.seq for e in events if e.kind == "daemon.started"]

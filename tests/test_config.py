@@ -1161,7 +1161,7 @@ async def _serve_events(
     store = DriveLog(tmp_path / db_name)
     state, at = State(), 1797030000.0
     for kind, subject, data in events:
-        state, _ = store.append("ask-1", state, at, kind, subject, data)
+        state, _ = store.of("ask-1").append(state, at, kind, subject, data)
     drives = Drives(store, {})
     channel = web.Web(drives)
     return (await channel.listen(0))[0], channel, store

@@ -205,7 +205,7 @@ async def test_slack_reply_once_two_drives_taps_queued_while_down_and_redelivere
         st = replace(State().put(*subs), seq=10)
         store.db.execute("begin immediate")
         with store.db:
-            store.persist(dr_id, State(), st, {}, full=True)
+            store.of(dr_id).persist(State(), st, {}, full=True)
 
     store0 = log.DriveLog(db_path)
     seed_drive(store0, "ask-a", "lane-a", "Ca", "acme/a", H1, H2)
@@ -392,7 +392,7 @@ async def test_schedule_missed_overdue_undo_and_publish_lease_fire_once_in_order
     )
     store0.db.execute("begin immediate")
     with store0.db:
-        store0.persist("ask-1", State(), st0, {}, full=True)
+        store0.of("ask-1").persist(State(), st0, {}, full=True)
     store0.db.close()
 
     published_posts: list[str] = []
@@ -506,7 +506,7 @@ async def test_github_context_bad_merged_config_keeps_old_one_operator_mail_acro
     )
     store0.db.execute("begin immediate")
     with store0.db:
-        store0.persist("ask-cfg", State(), st0, {}, full=True)
+        store0.of("ask-cfg").persist(State(), st0, {}, full=True)
     store0.db.close()
 
     (source / ".claude/unichat/config.toml").write_text('[budget]\nzone = "Not/A_Real_Zone"\n')
@@ -630,8 +630,8 @@ async def test_command_stop_lane_real_socket_refuses_unrelated_preserves_card_an
     )
     store.db.execute("begin immediate")
     with store.db:
-        store.persist("ask-a", State(), st_a, {}, full=True)
-        store.persist("ask-b", State(), st_b, {}, full=True)
+        store.of("ask-a").persist(State(), st_a, {}, full=True)
+        store.of("ask-b").persist(State(), st_b, {}, full=True)
 
     execs = dict.fromkeys(effects.EXECUTORS, _noop)
     dr = Drives(store, execs, now=lambda: now)
@@ -741,7 +741,7 @@ async def test_command_change_hold_beats_ready_staging_stored_persist_across_reo
     )
     store0.db.execute("begin immediate")
     with store0.db:
-        store0.persist("ask-1", State(), st0, {}, full=True)
+        store0.of("ask-1").persist(State(), st0, {}, full=True)
 
     enqueued: list[tuple[str, str]] = []
 

@@ -218,34 +218,23 @@ async def test_transcript_http_and_unix_socket_auth_and_drive_isolation(
         da.submit("run.alive", run_a, {"progress": "building alpha"})
 
         tok = {"X-CCU-Token": channel.token}
-        # Authorization checks: unauthenticated, bad token, and non-owner tailnet peer are all 403.
-        assert (await http_get(lport, f"/api/run/{run_a}/transcript?drive=drive-a&after=0"))[0] == 403
-        assert (await http_get(lport, f"/api/run/{run_a}/transcript?drive=drive-a&after=0", {"X-CCU-Token": "wrong"}))[0] == 403
+        # HTTP /api/run/.../transcript route is retired (404), while non-owner tailnet peer stays 403.
         assert (await http_get(tport, f"/api/run/{run_a}/transcript?drive=drive-a&after=0", tok))[0] == 403
         peer_login[0] = "owner@example.test"
-        code_tn, body_tn = await http_get(tport, f"/api/run/{coord_a}/transcript?drive=drive-a&after=0", tok)
-        assert code_tn == 200 and json.loads(body_tn)["entries"][0]["text"] == f"reply from {coord_a} …"
-
-        # Validation and drive isolation.
-        assert (await http_get(lport, f"/api/run/{run_a}/transcript?after=0", tok))[0] == 400
-        assert (await http_get(lport, f"/api/run/{run_a}/transcript?drive=missing&after=0", tok))[0] == 404
-        assert (await http_get(lport, f"/api/run/{run_a}/transcript?drive=drive-a&after=-1", tok))[0] == 400
-        assert (await http_get(lport, f"/api/run/{run_a}/transcript?drive=drive-a&after=abc", tok))[0] == 400
-        assert (await http_get(lport, f"/api/run/{run_b}/transcript?drive=drive-a&after=0", tok))[0] == 404
-
-        code_ok, body_ok = await http_get(lport, f"/api/run/{run_a}/transcript?drive=drive-a&after=0", tok)
-        assert code_ok == 200
-        http_payload = json.loads(body_ok)
-        assert http_payload["entries"][0]["role"] == "assistant"
-        assert http_payload["entries"][0]["text"] == f"reply from {run_a} …"
-        assert f"HIDDEN_{run_a}" not in body_ok.decode()
+        assert (await http_get(lport, f"/api/run/{run_a}/transcript?drive=drive-a&after=0", tok))[0] == 404
+        assert (await http_get(tport, f"/api/run/{coord_a}/transcript?drive=drive-a&after=0", tok))[0] == 404
 
         # Remote /ccu worker path refuses both transcript and workers.
         assert "refused" in await drives.respond({"drive": "drive-a", "kind": "transcript", "subject": run_a, "after": 0}, local=False)
         assert "refused" in await drives.respond({"drive": "drive-a", "kind": "workers", "subject": ""}, local=False)
 
-        # Normal local Unix socket serves scoped transcript and open workers list with strict drive isolation.
-        assert await unix_rpc(sock, {"drive": "drive-a", "kind": "transcript", "subject": run_a, "after": 0}) == http_payload
+        # Normal local Unix socket serves scoped transcript and open workers list with strict drive isolation and redaction.
+        tx_a = await unix_rpc(sock, {"drive": "drive-a", "kind": "transcript", "subject": run_a, "after": 0})
+        assert tx_a["entries"][0]["role"] == "assistant"
+        assert tx_a["entries"][0]["text"] == f"reply from {run_a} …"
+        assert f"HIDDEN_{run_a}" not in json.dumps(tx_a)
+        tx_coord = await unix_rpc(sock, {"drive": "drive-a", "kind": "transcript", "subject": coord_a, "after": 0})
+        assert tx_coord["entries"][0]["text"] == f"reply from {coord_a} …"
         tx_b = await unix_rpc(sock, {"drive": "drive-b", "kind": "transcript", "subject": run_b, "after": 0})
         assert tx_b["entries"][0]["text"] == f"reply from {run_b} …"
         assert await unix_rpc(sock, {"drive": "drive-a", "kind": "transcript", "subject": run_b, "after": 0}) == {"unknown": run_b}
@@ -707,23 +696,22 @@ async def test_held_transcript_via_independent_dashboard_reader_and_bounds(
         assert got["ended"] is False and [e["text"] for e in got["entries"]] == ["from reader"]
         cur = got["next"]
 
-        # 2. Shared MAX_HELD_TRANSCRIPTS cap across terminal and browser, plus browser disconnect cleanup.
+        # 2. Shared MAX_HELD_TRANSCRIPTS cap across concurrent socket followers, plus disconnect cleanup.
         _, w_sock = await asyncio.open_unix_connection(str(sock))
         w_sock.write(json.dumps({"drive": "drive-a", "kind": "transcript", "subject": run_a, "after": cur, "wait": True}).encode() + b"\n")
         await w_sock.drain()
-        _, w_http = await asyncio.open_connection("127.0.0.1", http_port)
-        w_http.write(f"GET /api/run/{run_a}/transcript?drive=drive-a&after={cur}&wait=1 HTTP/1.1\r\nHost: 127.0.0.1:{http_port}\r\nX-CCU-Token: {channel.token}\r\n\r\n".encode())
-        await w_http.drain()
+        _, w_sock2 = await asyncio.open_unix_connection(str(sock))
+        w_sock2.write(json.dumps({"drive": "drive-a", "kind": "transcript", "subject": run_a, "after": cur, "wait": True}).encode() + b"\n")
+        await w_sock2.drain()
         for _ in range(100):
             if channel._held_tx == 2:
                 break
             await asyncio.sleep(0.01)
         assert channel._held_tx == 2
         assert "refused" in await unix_rpc(sock, {"drive": "drive-a", "kind": "transcript", "subject": run_a, "after": cur, "wait": True})
-        assert (await http_get(http_port, f"/api/run/{run_a}/transcript?drive=drive-a&after={cur}&wait=1", {"X-CCU-Token": channel.token}))[0] == 429
         w_sock.close()
-        w_http.close()
-        await asyncio.gather(w_sock.wait_closed(), w_http.wait_closed())
+        w_sock2.close()
+        await asyncio.gather(w_sock.wait_closed(), w_sock2.wait_closed())
         for _ in range(100):
             if active_watches == 0 and channel._held_tx == 0 and not channel._tx_waiters:
                 break
@@ -738,11 +726,11 @@ async def test_held_transcript_via_independent_dashboard_reader_and_bounds(
         )
         assert timed == {"entries": [], "next": cur, "ended": False} and active_watches == 0
 
-        # 4. HTTP held follow wakes on run.ended and runs on ccu-web-reader; no-reader refuses held wait.
+        # 4. Held socket follow wakes on run.ended and runs on ccu-web-reader; no-reader refuses held wait.
         monkeypatch.setattr(web, "HOLD_WAIT", 2.0)
         watch_threads.clear()
-        http_waiter = asyncio.create_task(
-            http_get(http_port, f"/api/run/{run_a}/transcript?drive=drive-a&after={cur}&wait=1", {"X-CCU-Token": channel.token})
+        sock_waiter = asyncio.create_task(
+            unix_rpc(sock, {"drive": "drive-a", "kind": "transcript", "subject": run_a, "after": cur, "wait": True})
         )
         for _ in range(50):
             if watch_threads:
@@ -750,8 +738,8 @@ async def test_held_transcript_via_independent_dashboard_reader_and_bounds(
             await asyncio.sleep(0.01)
         assert watch_threads and all(t is not writer_thread and t.name == "ccu-web-reader" for t in watch_threads)
         da.submit("run.ended", run_a, {"outcome": "ok"})
-        code_h, body_h = await asyncio.wait_for(http_waiter, timeout=2.0)
-        assert code_h == 200 and json.loads(body_h) == {"entries": [], "next": cur, "ended": True}
+        got_end = await asyncio.wait_for(sock_waiter, timeout=2.0)
+        assert got_end == {"entries": [], "next": cur, "ended": True}
         assert active_watches == 0 and not channel._tx_waiters
         drives.reader = None
         assert "refused" in await unix_rpc(sock, {"drive": "drive-a", "kind": "transcript", "subject": run_a, "after": cur, "wait": True})
@@ -821,7 +809,7 @@ async def test_idle_follow_turn_reads_stay_constant_at_one_vs_hundred(
                 before = da.state
                 after = before.put(*extra)
                 with store._tx():
-                    store.persist("drive-a", before, after, {}, full=True)
+                    store.of("drive-a").persist(before, after, {}, full=True)
                 da.state = after
             run_w = next(r.id for r in da.state.live(Run) if r.role == "builder")
             t1_cur = (await drives.respond({"drive": "drive-a", "kind": "transcript", "subject": t1, "after": 0}))["next"]

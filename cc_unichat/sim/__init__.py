@@ -222,5 +222,5 @@ def scoped_store(src: Path, dest: Path) -> DriveLog:
                 ]
                 d_def = state.defects if dr == default else MappingProxyType({})
                 st_d = sync_lanes(State(), replace(State().put(*subs, *extra), seq=state.seq, defects=d_def))
-                store.persist(dr, State(), st_d, {}, full=True)
+                store.of(dr).persist(State(), st_d, {}, full=True)
     return store

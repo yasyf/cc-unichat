@@ -504,9 +504,11 @@ def check_web(name: str, res: tuple[int, bytes, str], ids: Mapping[str, str]) ->
         got = json.loads(lines[0])
         if not isinstance(got, dict) or "error" in got:
             raise RuntimeError(f"stream error payload: {lines[0][:120]!r}")
+        notify_ok = isinstance(got.get("seq"), int) and isinstance(got.get("changed"), bool)
         view = got.get("view")
-        if not isinstance(view, dict) or view.get("id") != ids["drive"] or not got.get("history"):
-            raise RuntimeError(f"invalid stream view for {ids['drive']}: {lines[0][:120]!r}")
+        legacy_ok = isinstance(view, dict) and view.get("id") == ids["drive"] and bool(got.get("history"))
+        if not (notify_ok or legacy_ok):
+            raise RuntimeError(f"invalid stream frame for {ids['drive']}: {lines[0][:120]!r}")
         return
     got = json.loads(body)
     if not isinstance(got, dict):

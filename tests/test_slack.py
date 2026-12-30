@@ -2572,7 +2572,7 @@ async def test_seven_cross_drive_answers_refresh_nine_posts_once_across_restart(
     store.db.execute("begin immediate")
     with store.db:
         for aid, subs in by_drive.items():
-            store.persist(aid, State(), replace(State().put(*subs), seq=20), {}, full=True)
+            store.of(aid).persist(State(), replace(State().put(*subs), seq=20), {}, full=True)
 
     async def do_publish(_id: str, effect: Effect, state: State) -> tuple[str, str, dict[str, Any]]:
         return await channel.publish(state[effect.data["post"]], state, effect.data.get("force", False))
@@ -2618,11 +2618,11 @@ async def test_seven_cross_drive_answers_refresh_nine_posts_once_across_restart(
         answers = {f"dec-{i}": ("Ship today" if i % 2 else "Wait for Friday") for i in range(1, 8)}
         for did, ans in answers.items():
             drives1.daemons[dec_owners[did]].submit("decision.answered", did, {"answer": ans})
-        queued_c = store.queued("ask-c")
+        queued_c = store.of("ask-c").queued()
         assert {(k, s, tuple(d.items())) for _, k, s, d in queued_c} == {
             ("ref.changed", did, (("moved", True),)) for did in ("dec-5", "dec-6", "dec-7")
         }
-        assert store.queued("ask-d") == [] and store.pending("ask-d") == []
+        assert store.of("ask-d").queued() == [] and store.of("ask-d").pending() == []
     finally:
         await close_drives(drives1, store)
 
@@ -2648,9 +2648,9 @@ async def test_seven_cross_drive_answers_refresh_nine_posts_once_across_restart(
         for pid in (*unrel_ids, "post-folded-b"):
             assert legacy_state[pid].ref not in by_url
         assert len(edits) == 16
-        assert store2.events("ask-d") == []
+        assert store2.of("ask-d").events() == []
         for aid in dec_lanes:
-            assert store2.queued(aid) == [] and store2.pending(aid) == []
+            assert store2.of(aid).queued() == [] and store2.of(aid).pending() == []
         assert not any(did in drives2.daemons["ask-b"].state.subjects for did in ("dec-1", "dec-2", "dec-3", "dec-4"))
         assert not any(did in drives2.daemons["ask-c"].state.subjects for did in ("dec-5", "dec-6", "dec-7"))
     finally:

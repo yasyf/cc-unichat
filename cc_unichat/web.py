@@ -349,39 +349,6 @@ def moment(
     return {"seq": event.seq, "at": event.at, "kind": kind, "subject": subject} | extra | said
 
 
-LIST_MAPS = frozenset(("decisions", "approvals", "running", "work", "past_decisions"))
-DICT_MAPS = frozenset(("approval_delivery",))
-
-
-def keyed(key: str, value: Any) -> dict[str, Any] | None:
-    if key in LIST_MAPS:
-        return {r["id"]: r for r in value}
-    return dict(value) if key in DICT_MAPS and isinstance(value, Mapping) else None
-
-
-def fingerprints(view: Mapping[str, Any]) -> dict[str, Any]:
-    return {
-        k: {sk: digest(sv) for sk, sv in items.items()} if (items := keyed(k, v)) is not None else digest(v)
-        for k, v in view.items()
-        if k not in ("position", "history", "history_more", "server_now")
-    }
-
-
-def diff_view(prev: Mapping[str, Any], curr: Mapping[str, Any], view: Mapping[str, Any]) -> dict[str, Any]:
-    out: dict[str, Any] = {}
-    for k, d in curr.items():
-        if prev.get(k) == d:
-            continue
-        if (items := keyed(k, view[k])) is not None:
-            old = prev.get(k, {})
-            out[k] = {sk: items[sk] for sk, sd in d.items() if old.get(sk) != sd} | {
-                sk: None for sk in old if sk not in d
-            }
-        else:
-            out[k] = view[k]
-    return out
-
-
 def _walk_refs(ro: Log, subs: dict[str, Subject], *, depth: int = 8, seen: set[str] | None = None) -> None:
     seen, fresh = set() if seen is None else seen, list[Subject]()
     for _ in range(depth):
@@ -1565,8 +1532,6 @@ class Web:
         self._db_path = daemon.store.path
         self.token = webhook.secret(self._db_path.parent, "web-token").decode()
         self.streams: dict[asyncio.Event, dict[str, Any]] = {}
-        self.digests: dict[asyncio.Event, list[dict[str, Any]]] = {}
-        self.notify_streams: set[asyncio.Event] = set()
         self.timer: asyncio.TimerHandle | None = None
         self._writer_loop: asyncio.AbstractEventLoop | None = None
         self._loop: asyncio.AbstractEventLoop | None = None
@@ -1578,6 +1543,10 @@ class Web:
         self._held_tx = 0
         daemon.reader = self
         daemon.watchers.append(lambda dr, b, a, e: self.changed(b, a, e, dr))
+
+    @property
+    def notify_streams(self) -> set[asyncio.Event]:
+        return set(self.streams)
 
     def _is_inert(self, drive: str) -> bool:
         with self._ro_drives() as ro_store:
@@ -1627,24 +1596,11 @@ class Web:
         return await asyncio.wrap_future(asyncio.run_coroutine_threadsafe(coro, self._writer_loop))
 
     def heard(self, action: str, value: str, head: str | None = None, daemon: Daemon | None = None) -> Outcome | None:
-        """Turn a tap, key, answer or question on the dashboard into the event Slack would produce for it."""
+        """Turn an undo on the dashboard into the event Slack would produce for it."""
         assert daemon is not None
         verb, _, rest = action.partition(":")
-        match verb, daemon.state.subjects.get(rest):
-            case "answer", Decision(id=id):
-                return "decision.answered", id, {"answer": value, "source": "web", "head": head}
-            case "undo", Decision(id=id):
-                return "decision.undone", id, {"source": "web"}
-            case "key", Decision() as decision:
-                return pressed(decision, value, head)
-            case "review", Change(id=id, head=head):
-                text = "Opened this change on the dashboard to review it"
-                return "owner.said", f"{WEB}review/{id}@{head}", {"text": text, "about": id}
-            case "stop", Task(id=id):
-                return "task.stopped", id, {"why": value, "source": "web"}
-            case "ask", _:
-                id, _, about = rest.partition(":")
-                return "owner.said", f"{WEB}{id}", {"text": value} | ({"about": about} if about else {})
+        if verb == "undo" and isinstance(daemon.state.subjects.get(rest), Decision):
+            return "decision.undone", rest, {"source": "web"}
         raise WebError(f"not a control the dashboard draws: {action}")
 
     def _record(self, said: list[dict[str, Any]], drive: str, seq_n: int = 0, notify_dirty: bool = True) -> None:
@@ -1654,12 +1610,9 @@ class Web:
                 continue
             if said:
                 p["moments"] = [*p.get("moments", []), *said][-PAGE:]
-            if woke in self.notify_streams:
-                if (notify_dirty or said) and seq_n > p.get("sent_seq", 0):
-                    p["dirty"] = True
-                    p["seq"] = max(p.get("seq", 0), seq_n)
-                    any_wake = True
-            else:
+            if (notify_dirty or said) and seq_n > p.get("sent_seq", 0):
+                p["dirty"] = True
+                p["seq"] = max(p.get("seq", 0), seq_n)
                 any_wake = True
         if any_wake and self.streams and self.timer is None:
             self.timer = asyncio.get_running_loop().call_later(COALESCE, self.flush)
@@ -1812,36 +1765,18 @@ class Web:
             self.timer = None
         if not self.streams:
             return
-        now = self.daemon.now()
-        full_drives = {self.drives[w] for w in self.streams if w not in self.notify_streams}
-        views: dict[str, tuple[dict[str, Any], dict[str, Any], int]] = {}
-        if full_drives:
-            with self._ro_drives() as ro_store:
-                for d in full_drives:
-                    v = _load_drive_detail(ro_store.of(d), d, now, inert=ro_store.inert(d), include_history=False)
-                    views[d] = (v, fingerprints(v), v["position"])
         for woke, p in self.streams.items():
-            if woke in self.notify_streams:
-                said = p.get("moments", [])
-                if not p.get("dirty") and not said:
-                    continue
-                seq_out = p.get("seq", p.get("sent_seq", 0))
-                if seq_out <= p.get("sent_seq", 0) and not said:
-                    p["dirty"] = False
-                    continue
-                p["dirty"] = False
-                p["sent_seq"] = max(p.get("sent_seq", 0), seq_out)
-                p["seq"] = seq_out
-                p["moments"] = said
-                woke.set()
-                continue
-            sent, (view, shown, seq_n) = self.digests[woke], views[self.drives[woke]]
             said = p.get("moments", [])
-            if shown == sent[1] and not said:
+            if not p.get("dirty") and not said:
                 continue
-            delta = diff_view(sent[0], shown, view)
-            p |= {"seq": seq_n, "view": delta, "moments": said}
-            sent[1] = shown
+            seq_out = p.get("seq", p.get("sent_seq", 0))
+            if seq_out <= p.get("sent_seq", 0) and not said:
+                p["dirty"] = False
+                continue
+            p["dirty"] = False
+            p["sent_seq"] = max(p.get("sent_seq", 0), seq_out)
+            p["seq"] = seq_out
+            p["moments"] = said
             woke.set()
 
     def page(self, after: int = 0, before: int | None = None, *, drive: str) -> dict[str, Any]:
@@ -2229,59 +2164,19 @@ class Web:
             worker = method == "POST" and path in ("/ccu", "/box")
             qs, signed = parse_qs(query, keep_blank_values=True), secrets.compare_digest(headers.get("x-ccu-token", ""), self.token)
             qdrive, same = qs.get("drive", [None])[0], bool(host := headers.get("host")) and headers.get("origin", "").partition("://")[2] == host
-            is_tx = path.startswith("/api/run/") and path.endswith("/transcript")
             is_steps = path.startswith("/api/run/") and path.endswith("/steps")
             is_app_post = method == "POST" and self._is_approval_path(path)
             who = None if local or worker or not self.owner else await self._whois(writer)
             denied = not local and not worker and not (isinstance(p := (who or {}).get("UserProfile"), Mapping) and p.get("LoginName") == self.owner)
             ready = all(d.ready for d in self.daemon.daemons.values())
-            _, err = self._dm(qdrive, read_only=True) if not denied and method == "GET" and (path in ("/stream", "/history") or is_steps or is_tx) else (None, b"")
-            if denied or (not ready and (path in ("/stream", "/history", "/act", "/api/answers", "/ccu") or is_steps or is_tx or is_app_post)):
+            _, err = self._dm(qdrive, read_only=True) if not denied and method == "GET" and (path in ("/stream", "/history") or is_steps) else (None, b"")
+            if denied or (not ready and (path in ("/stream", "/history", "/act", "/api/answers", "/ccu") or is_steps or is_app_post)):
                 if not denied and path == "/stream":
                     return
                 if method == "POST":
                     await reader.readexactly(int(headers.get("content-length", "0")))
                 code, out = (403, {"error": FORBIDDEN}) if denied else (403, {"refused": STARTING}) if path == "/ccu" else (503, {"error": STARTING})
                 reply = response(code, json.dumps(out).encode(), cache="no-store")
-            elif method == "GET" and is_tx:
-                raw_a = qs.get("after", ["0"])[0] or "0"
-                raw_w, raw_f = (qs.get("wait", ["0"])[0] or "0").lower(), (qs.get("follow_turn", ["0"])[0] or "0").lower()
-                bool_map = {"0": False, "false": False, "1": True, "true": True}
-                if not signed:
-                    reply = response(403, json.dumps({"error": FORBIDDEN}).encode(), cache="no-store")
-                elif err:
-                    reply = err
-                elif not (raw_a.isascii() and raw_a.isdigit()):
-                    reply = response(400, json.dumps({"error": "after must be a non-negative integer"}).encode(), cache="no-store")
-                elif raw_w not in bool_map or raw_f not in bool_map:
-                    reply = response(400, json.dumps({"error": "wait and follow_turn must be booleans"}).encode(), cache="no-store")
-                else:
-                    assert qdrive is not None
-                    rid, after_n, wait_b, follow_b = unquote(path[9:-11]), int(raw_a), bool_map[raw_w], bool_map[raw_f]
-                    with self._reader(qdrive) as ro, ro.snapshot():
-                        r = ro.by_ids((rid,)).get(rid)
-                    if not isinstance(r, Run):
-                        reply = response(404, b"", cache="no-store")
-                    elif wait_b:
-                        req_t = asyncio.ensure_future(self._wait_transcript(qdrive, rid, after_n, follow_b))
-                        eof_t = asyncio.ensure_future(reader.read(1))
-                        try:
-                            done, _ = await asyncio.wait({req_t, eof_t}, return_when=asyncio.FIRST_COMPLETED)
-                            if req_t not in done:
-                                return
-                            tx_out = req_t.result()
-                        finally:
-                            [t.cancel() for t in (req_t, eof_t) if not t.done()]
-                            await asyncio.gather(req_t, eof_t, return_exceptions=True)
-                        if "refused" in tx_out:
-                            reply = response(429, json.dumps({"error": tx_out["refused"]}).encode(), cache="no-store")
-                        elif "unknown" in tx_out:
-                            reply = response(404, b"", cache="no-store")
-                        else:
-                            reply = response(200, SECRET.sub(r"\1…", json.dumps(tx_out, default=sorted)).encode(), cache="no-store")
-                    else:
-                        tx_out = transcript(p, after_n) if r.stream and (p := Path(r.stream)).is_file() else None
-                        reply = response(200 if tx_out else 404, SECRET.sub(r"\1…", json.dumps(tx_out, default=sorted)).encode() if tx_out else b"", cache="no-store")
             elif err:
                 reply = err
             elif method == "GET" and (path == "/api/drives" or path.startswith("/api/drives/")):
@@ -2301,7 +2196,7 @@ class Web:
                     raw_last = headers.get("last-event-id") or ""
                     after_n = int(raw_last) if raw_last.isascii() and raw_last.isdigit() else 0
                     since_n = int(raw_since) if raw_since else None
-                    return await self.stream(reader, writer, after_n, qdrive, notify=raw_mode == "notify", since=since_n)
+                    return await self.stream(reader, writer, after_n, qdrive, since=since_n)
             elif method == "GET" and path == "/history":
                 assert qdrive is not None
                 reply = response(200, json.dumps(self.page(before=int(b) if (b := qs.get("before", [""])[0]) else None, drive=qdrive)).encode())
@@ -2548,8 +2443,6 @@ class Web:
             if isinstance(d, Approval) and _approval_undo_until(dm.state, d, dm.now()) is None:
                 return out(409, {"error": UNDO_PASSED})
         state = dm.submit(*outcome)
-        if outcome[0] == "decision.answered" and state[outcome[1]].answer is None:
-            return out(409, {"error": STALE})
         if outcome[0] == "decision.undone" and not state[outcome[1]].open:
             return out(409, {"error": UNDONE})
         return out(200, {"seq": state.seq})
@@ -2561,30 +2454,18 @@ class Web:
         after: int,
         drive: str,
         *,
-        notify: bool = False,
         since: int | None = None,
     ) -> None:
         woke, pending, gz = asyncio.Event(), {}, zlib.compressobj(1, wbits=31)
         eof = asyncio.create_task(reader.read(1))
         eof.add_done_callback(lambda _: woke.set())
         self.streams[woke], self.drives[woke] = pending, drive
-        if notify:
-            self.notify_streams.add(woke)
         try:
-            now = self.daemon.now()
-            with self._ro_drives() as ro_store:
-                ro, inert = ro_store.of(drive), ro_store.inert(drive)
-                with ro.snapshot() as seq_n:
-                    if notify:
-                        pending["sent_seq"] = seq_n
-                        baseline = max(after, since or 0)
-                        changed = (since is not None or after > 0) and seq_n > baseline
-                        payload = json.dumps({"seq": seq_n, "changed": changed})
-                    else:
-                        view, hist = _load_drive_detail_at(ro, seq_n, drive, now, inert=inert, after=after, include_history=True)
-                        shown = fingerprints(view)
-                        self.digests[woke] = [shown, shown]
-                        payload = _redact(json.dumps({"view": view, **hist}, default=sorted))
+            with self._reader(drive) as ro, ro.snapshot() as seq_n:
+                pending["sent_seq"] = seq_n
+                baseline = max(after, since or 0)
+                changed = (since is not None or after > 0) and seq_n > baseline
+                payload = json.dumps({"seq": seq_n, "changed": changed})
             raw = f"id: {seq_n}\ndata: {payload}\n\n".encode()
             writer.write(
                 b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n"
@@ -2598,39 +2479,20 @@ class Web:
                 if eof.done():
                     return
                 woke.clear()
-                if notify:
-                    seq_out = pending.get("seq", seq_n)
-                    sent_seq = pending.get("sent_seq", seq_out)
-                    frame = {"seq": seq_out, "changed": True} | ({"moments": m} if (m := pending.get("moments")) else {})
-                    pending.clear()
-                    pending["sent_seq"] = sent_seq
-                    raw = f"id: {seq_out}\ndata: {_redact(json.dumps(frame, default=sorted))}\n\n".encode()
-                else:
-                    raw = f"id: {pending['seq']}\ndata: {_redact(json.dumps(pending, default=sorted))}\n\n".encode()
-                    pending.clear()
-                    self.digests[woke][0] = self.digests[woke][1]
+                seq_out = pending.get("seq", seq_n)
+                sent_seq = pending.get("sent_seq", seq_out)
+                frame = {"seq": seq_out, "changed": True} | ({"moments": m} if (m := pending.get("moments")) else {})
+                pending.clear()
+                pending["sent_seq"] = sent_seq
+                raw = f"id: {seq_out}\ndata: {_redact(json.dumps(frame, default=sorted))}\n\n".encode()
                 writer.write(gz.compress(raw) + gz.flush(zlib.Z_SYNC_FLUSH))
                 await writer.drain()
         finally:
             eof.cancel()
             if eof.done() and not eof.cancelled():
                 eof.exception()
-            self.notify_streams.discard(woke)
-            for d in (self.streams, self.digests, self.drives):
+            for d in (self.streams, self.drives):
                 d.pop(woke, None)
-
-
-def pressed(decision: Decision, key: str, head: str | None) -> Outcome:
-    """What a hotkey on an item in focus does: `a` approves a PR, a digit picks that option, `u` undoes."""
-    labels = pages.option_labels(decision)
-    match key:
-        case "a" if isinstance(decision, Approval):
-            return "decision.answered", decision.id, {"answer": APPROVE, "source": "web", "head": head}
-        case "u":
-            return "decision.undone", decision.id, {"source": "web"}
-        case digit if len(labels) <= 9 and digit.isdigit() and 0 < int(digit) <= len(labels):
-            return "decision.answered", decision.id, {"answer": labels[int(digit) - 1], "source": "web", "head": head}
-    raise WebError(f"{key} does nothing on {decision.id}")
 
 
 def served_board(path: str, token: str, accept: str = "") -> tuple[int, bytes]:
