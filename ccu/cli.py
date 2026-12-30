@@ -203,7 +203,7 @@ def current_run() -> str | None:
     return ccu.current_run(os.environ, None)
 
 
-def rpc(kind: str, subject: str, **data: Any) -> dict[str, Any]:
+def rpc(kind: str, subject: str, /, **data: Any) -> dict[str, Any]:
     got, why = ccu.terminal_rpc(
         kind, subject, data, home=HOME, run=current_run(), drive=os.environ.get("CCU_DRIVE"), url=os.environ.get("CCU_URL")
     )
@@ -239,7 +239,7 @@ def usage(*verbs: str) -> str:
     return "\n".join(lines)
 
 
-def send(kind: str, subject: str, **data: Any) -> None:
+def send(kind: str, subject: str, /, **data: Any) -> None:
     click.echo(json.dumps(rpc(kind, subject, **data), default=sorted))
 
 

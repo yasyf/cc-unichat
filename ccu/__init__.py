@@ -143,7 +143,7 @@ def terminal_rpc(
     return local_read(req, home) if kind in LOCAL_READS and not url else reply(wire(req, home, url))
 
 
-def rpc(kind: str, subject: str, **data: Any) -> dict[str, Any]:
+def rpc(kind: str, subject: str, /, **data: Any) -> dict[str, Any]:
     got, why = terminal_rpc(
         kind, subject, data, home=HOME, run=current_run(), drive=os.environ.get("CCU_DRIVE"), url=os.environ.get("CCU_URL")
     )
