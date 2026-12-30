@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import json
 from collections import defaultdict
 from pathlib import Path
@@ -7,9 +8,12 @@ from pathlib import Path
 import pytest
 
 from cc_unichat import marks, reduce
+from cc_unichat.daemon import Daemon
+from cc_unichat.effects import Outcome
 from cc_unichat.intake import event_of
+from cc_unichat.log import Log
 from cc_unichat.marks import mark
-from cc_unichat.model import OWNER, Ask, Effect, Event, Post, State, Subjects, Task
+from cc_unichat.model import OWNER, Ask, Decision, Effect, Event, Lane, Post, Run, State, Subjects, Task, Wait, until
 from cc_unichat.spend import BUDGET, DEFAULT
 from tests.test_reduce import ASKED, SAID, Story, routed
 from tests.walk import walk
@@ -210,3 +214,74 @@ def test_a_title_update_marks_its_ask_without_reading_the_history_beside_it(monk
     later, effects = marks.marked(before, after, event, [])
     assert effects == [Effect("status", {"ref": LINK, "text": "Working on: Fix upload retry"})]
     assert later is after and later["ask-h7"] is before["ask-h7"]
+
+
+@pytest.mark.anyio
+async def test_mark_ignores_finished_task_referenced_by_ask_during_result_submission(tmp_path: Path) -> None:
+    reacted: list[dict[str, object]] = []
+
+    async def finish(id: str, effect: Effect, state: State) -> Outcome:
+        return "run.ended", effect.data["run"], {"outcome": "ok"}
+
+    async def record_react(id: str, effect: Effect, state: State) -> Outcome:
+        reacted.append(dict(effect.data))
+        return None
+
+    daemon = Daemon(Log(tmp_path / "log.db"), {"run.follow": finish, "react": record_react}, now=lambda: 100.0)
+    due = Wait(deadline=1e12)
+    daemon.finish(
+        State().put(
+            Lane(id="lane-a", wait=OWNER, channel="C1"),
+            Ask(
+                id="ask-1",
+                wait=until("task-2", "task-3", "task-4", "dec-1"),
+                words="work",
+                source="C1/1.0",
+                lane="lane-a",
+            ),
+            Decision(id="dec-1", wait=Wait(owner=True, deadline=1e12), ask="ask-1", lane="lane-a", doc={}),
+            Run(id="run-caller", wait=due, role="operator", about="lane-a", lane="lane-a", host="local"),
+            Task(
+                id="task-2",
+                wait=until("run-2"),
+                ask="ask-1",
+                lane="lane-a",
+                brief="job 1",
+                needs={"follow": "run-caller"},
+            ),
+            Run(id="run-2", wait=due, role="builder", about="task-2", lane="lane-a", host="local"),
+            Task(
+                id="task-3",
+                wait=until("run-3"),
+                ask="ask-1",
+                lane="lane-a",
+                brief="job 2",
+                needs={"follow": "run-caller"},
+            ),
+            Run(id="run-3", wait=due, role="builder", about="task-3", lane="lane-a", host="local"),
+            Task(id="task-4", wait=until("dec-1"), ask="ask-1", lane="lane-a", brief="blocked", after=("dec-1",)),
+        )
+    )
+    try:
+        await daemon.execute("1.0", Effect("run.follow", {"run": "run-2", "stream": "", "offset": 0}))
+        assert daemon.state["task-2"].wait is None and daemon.state["task-2"].outcome == "ok"
+        assert "task-2" in daemon.state["ask-1"].wait.until
+        assert mark(daemon.state, daemon.state["ask-1"]) == "construction"
+        assert reacted == []
+
+        await daemon.execute("2.0", Effect("run.follow", {"run": "run-3", "stream": "", "offset": 0}))
+        while pending := [t for t in daemon.running if not t.done()]:
+            await asyncio.gather(*pending)
+        assert daemon.state["task-3"].wait is None and daemon.state["task-3"].outcome == "ok"
+        assert {"task-2", "task-3"} <= daemon.state["ask-1"].wait.until
+        assert mark(daemon.state, daemon.state["ask-1"]) == "eyes"
+        assert len(reacted) == 2
+        assert {"ref": "C1/1.0", "emoji": "eyes"} in reacted
+        assert {"ref": "C1/1.0", "emoji": "construction", "remove": True} in reacted
+    finally:
+        for t in list(daemon.running):
+            t.cancel()
+        await asyncio.gather(*list(daemon.running), return_exceptions=True)
+        if daemon.timer:
+            daemon.timer.cancel()
+        daemon.log.db.close()
