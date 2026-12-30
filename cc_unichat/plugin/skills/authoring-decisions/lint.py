@@ -266,11 +266,9 @@ def applet_error(page: Mapping[str, Any], no_applet: str | None = None) -> str |
 
 
 def visual_error(has_visual: bool, no_visual: str | None = None) -> str | None:
-    if no_visual is not None:
-        if isinstance(no_visual, str) and no_visual.strip():
-            return None
-        return "decision card needs a visual block or nonblank --no-visual REASON"
-    return None if has_visual else "decision card needs a visual block or --no-visual REASON"
+    if isinstance(no_visual, str) and no_visual.strip() or no_visual is None and has_visual:
+        return None
+    return f"decision card needs a visual block or {'' if no_visual is None else 'nonblank '}--no-visual REASON"
 
 
 def check(
@@ -293,12 +291,8 @@ def check(
             problems.append(f"compare titles {titles} must be the card labels, in card order")
     if err := applet_error(page, no_applet):
         problems.append(err)
-    has_vis = any(
-        isinstance(b, Mapping)
-        and b.get("kind") == "visual"
-        and all(isinstance(b.get(k), str) and b[k].strip() for k in ("visual", "source", "caption"))
-        for b in card.get("blocks", ())
-    )
+    keys, drawn = ("visual", "source", "caption"), [b for b in card.get("blocks", []) if b.get("kind") == "visual"]
+    has_vis = any(all(isinstance(b.get(k), str) and b[k].strip() for k in keys) for b in drawn)
     if err := visual_error(has_vis, no_visual):
         problems.append(err)
     problems += [p for b in blocks if b.get("kind") == "custom" for p in applet_problems(b, labels)]
