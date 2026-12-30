@@ -127,23 +127,21 @@ def releasing_workspaces(state: State, *, active: bool = False) -> set[str]:
     return {r.workspace for id in live if isinstance(r := state.subjects.get(id), Run) and r.workspace}
 
 
-PiPool = tuple[dict[str, list[Run]], dict[tuple[str, str | None, str], list[Run]], set[str]]
+PiPool = tuple[dict[str, list[Run]], set[str]]
 
 
 def pi_pool(state: State, *, warm: bool = False) -> PiPool:
     unavail = releasing_workspaces(state, active=warm) | held_workspaces(state)
     by_about: defaultdict[str, list[Run]] = defaultdict(list)
-    by_ask: defaultdict[tuple[str, str | None, str], list[Run]] = defaultdict(list)
     for rid in state.linked("pi_kept", ""):
         if (r := state[rid]).workspace not in unavail:
             by_about[r.about].append(r)
-            if isinstance(pt := state.subjects.get(r.about), Task) and not pt.needs.get("node"):
-                by_ask[(pt.ask, pt.repo, pt.role)].append(r)
-    return by_about, by_ask, unavail
+    return by_about, unavail
 
 
 def prior_pi(
-    state: State, about: str, *, kept_only: bool = True, warm: bool = False, _pool: PiPool | None = None
+    state: State, about: str, *, kept_only: bool = True, warm: bool = False,
+    _pool: PiPool | None = None, exclude: Collection[str] = (),
 ) -> Run | None:
     if not isinstance(task := state.subjects.get(about), Task) or (kept_only and not state.linked("pi_kept", "")):
         return None
@@ -151,11 +149,12 @@ def prior_pi(
     def pick(runs: Iterable[Run]) -> Run | None:
         return max(runs, key=lambda r: (r.finished or 0.0, seq(r.id), -state.subjects.ordinal(r.id)), default=None)
 
-    by_about, by_ask, unavail = (_pool or pi_pool(state, warm=warm)) if kept_only else ({}, {}, set())
+    by_about, unavail = (_pool or pi_pool(state, warm=warm)) if kept_only else ({}, set())
+    blocked = unavail | set(exclude) if exclude else unavail
 
     def of(tids: Iterable[str]) -> Run | None:
         if kept_only:
-            return pick(r for tid in tids for r in by_about.get(tid, ()) if r.workspace not in unavail)
+            return pick(r for tid in tids for r in by_about.get(tid, ()) if r.workspace not in blocked)
         return pick(
             r for tid in tids for rid in state.linked("run_of", tid)
             if (r := state[rid]).driver == pi.DRIVER and r.finished is not None
@@ -175,16 +174,7 @@ def prior_pi(
         if isinstance(pt := state.subjects.get(d), Task)
         and pt.repo == task.repo and pt.role == task.role and pt.needs.get("node") != "review"
     ]
-    if dep := of(dep_tids):
-        return dep
-    if kept_only:
-        return pick(r for r in by_ask.get((task.ask, task.repo, task.role), ()) if r.workspace not in unavail)
-    ask_tids = state.linked("of_ask", task.ask) if task.ask else (t.id for t in state.of(Task) if t.ask == task.ask)
-    return of(
-        tid for tid in ask_tids
-        if isinstance(pt := state.subjects.get(tid), Task)
-        and pt.repo == task.repo and pt.role == task.role and not pt.needs.get("node")
-    )
+    return of(dep_tids)
 
 
 def handoff_box(state: State, effects: list[Effect]) -> State:
@@ -212,7 +202,7 @@ def handoff_box(state: State, effects: list[Effect]) -> State:
                     state[rid], host=prior.host, workspace=prior.workspace, session=prior.session, driver=pi.DRIVER
                 )
                 state = state.drop(rel.id).put(nxt)
-                pool[2].add(prior.workspace)
+                pool[1].add(prior.workspace)
                 warm_left -= 1
     return state
 

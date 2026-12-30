@@ -104,6 +104,7 @@ def reset_watcher(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
 
     watcher = run.StepWatcher()
     monkeypatch.setattr(run, "WATCHER", watcher)
+    monkeypatch.setattr(run, "RESERVED", {})
     yield
     for proc in (watcher._proc, *watcher._retired.values()):
         if proc is not None and proc.returncode is None:

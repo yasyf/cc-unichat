@@ -8197,7 +8197,7 @@ async def test_remote_pi_follow_up_and_rework_resume_kept_box_and_session(
         assert not any(c.startswith(("step stop ", "suspend ", "destroy ", "extend ")) for c in calls1)
 
         await advance(300.0)
-        t2 = f"task-{server.submit('task', 'ask-1', {'brief': 'follow up', 'role': 'implement', 'repo': 'o/r'}).seq}"
+        t2 = f"task-{server.submit('task', 'ask-1', {'brief': 'follow up', 'role': 'implement', 'repo': 'o/r', 'after': [t1]}).seq}"
         await settle(server)
         [r2] = [r for r in server.state.of(Run) if r.about == t2]
         assert (r2.outcome, r2.host, r2.workspace, r2.session, r2.released) == ("ok", "bx_1", "w-1", "pi-sess-1", False)
@@ -8219,7 +8219,7 @@ async def test_remote_pi_follow_up_and_rework_resume_kept_box_and_session(
         assert (fakes / "cc-remote").read_text().splitlines().count("suspend w-1 --config c.yaml") == 1
 
         monkeypatch.setenv("FAKE_RESUME_FAIL", "1")
-        t3 = f"task-{server.submit('task', 'ask-1', {'brief': 'after expiry', 'role': 'implement', 'repo': 'o/r'}).seq}"
+        t3 = f"task-{server.submit('task', 'ask-1', {'brief': 'after expiry', 'role': 'implement', 'repo': 'o/r', 'after': [t2]}).seq}"
         await settle(server)
         [r3] = [r for r in server.state.of(Run) if r.about == t3]
         assert (r3.outcome, r3.host, r3.workspace, r3.session, r3.released) == ("ok", "bx_2", "w-2", "pi-sess-2", False)
@@ -8277,7 +8277,7 @@ async def test_remote_pi_follow_up_and_rework_resume_kept_box_and_session(
         assert len(pi_log4) == 5 and pi_log4[3].startswith(f"{fakes / 'bx_3'}|none|") and "--session" not in pi_log4[3]
         assert pi_log4[4].startswith(f"{fakes / 'bx_3'}|step-4|") and "--session pi-sess-3" in pi_log4[4]
 
-        t4 = f"task-{server.submit('task', 'ask-1', {'brief': 'chain 1', 'role': 'implement', 'repo': 'o/r'}).seq}"
+        t4 = f"task-{server.submit('task', 'ask-1', {'brief': 'chain 1', 'role': 'implement', 'repo': 'o/r', 'after': [t3]}).seq}"
         t5_data = {"brief": "chain 2", "role": "implement", "repo": "o/r", "after": [t4]}
         t5 = f"task-{server.submit('task', 'ask-1', t5_data).seq}"
         await settle(server)
@@ -8502,6 +8502,114 @@ async def test_failed_post_resume_start_parks_box(fakes: Path, monkeypatch: pyte
     k3, _, d3 = await run.start("14.0", start2, story.state)
     assert (k3, d3["outcome"]) == ("run.ended", "stopped")
     assert (fakes / "cc-remote").read_text().splitlines() == ["destroy w-1 --config c.yaml"]
+
+
+async def test_concurrent_starts_reserve_kept_workspace_and_unrelated_task_starts_fresh(
+    fakes: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    story = routed()
+    story("task", "ask-1", brief="first", role="implement", repo="o/r")
+    t1, r1 = f"task-{story.state.seq}", f"run-{story.state.seq}"
+    story("run.started", r1, host="bx_1", workspace="w-1", stream="/s/1.jsonl", driver=pi.DRIVER)
+    story.at += 10.0
+    story("run.ended", r1, outcome="ok", session="pi-sess-1")
+    story("host.released", f"release-{r1}", host="bx_1", workspace="w-1", kept=True)
+
+    # Unrelated task on the same ask/repo/role never reuses prior box or session.
+    story("task", "ask-1", brief="unrelated", role="implement", repo="o/r")
+    t_unrel, r_unrel = f"task-{story.state.seq}", f"run-{story.state.seq}"
+    assert reduce.prior_pi(story.state, t_unrel) is None
+    assert reduce.prior_pi(story.state.put(replace(story.state[r1], head="a" * 40)), t_unrel, kept_only=False) is None
+    assert await run.kept(story.state, t_unrel, r_unrel, [], resume_pi=True) is None
+    assert not run.RESERVED
+
+    # Two simultaneous starts depending on the same prior task get different workspaces without serialization.
+    story("task", "ask-1", brief="dep A", role="implement", repo="o/r", after=[t1])
+    t2, r2 = f"task-{story.state.seq}", f"run-{story.state.seq}"
+    story("task", "ask-1", brief="dep B", role="implement", repo="o/r", after=[t1])
+    t3, r3 = f"task-{story.state.seq}", f"run-{story.state.seq}"
+    start2 = Effect("run.start", {"run": r2, "role": "implement", "about": t2, "lane": "lane-a"})
+    start3 = Effect("run.start", {"run": r3, "role": "implement", "about": t3, "lane": "lane-a"})
+
+    wrap_cc_remote(
+        fakes,
+        'if args[:2] == ["pool", "claim"]:\n'
+        '    print(json.dumps({"workspace": "w-2", "machine": "bx_2", "allocation": "warm"}))\n'
+        "    sys.exit(0)\n",
+    )
+    (fakes / "bx_1" / "box" / "r" / ".git").mkdir(parents=True, exist_ok=True)
+    (fakes / "bx_2" / "box" / "r" / ".git").mkdir(parents=True, exist_ok=True)
+    ack = stub_remote_rpc(monkeypatch)
+    real_output, resume_in, claim_seen = run.output, asyncio.Event(), asyncio.Event()
+
+    async def gated_output(*argv: str, **kw: Any) -> str:
+        if len(argv) >= 3 and argv[1] == "resume" and argv[2] == "w-1":
+            resume_in.set()
+            await asyncio.wait_for(claim_seen.wait(), 5.0)
+        elif len(argv) >= 3 and argv[1:3] == ("pool", "claim"):
+            claim_seen.set()
+        return await real_output(*argv, **kw)
+
+    async def fake_detach(*_a: Any, **_kw: Any) -> str:
+        return "42"
+
+    async def fake_fifo(host: str, _fifo: str, payload: bytes) -> None:
+        ack(payload, host)
+
+    monkeypatch.setattr(run, "output", gated_output)
+    monkeypatch.setattr(run, "detach_step", fake_detach)
+    monkeypatch.setattr(run, "remote_fifo_write", fake_fifo)
+
+    tok = run.CURRENT.set(lambda: story.state)
+    try:
+        (k2, _, d2), (k3, _, d3) = await asyncio.gather(
+            run.start("20.0", start2, story.state),
+            run.start("21.0", start3, story.state),
+        )
+        assert resume_in.is_set() and claim_seen.is_set()
+        assert (k2, k3) == ("run.started", "run.started")
+        got = {(d2["workspace"], d2.get("session")), (d3["workspace"], d3.get("session"))}
+        assert got == {("w-1", "pi-sess-1"), ("w-2", None)}
+        assert (fakes / "cc-remote").read_text().splitlines().count("resume w-1 --config c.yaml") == 1
+        w1_run, w1_task = (r2, t2) if d2["workspace"] == "w-1" else (r3, t3)
+        # Reservation stays held until durable run.started commits and Daemon.execute unreserves.
+        assert run.RESERVED == {"w-1": w1_run}
+        for rid, d in ((r2, d2), (r3, d3)):
+            story("run.started", rid, **d)
+            run.unreserve(rid)
+        assert not run.RESERVED
+
+        # Stopped-before-start holds reservation through park_box completion so next pickup cannot race suspend.
+        story("run.ended", w1_run, outcome="ok", session="pi-sess-1")
+        story("host.released", f"release-{w1_run}", host="bx_1", workspace="w-1", kept=True)
+        story("task", "ask-1", brief="stopped mid-start", role="implement", repo="o/r", after=[w1_task])
+        t4, r4 = f"task-{story.state.seq}", f"run-{story.state.seq}"
+        story("task", "ask-1", brief="next pickup", role="implement", repo="o/r", after=[w1_task])
+        t5, r5 = f"task-{story.state.seq}", f"run-{story.state.seq}"
+        start4 = Effect("run.start", {"run": r4, "role": "implement", "about": t4, "lane": "lane-a"})
+
+        park_in, release_park = asyncio.Event(), asyncio.Event()
+
+        async def stop_then_park(*argv: str, **kw: Any) -> str:
+            if len(argv) >= 3 and argv[1] == "resume" and argv[2] == "w-1":
+                res = await real_output(*argv, **kw)
+                story("task.stopped", t4, why="cancelled mid-start")
+                return res
+            if len(argv) >= 3 and argv[1] == "suspend" and argv[2] == "w-1":
+                park_in.set()
+                await asyncio.wait_for(release_park.wait(), 5.0)
+            return await real_output(*argv, **kw)
+
+        monkeypatch.setattr(run, "output", stop_then_park)
+        task4 = asyncio.create_task(run.start("22.0", start4, story.state))
+        await asyncio.wait_for(park_in.wait(), 5.0)
+        assert run.RESERVED == {"w-1": r4}
+        assert await run.kept(story.state, t5, r5, [], resume_pi=True) is None
+        release_park.set()
+        k4, _, d4 = await task4
+        assert (k4, d4["outcome"]) == ("run.ended", "lost") and not run.RESERVED
+    finally:
+        run.CURRENT.reset(tok)
 
 
 async def test_shared_step_watcher_multiplexes_concurrent_remote_runs_retires_when_idle_and_recovers_after_crash(

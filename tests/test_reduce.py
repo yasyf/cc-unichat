@@ -2556,8 +2556,7 @@ def test_handoff_box_bounds_visits_across_six_starts_without_double_assignment(
                 (r, pt) for r in pool
                 if isinstance(pt := s.subjects.get(r.about), Task) and pt.repo == task.repo and pt.role == task.role
             ]
-            dep = pick([r for r, pt in matched if r.about in after and pt.needs.get("node") != "review"])
-            return dep or pick([r for r, pt in matched if pt.ask == task.ask and not pt.needs.get("node")])
+            return pick([r for r, pt in matched if r.about in after and pt.needs.get("node") != "review"])
 
         for eff in (e for e in effs if e.kind == "run.start"):
             prof = hosts.PROFILES["role"].get(role := eff.data["role"], {})
@@ -2587,7 +2586,7 @@ def test_handoff_box_bounds_visits_across_six_starts_without_double_assignment(
             pairs.append((f"task-{story.state.seq}", f"run-{story.state.seq}"))
         for (_, rid), (_, _, h, ws, stream, extra) in zip(pairs, specs, strict=True):
             story("run.started", rid, host=h, workspace=ws, stream=stream, **extra)
-        (_, r_w1), (_, r_w2), (_, r_held), (_, r_lost), (t1, r1) = pairs
+        (t_w1, r_w1), (t_w2, r_w2), (t_held, r_held), (_, r_lost), (t1, r1) = pairs
 
         for rid, kw in (
             (r_lost, {"outcome": "lost"}),
@@ -2604,7 +2603,7 @@ def test_handoff_box_bounds_visits_across_six_starts_without_double_assignment(
 
         followups: list[str] = []
         for i in range(6):
-            story("task", "ask-1", brief=f"follow {i}", role="implement", repo="o/r", after=[t1])
+            story("task", "ask-1", brief=f"follow {i}", role="implement", repo="o/r", after=[t1, t_w1, t_w2, t_held])
             followups.append(f"task-{story.state.seq}")
 
         tk = dict(wait=None, lane="lane-a", role="implement", repo="o/r")
