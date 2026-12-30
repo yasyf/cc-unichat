@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import bisect
 import hashlib
 import hmac
 import importlib.util
@@ -28,6 +29,7 @@ import signal
 import socket
 import sqlite3
 import statistics
+import struct
 import subprocess
 import sys
 import tempfile
@@ -47,6 +49,20 @@ PRE_RESTART, MAX_IN_FLIGHT = 5, 4
 REQ_TIMEOUT, START_TIMEOUT, SETTLE_TIMEOUT, DRAIN_TIMEOUT = 30.0, 90.0, 60.0, 120.0
 STOP_TIMEOUT, KILL_TIMEOUT = 10.0, 5.0
 SYNTH_SECRET = b"0123456789abcdef" * 4
+DIAG_INTERVAL, DIAG_TOP = 0.01, 5
+GROUPS = ("main", "webhook", "pool", "other", "client")
+ROW = (
+    "t", "pid", "D", *(f"{g} {k}" for g in GROUPS for k in ("run", "wait")),
+    "read", "write", "commits", "frames", "backfill", "io some", "io full", "cpu some",
+)
+DIAG_LEGEND = (
+    "diag: at = s from start; ms = response; lag = ms after its paced slot; overlap = concurrent searches for an ack, "
+    "acks for a search, and their max ms; <group>_run/_wait = thread CPU ms and runqueue wait ms (main = daemon loop "
+    "thread, webhook = delivery intake thread, pool = asyncio worker threads, client = eval harness); D/n = samples "
+    "with a daemon thread in disk wait of n inside; gap = longest sampler gap ms; rKB/wKB = daemon storage IO; "
+    "commits, frames, ckpt = WAL transactions, frames appended, frames checkpointed (reset = WAL restarted); "
+    "io_some, io_full, cpu_some = host PSI stall ms"
+)
 
 RESPONSE_METRICS = (
     "burst cold ms", "burst median ms", "burst max ms", "pre-restart max ms",
@@ -249,6 +265,78 @@ def memory(pid: int, field: str) -> float:
     return int(m[1]) / 1024 if m else 0.0
 
 
+def pressure(name: str) -> tuple[int | None, int | None]:
+    try:
+        totals = {
+            line.split()[0]: int(line.rpartition("total=")[2])
+            for line in Path(f"/proc/pressure/{name}").read_text().splitlines()
+        }
+    except OSError:
+        return None, None
+    return totals.get("some"), totals.get("full")
+
+
+def wal_index(shm: Path) -> tuple[int | None, int | None, int | None]:
+    try:
+        with shm.open("rb") as fp:
+            raw = fp.read(100)
+        return tuple(struct.unpack_from("=I", raw, at)[0] for at in (8, 16, 96))
+    except (OSError, struct.error):
+        return None, None, None
+
+
+def proc_io(pid: int) -> tuple[int | None, int | None]:
+    try:
+        io = dict(line.split(": ") for line in Path(f"/proc/{pid}/io").read_text().splitlines())
+    except OSError:
+        return None, None
+    return int(io["read_bytes"]), int(io["write_bytes"])
+
+
+def probe(daemon: int, client: int, shm: Path, names: dict[tuple[int, int], str], threads: dict[str, int]) -> list[Any]:
+    t, cpu, count, blocked = time.perf_counter(), {g: [0, 0] for g in GROUPS}, dict.fromkeys(GROUPS, 0), 0
+    for pid in (daemon, client):
+        for tid in map(int, os.listdir(f"/proc/{pid}/task")):
+            task = f"/proc/{pid}/task/{tid}"
+            try:
+                if (pid, tid) not in names:
+                    names[pid, tid] = Path(f"{task}/comm").read_text().strip()
+                state = Path(f"{task}/stat").read_text().rpartition(")")[2].split()[0]
+                run, wait = map(int, Path(f"{task}/schedstat").read_text().split()[:2])
+            except OSError:
+                continue
+            name = names[pid, tid]
+            group = (
+                "client" if pid == client else "main" if tid == pid else "webhook" if name.startswith("webhook")
+                else "pool" if name.startswith("asyncio") else "other"
+            )
+            cpu[group][0] += run
+            cpu[group][1] += wait
+            count[group] += 1
+            blocked += pid == daemon and state == "D"
+    for group, n in count.items():
+        threads[group] = max(threads[group], n)
+    return [
+        t, daemon, blocked, *(v for g in GROUPS for v in cpu[g]), *proc_io(daemon), *wal_index(shm),
+        *pressure("io"), pressure("cpu")[0],
+    ]
+
+
+def sample(client: int, pidfile: Path, shm: Path) -> None:
+    rows: list[list[Any]] = []
+    names: dict[tuple[int, int], str] = {}
+    threads = dict.fromkeys(GROUPS, 0)
+    signal.signal(signal.SIGTERM, lambda *_: sys.exit())
+    try:
+        while True:
+            due = time.perf_counter() + DIAG_INTERVAL
+            with suppress(OSError, ValueError):
+                rows.append(probe(int(pidfile.read_text()), client, shm, names, threads))
+            time.sleep(max(0.0, due - time.perf_counter()))
+    finally:
+        print(json.dumps({"threads": threads, "rows": rows}, separators=(",", ":")))
+
+
 def settle(pid: int, timeout: float = SETTLE_TIMEOUT) -> None:
     def ticks() -> int:
         return sum(map(int, Path(f"/proc/{pid}/stat").read_text().rpartition(")")[2].split()[11:13]))
@@ -311,6 +399,7 @@ class PhaseResult:
     missing: int
     skipped: int
     errors: list[str]
+    spans: list[tuple[float, float, float | None]]
 
 
 async def send_one(frame: bytes, timeout: float = REQ_TIMEOUT) -> tuple[float | None, str | None]:
@@ -339,14 +428,16 @@ async def send_one(frame: bytes, timeout: float = REQ_TIMEOUT) -> tuple[float | 
 async def run_paced(
     frames: Sequence[tuple[str, bytes]], *, rate_hz: float | None, max_in_flight: int = MAX_IN_FLIGHT
 ) -> PhaseResult:
-    latencies, acked, errors = [], [], []
+    latencies, acked, errors, spans = [], [], [], []
     cold_ms, missing, skipped = None, 0, 0
 
-    async def fire(idx: int, guid: str, frame: bytes) -> None:
+    async def fire(idx: int, guid: str, frame: bytes, due: float | None = None) -> None:
         nonlocal cold_ms, missing
+        t0 = time.perf_counter()
         ms, err = await send_one(frame)
         if err is None and ms is not None:
             latencies.append(ms)
+            spans.append((t0, ms, due))
             acked.append(guid)
             if idx == 0:
                 cold_ms = ms
@@ -366,10 +457,10 @@ async def run_paced(
             if len(in_flight) >= max_in_flight:
                 skipped += 1
                 continue
-            in_flight.add(asyncio.create_task(fire(i, guid, frame)))
+            in_flight.add(asyncio.create_task(fire(i, guid, frame, start + i * period)))
         if in_flight:
             await asyncio.gather(*in_flight)
-    return PhaseResult(len(frames), latencies, cold_ms, acked, missing, skipped, errors)
+    return PhaseResult(len(frames), latencies, cold_ms, acked, missing, skipped, errors, spans)
 
 
 class SearchWorker:
@@ -379,6 +470,7 @@ class SearchWorker:
         self.pause_ev.set()
         self.idle_ev.set()
         self.latencies: list[float] = []
+        self.spans: list[tuple[float, float]] = []
         self.errors: list[str] = []
         self.thread = threading.Thread(target=self._run, daemon=True)
 
@@ -414,6 +506,7 @@ class SearchWorker:
                 continue
             if isinstance(res, dict) and "events" in res and "refused" not in res:
                 self.latencies.append(ms)
+                self.spans.append((t0, ms))
             else:
                 self.errors.append(f"{res!r}"[:120])
             self.stop_ev.wait(0.05)
@@ -447,6 +540,70 @@ def audit_db(db_path: Path, seq0: int, expected_guids: set[str]) -> dict[str, fl
     return {"lost effects": float(lost), "duplicate effects": float(dups), "raw leaked": float(leaked)}
 
 
+def attribute(a: Mapping[str, Any], b: Mapping[str, Any], inside: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
+    def delta(key: str, scale: float) -> float | None:
+        return None if a[key] is None or b[key] is None else round((b[key] - a[key]) / scale, 1)
+
+    def wal(key: str) -> int | None:
+        return None if a[key] is None or b[key] is None else b[key] - a[key] if b[key] >= a[key] else b[key]
+
+    return {
+        **{f"{g}_{k}": delta(f"{g} {k}", 1e6) for g in GROUPS for k in ("run", "wait")},
+        "D": sum(r["D"] > 0 for r in inside[1:-1]), "n": len(inside) - 2,
+        "gap": round(max(y["t"] - x["t"] for x, y in zip(inside, inside[1:])) * 1000, 1),
+        "rKB": delta("read", 1024), "wKB": delta("write", 1024),
+        "commits": wal("commits"), "frames": wal("frames"), "ckpt": wal("backfill"),
+        "reset": None if a["frames"] is None or b["frames"] is None else int(b["frames"] < a["frames"]),
+        "io_some": delta("io some", 1000), "io_full": delta("io full", 1000), "cpu_some": delta("cpu some", 1000),
+    }
+
+
+def diagnose(
+    dump: Mapping[str, Any], acks: Sequence[tuple[str, float, float, float | None]],
+    searches: Sequence[tuple[float, float]], origin: float,
+) -> dict[str, Any]:
+    by_pid: dict[int, list[dict[str, Any]]] = {}
+    for raw in dump["rows"]:
+        by_pid.setdefault((row := dict(zip(ROW, raw)))["pid"], []).append(row)
+    series = [([r["t"] for r in rows], rows) for rows in by_pid.values()]
+
+    def window(t0: float, t1: float) -> dict[str, Any]:
+        for ts, rows in series:
+            i, j = bisect.bisect_right(ts, t0) - 1, bisect.bisect_left(ts, t1)
+            if i >= 0 and j < len(rows):
+                return attribute(rows[i], rows[j], rows[i : j + 1])
+        return {}
+
+    def span(
+        kind: str, phase: str, t0: float, ms: float, due: float | None, others: Sequence[tuple[float, float]]
+    ) -> dict[str, Any]:
+        t1 = t0 + ms / 1000
+        over = [oms for o0, oms in others if o0 < t1 and o0 + oms / 1000 > t0]
+        return {
+            "kind": kind, "phase": phase, "at": round(t0 - origin, 1), "ms": round(ms, 1),
+            **({"lag": round((t0 - due) * 1000, 1)} if due is not None else {}),
+            "overlap": len(over), "overlap_max": round(max(over, default=0.0), 1), **window(t0, t1),
+        }
+
+    def summary(kind: str, spans: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        keys = sorted({k for s in spans for k, v in s.items() if isinstance(v, int | float) and k != "at"})
+        median = {
+            k: round(statistics.median(vals), 1)
+            for k in keys if (vals := [s[k] for s in spans if s.get(k) is not None])
+        }
+        return [*sorted(spans, key=lambda s: -s["ms"])[:DIAG_TOP], {"kind": kind, "phase": "median"} | median]
+
+    ack_spans = [span("ack", phase, t0, ms, due, searches) for phase, t0, ms, due in acks]
+    pairs = [(t0, ms) for _, t0, ms, _ in acks]
+    search_spans = [span("search", "search", t0, ms, None, pairs) for t0, ms in searches]
+    return {
+        "samples": sum(len(rows) for _, rows in series), "threads": dump["threads"],
+        "acks over limit": sum(ms > ACCEPT_MS for _, _, ms, _ in acks),
+        "searches over limit": sum(ms > ACCEPT_MS for _, ms in searches),
+        "spans": [*summary("ack", ack_spans), *summary("search", search_spans)],
+    }
+
+
 def measure(
     ccu: Path, fix: Path, out: Path, *, burst_seconds: int = BURST_SECONDS, sustained_seconds: int = SUSTAINED_SECONDS
 ) -> None:
@@ -456,6 +613,7 @@ def measure(
     procs: list[subprocess.Popen[bytes]] = []
     search: SearchWorker | None = None
     peak_mb = 0.0
+    diag: dict[str, Any] = {}
 
     with tempfile.TemporaryDirectory(prefix="ccu-delivery-eval-") as tmp:
         root = Path(tmp)
@@ -494,11 +652,18 @@ def measure(
             if idx.returncode != 0:
                 errors["index"] = idx.stderr.strip()[-200:]
 
+        origin, pidfile = time.perf_counter(), root / "daemon.pid"
+        sampler = subprocess.Popen(
+            [sys.executable, Path(__file__).absolute(), "sample", str(os.getpid()), pidfile, f"{db_path}-shm"],
+            stdout=subprocess.PIPE, start_new_session=True,
+        )
+
         def start_daemon() -> tuple[subprocess.Popen[bytes], float]:
             t0 = time.perf_counter()
             with (said := root / "daemon.log").open("ab") as into:
                 proc = subprocess.Popen([ccu, "daemon"], env=env, stdout=into, stderr=into, start_new_session=True)
                 procs.append(proc)
+            pidfile.write_text(str(proc.pid))
             deadline = time.monotonic() + START_TIMEOUT
             while time.monotonic() < deadline:
                 if proc.poll() is not None:
@@ -548,6 +713,16 @@ def measure(
             drain(db_path, proc2, timeout=DRAIN_TIMEOUT)
             peak_mb = max(peak_mb, memory(proc2.pid, "VmHWM"))
             stop_proc(proc2)
+            try:
+                sampler.send_signal(signal.SIGTERM)
+                dump = json.loads(sampler.communicate(timeout=60)[0])
+                acks = [(label, t0, ms, due) for label, p in (
+                    ("burst", burst), ("pre-restart", pre), ("restart-cold", restart_cold),
+                    ("redelivery", redelivery), ("sustained", sustained),
+                ) for t0, ms, due in p.spans]
+                diag = diagnose(dump, acks, search.spans, origin)
+            except Exception as err:
+                diag = {"failed": f"{type(err).__name__}: {err}"[:200]}
 
             phases = (
                 ("burst", burst), ("pre-restart", pre), ("restart-cold", restart_cold),
@@ -599,10 +774,13 @@ def measure(
                 search.close()
             for proc in procs:
                 stop_proc(proc)
+            sampler.stdout.close()
+            stop_proc(sampler)
 
     with closing(sqlite3.connect(f"file:{fix}?mode=ro", uri=True)) as db:
         total = db.execute("select max(seq) from events").fetchone()[0]
-    out.write_text(json.dumps({"build": build, "events": total, "metrics": metrics, "errors": errors}, indent=1))
+    result = {"build": build, "events": total, "metrics": metrics, "errors": errors, "diag": diag}
+    out.write_text(json.dumps(result, indent=1))
 
 
 def compare(base: Mapping[str, Any], cand: Mapping[str, Any]) -> tuple[list[str], list[str]]:
@@ -677,6 +855,22 @@ def accept(cand: Mapping[str, Any] | None) -> tuple[list[str], list[str]]:
     return rows, failures
 
 
+def diag_rows(who: str, result: Mapping[str, Any]) -> list[str]:
+    diag = result.get("diag") or {}
+    if "spans" not in diag:
+        return [f"diag {who}: {diag.get('failed', 'none')}"]
+    threads = " ".join(f"{g}={n}" for g, n in diag["threads"].items())
+    head = (
+        f"diag {who}: {diag['samples']} samples; threads {threads}; over {ACCEPT_MS:g} ms: "
+        f"{diag['acks over limit']} acks, {diag['searches over limit']} searches"
+    )
+    return [head, *(
+        f"  {s['kind']:6} {s['phase']:12} "
+        + " ".join(f"{k}={v:g}" for k, v in s.items() if k not in ("kind", "phase") and v is not None)
+        for s in diag["spans"]
+    )]
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = parser.add_subparsers(dest="command", required=True)
@@ -693,6 +887,10 @@ def main() -> None:
         compared.add_argument(arg, type=Path)
     accepted = sub.add_parser("accept")
     accepted.add_argument("candidate", type=Path)
+    sampled = sub.add_parser("sample")
+    sampled.add_argument("client", type=int)
+    for arg in ("pidfile", "shm"):
+        sampled.add_argument(arg, type=Path)
     a = parser.parse_args()
     match a.command:
         case "fixture":
@@ -706,10 +904,15 @@ def main() -> None:
                 burst_seconds=a.burst_seconds,
                 sustained_seconds=a.sustained_seconds,
             )
+        case "sample":
+            sample(a.client, a.pidfile, a.shm)
         case "compare":
             base, cand = (json.loads(p.read_text()) for p in (a.base, a.candidate))
             rows, regressed = compare(base, cand)
-            print(f"{base['events']:,} events; base {base['build']}, candidate {cand['build']}", *rows, sep="\n")
+            print(
+                f"{base['events']:,} events; base {base['build']}, candidate {cand['build']}", *rows, DIAG_LEGEND,
+                *diag_rows("base", base), *diag_rows("candidate", cand), sep="\n",
+            )
             sys.exit(f"regressed: {', '.join(regressed)}" if regressed else 0)
         case "accept":
             cand: Mapping[str, Any] | None = None
