@@ -42,7 +42,7 @@ DETACH_END = f'printf \'{EXIT}%s}}\\n\' "$rc"; exit "$rc"'
 SENT: dict[str, tuple[str, dict[str, Any]]] = {}
 REFRESHING: dict[Path, asyncio.Lock] = {}
 PI_PREP: dict[Path, asyncio.Lock] = {}
-STEP_TTL, WATCH_LIMIT = "24h", 16 * 1024 * 1024
+STEP_TTL, WATCH_LIMIT, SETTLE_BASE, SETTLE_CAP = "24h", 16 * 1024 * 1024, 1.0, 30.0
 SIGNAL_WRAPPER = (
     'w=$(cat "$1" 2>/dev/null); case "$w" in ""|*[!0-9]*) exit 0;; esac; [ "$w" != "$$" ] '
     '&& case "$(ps -ww -o command= -p "$w" 2>/dev/null)" in *" $1 "*) kill -USR1 "$w" 2>/dev/null;; esac; :'
@@ -2184,7 +2184,17 @@ class Host:
             with suppress(ProcessLookupError):
                 os.killpg(pid, signal.SIGTERM)
 
-    async def settle(self, stream: Path, head: Mapping[str, Any]) -> None:
+    async def settle(self, stream: Path, head: Mapping[str, Any]) -> bool:
+        try:
+            await self._settle(stream, head)
+        except (RuntimeError, TimeoutError, OSError) as error:
+            who = " ".join(str(v) for k in ("run", "host", "step") if (v := head.get(k))) or "local"
+            msg = f"{time.strftime('%Y-%m-%d %H:%M:%S %Z')} ccu: settle failed ({who}): {type(error).__name__}"
+            print(f"{msg}: {d}" if (d := _err_tail(error)) else msg, file=sys.stderr, flush=True)
+            return False
+        return True
+
+    async def _settle(self, stream: Path, head: Mapping[str, Any]) -> None:
         return None
 
     async def release(
@@ -2233,12 +2243,11 @@ class BoxHost(Host):
         task.add_done_callback(lambda t: WATCHER.syncing.pop(key, None) if WATCHER.syncing.get(key) is t else None)
         return await asyncio.shield(task)
 
-    async def settle(self, stream: Path, head: Mapping[str, Any]) -> None:
+    async def _settle(self, stream: Path, head: Mapping[str, Any]) -> None:
         if not isinstance(fifo := head.get("fifo"), str):
             return
         cmd = (*remote("step", head["host"]), "--", "sh", "-c", SIGNAL_WRAPPER, "_", str(Path(fifo).with_name("pid")))
-        with suppress(RuntimeError, TimeoutError, OSError):
-            await asyncio.wait_for(output(*cmd), 30.0)
+        await asyncio.wait_for(output(*cmd), 30.0)
 
     async def probe(self, run: Run, stream: Path, info: Spool, id: str, state: State) -> Outcome:
         return await self.sync(run, stream, info)
@@ -2349,10 +2358,10 @@ class PiHost(Host):
             resp = await pi_rpc(out_file, "steer", message=text, pgid=pgid)
             return {"run": run_id, "status": "queued"} if resp.get("success") else {"run": run_id, "status": "refused", "reason": str(resp.get("error") or "pi steer failed")}
 
-    async def settle(self, stream: Path, head: Mapping[str, Any]) -> None:
+    async def _settle(self, stream: Path, head: Mapping[str, Any]) -> None:
         is_res, out_file, pgid = self._target(stream, head)
         if not is_res and pgid is not None and await ours(pgid, out_file):
-            with suppress(ProcessLookupError, PermissionError):
+            with suppress(ProcessLookupError):
                 os.kill(pgid, signal.SIGUSR1)
 
     async def follow(self, run: Run, stream: Path, head: dict[str, Any], offset: int, state: State) -> Outcome | None:
@@ -2461,7 +2470,7 @@ async def appended(
     emit, reported, since, start = PROGRESS.get(), run.progress, loop.time(), max(offset, start_at)
     pos, held, resident = start_at, b"", is_pi and isinstance(h.get("resident"), str)
     meta, result, exited, progress = dict[str, Any](), None, None, None
-    settled_sent, consumed, sent_consumed = False, set(), set(run.inbox[: run.read])
+    settled_sent, tries, settle_at, consumed, sent_consumed = False, 0, 0.0, set(), set(run.inbox[: run.read])
     if head:
         tr.translate(head)
     spool.seek(start_at)
@@ -2489,9 +2498,12 @@ async def appended(
                         break
                 case _ if pos > start:
                     progress = summary(event) or progress
-        if result and not exited and not settled_sent and is_pi and not resident:
-            settled_sent = True
-            await host_driver(h, target := stream or Path(spool.name)).settle(target, h)
+        if result and not exited and not settled_sent and is_pi and not resident and loop.time() >= settle_at:
+            if await host_driver(h, target := stream or Path(spool.name)).settle(target, h):
+                settled_sent = True
+            else:
+                tries += 1
+                settle_at = loop.time() + min(SETTLE_BASE * (2 ** min(tries - 1, 5)), SETTLE_CAP)
         if not exited and resident and stream is not None:
             tail = pi.span_lines(stream)[1]
             if tail and tail[-1].get("type") == "ccu.exit":
@@ -2500,6 +2512,10 @@ async def appended(
             ex = meta | exited | ({"consumed": sorted(consumed)} if consumed else {})
             if done := ended_from(run, (h, 0, result, ex, None, paid, pos), stream or Path(spool.name)):
                 return done
+        if result and not exited and not settled_sent and is_pi and not resident:
+            with suppress(TimeoutError):
+                await asyncio.wait_for(wake(), max(0.0, settle_at - loop.time()))
+            continue
         fresh_consumed = consumed - sent_consumed
         dirty = bool(fresh_consumed) or (bool(progress) and progress != reported)
         window = min(STEP, ALIVE) if dirty else ALIVE
