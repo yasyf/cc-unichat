@@ -939,7 +939,7 @@ test("refused workers refresh never retargets typing to coordinator and shows ac
   assert.ok(h.renderLines(100).some((l) => l.includes("steer refused: daemon busy")));
 });
 
-test("coordinator follow catches external turn 1 before any turn and survives idle follow_turn timeouts", async (t) => {
+test("coordinator follow catches external turn 1 before any turn and survives idle follow_turn timeouts until stopped", async (t) => {
   const daemon = await startFakeDaemon(t, {
     drive: "alpha",
     workers: [],
@@ -953,7 +953,6 @@ test("coordinator follow catches external turn 1 before any turn and survives id
   const h = createHarness(t);
   h.handlers.get("session_start")?.({}, h.ctx);
 
-  // Pre-turn-1 held wait starts without steer and survives realistic idle timeouts.
   await daemon.waitUntil(
     () =>
       daemon.timeoutCount() >= 1 &&
@@ -963,7 +962,6 @@ test("coordinator follow catches external turn 1 before any turn and survives id
   );
   assert.equal(daemon.requests.filter((r) => r.kind === "steer").length, 0);
 
-  // External turn 1 wakes the pre-turn-1 held read and streams from cursor 0.
   const onTurn1 = h.waitText("External turn 1");
   daemon.startCoordRun("run-c1", [{ cursor: 20, role: "assistant", text: "External turn 1" }]);
   let lines = await onTurn1;
@@ -975,7 +973,6 @@ test("coordinator follow catches external turn 1 before any turn and survives id
       daemon.heldRequests()[0].after === 20,
   );
 
-  // After turn 1 ends, follow_turn survives multiple idle timeouts and catches external turn 2.
   const beforeIdle = daemon.timeoutCount();
   daemon.endRun("run-c1");
   await daemon.waitUntil(
@@ -995,4 +992,20 @@ test("coordinator follow catches external turn 1 before any turn and survives id
       daemon.heldRequests()[0].subject === "run-c2" &&
       daemon.heldRequests()[0].after === 15,
   );
+
+  const beforeStopIdle = daemon.timeoutCount();
+  daemon.endRun("run-c2");
+  await daemon.waitUntil(
+    () =>
+      daemon.timeoutCount() >= beforeStopIdle + 1 &&
+      daemon.heldRequests().length === 1 &&
+      daemon.heldRequests()[0].subject === "run-c2" &&
+      daemon.heldRequests()[0].follow_turn === true,
+  );
+  const reqsAtStop = daemon.requests.length;
+  daemon.stopCoordLane();
+  await daemon.waitUntil(() => daemon.heldRequests().length === 0);
+  await new Promise((r) => setTimeout(r, 70));
+  assert.equal(daemon.heldRequests().length, 0);
+  assert.equal(daemon.requests.length, reqsAtStop);
 });
