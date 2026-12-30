@@ -265,7 +265,25 @@ def applet_error(page: Mapping[str, Any], no_applet: str | None = None) -> str |
     return "decision pages need an interactive applet (custom code or unfolded multi-story arch) or --no-applet REASON"
 
 
-def check(card: dict[str, Json], page: dict[str, Json], *, no_applet: str | None = None) -> list[str]:
+CARD_VISUALS = frozenset("arch mermaid chart compare dot code".split())
+
+
+def visual_error(card: Mapping[str, Any], no_visual: str | None = None) -> str | None:
+    if no_visual is not None:
+        if isinstance(no_visual, str) and no_visual.strip():
+            return None
+        return "decision card needs a visual block or nonblank --no-visual REASON"
+    for b in (b for b in card.get("blocks") or () if isinstance(b, Mapping)):
+        v, s, c = b.get("visual"), b.get("source"), b.get("caption")
+        ok_v = isinstance(v, str) and (v in CARD_VISUALS or (v.startswith("code:") and bool(v[5:].strip())))
+        if b.get("kind") == "visual" and ok_v and isinstance(s, str) and s.strip() and isinstance(c, str) and c.strip():
+            return None
+    return "decision card needs a visual block or --no-visual REASON"
+
+
+def check(
+    card: dict[str, Json], page: dict[str, Json], *, no_applet: str | None = None, no_visual: str | None = None
+) -> list[str]:
     picks = [b for b in card.get("blocks", []) if b.get("kind") == "options"]
     if len(picks) != 1:
         return ["card needs exactly one options block"]
@@ -282,6 +300,8 @@ def check(card: dict[str, Json], page: dict[str, Json], *, no_applet: str | None
         if (titles := [o.get("title") for o in compare.get("options", [])]) != labels:
             problems.append(f"compare titles {titles} must be the card labels, in card order")
     if err := applet_error(page, no_applet):
+        problems.append(err)
+    if err := visual_error(card, no_visual):
         problems.append(err)
     problems += [p for b in blocks if b.get("kind") == "custom" for p in applet_problems(b, labels)]
     problems += number_audit(page)[1]
@@ -300,7 +320,10 @@ def check(card: dict[str, Json], page: dict[str, Json], *, no_applet: str | None
 
 
 if __name__ == "__main__":
-    if len(a := sys.argv[1:]) not in (2, 4) or (len(a) == 4 and a[2] != "--no-applet"):
-        sys.exit("usage: lint.py CARD PAGE [--no-applet REASON]")
+    a, opts, i = sys.argv[1:], {}, 2
+    while i + 1 < len(a) and a[i] in ("--no-applet", "--no-visual") and a[i] not in opts:
+        opts[a[i]], i = a[i + 1], i + 2
+    if len(a) < 2 or i != len(a):
+        sys.exit("usage: lint.py CARD PAGE [--no-applet REASON] [--no-visual REASON]")
     docs = (json.loads(Path(p).read_text()) for p in a[:2])
-    sys.exit("\n".join(check(*docs, no_applet=a[3] if len(a) == 4 else None)) or None)
+    sys.exit("\n".join(check(*docs, no_applet=opts.get("--no-applet"), no_visual=opts.get("--no-visual"))) or None)

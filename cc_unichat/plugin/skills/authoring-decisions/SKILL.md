@@ -10,6 +10,7 @@ description: Decision card and isolated trial applet to try every option before 
 ## Card
 Write first; one record drives card/page (same title/labels). Card buttons pick (one tap saves; never assume position).
 - **Title & story:** `?` question; `story`/`text` <=40 words (what happened, why it matters).
+- **Visual:** include a card `visual` block (`arch`/`mermaid`/`chart`/`compare`/`dot`/`code:<lang>`, nonblank `source` and `caption`) that Slack draws, or pass `--no-visual "<reason>"` to `lint.py` and `ccu page`.
 - **Options:** all real options (recommended first, tradeoffs after, no cap, <=4-word labels); `recommended` names #1 + one-line `reason` in `options` only; applet shows `"Recommended"` `Badge` only.
 - **Table:** card-order labels (col 1) + differing facts.
 

@@ -334,3 +334,17 @@ def test_lint_accepts_stated_no_applet_reason() -> None:
     prose = {"title": CARD["title"], "blocks": [{"kind": "text", "text": "Only one path applies here."}]}
     assert any("--no-applet" in p for p in lint.check(CARD, prose))
     assert lint.check(CARD, prose, no_applet="Binary policy signoff") == []
+
+
+def test_lint_requires_card_visual_or_nonblank_reason() -> None:
+    no_vis = copy.deepcopy(CARD)
+    no_vis["blocks"] = [b for b in no_vis["blocks"] if b.get("kind") != "visual"]
+    assert any("--no-visual" in p for p in lint.check(no_vis, PAGE))
+    assert any("--no-visual" in p for p in lint.check(no_vis, PAGE, no_visual="   "))
+    assert lint.check(no_vis, PAGE, no_visual="Purely verbal policy pick") == []
+    blank_src = copy.deepcopy(CARD)
+    next(b for b in blank_src["blocks"] if b.get("kind") == "visual")["source"] = "  "
+    assert any("--no-visual" in p for p in lint.check(blank_src, PAGE))
+    prose = {"title": CARD["title"], "blocks": [{"kind": "text", "text": "Only one path applies here."}]}
+    assert any("--no-applet" in p for p in lint.check(no_vis, prose, no_visual="Purely verbal policy pick"))
+    assert lint.check(no_vis, prose, no_applet="Binary policy signoff", no_visual="Purely verbal policy pick") == []
