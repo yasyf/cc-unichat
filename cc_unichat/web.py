@@ -648,7 +648,7 @@ def _page_content_bytes(
     head = pg.head or {}
     story = s.strip() if isinstance(s := head.get("summary"), str) and s.strip() else None
     rg = head.get("glance") if isinstance(head.get("glance"), Mapping) else None
-    glance = {k: v.strip() for k in ("tone", "status", "next", "changed") if rg and isinstance(v := rg.get(k), str) and v.strip()} or None
+    glance = {k: v.strip() for k in ("tone", "status", "next", "changed", "why") if rg and isinstance(v := rg.get(k), str) and v.strip()} or None
     page_blks: list[dict[str, Any]] = []
     live_links: dict[str, str] = {}
     for raw_b in pg.blocks:
