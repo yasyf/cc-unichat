@@ -1875,6 +1875,15 @@ def test_pi_package_role_defaults_overrides_and_isolation(monkeypatch: pytest.Mo
     assert pi.resolve_packages(res) == (*existing, *want["research"])
 
 
+def test_ccu_pi_package_disables_extensions_for_owner_and_remote() -> None:
+    want = {
+        "source": "git:github.com/yasyf/cc-unichat@d960ca4f648c5484d440532ee8e1b94f35cf443a",
+        "extensions": [],
+    }
+    assert want in pi.resolve_packages(hosts.PROFILES["role"]["owner"])
+    assert want in pi.resolve_packages(hosts.PROFILES["role"]["implement"])
+
+
 @pytest.mark.anyio
 async def test_remote_pi_builder_start_and_kept_session_resume(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     home, _, log_file, _ = setup_fake_env(tmp_path, monkeypatch)
@@ -2758,7 +2767,7 @@ async def test_local_pi_environment_selects_pi_pack_ids_and_role_plugin(
 
     with pytest.raises(RuntimeError, match="missing or stale pi package checkout") as exc:
         await pi.verify_packages(op_dir, hosts.PROFILES["role"]["operator"], stale_plugin)
-    assert ccu_pkg in str(exc.value)
+    assert (ccu_pkg if isinstance(ccu_pkg, str) else ccu_pkg["source"]) in str(exc.value)
 
     monkeypatch.setitem(hosts.PROFILES["session"], "pi_packs", ["cc-notes@pi", "extra@pi"])
     find_extra = await run.environment("run-find-x", "find", task_model="pi:neon")
