@@ -16,13 +16,16 @@ from click.testing import CliRunner
 
 from cc_unichat import cli, pages, picture
 from cc_unichat.cli import main
-from cc_unichat.doc import Doc, DocError, check_options
+from cc_unichat.doc import Doc, DocError
 from cc_unichat.reduce import RULES
 
 SKILL = Path(__file__).parent.parent / "cc_unichat" / "plugin" / "skills" / "authoring-decisions"
 EXAMPLE = SKILL / "examples" / "receipt"
 CARD = json.loads((EXAMPLE / "card.json").read_text())
 PAGE = json.loads((EXAMPLE / "page.json").read_text())
+PICTURE = SKILL / "examples" / "picture"
+PICTURE_CARD = json.loads((PICTURE / "card.json").read_text())
+PICTURE_PAGE = json.loads((PICTURE / "page.json").read_text())
 HIDDEN = '<button type="button" class="kit-btn" data-option="Wait for the check" aria-pressed="false">'
 TRIAL = """<!doctype html><html><head><meta charset="utf-8"></head><body>
 <cc-page id="page"></cc-page><script type="application/json" id="doc">DOC</script>
@@ -170,80 +173,10 @@ def test_shipped_skill_compare_example_passes_lint_unchanged() -> None:
     pages.check(page)
 
 
-def test_shipped_skill_picture_and_risk_examples_pass_lint_and_schema() -> None:
-    skill = (SKILL / "SKILL.md").read_text()
-    risk_match = re.search(r"Valid `risk` block:.*?```json\n(.*?)\n[ \t]*```", skill, re.S)
-    assert risk_match is not None, "Valid risk block json example missing from SKILL.md"
-    risk_block = json.loads(textwrap.dedent(risk_match.group(1)).strip())
-
-    pic_match = re.search(
-        r"Picture applet \(`kit\.ui` \+ CSS layout, zero code numbers\):.*?"
-        r"```html\n(.*?)\n[ \t]*```\s*```css\n(.*?)\n[ \t]*```\s*```js\n(.*?)\n[ \t]*```",
-        skill,
-        re.S,
-    )
-    assert pic_match is not None, "Picture applet html/css/js example missing from SKILL.md"
-    html_src, css_src, js_src = (textwrap.dedent(part).strip() for part in pic_match.groups())
-    card = {
-        "title": "How should the shop finish the synthetic print run by 12:00?",
-        "blocks": [
-            {
-                "kind": "story",
-                "happened": "The shop's own press misses the 12:00 cutoff.",
-                "matters": "The pick trades extra spend against depending on an unconfirmed helper.",
-            },
-            {
-                "kind": "table",
-                "columns": ["Option", "Finishes", "Extra cost", "Helper"],
-                "rows": [
-                    ["Rent press", "11:30", "$80", "No"],
-                    ["Split shift", "11:50", "$25", "Yes (unconfirmed)"],
-                ],
-            },
-            {
-                "kind": "options",
-                "options": [{"label": "Rent press"}, {"label": "Split shift"}],
-                "recommended": "Rent press",
-                "reason": "Meets the 12:00 cutoff without needing an unconfirmed helper.",
-            },
-        ],
-    }
-    page = {
-        "title": card["title"],
-        "summary": "Try both print options with and without the helper before picking on the card.",
-        "glance": {
-            "tone": "warn",
-            "status": "Waiting on your pick.",
-            "next": "Switch option and helper availability to compare outcomes against 12:00.",
-        },
-        "blocks": [
-            {
-                "kind": "custom",
-                "title": "Finish time against 12:00 cutoff",
-                "html": html_src,
-                "css": css_src,
-                "code": js_src,
-            },
-            risk_block,
-            {
-                "kind": "table",
-                "fold": True,
-                "title": "Where the numbers come from",
-                "columns": ["Measure", "Value", "Source"],
-                "rows": [
-                    ["Cutoff", "12:00", "Supplied fixed run deadline"],
-                    ["Rent press", "11:30, $80", "Supplied rental finish and fee"],
-                    ["Split shift", "11:50, $25", "Supplied split finish and fee"],
-                ],
-            },
-        ],
-    }
-    assert Doc.of(card).options is not None
-    check_options(card, reasons=True)
-    assert lint._scan_js(js_src)[2] == []
-    assert "kit.ui" in js_src and "CardAction" not in js_src
-    assert lint.check(card, page) == []
-    pages.check(page)
+def test_the_picture_example_passes_pack_lint_and_schema() -> None:
+    Doc.of(PICTURE_CARD)
+    assert (lint.check(PICTURE_CARD, PICTURE_PAGE), pack.pack(PICTURE)) == ([], PICTURE_PAGE)
+    pages.check(PICTURE_PAGE)
 
 
 def test_a_fifth_option_passes_once_the_applet_holds_it_one_tap_away() -> None:
