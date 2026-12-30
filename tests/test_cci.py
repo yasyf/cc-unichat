@@ -1190,9 +1190,7 @@ async def test_cross_drive_addressed_record_delivers_once_with_reply_isolation_a
         waiters.add(ev)
         drop_conns.append(drop)
         try:
-            req_line = (await reader.readline()).decode().strip()
-            while (line := await reader.readline()) and line != b"\r\n":
-                pass
+            req_line = (await reader.readuntil(b"\r\n\r\n")).split(b"\r\n", 1)[0].decode()
             qs = parse_qs(urlsplit(req_line.split(" ", 2)[1]).query)
             drv = qs.get("drive", [""])[0]
             since = int(qs["since"][0]) if "since" in qs else None
@@ -1216,7 +1214,7 @@ async def test_cross_drive_addressed_record_delivers_once_with_reply_isolation_a
                     p.cancel()
                 for t in done:
                     t.result()
-        except (ConnectionError, asyncio.CancelledError):
+        except (ConnectionError, asyncio.IncompleteReadError, asyncio.CancelledError):
             pass
         finally:
             waiters.discard(ev)
@@ -1316,21 +1314,13 @@ async def test_cross_drive_addressed_record_delivers_once_with_reply_isolation_a
         return st, dr
 
     async def close_drives(st: log.DriveLog, dr: Drives) -> None:
-        for dm in dr.daemons.values():
-            if dm.timer is not None:
-                dm.timer.cancel()
-            for t in list(dm.running):
-                t.cancel()
-            if dm.running:
-                await asyncio.gather(*dm.running, return_exceptions=True)
-        for t in list(dr.tasks):
-            t.cancel()
+        await dr.close()
         st.db.close()
 
-    def all_up(dr: Drives) -> bool:
+    def all_up(dr: Drives, drives: tuple[str, ...] = ("ask-a", "ask-b", "ask-c")) -> bool:
         return all(
-            (f := dr.daemons[did].state.subjects.get(sid)) is not None and f.up is not None
-            for did in ("ask-a", "ask-b", "ask-c")
+            (f := dr.daemons[did].state.subjects.get(sid)) is not None and f.up == clock[0]
+            for did in drives
             for sid in ("cci:ccu", f"cci:ccu-{did}")
         )
 
@@ -1434,16 +1424,10 @@ async def test_cross_drive_addressed_record_delivers_once_with_reply_isolation_a
 
         # 6. Restart from SQLite: cursors & Heard markers persist, paused B stays silent, resume delivers queued once.
         reqs.clear()
+        clock[0] += 1.0
         s2, d2 = await open_drives()
         try:
-            await wait_for(
-                lambda: all(
-                    (f := d2.daemons[did].state.subjects.get(sid)) is not None and f.up is not None
-                    for did in ("ask-a", "ask-c")
-                    for sid in ("cci:ccu", f"cci:ccu-{did}")
-                )
-            )
-            await asyncio.sleep(0.05)
+            await wait_for(lambda: all_up(d2, ("ask-a", "ask-c")))
             assert {("ccu-ask-a", "609"), ("ccu-ask-c", "600"), ("ccu", "607")} <= set(reqs)
             assert len(started) == 3 and d2.store.paused("ask-b")
             assert "seq" in d2.answer({"drive": "ask-b", "kind": "drive.resumed", "subject": "ask-b", "data": {}})
