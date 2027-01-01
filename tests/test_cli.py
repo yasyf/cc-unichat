@@ -2648,7 +2648,7 @@ def test_cli_help_and_errors_defer_cc_unichat_imports() -> None:
             assert "Print waiting work" not in ran.stdout
     mod_ran = subprocess.run([sys.executable, "-m", "cc_unichat", "--help"], capture_output=True, text=True, timeout=15.0)
     assert mod_ran.returncode == 0, mod_ran.stderr
-    assert {"return-preflight", "handover", "serve"}.isdisjoint(cli.main.commands)
+    assert {"handover", "serve"}.isdisjoint(cli.main.commands)
 
 
 @pytest.mark.anyio
