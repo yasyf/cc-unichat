@@ -1326,7 +1326,6 @@ for argv, needle in (
     (["show", "--help"], "Waiting work, or one subject as JSON."),
     (["task", "--help"], "--role"),
     (["drive", "check", "--help"], "Fields of a"),
-    (["return-preflight", "--help"], "OLD_RETURN_SHA"),
 ):
     buf, sys.argv = io.StringIO(), ["ccu", *argv]
     with redirect_stdout(buf):

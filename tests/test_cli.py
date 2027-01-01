@@ -2638,7 +2638,6 @@ def test_cli_help_and_errors_defer_cc_unichat_imports() -> None:
         (["show", "--help"], 0),
         (["task", "--help"], 0),
         (["drive", "check", "--help"], 0),
-        (["return-preflight", "--help"], 0),
         (["no-such-cmd"], 2),
     )
     for argv, want_rc in cases:
@@ -2647,10 +2646,9 @@ def test_cli_help_and_errors_defer_cc_unichat_imports() -> None:
         if argv in (["--help"], ["show", "--help"]):
             assert "Waiting work, or one subject as JSON." in ran.stdout
             assert "Print waiting work" not in ran.stdout
-    for argv in (["--help"], ["return-preflight", "--help"]):
-        mod_ran = subprocess.run([sys.executable, "-m", "cc_unichat", *argv], capture_output=True, text=True, timeout=15.0)
-        assert mod_ran.returncode == 0, mod_ran.stderr
-    assert "return-preflight" in cli.main.commands and {"handover", "serve"}.isdisjoint(cli.main.commands)
+    mod_ran = subprocess.run([sys.executable, "-m", "cc_unichat", "--help"], capture_output=True, text=True, timeout=15.0)
+    assert mod_ran.returncode == 0, mod_ran.stderr
+    assert {"return-preflight", "handover", "serve"}.isdisjoint(cli.main.commands)
 
 
 @pytest.mark.anyio

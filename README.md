@@ -75,9 +75,7 @@ ccu reads the repo layer once, at start. After the target repo's `.claude/unicha
 
 ## Writer lock
 
-`ccu daemon` and `cc_unichat.log.carry_back` coordinate through the shared machine-level writer lock (`~/.local/state/cc-unichat/log.lock`, overridable via `CCU_LOG_LOCK`). Reverse transfer stages into a fresh sibling file before publishing atomically.
-
-**Precondition before takeover:** stop any uncooperative old writers (pre-lock builds that do not acquire the writer lock) and disable their automatic relaunch before transferring or starting a replacement daemon, since only lock-aware builds exclude each other.
+`ccu daemon` coordinates through a shared machine-level writer lock (`~/.local/state/cc-unichat/log.lock`, overridable via `CCU_LOG_LOCK`) so only one daemon writes the event log at a time.
 
 ## Get started
 
