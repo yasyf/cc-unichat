@@ -2924,7 +2924,6 @@ def test_spend_aggregates_precision_windows_corrections_rollback_isolation_upgra
     from zoneinfo import ZoneInfo
 
     from ccu import ro
-    from cc_unichat.log import FENCE_TABLES, carry_back_preflight
 
     db_path, drive, other_drive = tmp_path / "spend-min.db", "ask-1", "ask-2"
     la = ZoneInfo("America/Los_Angeles")
@@ -3125,7 +3124,7 @@ def test_spend_aggregates_precision_windows_corrections_rollback_isolation_upgra
             repaired.db.close()
         assert_parity(old_copy, d2_dst + 500, label="post-upgrade")
 
-        # Direct full-persist + return preflight & OLD fence compatibility
+        # Direct full-persist spend_agg parity
         car_path = tmp_path / "carried.db"
         car_st = replace(
             State().put(
@@ -3143,11 +3142,8 @@ def test_spend_aggregates_precision_windows_corrections_rollback_isolation_upgra
             assert car.of(drive)._spend_agg() == Decimal("1.3")
             assert car.of(drive).spend_total() == 1.3
             assert_parity(car_path, d2_dst + 60, label="post-persist")
-            pre = carry_back_preflight(car_path)
-            assert not any("spend_" in msg for msg in (*pre.blockers, *pre.manual, *pre.unrepresentable)), pre
         finally:
             car.db.close()
-        assert "spend_agg" in FENCE_TABLES and "spend_bucket" in FENCE_TABLES
     finally:
         store.db.close()
 

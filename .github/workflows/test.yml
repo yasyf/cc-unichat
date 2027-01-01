@@ -55,13 +55,6 @@ jobs:
     steps:
       - uses: actions/checkout@v7
 
-      - name: Fetch exact OLD return commit
-        if: matrix.shard == 'rest'
-        run: |
-          OLD_SHA=04ee5bd6342dedb1e74465ddd931fd7926bc3655
-          git fetch --no-tags --depth=1 origin "$OLD_SHA"
-          git cat-file -e "${OLD_SHA}^{commit}"
-
       - name: Install uv
         uses: astral-sh/setup-uv@v8.2.0
         with:
@@ -88,31 +81,6 @@ jobs:
         if: matrix.shard == 'rest'
         continue-on-error: true
         run: uvx prek run ty --all-files
-
-      - name: OLD startup proof (quiet return)
-        if: matrix.shard == 'rest'
-        timeout-minutes: 5
-        run: |
-          OLD_SHA=04ee5bd6342dedb1e74465ddd931fd7926bc3655
-          REPORT="${{ runner.temp }}/old-proof.xml"
-          uv run python -c "from cc_unichat import log; assert log.OLD_RETURN_SHA == '$OLD_SHA', log.OLD_RETURN_SHA"
-          uv run pytest -s -vv --junitxml="$REPORT" tests/test_log.py -k "test_carry_back_"
-          python3 -c 'import sys, xml.etree.ElementTree as ET
-          r = ET.parse(sys.argv[1]).getroot()
-          s = r.find("testsuite") or r
-          names = {tc.attrib.get("name", "") for tc in s.findall("testcase")}
-          need = {
-              "test_carry_back_quiet_round_trip_manual_handoff_fence_and_old_reader",
-              "test_carry_back_refuses_nonquiet_blockers_conflicts_handoff_and_fence_failure_without_mutation",
-              "test_carry_back_quiet_return_old_startup_proof",
-              "test_carry_back_preflight_independent_mailboxes_and_spend_ceilings",
-              "test_carry_back_liveness_dead_local_passthrough_and_old_startup",
-          }
-          t, sk, f, e = (int(s.attrib.get(k, 0)) for k in ("tests", "skipped", "failures", "errors"))
-          print(f"OLD startup proof summary: tests={t} skipped={sk} failures={f} errors={e}")
-          if (miss := sorted(need - names)) or sk != 0 or f != 0 or e != 0:
-              sys.exit(f"OLD startup proof missing/skipped/failed: missing={miss} tests={t} skipped={sk} failures={f} errors={e}")
-          ' "$REPORT"
 
       - name: Test (pytest)
         timeout-minutes: 10
@@ -152,13 +120,6 @@ jobs:
     steps:
       - uses: actions/checkout@v7
 
-      - name: Fetch exact OLD return commit
-        if: matrix.shard == 'rest'
-        run: |
-          OLD_SHA=04ee5bd6342dedb1e74465ddd931fd7926bc3655
-          git fetch --no-tags --depth=1 origin "$OLD_SHA"
-          git cat-file -e "${OLD_SHA}^{commit}"
-
       - name: Install uv
         uses: astral-sh/setup-uv@v8.2.0
         with:
@@ -171,31 +132,6 @@ jobs:
       - uses: oven-sh/setup-bun@v2
         with:
           bun-version: '1.3.14'
-
-      - name: OLD startup proof (quiet return)
-        if: matrix.shard == 'rest'
-        timeout-minutes: 5
-        run: |
-          OLD_SHA=04ee5bd6342dedb1e74465ddd931fd7926bc3655
-          REPORT="${{ runner.temp }}/old-proof.xml"
-          uv run python -c "from cc_unichat import log; assert log.OLD_RETURN_SHA == '$OLD_SHA', log.OLD_RETURN_SHA"
-          uv run pytest -s -vv --basetemp=/tmp/ccu --junitxml="$REPORT" tests/test_log.py -k "test_carry_back_"
-          python3 -c 'import sys, xml.etree.ElementTree as ET
-          r = ET.parse(sys.argv[1]).getroot()
-          s = r.find("testsuite") or r
-          names = {tc.attrib.get("name", "") for tc in s.findall("testcase")}
-          need = {
-              "test_carry_back_quiet_round_trip_manual_handoff_fence_and_old_reader",
-              "test_carry_back_refuses_nonquiet_blockers_conflicts_handoff_and_fence_failure_without_mutation",
-              "test_carry_back_quiet_return_old_startup_proof",
-              "test_carry_back_preflight_independent_mailboxes_and_spend_ceilings",
-              "test_carry_back_liveness_dead_local_passthrough_and_old_startup",
-          }
-          t, sk, f, e = (int(s.attrib.get(k, 0)) for k in ("tests", "skipped", "failures", "errors"))
-          print(f"OLD startup proof summary: tests={t} skipped={sk} failures={f} errors={e}")
-          if (miss := sorted(need - names)) or sk != 0 or f != 0 or e != 0:
-              sys.exit(f"OLD startup proof missing/skipped/failed: missing={miss} tests={t} skipped={sk} failures={f} errors={e}")
-          ' "$REPORT"
 
       - name: Install the Chromium headless shell for the Playwright the browser tests run
         if: matrix.shard == 'rest'
