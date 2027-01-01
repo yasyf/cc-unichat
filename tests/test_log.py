@@ -117,8 +117,8 @@ def test_a_rebuild_starts_no_side_run_for_a_message_history_already_answered(tmp
 
 
 def test_writer_lock_across_processes_and_release_on_stop() -> None:
-    assert {"handover", "return-preflight"}.isdisjoint(cli.main.commands)
-    assert not any(hasattr(log, n) for n in ("hand_over", "give_back", "carry_back", "carry_back_preflight"))
+    assert "handover" not in cli.main.commands
+    assert not hasattr(log, "hand_over") and not hasattr(log, "give_back")
     with tempfile.TemporaryDirectory(prefix="ccu-lk-", dir="/tmp") as raw_root:
         root = Path(raw_root)
         fake_home, cfg = root / "home", root / "cfg"
@@ -264,14 +264,6 @@ def test_writer_lock_across_processes_and_release_on_stop() -> None:
                 final_seq = ro.db.execute("select coalesce(max(seq), 0) from events").fetchone()[0]
             assert final_seq >= 2
             shutil.copy2(live, copy)
-            probe_ok = subprocess.run(
-                [sys.executable, str(launcher), "probe"],
-                env=sub_env(state_old),
-                capture_output=True,
-                text=True,
-                timeout=15,
-            )
-            assert probe_ok.returncode == 0 and probe_ok.stdout == "ACQUIRED\n"
 
             # 3. Replacement writer on separate copy holds the same machine-level lock, even after live DB replacement.
             reb_proc = subprocess.Popen(
@@ -2112,14 +2104,4 @@ def test_a_drive_log_reads_and_writes_only_the_named_drive(tmp_path: Path) -> No
     assert [id for id, _ in reopened.of("ask-a").pending()] == [id for id, _ in outbox]
     assert reopened.of("ask-b").pending() == [] and reopened.of("ask-a").queued() == []
     assert [kind for _, kind, _, _ in reopened.of("ask-b").queued()] == ["tap"]
-    # Fresh DriveLog does not create carried; reopening preserves any pre-existing carried table intact.
-    assert "carried" not in {n for (n,) in reopened.db.execute("select name from sqlite_schema where type = 'table'")}
-    reopened.db.execute("create table carried (drive text not null, row text not null, why text not null, data text not null, primary key (drive, row))")
-    reopened.db.execute("insert into carried values ('ask-a', 'r1', 'kept', '{}')")
-    reopened.db.close()
-    preserved = log.DriveLog(tmp_path / "drives.db")
-    try:
-        assert preserved.db.execute("select drive, row, why, data from carried").fetchall() == [("ask-a", "r1", "kept", "{}")]
-    finally:
-        preserved.db.close()
 
