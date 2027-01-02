@@ -758,12 +758,11 @@ def read_show(
         if not subject:
             rows = db.execute(f"select id, kind, json_extract(data, '$.wait') is not null from subjects where {on}kind = 'Lane' order by rowid", d)
             return {sid: f"{kind} {'open' if op else 'closed'}" for sid, kind, op in rows}
-        q = (
-            f"select rowid, id, kind, json_extract(data, '$.wait') is not null from subjects where {on}json_valid(data) and json_extract(data, '$.lane') is not null and json_extract(data, '$.lane') = ? "
-            f"union select rowid, id, kind, json_extract(data, '$.wait') is not null from subjects where {on}json_valid(data) and json_extract(data, '$.ask') is not null and json_extract(data, '$.ask') = ? "
-            f"union select rowid, id, kind, json_extract(data, '$.wait') is not null from subjects where {on}json_valid(data) and json_extract(data, '$.about') is not null and json_extract(data, '$.about') = ? order by 1"
+        extra = (
+            " and (json_extract(data, '$.lane') = ? or json_extract(data, '$.ask') = ?"
+            " or json_extract(data, '$.about') = ?) order by rowid"
         )
-        return {sid: f"{kind} {'open' if op else 'closed'}" for _, sid, kind, op in db.execute(q, (*d, subject, *d, subject, *d, subject))}
+        return {sid: f"{kind} open" for sid, kind in _open_rows(db, "id, kind", extra, (subject, subject, subject), on, d)}
     if subject:
         row = db.execute(f"select kind, data from subjects where {on}id = ?", (*d, subject)).fetchone()
         if row is None:

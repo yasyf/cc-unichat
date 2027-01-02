@@ -494,9 +494,9 @@ async def test_scoped_reads_search_pause_authority_midnight_parity_and_indexed_p
             ro.read_db(ro_store.db, "show", "lane-shared", {"list": True}, now=before_mid, drive="ask-10")
         finally:
             ro_store.db.set_trace_callback(None)
-        list_sql = next(s for s in traced if "$.lane" in s and "union" in s.lower())
+        list_sql = next(s for s in traced if "$.lane" in s and "from subjects" in s.lower())
         list_eqp = " ".join(r[3] for r in ro_store.db.execute(f"explain query plan {list_sql}"))
-        assert "subjects_lane" in list_eqp and "subjects_ask" in list_eqp and "subjects_about" in list_eqp
+        assert "subjects_open" in list_eqp and "SCAN subjects" not in list_eqp and "subjects_lane" not in list_eqp
     finally:
         ro_store.db.close()
 
