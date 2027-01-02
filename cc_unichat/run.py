@@ -656,7 +656,7 @@ def prompt_body(
     return json.dumps(head | tail, default=sorted).encode()
 
 
-NOTES_MATCH_LIMIT, NOTES_MATCH_TIMEOUT = 8, 10.0
+NOTES_LIMIT, NOTES_TIMEOUT = 8, 10.0
 DURABLE_ANSWERS_HEADING = (
     "Durable answers already given on this branch or on what this prompt names; "
     "honor them instead of asking again. `cc-notes answer show <id>` has the full record:"
@@ -667,9 +667,9 @@ def _notes_error(label: str, why: str) -> None:
     print(f"{time.strftime('%Y-%m-%d %H:%M:%S %Z')} ccu: durable answers lookup failed ({label}): {why}", file=sys.stderr, flush=True)
 
 
-async def _run_cc_notes(label: str, argv: tuple[str, ...], stdin: str | None = None) -> list[dict[str, Any]]:
+async def _run_cc_notes(label: str, argv: tuple[str, ...]) -> list[dict[str, Any]]:
     try:
-        code, out = await asyncio.wait_for(spawned(*argv, stdin=stdin), NOTES_MATCH_TIMEOUT)
+        code, out = await asyncio.wait_for(spawned(*argv), NOTES_TIMEOUT)
     except TimeoutError:
         return _notes_error(label, "timeout") or []
     except (OSError, UnicodeError) as error:
@@ -682,30 +682,16 @@ async def _run_cc_notes(label: str, argv: tuple[str, ...], stdin: str | None = N
         return _notes_error(label, "invalid json") or []
 
 
-def _answer_ts(raw: Any) -> float:
-    try:
-        return datetime.fromisoformat(str(raw).replace("Z", "+00:00")).timestamp() if raw else 0.0
-    except ValueError:
-        return 0.0
-
-
 def _merge_durable_answers(
-    match_batches: Sequence[Sequence[Mapping[str, Any]]],
-    list_batches: Sequence[Sequence[Mapping[str, Any]]] = (),
+    list_batches: Sequence[Sequence[Mapping[str, Any]]],
     *,
     cited: Sequence[str] = (),
     standing: Sequence[str] = (),
 ) -> list[Mapping[str, Any]]:
-    active = {r["id"].lower(): r for rows in (*match_batches, *list_batches) for r in rows if not r.get("stale_at")}
-    scored: list[tuple[float, float, int, str, Mapping[str, Any]]] = []
-    for idx, rows in enumerate(match_batches):
-        if live := [(r["id"].lower(), float(r["score"]), r) for r in rows if (r.get("score") or 0) > 0]:
-            best = max(sc for _, sc, _ in live)
-            scored.extend((-(sc / best), -_answer_ts(r.get("updated_at")), idx, aid, r) for aid, sc, r in live)
-    scored.sort(key=lambda item: item[:4])
+    active = {r["id"].lower(): r for rows in list_batches for r in rows if not r.get("stale_at")}
     by_prefix = [active[hits[0]] for p in (*cited, *standing) if len(hits := [aid for aid in active if aid.startswith(p)]) == 1]
     seen_id, seen_body, picked = set[str](), set[tuple[str, str]](), list[Mapping[str, Any]]()
-    for row in [*by_prefix, *(r for *_, r in scored)]:
+    for row in by_prefix:
         aid = row["id"].lower()
         content = (" ".join((row.get("title") or "").split()), " ".join((row.get("body") or "").split()))
         if aid in seen_id or (any(content) and content in seen_body):
@@ -714,7 +700,7 @@ def _merge_durable_answers(
         if any(content):
             seen_body.add(content)
         picked.append(row)
-        if len(picked) >= NOTES_MATCH_LIMIT:
+        if len(picked) >= NOTES_LIMIT:
             break
     return picked
 
@@ -724,12 +710,12 @@ async def durable_answers_for(brief: str, repo_name: str | None, drive_id: str) 
     task_clone = [r.clone.expanduser().resolve(strict=False)] if repo_name and (r := REPOS.get(repo_name)) and r.clone else []
     stores = list(dict.fromkeys([*task_clone, *drive_repos]))
     cited = list(dict.fromkeys(m.group(0).lower() for m in HEX_ID_RE.finditer(brief or "")))
-    if not stores or not ((brief or "").strip() or standing):
+    if not stores or not (cited or standing):
         return ""
-    m_tasks = [_run_cc_notes(f"store[{i}]", ("cc-notes", "-R", str(c), "answer", "match", "--json", "--label", "scope:durable", "--limit", str(NOTES_MATCH_LIMIT), "-"), brief) for i, c in enumerate(stores)] if (brief or "").strip() else []
-    l_tasks = [_run_cc_notes(f"store[{i}]", ("cc-notes", "-R", str(c), "answer", "list", "--json", "--label", "scope:durable")) for i, c in enumerate(stores)] if cited or standing else []
-    res = await asyncio.gather(*m_tasks, *l_tasks)
-    if not (picked := _merge_durable_answers(res[: len(m_tasks)], res[len(m_tasks) :], cited=cited, standing=standing)):
+    res = await asyncio.gather(
+        *(_run_cc_notes(f"store[{i}]", ("cc-notes", "-R", str(c), "answer", "list", "--json", "--label", "scope:durable")) for i, c in enumerate(stores))
+    )
+    if not (picked := _merge_durable_answers(res, cited=cited, standing=standing)):
         return ""
     parts = [f"{h}\n{b}" if (b := (r.get("body") or "").strip()) else h for r in picked for h in (f"{r['id']} {(r.get('title') or '').strip()}".strip(),)]
     return "\n\n".join([DURABLE_ANSWERS_HEADING, *parts])
