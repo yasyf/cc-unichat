@@ -6199,6 +6199,89 @@ def test_returned_carries_task_outcome_and_its_changes_short_rows(
         ]
 
 
+def test_run_ended_surfaces_only_unconsumed_worker_replies(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(run, "HOME", tmp_path)
+    log, state, now = Log(tmp_path / "log.db"), State(), 1_700_000_000.0
+    outbox: list[tuple[str, Effect]] = []
+
+    def step(kind: str, subject: str, data: Mapping[str, Any]) -> int:
+        nonlocal state, now, outbox
+        now += 1.0
+        state, outbox = log.append(state, now, kind, subject, data)
+        return state.seq
+
+    try:
+        step("budget.configured", BUDGET, DEFAULT)
+        step("lane.configured", "lane-a", {"model": "pi:neon", "driver": pi.DRIVER})
+        step("lane.asked", "lane-a", {"text": "run worker"})
+        owner_run = state["lane-a"].run
+        assert owner_run is not None
+        ask_id = next(a.id for a in state.of(Ask))
+        step("run.started", owner_run, {"host": "local", "stream": "/unused-owner", "driver": pi.DRIVER})
+
+        # 1. Consumed via run.alive + consumed at run.ended past unconsumed decision mail + 2 late unread replies.
+        t1 = f"task-{step('task', ask_id, {'brief': 'do work 1', 'role': 'find'})}"
+        r1 = next(r.id for r in state.live(Run) if r.about == t1)
+        step("run.started", r1, {"host": "local", "stream": "/unused-r1", "driver": pi.DRIVER})
+        step("run.ended", owner_run, {"outcome": "ok", "session": "s-owner"})
+
+        texts = ("early instruction", "consumed at exit", "late instruction one", "late instruction two")
+        read_early = step("task.answered", t1, {"text": texts[0]})
+        step("run.alive", r1, {"consumed": [read_early]})
+        dec_doc = {"title": "Pick one", "blocks": [{"kind": "options", "options": [{"label": "A"}]}]}
+        dec_seq = step("decide", ask_id, {"run": r1, "doc": dec_doc})
+        dec_ans = step("decision.answered", f"dec-{dec_seq}", {"answer": "A", "label": "A"})
+        if (mid_owner := state["lane-a"].run) is not None:
+            step("run.ended", mid_owner, {"outcome": "ok", "session": "s-owner"})
+        read_at_exit = step("task.answered", t1, {"text": texts[1]})
+        late_1 = step("task.answered", t1, {"text": texts[2]})
+        late_2 = step("task.answered", t1, {"text": texts[3]})
+        assert state[r1].inbox == (read_early, dec_ans, read_at_exit, late_1, late_2)
+
+        step("run.ended", r1, {"outcome": "ok", "result": "finished 1", "consumed": [read_early, read_at_exit]})
+        [turn1] = [eff for _, eff in outbox if eff.kind == "run.start"]
+        for resumed in (False, True):
+            [ev] = json.loads(prompt(state, turn1.data, resumed=resumed))["events"]
+            assert ev["task"] == t1 and ev["outcome"] == "ok"
+            assert ev["unconsumed_replies"] == [late_1, late_2]
+            raw = json.dumps(ev)
+            assert all(text not in raw for text in texts)
+
+        # 2. Clean exits: all replies consumed, and no replies sent — field is omitted.
+        step("run.ended", turn1.data["run"], {"outcome": "ok", "session": "s-owner"})
+        t2 = f"task-{step('task', ask_id, {'brief': 'do work 2', 'role': 'find'})}"
+        r2 = next(r.id for r in state.live(Run) if r.about == t2)
+        step("run.started", r2, {"host": "local", "stream": "/unused-r2", "driver": pi.DRIVER})
+        r2_ans = step("task.answered", t2, {"text": "all read"})
+        step("run.ended", r2, {"outcome": "ok", "result": "finished 2", "consumed": [r2_ans]})
+        [turn2] = [eff for _, eff in outbox if eff.kind == "run.start"]
+        [ev2] = json.loads(prompt(state, turn2.data, resumed=True))["events"]
+        assert ev2["task"] == t2 and "unconsumed_replies" not in ev2
+
+        step("run.ended", turn2.data["run"], {"outcome": "ok", "session": "s-owner"})
+        t3 = f"task-{step('task', ask_id, {'brief': 'do work 3', 'role': 'find'})}"
+        r3 = next(r.id for r in state.live(Run) if r.about == t3)
+        step("run.started", r3, {"host": "local", "stream": "/unused-r3", "driver": pi.DRIVER})
+        step("run.ended", r3, {"outcome": "ok", "result": "finished 3"})
+        [turn3] = [eff for _, eff in outbox if eff.kind == "run.start"]
+        [ev3] = json.loads(prompt(state, turn3.data, resumed=True))["events"]
+        assert ev3["task"] == t3 and "unconsumed_replies" not in ev3
+
+        # 3. Pi closed() preserves final consumed accounting from the stream on stop/loss.
+        stream = tmp_path / "closed-pi.jsonl"
+        msg = json.dumps({"now": "t", "events": [{"seq": 77, "kind": "task.answered"}]})
+        user_ev = {"type": "message_end", "message": {"role": "user", "content": [{"type": "text", "text": msg}]}}
+        stream.write_text(
+            json.dumps({"type": "ccu.start", "driver": pi.DRIVER, "run": "run-x"}) + "\n" + json.dumps(user_ev) + "\n"
+        )
+        _, _, closed_data = run.closed(stream, "run-x", None, why="stopped", head={"driver": pi.DRIVER})
+        assert closed_data["consumed"] == [77]
+    finally:
+        log.db.close()
+
+
 async def test_codex_command_builds_fresh_and_resumed_argv_with_skills_instructions_and_overrides(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

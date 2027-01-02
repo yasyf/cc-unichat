@@ -539,8 +539,8 @@ def returned(state: State, event: Event, log: Log | None = None) -> dict[str, An
             or (c.id in named and (c.open or c.id not in live_for))
             or (c.open and f"{c.home or c.repo}#{c.number}" in named)
         ]
-        log = Path(r.stream).with_suffix(".log") if r.stream and r.outcome != "ok" and not r.result else None
-        lines = log.read_text().strip().splitlines() if not task.why and log and log.is_file() else ()
+        err_log = Path(r.stream).with_suffix(".log") if r.stream and r.outcome != "ok" and not r.result else None
+        lines = err_log.read_text().strip().splitlines() if not task.why and err_log and err_log.is_file() else ()
         why = {"why": task.why or lines[-1]} if task.why or lines else {}
         wid = task.needs.get("work") if task.needs.get("node") in ("check", "review") else None
         work = w if isinstance(w := state.subjects.get(wid or ""), Task) else None
@@ -548,7 +548,15 @@ def returned(state: State, event: Event, log: Log | None = None) -> dict[str, An
         glast = hosts.latest_run(state, task.id) if kids and kids[-1] == task.id and task.outcome == "ok" else None
         wr = hosts.latest_run(state, work.id) if work and glast and glast.id == r.id else None
         art = {"work": {"task": work.id, "run": wr.id}} if wr and wr.result is not None else {}
-        return {"task": task.id, "outcome": task.outcome} | ({"changes": changes} if changes else {}) | why | art
+        consumed = {s for s in (event.data.get("consumed") or ()) if type(s) is int}
+        unread = [s for s in r.inbox[r.read :] if s not in consumed] if event.kind == "run.ended" else []
+        missed = (
+            [e.seq for e in log.events(unread) if e.kind == "task.answered" and e.subject == task.id]
+            if log and unread
+            else []
+        )
+        extra = ({"changes": changes} if changes else {}) | ({"unconsumed_replies": missed} if missed else {})
+        return {"task": task.id, "outcome": task.outcome} | extra | why | art
     if event.kind == "decision.answered" and isinstance(d := state.subjects.get(event.subject), Decision):
         return ({"question_request_id": d.request_id} if d.request_id else {}) | ({"change": d.change} if isinstance(d, Approval) else {})
     return {}
@@ -2688,7 +2696,11 @@ def closed(
         STEERING.pop((dr, run), None)
     line = json.dumps({"type": "ccu.exit", "code": None, "why": why}) if why else EXIT + "null}"
     write_private(stream, line + "\n", "a")
-    return "run.ended", run, ending(result, None, stream.stat().st_size, why, paid=paid, head=head)
+    out = ending(result, None, stream.stat().st_size, why, paid=paid, head=head)
+    if head and head.get("driver") == pi.DRIVER:
+        if c := sorted({s for ev in pi.span_lines(stream)[1] for s in pi.consumed_seqs(ev)}):
+            out |= {"consumed": c}
+    return "run.ended", run, out
 
 
 @executor("run.check")
