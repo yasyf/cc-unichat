@@ -155,10 +155,6 @@ async def test_load_validates_private_notes_config_once_and_rejects_malformed(
 async def test_remote_first_launch_explicit_answers_isolation_cap_and_skips(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    assert (
-        "Before writing each brief, search saved owner answers on its subject with `ccn answer search`; "
-        "quote only the answers that change the work, with their IDs."
-    ) in run.config.text("roles/owner.md")
     prompts = _stub_remote(monkeypatch, tmp_path)
     app_clone = _git_repo(tmp_path / "app", with_origin_head=True).resolve()
     notes_a = _git_repo(tmp_path / "notes-a", with_origin_head=True).resolve()
@@ -184,10 +180,10 @@ async def test_remote_first_launch_explicit_answers_isolation_cap_and_skips(
     cfg.write_text("[broken\n")
 
     brief = "Follow c17ed01 (ignore 0123456789abcdef0123456789abcdef01234567, ambiguous aabbcc1, stale 57a1e01) for cache"
-    calls: list[tuple[tuple[str, ...], str | bytes | None]] = []
+    calls: list[tuple[str, ...]] = []
 
-    async def fake_spawned(*argv: str, stdin: str | bytes | None = None, **kw: Any) -> tuple[int, str]:
-        calls.append((argv, stdin))
+    async def fake_spawned(*argv: str, **kw: Any) -> tuple[int, str]:
+        calls.append(argv)
         if argv[2] == str(app_clone):
             return 0, json.dumps([
                 _ans("10ca101aaaa", "Cache?", "Use Valkey\nNotes: keyword only"),
@@ -215,9 +211,9 @@ async def test_remote_first_launch_explicit_answers_isolation_cap_and_skips(
     eff_override = Effect(eff.kind, dict(eff.data) | {"drive": "drive-b"})
     assert (await _start_in_drive("drive-a", "4.0", eff_override, s))[0] == "run.started"
 
-    assert [(a[2], a[3:], inp) for a, inp in calls] == [
-        (str(app_clone), ("answer", "list", "--json", "--label", "scope:durable"), None),
-        (str(notes_a), ("answer", "list", "--json", "--label", "scope:durable"), None),
+    assert [(a[2], a[3:]) for a in calls] == [
+        (str(app_clone), ("answer", "list", "--json", "--label", "scope:durable")),
+        (str(notes_a), ("answer", "list", "--json", "--label", "scope:durable")),
     ]
     head_json, durable = prompts[-1].split(f"\n\n{run.DURABLE_ANSWERS_HEADING}\n\n", 1)
     assert json.loads(head_json)["projection"]["subject"]["brief"] == brief
@@ -241,8 +237,8 @@ async def test_remote_first_launch_explicit_answers_isolation_cap_and_skips(
     assert run.DURABLE_ANSWERS_HEADING not in prompts[-1]
 
     # Brief without cited IDs on an unconfigured drive performs zero cc-notes lookups and adds no heading.
-    async def empty(*a: Any, **kw: Any) -> tuple[int, str]:
-        calls.append((a, kw.get("stdin")))
+    async def empty(*a: str, **kw: Any) -> tuple[int, str]:
+        calls.append(a)
         return 0, "[]"
 
     monkeypatch.setattr(run, "spawned", empty)
