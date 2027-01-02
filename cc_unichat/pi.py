@@ -17,7 +17,7 @@ from contextlib import suppress
 from pathlib import Path
 from typing import Any
 
-from . import effects
+from . import config, effects
 from .hosts import PROFILES, parse_json, price
 
 DRIVER, PRICES = "pi", PROFILES["prices"]
@@ -85,6 +85,12 @@ def resolve_model(
     if spec.startswith(("gpt-", "o1", "o3", "o4")):
         return "openai", spec
     return ("anthropic" if spec.startswith("claude-") else None), spec
+
+
+async def credentials(provider: str | None) -> tuple[set[str], dict[str, str]]:
+    anthropic = provider == "anthropic"
+    key = await config.secret("ANTHROPIC_API_KEY") or os.environ.get("ANTHROPIC_API_KEY") if anthropic else ""
+    return ({"OPENAI_API_KEY"} if provider == "openai" else set()), ({"ANTHROPIC_API_KEY": key} if key else {})
 
 
 def resolve_binary(*, local: bool = True) -> str:

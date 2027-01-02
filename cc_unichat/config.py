@@ -7,7 +7,7 @@ import subprocess
 import sys
 import time
 import tomllib
-from collections.abc import Mapping
+from collections.abc import Collection, Mapping
 from contextlib import suppress
 from functools import cache
 from importlib.resources import files
@@ -199,6 +199,12 @@ def kept() -> set[str]:
     hook = {n for k in ("token_secret", "secret_name") if isinstance(n := wh.get(k), str) and n}
     base = {settings()["title"]["key_env"], "ANTHROPIC_API_KEY", "GITHUB_WEBHOOK_TOKEN", "GITHUB_WEBHOOK_SECRET"}
     return kept | hook | base
+
+
+def inherited(allow: Collection[str] = ()) -> dict[str, str]:
+    blocked = kept() | {"CCU_URL"} | ({"OPENAI_API_KEY", "EXA_API_KEY"} - set(allow))
+    prefixes = ("CLAUDE_CODE_SESSION", "CLAUDECODE")
+    return {k: v for k, v in os.environ.items() if k not in blocked and not k.startswith(prefixes)}
 
 
 def described() -> str:

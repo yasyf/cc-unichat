@@ -145,6 +145,7 @@ async def test_the_author_step_asks_opus_once_on_pi_with_no_tools_and_returns_it
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     call = fake_pi(tmp_path, monkeypatch, FAKE_PI)
+    monkeypatch.setenv("OPENAI_API_KEY", "x")
     draft, opus = ({"title": "The fix is live", **said(f"{w} {WORDS}")} for w in ("draft", "opus"))
     monkeypatch.setenv("FAKE_PI_REPLY", f"```json\n{json.dumps(opus)}\n```")
     kind, pid, data = await judge.author("e-1", Effect("author", {"post": "post-3", "doc": draft}), routed().state)
@@ -155,6 +156,7 @@ async def test_the_author_step_asks_opus_once_on_pi_with_no_tools_and_returns_it
     assert (flag["--mode"], flag["--provider"], flag["--model"]) == ("json", "anthropic", "claude-opus-5-6")
     assert {"--no-session", "--no-tools", "--no-mcp"} <= set(argv) and "--tools" not in argv
     assert flag["--system-prompt"].startswith(prefix()) and json.loads(ran["stdin"]) == draft
+    assert ran["key"] == "sk-test" and "OPENAI_API_KEY" not in ran["env"]
 
 
 @pytest.mark.parametrize("script", ["import time\ntime.sleep(5)", "import sys\nsys.exit(1)"])
@@ -166,6 +168,39 @@ async def test_the_author_step_sends_the_draft_unchanged_when_opus_is_slow_or_fa
     draft = {"title": "The fix is live", **said(WORDS)}
     got = await judge.author("e-1", Effect("author", {"post": "post-3", "doc": draft}), routed().state)
     assert got == ("post.authored", "post-3", {"doc": draft, "was": draft})
+
+
+async def test_the_rewrite_step_asks_neon_on_pi_with_only_its_providers_credentials_and_returns_its_edit(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    call = fake_pi(tmp_path, monkeypatch, FAKE_PI)
+    monkeypatch.setitem(config.settings(), "secrets", {"KEPT_KEY": {"command": ["true"], "inherit": False}})
+    hidden = ("ANTHROPIC_API_KEY", "OPENAI_API_KEY", "EXA_API_KEY", "CCU_URL", "CLAUDECODE", "KEPT_KEY")
+    for name in (*hidden, "GEMINI_API_KEY"):
+        monkeypatch.setenv(name, "x")
+    monkeypatch.setenv("FAKE_PI_MODEL", "gemini-4-neon")
+    sent, edited = said(f"sent {WORDS}"), said(f"edited {WORDS}")
+    monkeypatch.setenv("FAKE_PI_REPLY", json.dumps(edited))
+    kind, pid, data = await judge.rewrite("e-1", Effect("rewrite", {"post": "post-3", "doc": sent}), routed().state)
+    tokens = {"input": 10, "cache_creation_input": 20, "cache_read_input": 30, "output": 5}
+    dollars = pytest.approx((10 * 3.0 + 5 * 15.0 + 30 * 0.15) / 1_000_000)
+    spent = [{"model": "gemini-4-neon", "tokens": tokens, "dollars": dollars}]
+    assert (kind, pid, data) == ("post.rewritten", "post-3", {"doc": edited, "was": sent, "spent": spent})
+    ran = json.loads(call.read_text())
+    flag = {a: ran["argv"][i + 1] for i, a in enumerate(ran["argv"][:-1]) if a.startswith("--")}
+    assert (flag["--provider"], flag["--model"], flag["--thinking"]) == ("google", "gemini-4-neon", "medium")
+    assert "--no-tools" in ran["argv"] and json.loads(ran["stdin"]) == sent
+    assert flag["--system-prompt"] == "\n\n".join(map(config.text, ("voice/rewrite.md", "voice/keep.md")))
+    assert {"GEMINI_API_KEY", "PI_CODING_AGENT_DIR", *config.settings()["pi"]["env"]} <= set(ran["env"])
+    assert not set(hidden) & set(ran["env"])
+
+
+async def test_a_failed_rewrite_raises_so_the_sent_post_keeps_its_words(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    fake_pi(tmp_path, monkeypatch, "import sys\nsys.exit(1)")
+    with pytest.raises(RuntimeError, match="pi exited 1"):
+        await judge.rewrite("e-1", Effect("rewrite", {"post": "post-3", "doc": said(WORDS)}), routed().state)
 
 
 def test_a_post_goes_out_unjudged_and_its_advice_is_held_for_future_turns_without_waking() -> None:

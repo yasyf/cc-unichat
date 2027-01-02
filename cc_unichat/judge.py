@@ -4,9 +4,7 @@ import asyncio
 import hashlib
 import json
 import math
-import os
 import sys
-import tempfile
 import time
 from collections.abc import Callable, Mapping
 from dataclasses import replace
@@ -18,7 +16,7 @@ from weakref import WeakKeyDictionary
 import httpx
 import spawnllm
 from jsonschema import Draft202012Validator
-from spawnllm import GeminiCliBackend, RunSpec
+from spawnllm import RunSpec
 from spawnllm.backends.openai_endpoint import OpenAiEndpointBackend
 from spawnllm.proc import acapture_cli
 from spawnllm.structured import extract_json_block
@@ -355,10 +353,8 @@ async def pi_once(
     }
     provider, resolved = pi.resolve_model("judge", {"model": model})
     agent_dir, _ = pi.prepare_home(HOME / "pi", "judge", profile, ())
-    key = await config.secret("ANTHROPIC_API_KEY") or os.environ.get("ANTHROPIC_API_KEY", "")
-    env = (
-        os.environ | {"PI_CODING_AGENT_DIR": str(agent_dir), "ANTHROPIC_API_KEY": key} | config.settings()["pi"]["env"]
-    )
+    allow, keys = await pi.credentials(provider)
+    env = config.inherited(allow) | {"PI_CODING_AGENT_DIR": str(agent_dir)} | keys | config.settings()["pi"]["env"]
     argv = pi.pi_argv(provider, resolved, effort, profile, mode="json")
     got = await acapture_cli(argv, input=prompt, env=env, cwd=cwd, timeout=timeout)
     tr = pi.Translator()
@@ -573,25 +569,13 @@ async def author(id: str, effect: Effect, state: State) -> Outcome:
 
 @executor("rewrite")
 async def rewrite(id: str, effect: Effect, state: State) -> Outcome | None:
-    pid, doc, c, r = effect.data["post"], effect.data["doc"], (s := config.settings())["rewrite"], s["prices"]["gemini"]
+    pid, doc = effect.data["post"], effect.data["doc"]
     p = Run(id=f"run-{id}", wait=until(spend.BUDGET), role="judge", about=pid, lane=spend.lane_of(state, pid))
     if spend.stopped(state.put(p), p, time.time()):
         return None
-    with tempfile.TemporaryDirectory() as d:
-        (g := Path(d) / ".gemini").mkdir()
-        mc = {"model": c["model"], "generateContentConfig": {"thinkingConfig": {"thinkingLevel": c["thinking_level"]}}}
-        cfg = {"modelConfigs": {"customAliases": {c["alias"]: {"extends": "chat-base-3", "modelConfig": mc}}}}
-        (g / "settings.json").write_text(json.dumps(cfg | {"tools": {"core": []}}))
-        (Path(d) / "system.md").write_text("\n\n".join(map(config.text, ("voice/rewrite.md", "voice/keep.md"))))
-        env = {"GEMINI_SYSTEM_MD": f"{d}/system.md", "GEMINI_CLI_TRUST_WORKSPACE": "true"}
-        spec = RunSpec(json.dumps(doc, ensure_ascii=False), c["alias"], cwd=d, env=env, timeout=180, max_attempts=1)
-        res = await spawnllm.run(spec, backend=GeminiCliBackend())
-    if res.error is not None:
-        raise res.error.ex
-    t = json.loads(res.output.raw)["stats"]["models"][c["model"]]["tokens"]
-    k = {"input": t["prompt"] - t["cached"], "cache_read_input": t["cached"], "output": t["candidates"] + t["thoughts"]}
-    call = {"model": c["model"], "tokens": k, "dollars": sum(n * r[f"{m}_tokens"] for m, n in k.items()) / 1e6}
-    return "post.rewritten", pid, {"doc": unfenced(res.result.raw), "was": doc, "spent": [call]}
+    told = "\n\n".join(map(config.text, ("voice/rewrite.md", "voice/keep.md")))
+    out, call = await pi_once(json.dumps(doc, ensure_ascii=False), "neon", told, effort="medium", timeout=180)
+    return "post.rewritten", pid, {"doc": unfenced(out), "was": doc, "spent": [call]}
 
 
 def unfenced(raw: str) -> Any:
