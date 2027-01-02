@@ -465,7 +465,7 @@ def hook_packs(profile: Mapping[str, Any], *, is_pi: bool, local: bool = True) -
 
 
 def pi_skills(role: str) -> tuple[Path, ...]:
-    return (PLUGIN / "skills" / "authoring-decisions",) if role == "research" else ()
+    return (PLUGIN / "skills" / "authoring-decisions",) if role in ("research", "operator", "design") else ()
 
 
 async def environment(

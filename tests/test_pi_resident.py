@@ -2462,9 +2462,9 @@ async def test_default_pi_worker_loads_no_skills_while_explicit_overrides_do(
 
     assert await loaded("builder") == []
     assert await loaded("owner") == []
-    assert await loaded("design") == []
+    assert await loaded("design") == ["skill:authoring-decisions"]
     assert await loaded("research") == ["skill:authoring-decisions"]
-    assert await loaded("operator") == []
+    assert await loaded("operator") == ["skill:authoring-decisions"]
     assert await loaded("find") == ["skill:explicit", "skill:find-user", "skill:home-user", "skill:pkg"]
 
 
@@ -4059,7 +4059,8 @@ async def test_local_pi_install_change_relaunches_on_demand_preserving_session_a
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     home, _, log_file, _ = setup_fake_env(tmp_path, monkeypatch)
-    for role in ("research", "design"):
+    roles = ("research", "design", "operator")
+    for role in roles:
         monkeypatch.setitem(hosts.PROFILES["role"], role, {**hosts.PROFILES["role"][role], "checkout": False})
     p1, p2 = tmp_path / "install-v1" / "plugin", tmp_path / "install-v2" / "plugin"
     p1.mkdir(parents=True)
@@ -4112,24 +4113,22 @@ async def test_local_pi_install_change_relaunches_on_demand_preserving_session_a
         assert r_live3.session == sid1 and "resumed=True" in (r_live3.result or "")
         assert len([x for x in d.state.of(Run) if x.lane == paused]) == 1
 
-        d.submit("task", live_ask, {"brief": "draft decision", "role": "research", "model": "pi:neon"})
-        d.submit("task", live_ask, {"brief": "compare options", "role": "design", "model": "pi:neon"})
-        r_res = await wait_until(lambda: next((x for x in d.state.of(Run) if x.role == "research" and not x.open), None))
-        r_des = await wait_until(lambda: next((x for x in d.state.of(Run) if x.role == "design" and not x.open), None))
-        assert r_res.outcome == "ok" and r_des.outcome == "ok"
+        for role in roles:
+            d.submit("task", live_ask, {"brief": f"run {role}", "role": role, "model": "pi:neon"})
+        for role in roles:
+            r = await wait_until(lambda: next((x for x in d.state.of(Run) if x.role == role and not x.open), None))
+            assert r.outcome == "ok"
 
         launches = [json.loads(ln) for ln in log_file.read_text().splitlines() if json.loads(ln).get("op") == "launch"]
         owner_launches = [r for r in launches if Path(r["agent_dir"]).name == "owner"]
-        [res_launch] = [r for r in launches if Path(r["agent_dir"]).name == "research"]
-        [des_launch] = [r for r in launches if Path(r["agent_dir"]).name == "design"]
         want_skill = str(p2 / "skills" / "authoring-decisions")
         want_packs = os.pathsep.join(["cc-notes@pi", str(p2)])
         assert all("--no-skills" in r["argv"] and "--skill" not in r["argv"] for r in owner_launches)
         assert owner_launches[-1]["hook_packs"] == want_packs
-        assert "--no-skills" in res_launch["argv"] and res_launch["hook_packs"] == want_packs
-        assert res_launch["argv"][res_launch["argv"].index("--skill") + 1] == want_skill
-        assert "--no-skills" in des_launch["argv"] and "--skill" not in des_launch["argv"]
-        assert des_launch["hook_packs"] == want_packs
+        for role in roles:
+            [launch] = [r for r in launches if Path(r["agent_dir"]).name == role]
+            assert "--no-skills" in launch["argv"] and launch["hook_packs"] == want_packs
+            assert launch["argv"][launch["argv"].index("--skill") + 1] == want_skill
     finally:
         await cleanup_daemon(d, home, live)
         await pi.terminate_residents(home)
