@@ -689,11 +689,6 @@ class Log:
             rows.extend(_indexed(self.db, idx, q, (*d, *chunk, *kp)) if idx else self.db.execute(q, (*d, *chunk, *kp)))
         return self.decode_rows(rows)
 
-    def has_open_ask(self) -> bool:
-        on, d = self._on
-        q = f"select 1 from subjects where {on}kind = 'Ask' and json_valid(data) and json_extract(data, '$.wait') is not null and coalesce(json_extract(data, '$.deleted'), 0) = 0 limit 1"
-        return _indexed(self.db, "subjects_open", q, d).fetchone() is not None
-
     def _task_agg(self) -> tuple[int, int, int, int, int, int] | None:
         _, d = self._on
         if not d:

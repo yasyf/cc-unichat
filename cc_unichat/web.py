@@ -15,7 +15,7 @@ import threading
 import uuid
 import zlib
 from collections import Counter, defaultdict
-from collections.abc import Collection, Coroutine, Iterable, Iterator, Mapping, Sequence
+from collections.abc import Callable, Collection, Coroutine, Iterable, Iterator, Mapping, Sequence
 from contextlib import ExitStack, contextmanager
 from decimal import Decimal
 from pathlib import Path
@@ -434,41 +434,68 @@ def _drive_root(state: State, drive_id: str) -> Ask | None:
     return min(pool, key=lambda a: (seq(a.id), a.id), default=None)
 
 
-def _drive_name(state: State, drive_id: str, root: Ask | None) -> str:
-    if root is None:
-        return _human_slug(drive_id) or drive_id
-    if root.title_digest == "manual" and (t := pages.short(root.title or "", 60)) and not RAW_ID.fullmatch(t):
+def _fast_drive_name(r_title: Any, r_digest: Any) -> str | None:
+    if r_digest == "manual" and isinstance(r_title, str) and (t := pages.short(r_title, 60)) and not RAW_ID.fullmatch(t):
         return t
-    ln = state.subjects.get(root.lane) if root.lane else None
-    pa, pl = state.subjects.get(f"page-{root.id}"), state.subjects.get(f"page-{root.lane}") if root.lane else None
-    proj = None if isinstance(root.project, str) and root.project.startswith("lane-") else root.project
-    ctx = ln.context.partition(":")[2].strip("/").rsplit("/", 1)[-1] if isinstance(ln, Lane) and ln.context and ":" in ln.context else None
+    return _short_authored(r_title)
+
+
+def _format_drive_name(
+    r_title: Any, r_lane: Any, r_project: Any, r_deliv: Any, r_words: Any, pa_title: Any, pl_title: Any, ln_title: Any, ln_context: Any
+) -> str:
+    proj = None if isinstance(r_project, str) and r_project.startswith("lane-") else r_project
+    ctx = ln_context.partition(":")[2].strip("/").rsplit("/", 1)[-1] if isinstance(ln_context, str) and ":" in ln_context else None
     cands = (
-        *map(_short_authored, (root.title, getattr(pa, "title", None) if isinstance(pa, pages.Page) else None, getattr(pl, "title", None) if isinstance(pl, pages.Page) else None, ln.title if isinstance(ln, Lane) else None, proj, root.deliverable)),
+        *map(_short_authored, (pa_title, pl_title, ln_title, proj, r_deliv)),
         _human_slug(ctx),
-        _human_slug(root.lane),
-        *(t for raw in (root.title, root.deliverable, root.words) if raw and (t := pages.short(raw, 60)) and not RAW_ID.fullmatch(t)),
+        _human_slug(r_lane),
+        *(t for raw in (r_title, r_deliv, r_words) if isinstance(raw, str) and raw and (t := pages.short(raw, 60)) and not RAW_ID.fullmatch(t)),
     )
     return next((c for c in cands if c), "Untitled drive")
 
 
-def _in_drive_asks(state: State, ask_id: str | None) -> bool:
-    seen: set[str] = set()
-    cur = ask_id
+def _drive_name(state: State, drive_id: str, root: Ask | None) -> str:
+    if root is None:
+        return _human_slug(drive_id) or drive_id
+    if (fast := _fast_drive_name(root.title, root.title_digest)) is not None:
+        return fast
+    ln = state.subjects.get(root.lane) if root.lane else None
+    pa, pl = state.subjects.get(f"page-{root.id}"), state.subjects.get(f"page-{root.lane}") if root.lane else None
+    return _format_drive_name(
+        root.title, root.lane, root.project, root.deliverable, root.words,
+        pa.title if isinstance(pa, pages.Page) else None, pl.title if isinstance(pl, pages.Page) else None,
+        ln.title if isinstance(ln, Lane) else None, ln.context if isinstance(ln, Lane) else None,
+    )
+
+
+def _in_drive_asks_by(lookup: Callable[[str], tuple[bool, Any] | None], ask_id: Any) -> bool:
+    seen, cur = set[str](), ask_id
     while isinstance(cur, str) and cur and cur not in seen:
         seen.add(cur)
-        a = state.subjects.get(cur)
-        if not isinstance(a, Ask) or a.deleted:
+        if (node := lookup(cur)) is None or node[0]:
             return False
-        if a.parent is None:
+        if node[1] is None:
             return True
-        cur = a.parent
+        cur = node[1]
     return False
 
 
-def _drive_core(
-    drive_id: str, state: State, *, inert: bool = False, root_open: bool | None = None
-) -> tuple[Any, ...]:
+def _in_drive_asks(state: State, ask_id: str | None) -> bool:
+    return _in_drive_asks_by(lambda aid: (a.deleted, a.parent) if isinstance(a := state.subjects.get(aid), Ask) else None, ask_id)
+
+
+def _drive_status(
+    paused: bool, waiting: int, has_ctrl: bool, has_work: bool, root_open: bool, open_runs: int, running_count: int, *, inert: bool = False
+) -> tuple[str, bool]:
+    if inert:
+        return "done", False
+    if paused:
+        return "paused", False
+    st = "waiting on you" if waiting else "approval waiting" if has_ctrl else "done" if not root_open and not has_work else "idle" if not has_work else "held" if open_runs and not running_count else "working"
+    return st, bool(waiting or has_ctrl or has_work or root_open)
+
+
+def _drive_core(drive_id: str, state: State, *, inert: bool = False) -> tuple[Any, ...]:
     root, posts = _drive_root(state, drive_id), pages.posts_by(state)
     decs = sorted(
         (d for d in state.of(Decision) if d.open and not isinstance(d, Approval | PastQueue) and not pages.rejected(state, d, posts)),
@@ -487,20 +514,15 @@ def _drive_core(
     open_runs = [r for r in state.live(Run) if r.role != "judge"]
     running, open_tasks, ctrl_ids = [r for r in open_runs if r.held is None], list(state.live(Task)), {c.id for c, _ in apps}
     has_work = bool(open_tasks or open_runs or any(c.id not in ctrl_ids and _in_drive_asks(state, c.ask) for c in state.live(Change)))
-    is_root_open = root_open if root_open is not None else bool(root and root.open) or any(a.open for a in state.of(Ask) if not a.deleted)
-    paused = any(ln.paused is not None for ln in state.of(Lane))
-    if inert:
-        st, active = "done", False
-    elif paused:
-        st, active = "paused", False
-    else:
-        st = "waiting on you" if decs else "approval waiting" if has_ctrl else "done" if not is_root_open and not has_work else "idle" if not has_work else "held" if open_runs and all(r.held is not None for r in open_runs) else "working"
-        active = bool(decs or has_ctrl or has_work or is_root_open)
+    is_root_open = bool(root and root.open) or any(a.open for a in state.of(Ask) if not a.deleted)
+    st, active = _drive_status(
+        any(ln.paused is not None for ln in state.of(Lane)), len(decs), has_ctrl, has_work, is_root_open, len(open_runs), len(running), inert=inert
+    )
     return _drive_name(state, drive_id, root), posts, decs, apps, running, open_tasks, st, active
 
 
-def drive_summary(drive_id: str, state: State, *, inert: bool = False, root_open: bool | None = None) -> dict[str, Any]:
-    name, _, decs, _, running, _, st, active = _drive_core(drive_id, state, inert=inert, root_open=root_open)
+def drive_summary(drive_id: str, state: State) -> dict[str, Any]:
+    name, _, decs, _, running, _, st, active = _drive_core(drive_id, state)
     return {"id": drive_id, "name": name, "state": st, "waiting": len(decs), "running_count": len(running), "active": active}
 
 
@@ -1185,18 +1207,91 @@ def drive_detail(
     }
 
 
-def _load_drive_summary(ro: Log, drive_id: str, *, inert: bool = False) -> dict[str, Any]:
-    with ro.snapshot() as seq_n:
-        subs: dict[str, Subject] = {}
-        subs.update(ro.by_kind("Lane"))
-        subs.update(ro.open_subjects(("Decision", "Approval", "PastQueue", "Run", "Task", "Change")))
-        root = _load_drive_root(ro, subs, drive_id)
-        _load_ask_chains(ro, subs, (s.ask for s in subs.values() if isinstance(s, Change)))
-        _load_posts(ro, subs, (s.id for s in subs.values() if isinstance(s, Decision)))
-        if tpages := [p for p in (f"page-{root.id}" if root else "", f"page-{root.lane}" if root and root.lane else "") if p]:
-            subs.update(ro.by_ids(tpages))
-        root_open = bool(root and root.open) or ro.has_open_ask()
-        return drive_summary(drive_id, _LiteState(ro.order_subs(subs), seq_n), inert=inert, root_open=root_open)  # type: ignore[arg-type]
+_ASK_LIST_COLS = ", ".join(f"json_extract(s.data, '$.{k}')" for k in ("parent", "mail", "title", "title_digest", "lane", "project", "deliverable", "words"))
+_NAME_JOINS = (
+    "left join subjects pa on s.id is not null and pa.drive = v.d and pa.id = 'page-' || s.id and pa.kind = 'Page' and json_valid(pa.data) "
+    "left join subjects pl on s.id is not null and typeof(json_extract(s.data, '$.lane')) = 'text' and json_extract(s.data, '$.lane') != '' and pl.drive = v.d and pl.id = 'page-' || json_extract(s.data, '$.lane') and pl.kind = 'Page' and json_valid(pl.data) "
+    "left join subjects ln on s.id is not null and typeof(json_extract(s.data, '$.lane')) = 'text' and json_extract(s.data, '$.lane') != '' and ln.drive = v.d and ln.id = json_extract(s.data, '$.lane') and ln.kind = 'Lane' and json_valid(ln.data) "
+)
+
+
+def _rejected_sql(alias: str) -> str:
+    on = f"p.drive = {alias}.drive and json_extract(p.data, '$.about') = '' || {alias}.id and p.kind = 'Post' and json_valid(p.data) and json_extract(p.data, '$.about') is not null"
+    return (
+        f"json_extract({alias}.data, '$.answer') is null "
+        f"and exists (select 1 from subjects p indexed by subjects_about where {on} "
+        "and (json_extract(p.data, '$.returned.\"~t\"[0]') is not null or json_extract(p.data, '$.returned[0]') is not null)) "
+        f"and not exists (select 1 from subjects p indexed by subjects_about where {on} "
+        "and (coalesce(json_extract(p.data, '$.ref'), '') != '' or json_extract(p.data, '$.wait') is not null))"
+    )
+
+
+_DRIVE_LIST_SQL = (
+    "with recursive "
+    "inert(d) as (select drive from state where key = 'inert'), "
+    "drives(d) as materialized (select drive from state where key = 'seq' and drive not in inert union select value from json_each(?) where value not in inert), "
+    "chg(d, ask_id, has_app) as materialized ("
+    f"select c.drive, json_extract(c.data, '$.ask'), case when a.id is not null and not ({_rejected_sql('a')}) then 1 else 0 end "
+    "from drives v cross join subjects c indexed by subjects_open on c.drive = v.d and c.kind = 'Change' and json_valid(c.data) and json_extract(c.data, '$.wait') is not null "
+    "left join subjects a indexed by subjects_open on a.drive = c.drive and coalesce(json_extract(c.data, '$.approval'), '') != '' and a.id = json_extract(c.data, '$.approval') and a.kind = 'Approval' and json_valid(a.data) and json_extract(a.data, '$.wait') is not null), "
+    "ask_chain(d, id, deleted, parent) as ("
+    "select s.drive, s.id, coalesce(json_extract(s.data, '$.deleted'), 0), json_extract(s.data, '$.parent') "
+    "from (select distinct d, ask_id from chg where typeof(ask_id) = 'text' and ask_id != '') q "
+    "cross join subjects s on s.drive = q.d and s.id = q.ask_id and s.kind = 'Ask' and json_valid(s.data) "
+    "union select s.drive, s.id, coalesce(json_extract(s.data, '$.deleted'), 0), json_extract(s.data, '$.parent') "
+    "from ask_chain ac cross join subjects s on s.drive = ac.d and s.id = ac.parent and s.kind = 'Ask' and json_valid(s.data) "
+    "where ac.deleted = 0 and typeof(ac.parent) = 'text' and ac.parent != '') "
+    f"select 'd', v.d, s.id, {_ASK_LIST_COLS}, json_extract(pa.data, '$.title'), json_extract(pl.data, '$.title'), json_extract(ln.data, '$.title'), json_extract(ln.data, '$.context'), "
+    "exists (select 1 from subjects x indexed by subjects_kind where x.drive = v.d and x.kind = 'Lane' and json_valid(x.data) and json_extract(x.data, '$.paused') is not null), "
+    "exists (select 1 from subjects x indexed by subjects_open where x.drive = v.d and x.kind = 'Task' and json_valid(x.data) and json_extract(x.data, '$.wait') is not null), "
+    "exists (select 1 from subjects x indexed by subjects_open where x.drive = v.d and x.kind = 'PastQueue' and json_valid(x.data) and json_extract(x.data, '$.wait') is not null), "
+    "(s.id is not null and json_extract(s.data, '$.wait') is not null) or exists (select 1 from subjects x indexed by subjects_open where x.drive = v.d and x.kind = 'Ask' and json_valid(x.data) and json_extract(x.data, '$.wait') is not null and coalesce(json_extract(x.data, '$.deleted'), 0) = 0), "
+    "(select count(*) from subjects x indexed by subjects_open where x.drive = v.d and x.kind = 'Run' and json_valid(x.data) and json_extract(x.data, '$.wait') is not null and coalesce(json_extract(x.data, '$.role'), '') != 'judge'), "
+    "(select count(*) from subjects x indexed by subjects_open where x.drive = v.d and x.kind = 'Run' and json_valid(x.data) and json_extract(x.data, '$.wait') is not null and coalesce(json_extract(x.data, '$.role'), '') != 'judge' and json_extract(x.data, '$.held') is null), "
+    f"(select count(*) from subjects x indexed by subjects_open where x.drive = v.d and x.kind in ('Decision', 'Raise') and json_valid(x.data) and json_extract(x.data, '$.wait') is not null and not ({_rejected_sql('x')})) "
+    f"from drives v left join subjects s on s.drive = v.d and s.id = v.d and s.kind = 'Ask' and json_valid(s.data) and coalesce(json_extract(s.data, '$.deleted'), 0) = 0 {_NAME_JOINS}"
+    f"union all select 'f', v.d, s.id, {_ASK_LIST_COLS}, json_extract(pa.data, '$.title'), json_extract(pl.data, '$.title'), json_extract(ln.data, '$.title'), json_extract(ln.data, '$.context'), 0, 0, 0, 0, 0, 0, 0 "
+    "from (select d from drives v where not exists (select 1 from subjects r where r.drive = v.d and r.id = v.d and r.kind = 'Ask' and json_valid(r.data) and coalesce(json_extract(r.data, '$.deleted'), 0) = 0)) v "
+    f"cross join subjects s indexed by subjects_kind on s.drive = v.d and s.kind = 'Ask' and json_valid(s.data) and coalesce(json_extract(s.data, '$.deleted'), 0) = 0 {_NAME_JOINS}"
+    "union all select 'c', d, ask_id, null, null, null, null, null, null, null, null, null, null, null, null, has_app, 0, 0, 0, 0, 0, 0 from chg "
+    "union all select 'a', d, id, parent, null, null, null, null, null, null, null, null, null, null, null, deleted, 0, 0, 0, 0, 0, 0 from ask_chain"
+)
+
+
+def _load_drive_list(ro_store: DriveLog, extra_ids: Collection[str] = ()) -> list[dict[str, Any]]:
+    meta_by: dict[str, tuple[bool, bool, bool, bool, int, int, int]] = {}
+    roots, fallback = dict[str, tuple[Any, ...]](), dict[str, tuple[tuple[int, int, str], tuple[Any, ...]]]()
+    open_changes, ask_nodes = list[tuple[str, Any, bool]](), defaultdict[str, dict[str, tuple[bool, Any]]](dict)
+    for row in ro_store.db.execute(_DRIVE_LIST_SQL, (json.dumps(list(extra_ids)),)):
+        match row[0], row[1]:
+            case ("d", dr):
+                meta_by[dr] = (bool(row[15]), bool(row[16]), bool(row[17]), bool(row[18]), int(row[19]), int(row[20]), int(row[21]))
+                if row[2] is not None:
+                    roots[dr] = row[5:15]
+            case ("f", dr):
+                tier = 0 if row[3] is None and row[4] else 1 if row[3] is None and row[9] else 2 if row[3] is None else 3
+                cand = ((tier, seq(row[2]), row[2]), row[5:15])
+                if dr not in fallback or cand[0] < fallback[dr][0]:
+                    fallback[dr] = cand
+            case ("c", dr):
+                open_changes.append((dr, row[2], bool(row[15])))
+            case ("a", dr):
+                ask_nodes[dr][row[2]] = (bool(row[15]), row[3])
+    roots.update({dr: r for dr, (_, r) in fallback.items()})
+    ctrl_chg, work_chg = set[str](), set[str]()
+    for dr, ask_id, has_app in open_changes:
+        if _in_drive_asks_by(ask_nodes[dr].get, ask_id):
+            (ctrl_chg if has_app else work_chg).add(dr)
+    out: list[dict[str, Any]] = []
+    for dr, (paused, has_task, has_pq, root_open, open_runs_n, running_count, waiting) in meta_by.items():
+        if (root := roots.get(dr)) is None:
+            name = _human_slug(dr) or dr
+        else:
+            r_title, r_digest, r_lane, r_proj, r_deliv, r_words, pa_t, pl_t, ln_t, ln_ctx = root
+            name = _fast_drive_name(r_title, r_digest) or _format_drive_name(r_title, r_lane, r_proj, r_deliv, r_words, pa_t, pl_t, ln_t, ln_ctx)
+        st, active = _drive_status(paused, waiting, has_pq or dr in ctrl_chg, bool(has_task or open_runs_n or dr in work_chg), root_open, open_runs_n, running_count)
+        out.append({"id": dr, "name": name, "state": st, "waiting": waiting, "running_count": running_count, "active": active})
+    return out
 
 
 def _existing_page_ids(ro: Log, pids: Sequence[str]) -> set[str]:
@@ -1892,9 +1987,7 @@ class Web:
             if not all(d.ready for d in self.daemon.daemons.values()):
                 return _json(503, {"error": STARTING})
             with self._ro_drives() as ro_store:
-                archives = set(ro_store.archives())
-                ids = sorted((set(ro_store.drives()) | set(self.daemon.daemons)) - archives)
-                items = [_load_drive_summary(ro_store.of(did), did) for did in ids]
+                items = _load_drive_list(ro_store, self.daemon.daemons)
             items.sort(key=lambda d: (0 if d["waiting"] else 1 if d["running_count"] else 2, -d["waiting"], -d["running_count"], d["id"]))
             return _json(200, {"drives": items}, accept=accept, redact=True)
         parts = path[12:].split("/")

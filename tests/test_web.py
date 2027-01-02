@@ -2662,7 +2662,8 @@ async def test_scoped_drive_loaders_parity_ordering_closed_ancestors_and_plans(t
             assert loaded_hist == baseline_hist
             assert base_names["lane-2"] == "Earlier closed lane two"
             assert any(m["kind"] == "decide" and m.get("for_title") == "Earlier closed lane two" for m in loaded_hist["history"])
-            got_summary = web._load_drive_summary(sl, "ask-1")
+            listed = {d["id"]: d for d in web._load_drive_list(ro_store)}
+            got_summary = listed["ask-1"]
             base_summary = web.drive_summary("ask-1", full_state)
             assert got_summary == base_summary
             got_detail = web._load_drive_detail(sl, "ask-1", clock_at[0])
@@ -2675,7 +2676,7 @@ async def test_scoped_drive_loaders_parity_ordering_closed_ancestors_and_plans(t
 
             sl_b = ro_store.of("ask-b")
             full_b = ro_store.load("ask-b")
-            sum_b = web._load_drive_summary(sl_b, "ask-b")
+            sum_b = listed["ask-b"]
             det_b = web._load_drive_detail(sl_b, "ask-b", clock_at[0])
             assert sum_b == web.drive_summary("ask-b", full_b)
             assert sum_b["state"] == det_b["state"] == "approval waiting"
@@ -2690,7 +2691,7 @@ async def test_scoped_drive_loaders_parity_ordering_closed_ancestors_and_plans(t
                 sl.by_field("about", (d_open,), ("Post",))
                 sl.by_field("to", ("https://slack.example/C2/p1",), ("Post",))
                 sl.by_field("source", ("C1/1.0",), ("Ask",))
-                sl.has_open_ask()
+                sl.open_subjects()
                 sl.task_counts()
                 sl.past_decisions(web.PAGE)
                 sl.lane_name_asks(("lane-1",))
@@ -3533,5 +3534,108 @@ async def test_approval_merge_and_hold_undo_window_and_completed_merge_refusal(t
         assert det_m["approval_delivery"][app_id]["undo_until"] is None
         assert (await channel.act({"drive": "drive-1", "action": f"undo:{app_id}", "answer_seq": m2_seq}, True, da))[0] == 409
         assert not da.state[app_id].open and da.state["acme/synth#7"].status == "merged"
+    finally:
+        cleanup_drives(store, drives)
+
+
+def test_web_drive_list_targeted_reads_parity_and_open_work_updates(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from contextlib import nullcontext
+
+    from cc_unichat.changes import PastQueue
+    from cc_unichat.log import Log
+
+    now_t = 1_700_010_000.0
+    store, drives, _ = make_drives(tmp_path, drive="drive-wait", now=lambda: now_t)
+    for did in ("drive-app", "drive-work", "drive-empty"):
+        drives.open(did)
+    for dm in drives.daemons.values():
+        dm.ready = True
+
+    def save(did: str, *subs: Subject, seq_n: int = 1) -> None:
+        st = replace(State().put(*subs), seq=seq_n)
+        with store._tx():
+            store.of(did).persist(State(), st, {}, full=True)
+        if did in drives.daemons:
+            drives.daemons[did].state = st
+
+    save(
+        "drive-wait",
+        Lane(id="lane-w", wait=OWNER, channel="C1"),
+        Ask(id="drive-wait", wait=OWNER, words="long words", source="C1/1", lane="lane-w", title="Manual wait title", title_digest="manual"),
+        Task(id="task-w", wait=OWNER, ask="drive-wait", lane="lane-w", brief="work"),
+        Run(id="run-w", wait=OWNER, role="builder", about="task-w", lane="lane-w", started=now_t),
+        Run(id="run-j", wait=OWNER, role="judge", about="drive-wait", lane="lane-w", started=now_t),
+        Decision(id="dec-live", wait=OWNER, ask="drive-wait", lane="lane-w", doc=QUESTION),
+        Post(id="post-live", wait=None, about="dec-live", channel="C1", doc=QUESTION, at=now_t, ref="1.0"),
+        Raise(id="dec-raise", wait=OWNER, ask="drive-wait", lane="lane-w", doc=QUESTION, key="drive-wait", day="2026-11-18", amount=10.0, label="Raise $10"),
+        Decision(id="dec-rej", wait=OWNER, ask="drive-wait", lane="lane-w", doc=QUESTION),
+        Post(id="post-rej", wait=None, about="dec-rej", channel="C1", doc=QUESTION, at=now_t, returned=("bad_blocks",)),
+    )
+    app_id = f"acme/app#7@{H1[:7]}"
+    save(
+        "drive-app",
+        Lane(id="lane-a", wait=OWNER, channel="C2"),
+        Ask(id="drive-app", wait=OWNER, words="fallback words", source="C2/1", lane="lane-a"),
+        Ask(id="ask-child", wait=OWNER, words="child", source="C2/2", lane="lane-a", parent="drive-app"),
+        Ask(id="ask-del", wait=None, words="gone", source="C2/3", lane="lane-a", parent="drive-app", deleted=True),
+        pages.Page(id="page-drive-app", wait=None, about="drive-app", lane="lane-a", title="Page Fallback Name", at=now_t, blocks=({"kind": "text", "text": "x" * 2000},)),
+        Change(id="acme/app#7", wait=OWNER, repo="acme/app", number=7, ask="ask-child", lane="lane-a", head=H1, active=now_t, approval=app_id),
+        Approval(id=app_id, wait=OWNER, ask="ask-child", lane="lane-a", change="acme/app#7", doc=QUESTION),
+        Change(id="acme/app#8", wait=OWNER, repo="acme/app", number=8, ask="ask-del", lane="lane-a", head=H1, active=now_t),
+    )
+    lane_work = Lane(id="lane-k", wait=OWNER, channel="C3", context="acme/docs:context/queue-ops")
+    ask_work = Ask(id="ask-fallback", wait=OWNER, words="fallback", source="C3/1", lane="lane-k", mail="m@example")
+    task_work = Task(id="task-k", wait=OWNER, ask="ask-fallback", lane="lane-k", brief="build")
+    run_work = Run(id="run-k", wait=OWNER, role="builder", about="task-k", lane="lane-k", started=now_t)
+    save("drive-work", lane_work, ask_work, task_work, run_work)
+    save("archive-inert", Lane(id="lane-z", wait=None, channel="C9"), Ask(id="archive-inert", wait=OWNER, words="archived", source="C9/1", lane="lane-z"))
+    with store._tx():
+        store.db.execute("insert or replace into state values ('archive-inert', 'inert', 'true')")
+
+    decode_calls: list[int] = []
+    orig_decode = Log.decode_rows
+    monkeypatch.setattr(Log, "decode_rows", lambda self, rows: (decode_calls.append(1), orig_decode(self, rows))[1])
+    channel = web.Web(drives)
+    sort_key = lambda d: (0 if d["waiting"] else 1 if d["running_count"] else 2, -d["waiting"], -d["running_count"], d["id"])
+
+    def assert_list_parity(label: str) -> dict[str, dict[str, Any]]:
+        decode_calls.clear()
+        ro, traced = DriveLog(store.path, readonly=True), list[str]()
+        monkeypatch.setattr(channel, "_ro_drives", lambda: nullcontext(ro))
+        try:
+            ro.db.set_trace_callback(traced.append)
+            raw = channel.drives_api("/api/drives", {})
+            ro.db.set_trace_callback(None)
+            head, _, body = raw.partition(b"\r\n\r\n")
+            assert head.startswith(b"HTTP/1.1 200") and decode_calls == [], (label, head, decode_calls)
+            got = json.loads(body)["drives"]
+            expected = sorted((web.drive_summary(did, ro.load(did)) for did in ("drive-wait", "drive-app", "drive-work", "drive-empty")), key=sort_key)
+            assert got == expected, (label, got, expected)
+            assert len(traced) == 1 and "from events" not in traced[0].lower(), (label, traced)
+            steps = [r[3] for r in ro.db.execute(f"explain query plan {traced[0]}")]
+            bad = [st for st in steps if st.startswith("SCAN ") and st.split()[1] not in ("state", "json_each", "v", "chg", "q", "ac", "ask_chain")]
+            joined = " | ".join(steps)
+            assert not bad and "subjects_open" in joined and "subjects_about" in joined and "sqlite_autoindex_subjects_1" in joined, (label, bad, steps)
+            return {d["id"]: d for d in got}
+        finally:
+            ro.db.close()
+
+    try:
+        by_id = assert_list_parity("initial")
+        assert list(by_id) == ["drive-wait", "drive-work", "drive-app", "drive-empty"]
+        assert by_id["drive-wait"]["waiting"] == 2 and by_id["drive-wait"]["running_count"] == 1
+        assert by_id["drive-app"]["name"] == "Page Fallback Name" and by_id["drive-app"]["state"] == "approval waiting"
+        assert by_id["drive-work"]["name"] == "Queue ops" and by_id["drive-work"]["state"] == "working"
+
+        save("drive-work", lane_work, ask_work, task_work, replace(run_work, held={"reason": "budget"}), seq_n=2)
+        assert assert_list_parity("held")["drive-work"]["state"] == "held"
+        save("drive-work", lane_work, ask_work, replace(task_work, wait=None, outcome="ok"), replace(run_work, wait=None, outcome="ok"), seq_n=3)
+        assert assert_list_parity("idle")["drive-work"]["state"] == "idle"
+        save("drive-work", lane_work, ask_work, PastQueue(id="pq-1", wait=OWNER, ask="ask-fallback", lane="lane-k", change="acme/x#1", head=H1, doc=QUESTION), seq_n=4)
+        assert assert_list_parity("past-queue")["drive-work"]["state"] == "approval waiting"
+        save("drive-work", lane_work, replace(ask_work, wait=None), seq_n=5)
+        assert assert_list_parity("done")["drive-work"]["state"] == "done"
+        save("drive-work", replace(lane_work, paused="paused"), ask_work, task_work, run_work, seq_n=6)
+        assert assert_list_parity("paused")["drive-work"]["state"] == "paused"
     finally:
         cleanup_drives(store, drives)
