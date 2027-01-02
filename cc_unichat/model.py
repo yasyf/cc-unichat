@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import re
+import time
 from collections import defaultdict
 from collections.abc import Callable, Collection, ItemsView, Iterable, Iterator, Mapping, ValuesView
 from dataclasses import dataclass, field, replace
@@ -8,6 +9,8 @@ from functools import reduce
 from itertools import chain
 from types import MappingProxyType
 from typing import Any, Self
+
+from ccu import diag
 
 from . import doc
 
@@ -705,7 +708,10 @@ class Subjects(Ordered[str, Subject]):
     __slots__ = ("active", "links", "digests")
 
     def __init__(self, subjects: Mapping[str, Subject] = EMPTY) -> None:
+        track = diag.ENABLED and diag.current_span() is not None
+        t0 = time.monotonic_ns() if track else 0
         super().__init__(pairs := [*subjects.items()])
+        t1 = time.monotonic_ns() if track else 0
         ties: defaultdict[tuple[str, str], set[str]] = defaultdict(set)
         owners: dict[str, Run] = {}
         for id, s in pairs:
@@ -722,9 +728,19 @@ class Subjects(Ordered[str, Subject]):
         for id, s in pairs:
             if aid := unseen_ask(subjects, owners, s):
                 ties[("unseen_run", aid)].add(id)
+        t2 = time.monotonic_ns() if track else 0
         self.active = Ordered((id, s) for id, s in pairs if s.working)
         self.links = Ordered((e, packed(ids)) for e, ids in ties.items())
         self.digests = frozenset(k[1] for k in ties if k[0] == "title_stale")
+        if track:
+            t3 = time.monotonic_ns()
+            diag.add_phase("index_ordered_ms", (t1 - t0) / 1e6)
+            diag.add_phase("index_edges_ms", (t2 - t1) / 1e6)
+            diag.add_phase("index_active_links_ms", (t3 - t2) / 1e6)
+            diag.add_phase("index_total_ms", (t3 - t0) / 1e6)
+            diag.add_count("index_subjects", len(pairs))
+            diag.add_count("index_active", len(self.active))
+            diag.add_count("index_link_keys", len(self.links))
 
     def set(self, id: str, s: Subject | None) -> Subjects:
         if (old := self.get(id)) is s:

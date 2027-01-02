@@ -7,12 +7,15 @@ import json
 import math
 import os
 import sqlite3
+import time
 from collections.abc import Callable, Collection, Iterable, Iterator, Mapping, Sequence
 from contextlib import closing, contextmanager, suppress
 from decimal import Decimal, localcontext
 from pathlib import Path
 from types import MappingProxyType
 from typing import Any
+
+from ccu import diag
 
 from . import meta
 from .model import (
@@ -374,6 +377,8 @@ def decode(cls: type[Subject], data: str, known: Collection[str], moved: Collect
 def load_state(
     db: sqlite3.Connection, *drive: str
 ) -> tuple[State | None, dict[str, Any], dict[str, dict[str, str]], dict[str, set[str]]]:
+    track = diag.ENABLED and diag.current_span() is not None
+    t0 = time.monotonic_ns() if track else 0
     on = "drive = ? and " if drive else ""
     meta = dict(db.execute(f"select key, value from state where {on}key in ('seq', 'defects', 'schema')", drive))
     if "seq" not in meta:
@@ -394,11 +399,30 @@ def load_state(
                 if (k, f) not in MIGRATE:
                     raise StateError(f"saved state cannot load {k}.{f}: type changed from {t!r} to {cur[f]!r}")
                 moved.setdefault(k, set()).add(f)
+    t1 = time.monotonic_ns() if track else 0
     rows = db.execute(f"select id, kind, data from subjects where {on}1 order by rowid", drive).fetchall()
+    t2 = time.monotonic_ns() if track else 0
     if bad := next(((k, i) for i, k, _ in rows if k not in table), None):
         raise StateError(f"saved state cannot load {bad[0]} ({bad[1]}): unknown subject class")
     subjects = {id: decode(table[kind], data, current[kind], moved.get(kind, ()), id) for id, kind, data in rows}
-    return State(MappingProxyType(subjects), seq, MappingProxyType(defects)), saved, current, moved
+    t3 = time.monotonic_ns() if track else 0
+    st = State(MappingProxyType(subjects), seq, MappingProxyType(defects))
+    if track:
+        t4 = time.monotonic_ns()
+        diag.add_phase("load_meta_ms", (t1 - t0) / 1e6)
+        diag.add_phase("load_sql_ms", (t2 - t1) / 1e6)
+        diag.add_phase("decode_ms", (t3 - t2) / 1e6)
+        diag.add_phase("state_init_ms", (t4 - t3) / 1e6)
+        diag.add_count("rows", len(rows))
+        raw_bytes = 0
+        kc: dict[str, int] = {}
+        for _, kind, data in rows:
+            raw_bytes += len(data)
+            kc[kind] = kc.get(kind, 0) + 1
+        diag.add_count("raw_bytes", raw_bytes)
+        if (sp := diag.current_span()) is not None:
+            sp["kind_counts"] = kc
+    return st, saved, current, moved
 
 
 def baselines(rows: Iterable[tuple[str, str]]) -> Sent:
@@ -479,6 +503,8 @@ class WalSync:
     def sync(self) -> None:
         if str(self.path) == ":memory:":
             return
+        t0 = time.monotonic_ns() if diag.ENABLED else 0
+        wal_bytes = -1
         if dir_done := not self._db_synced:
             _sync_path(self.path.parent, directory=True)
             _sync_path(self.path)
@@ -488,14 +514,22 @@ class WalSync:
         except FileNotFoundError:
             dir_done or _sync_path(self.path)
             self._wal_ino = None
+            if diag.ENABLED:
+                t1 = time.monotonic_ns()
+                diag.record({"type": "wal_sync", "t0_ns": t0, "t1_ns": t1, "dur_ms": (t1 - t0) / 1e6, "gen": self.gen, "wal_bytes": 0, "no_wal": True})
             return
         try:
-            if (ino := os.fstat(fd).st_ino) != self._wal_ino and not dir_done:
+            st = os.fstat(fd)
+            wal_bytes = st.st_size
+            if (ino := st.st_ino) != self._wal_ino and not dir_done:
                 _sync_path(self.path.parent, directory=True)
             _sync_fd(fd)
             self._wal_ino = ino
         finally:
             os.close(fd)
+            if diag.ENABLED:
+                t1 = time.monotonic_ns()
+                diag.record({"type": "wal_sync", "t0_ns": t0, "t1_ns": t1, "dur_ms": (t1 - t0) / 1e6, "gen": self.gen, "wal_bytes": wal_bytes})
 
     async def wait(self, target: int) -> None:
         if self.error is not None:
@@ -564,19 +598,53 @@ class Log:
 
     @contextmanager
     def _tx(self) -> Iterator[None]:
+        if not diag.ENABLED:
+            self.db.execute("begin immediate")
+            with self.db:
+                yield
+            self._committed()
+            return
+        t0 = time.monotonic_ns()
         self.db.execute("begin immediate")
-        with self.db:
+        t1 = time.monotonic_ns()
+        diag.add_phase("tx_begin_ms", (t1 - t0) / 1e6)
+        try:
             yield
+        except BaseException:
+            if self.db.in_transaction:
+                self.db.execute("rollback")
+            raise
+        tc0 = time.monotonic_ns()
+        self.db.commit()
+        tc1 = time.monotonic_ns()
+        diag.add_phase("tx_commit_ms", (tc1 - tc0) / 1e6)
+        ts0 = time.monotonic_ns()
         self._committed()
+        ts1 = time.monotonic_ns()
+        diag.add_phase("on_commit_ms", (ts1 - ts0) / 1e6)
 
     @contextmanager
     def snapshot(self) -> Iterator[int]:
+        if not diag.ENABLED or (sub := diag.current_subspan()) is None:
+            self.db.execute("begin deferred")
+            try:
+                yield self.saved_seq()
+            finally:
+                if self.db.in_transaction:
+                    self.db.execute("rollback")
+            return
+        t0 = time.monotonic_ns()
         self.db.execute("begin deferred")
+        seq_n = self.saved_seq()
+        t1 = time.monotonic_ns()
         try:
-            yield self.saved_seq()
+            yield seq_n
         finally:
+            t2 = time.monotonic_ns()
             if self.db.in_transaction:
                 self.db.execute("rollback")
+            t3 = time.monotonic_ns()
+            diag.add_sub("snapshot", snapshot_ms=((t1 - t0) + (t3 - t2)) / 1e6, queries=1, sub=sub)
 
     def saved_seq(self) -> int:
         on, d = self._on
@@ -609,36 +677,72 @@ class Log:
     def order_subs(self, subs: Mapping[str, Subject]) -> dict[str, Subject]:
         if len(subs) <= 1:
             return dict(subs)
+        sub = diag.current_subspan() if diag.ENABLED else None
+        t0 = time.monotonic_ns() if sub is not None else 0
         on, d = self._on
-        ids, ordered = list(subs), list[tuple[int, str]]()
+        ids, ordered, qn = list(subs), list[tuple[int, str]](), 0
         for off in range(0, len(ids), 400):
             chunk = ids[off : off + 400]
             q = f"select rowid, id from subjects where {on}id in ({','.join('?' * len(chunk))})"
             ordered.extend(self.db.execute(q, (*d, *chunk)))
+            qn += 1
+        t1 = time.monotonic_ns() if sub is not None else 0
         ordered.sort()
-        return {sid: subs[sid] for _, sid in ordered}
+        out = {sid: subs[sid] for _, sid in ordered}
+        if sub is not None:
+            diag.add_sub("order_subs", sql_ms=(t1 - t0) / 1e6, rows=len(ordered), queries=qn, sub=sub)
+        return out
 
     def state(self, subs: Mapping[str, Subject], seq_n: int) -> State:
         return State(MappingProxyType(self.order_subs(subs)), seq_n)
 
-    def decode_rows(self, rows: Iterable[tuple[str, str, str]]) -> dict[str, Subject]:
+    def decode_rows(self, rows: Iterable[tuple[str, str, str]], *, _op: str = "decode") -> dict[str, Subject]:
+        if not diag.ENABLED or (sub := diag.current_subspan()) is None:
+            table = kinds()
+            known = {n: frozenset(f.name for f in dataclasses.fields(c) if f.init) for n, c in table.items()}
+            return {sid: decode(table[k], d, known[k], id=sid) for sid, k, d in rows if k in table}
+        t0 = time.monotonic_ns()
+        materialized = rows if isinstance(rows, list) else list(rows)
+        t1 = time.monotonic_ns()
         table = kinds()
         known = {n: frozenset(f.name for f in dataclasses.fields(c) if f.init) for n, c in table.items()}
-        return {sid: decode(table[k], d, known[k], id=sid) for sid, k, d in rows if k in table}
+        t2 = time.monotonic_ns()
+        out = {sid: decode(table[k], d, known[k], id=sid) for sid, k, d in materialized if k in table}
+        t3 = time.monotonic_ns()
+        diag.add_sub(
+            _op,
+            sql_ms=(t1 - t0) / 1e6 if not isinstance(rows, list) else 0.0,
+            decode_ms=(t3 - t1) / 1e6,
+            schema_ms=(t2 - t1) / 1e6,
+            row_ms=(t3 - t2) / 1e6,
+            rows=len(materialized),
+            queries=0,
+            sub=sub,
+        )
+        return out
 
     def by_ids(self, ids: Iterable[str]) -> dict[str, Subject]:
+        sub = diag.current_subspan() if diag.ENABLED else None
+        t0 = time.monotonic_ns() if sub is not None else 0
         on, d = self._on
-        need, rows = list(dict.fromkeys(i for i in ids if i)), list[tuple[str, str, str]]()
+        need, rows, qn = list(dict.fromkeys(i for i in ids if i)), list[tuple[str, str, str]](), 0
         for off in range(0, len(need), 400):
             chunk = need[off : off + 400]
             q = f"select id, kind, data from subjects where {on}id in ({','.join('?' * len(chunk))})"
             rows.extend(self.db.execute(q, (*d, *chunk)))
+            qn += 1
+        if sub is not None:
+            t1 = time.monotonic_ns()
+            diag.add_sub("by_ids", sql_ms=(t1 - t0) / 1e6, queries=qn, sub=sub)
+            return self.decode_rows(rows, _op="by_ids")
         return self.decode_rows(rows)
 
     def archived_citations(self, ids: Iterable[str] | None = None) -> dict[str, tuple[str, Subject]]:
         _, d = self._on
         if not d:
             return {}
+        sub = diag.current_subspan() if diag.ENABLED else None
+        t0 = time.monotonic_ns() if sub is not None else 0
         base = (
             "select distinct s.id, s.drive, s.kind, s.data from refs r "
             "join state st on st.key = 'inert' "
@@ -646,31 +750,49 @@ class Log:
             "where r.kind = ? and r.drive = ?"
         )
         rows: list[tuple[str, str, str, str]] = []
+        qn = 0
         if ids is None:
             rows.extend(self.db.execute(f"{base} order by st.drive", (ARCHIVE_REF, d[0])))
+            qn = 1
         else:
             need = list(dict.fromkeys(i for i in ids if i))
             for off in range(0, len(need), 400):
                 chunk = need[off : off + 400]
                 q = f"{base} and r.target in ({','.join('?' * len(chunk))}) order by st.drive"
                 rows.extend(self.db.execute(q, (ARCHIVE_REF, d[0], *chunk)))
+                qn += 1
+        if sub is not None:
+            diag.add_sub("archived_citations", sql_ms=(time.monotonic_ns() - t0) / 1e6, queries=qn, sub=sub)
         by_id, arch_of = dict[str, tuple[str, str, str]](), dict[str, str]()
         for sid, arch, kind, data in rows:
             if sid not in by_id:
                 by_id[sid], arch_of[sid] = (sid, kind, data), arch
-        return {sid: (arch_of[sid], sub) for sid, sub in self.decode_rows(by_id.values()).items()}
+        return {sid: (arch_of[sid], sub_obj) for sid, sub_obj in self.decode_rows(list(by_id.values()), _op="archived_citations").items()}
 
     def open_subjects(self, kinds_filter: Sequence[str] = ()) -> dict[str, Subject]:
+        sub = diag.current_subspan() if diag.ENABLED else None
+        t0 = time.monotonic_ns() if sub is not None else 0
         on, d = self._on
         tail = f" and kind in ({','.join('?' * len(kinds_filter))})" if kinds_filter else ""
         q = f"select id, kind, data from subjects where {on}json_valid(data) and json_extract(data, '$.wait') is not null{tail} order by rowid"
+        if sub is not None:
+            rows = _indexed(self.db, "subjects_open", q, (*d, *kinds_filter)).fetchall()
+            diag.add_sub("open_subjects", sql_ms=(time.monotonic_ns() - t0) / 1e6, queries=1, sub=sub)
+            return self.decode_rows(rows, _op="open_subjects")
         return self.decode_rows(_indexed(self.db, "subjects_open", q, (*d, *kinds_filter)))
 
     def by_kind(self, *kinds_filter: str) -> dict[str, Subject]:
         if not kinds_filter:
             return {}
+        sub = diag.current_subspan() if diag.ENABLED else None
+        t0 = time.monotonic_ns() if sub is not None else 0
         on, d = self._on
         q = f"select id, kind, data from subjects where {on}kind in ({','.join('?' * len(kinds_filter))}) order by rowid"
+        if sub is not None:
+            op = f"by_kind:{','.join(kinds_filter)}"
+            rows = self.db.execute(q, (*d, *kinds_filter)).fetchall()
+            diag.add_sub(op, sql_ms=(time.monotonic_ns() - t0) / 1e6, queries=1, sub=sub)
+            return self.decode_rows(rows, _op=op)
         return self.decode_rows(self.db.execute(q, (*d, *kinds_filter)))
 
     def by_field(self, field: str, values: Iterable[str], kinds_filter: Sequence[str] = ()) -> dict[str, Subject]:
@@ -678,21 +800,34 @@ class Log:
         vals, rows = list(dict.fromkeys(v for v in values if v)), list[tuple[str, str, str]]()
         if not vals:
             return {}
+        sub = diag.current_subspan() if diag.ENABLED else None
+        t0 = time.monotonic_ns() if sub is not None else 0
         spec = _FIELD_IDX.get((field, tuple(kinds_filter)))
         idx = spec[0] if spec else "subjects_about" if field == "about" else None
         kf = spec[1] if spec else (f" and kind in ({','.join('?' * len(kinds_filter))})" if kinds_filter else "")
         kp = () if spec else tuple(kinds_filter)
         nn = f" and json_extract(data, '$.{field}') is not null" if field != "source" else ""
+        qn = 0
         for off in range(0, len(vals), 400):
             chunk = vals[off : off + 400]
             q = f"select id, kind, data from subjects where {on}json_valid(data){nn} and json_extract(data, '$.{field}') in ({','.join('?' * len(chunk))}){kf} order by rowid"
             rows.extend(_indexed(self.db, idx, q, (*d, *chunk, *kp)) if idx else self.db.execute(q, (*d, *chunk, *kp)))
+            qn += 1
+        if sub is not None:
+            op = f"by_field:{field}"
+            diag.add_sub(op, sql_ms=(time.monotonic_ns() - t0) / 1e6, queries=qn, sub=sub)
+            return self.decode_rows(rows, _op=op)
         return self.decode_rows(rows)
 
     def has_open_ask(self) -> bool:
+        sub = diag.current_subspan() if diag.ENABLED else None
+        t0 = time.monotonic_ns() if sub is not None else 0
         on, d = self._on
         q = f"select 1 from subjects where {on}kind = 'Ask' and json_valid(data) and json_extract(data, '$.wait') is not null and coalesce(json_extract(data, '$.deleted'), 0) = 0 limit 1"
-        return _indexed(self.db, "subjects_open", q, d).fetchone() is not None
+        got = _indexed(self.db, "subjects_open", q, d).fetchone() is not None
+        if sub is not None:
+            diag.add_sub("has_open_ask", sql_ms=(time.monotonic_ns() - t0) / 1e6, rows=int(got), queries=1, sub=sub)
+        return got
 
     def _task_agg(self) -> tuple[int, int, int, int, int, int] | None:
         _, d = self._on
@@ -762,33 +897,43 @@ class Log:
         return {b: n for b, (n, _) in sorted(buckets.items(), key=lambda kv: kv[1][1])}
 
     def task_counts(self) -> dict[str, int]:
+        sub = diag.current_subspan() if diag.ENABLED else None
+        t0 = time.monotonic_ns() if sub is not None else 0
+        out: dict[str, int] | None = None
         if (agg := self._task_agg()) is not None:
             drive = self._on[1][0]
             present = [(b, n) for b, n in zip(("working", "stopped", "done", "failed"), agg[:4], strict=True) if n > 0]
             if len(present) <= 1:
-                return dict(present)
-            try:
-                order: list[tuple[int, str, int]] = []
-                for b, n in present:
-                    cands: list[int] = []
-                    if (r := self._min_bucket_rowid(drive, "held" if b == "failed" else b)) is not None:
-                        cands.append(r)
-                    if b in ("stopped", "failed") and (
-                        r2 := self.db.execute(
-                            "select min_rowid from task_ask indexed by task_ask_min "
-                            "where drive = ? and ask_closed = ? order by min_rowid asc limit 1",
-                            (drive, 1 if b == "stopped" else 0),
-                        ).fetchone()
-                    ) is not None:
-                        cands.append(int(r2[0]))
-                    if not cands:
-                        return self._task_counts_scan()
-                    order.append((min(cands), b, n))
-                order.sort()
-                return {b: n for _, b, n in order}
-            except sqlite3.OperationalError:
-                pass
-        return self._task_counts_scan()
+                out = dict(present)
+            else:
+                try:
+                    order: list[tuple[int, str, int]] = []
+                    for b, n in present:
+                        cands: list[int] = []
+                        if (r := self._min_bucket_rowid(drive, "held" if b == "failed" else b)) is not None:
+                            cands.append(r)
+                        if b in ("stopped", "failed") and (
+                            r2 := self.db.execute(
+                                "select min_rowid from task_ask indexed by task_ask_min "
+                                "where drive = ? and ask_closed = ? order by min_rowid asc limit 1",
+                                (drive, 1 if b == "stopped" else 0),
+                            ).fetchone()
+                        ) is not None:
+                            cands.append(int(r2[0]))
+                        if not cands:
+                            out = self._task_counts_scan()
+                            break
+                        order.append((min(cands), b, n))
+                    if out is None:
+                        order.sort()
+                        out = {b: n for _, b, n in order}
+                except sqlite3.OperationalError:
+                    pass
+        if out is None:
+            out = self._task_counts_scan()
+        if sub is not None:
+            diag.add_sub("task_counts", sql_ms=(time.monotonic_ns() - t0) / 1e6, queries=1, sub=sub)
+        return out
 
     def _spend_finished_scan(self, start: float, end: float) -> Decimal:
         on, d = self._on
@@ -805,7 +950,10 @@ class Log:
     def spend_finished(self, start: float, end: float) -> Decimal:
         if not (math.isfinite(start) and math.isfinite(end)) or start >= end:
             return Decimal("0")
+        sub = diag.current_subspan() if diag.ENABLED else None
+        t0 = time.monotonic_ns() if sub is not None else 0
         _, d = self._on
+        out: Decimal | None = None
         if d:
             b0, b1 = math.floor(start) // SPEND_BUCKET, math.floor(end) // SPEND_BUCKET
             if start == b0 * SPEND_BUCKET and end == b1 * SPEND_BUCKET and self._spend_agg() is not None:
@@ -813,8 +961,12 @@ class Log:
                     "select total from spend_bucket where drive = ? and bucket >= ? and bucket < ?",
                     (d[0], b0, b1),
                 ).fetchall()
-                return _dec_sum(Decimal(v) for (v,) in rows)
-        return self._spend_finished_scan(start, end)
+                out = _dec_sum(Decimal(v) for (v,) in rows)
+        if out is None:
+            out = self._spend_finished_scan(start, end)
+        if sub is not None:
+            diag.add_sub("spend_finished", sql_ms=(time.monotonic_ns() - t0) / 1e6, queries=1, sub=sub)
+        return out
 
     def _drive_progress_scan(self) -> dict[str, int] | None:
         on, d = self._on
@@ -849,20 +1001,34 @@ class Log:
         return {"proven": proven, "remaining": remaining} if proven or remaining else None
 
     def drive_progress(self) -> dict[str, int] | None:
+        sub = diag.current_subspan() if diag.ENABLED else None
+        t0 = time.monotonic_ns() if sub is not None else 0
         if (agg := self._task_agg()) is not None:
-            return {"proven": agg[4], "remaining": agg[5]} if agg[4] or agg[5] else None
-        return self._drive_progress_scan()
+            out = {"proven": agg[4], "remaining": agg[5]} if agg[4] or agg[5] else None
+        else:
+            out = self._drive_progress_scan()
+        if sub is not None:
+            diag.add_sub("drive_progress", sql_ms=(time.monotonic_ns() - t0) / 1e6, queries=1, sub=sub)
+        return out
 
     def read_runs(self, ids: Iterable[str]) -> dict[str, Subject]:
+        sub = diag.current_subspan() if diag.ENABLED else None
+        t0 = time.monotonic_ns() if sub is not None else 0
         on, d = self._on
-        need, rows = list(dict.fromkeys(i for i in ids if i)), list[tuple[str, str, str]]()
+        need, rows, qn = list(dict.fromkeys(i for i in ids if i)), list[tuple[str, str, str]](), 0
         for off in range(0, len(need), 400):
             chunk = need[off : off + 400]
             q = f"select id, kind, data from subjects where {on}id in ({','.join('?' * len(chunk))}) and +kind = 'Run' and json_valid(data) and coalesce(json_extract(data, '$.read'), 0) > 0"
             rows.extend(self.db.execute(q, (*d, *chunk)))
+            qn += 1
+        if sub is not None:
+            diag.add_sub("read_runs", sql_ms=(time.monotonic_ns() - t0) / 1e6, queries=qn, sub=sub)
+            return self.decode_rows(rows, _op="read_runs")
         return self.decode_rows(rows)
 
     def past_decisions(self, limit: int) -> list[Decision]:
+        sub = diag.current_subspan() if diag.ENABLED else None
+        t0 = time.monotonic_ns() if sub is not None else 0
         on, d = self._on
         q = (
             f"select id, data from subjects where {on}kind in ('Decision', 'Raise') and json_valid(data) "
@@ -870,8 +1036,10 @@ class Log:
             "order by coalesce(json_extract(data, '$.answered_at'), 0.0) desc, "
             "coalesce(json_extract(data, '$.answer_seq'), 0) desc, id desc limit ?"
         )
+        raw_rows = _indexed(self.db, "subjects_dec_answered", q, (*d, limit)).fetchall()
+        t1 = time.monotonic_ns() if sub is not None else 0
         out: list[Decision] = []
-        for sid, raw_s in _indexed(self.db, "subjects_dec_answered", q, (*d, limit)):
+        for sid, raw_s in raw_rows:
             raw = json.loads(raw_s)
             picked = raw.get("picked")
             out.append(
@@ -881,24 +1049,38 @@ class Log:
                     answered_at=raw.get("answered_at"), picked=tuple(dec(picked)) if picked else (), run=raw.get("run"),
                 )
             )
+        if sub is not None:
+            t2 = time.monotonic_ns()
+            diag.add_sub("past_decisions", sql_ms=(t1 - t0) / 1e6, decode_ms=(t2 - t1) / 1e6, row_ms=(t2 - t1) / 1e6, rows=len(raw_rows), queries=1, sub=sub)
         return out
 
     def answered_approvals(self) -> dict[str, Subject]:
+        sub = diag.current_subspan() if diag.ENABLED else None
+        t0 = time.monotonic_ns() if sub is not None else 0
         on, d = self._on
         q = (
             f"select id, kind, data from subjects where {on}kind = 'Approval' and json_valid(data) "
             "and json_extract(data, '$.wait') is null and json_extract(data, '$.answer') is not null order by rowid"
         )
+        if sub is not None:
+            rows = _indexed(self.db, "subjects_kind", q, d).fetchall()
+            diag.add_sub("answered_approvals", sql_ms=(time.monotonic_ns() - t0) / 1e6, queries=1, sub=sub)
+            return self.decode_rows(rows, _op="answered_approvals")
         return self.decode_rows(_indexed(self.db, "subjects_kind", q, d))
 
     def has_finished_runs(self) -> bool:
+        sub = diag.current_subspan() if diag.ENABLED else None
+        t0 = time.monotonic_ns() if sub is not None else 0
         on, d = self._on
         q = (
             f"select 1 from subjects where {on}kind = 'Run' and json_valid(data)"
             " and json_extract(data, '$.finished') is not null and json_extract(data, '$.wait') is null"
             " and coalesce(json_extract(data, '$.role'), '') != 'judge' limit 1"
         )
-        return _indexed(self.db, "subjects_run_finished", q, d).fetchone() is not None
+        got = _indexed(self.db, "subjects_run_finished", q, d).fetchone() is not None
+        if sub is not None:
+            diag.add_sub("has_finished_runs", sql_ms=(time.monotonic_ns() - t0) / 1e6, rows=int(got), queries=1, sub=sub)
+        return got
 
     def finished_runs_page(self, limit: int, before: tuple[float, str] | None = None) -> list[Run]:
         on, d = self._on
@@ -962,11 +1144,18 @@ class Log:
     def page(
         self, where: str, after: int, before: int, limit: int, params: Sequence[str] = (), *, index: str = ""
     ) -> list[Event]:
+        sub = diag.current_subspan() if diag.ENABLED else None
+        t0 = time.monotonic_ns() if sub is not None else 0
         on, d = self._on
         source = f"events indexed by {index}" if index and not d else "events"
         query = f"select seq, at, kind, subject, data from {source} where {on}seq > ? and seq < ? and ({where})"
         rows = self.db.execute(f"{query} order by seq desc limit ?", (*d, after, before, *params, limit)).fetchall()
-        return _events(reversed(rows))
+        t1 = time.monotonic_ns() if sub is not None else 0
+        evs = _events(reversed(rows))
+        if sub is not None:
+            t2 = time.monotonic_ns()
+            diag.add_sub("events_page", sql_ms=(t1 - t0) / 1e6, decode_ms=(t2 - t1) / 1e6, rows=len(rows), queries=1, sub=sub)
+        return evs
 
     def search(
         self, drive: str, text: str, where: str, after: int, before: int, limit: int, params: Sequence[str] = ()
@@ -1225,8 +1414,12 @@ class Log:
         self, before: State, after: State, sent: Sent, *, full: bool = False, refresh: Mapping[str, Mapping[str, str]] | None = None
     ) -> None:
         on, d = self._on
+        track = diag.ENABLED and diag.current_span() is not None
+        t0 = time.monotonic_ns() if track else 0
         upserts, gone, ids, meta_rows = self._diff(before, after, sent, full, refresh)
+        t1 = time.monotonic_ns() if track else 0
         spend_base = self._spend_sync_base(d[0], before, after, ids, full) if d else None
+        t2 = time.monotonic_ns() if track else 0
         if full:
             self.db.execute(f"delete from subjects where {on}1", d)
             self.db.execute(f"delete from state where {on}key like 'sent:%'", d)
@@ -1236,12 +1429,29 @@ class Log:
             self.db.executemany(DRIVE_SUB if d else UPSERT_SUB, upserts)
         if gone:
             self.db.executemany(f"delete from subjects where {on}id = ?", gone)
+        t3 = time.monotonic_ns() if track else 0
         if d and (full or after.subjects is not before.subjects):
             self._sync_refs(d[0], before.subjects, after.subjects, ids, full)
+        t4 = time.monotonic_ns() if track else 0
         if d:
             self._sync_task_agg(d[0], before, after, ids, full)
+            t5 = time.monotonic_ns() if track else 0
             self._sync_spend_agg(d[0], after, spend_base)
+            t6 = time.monotonic_ns() if track else 0
+        else:
+            t5 = t6 = t4
         self.db.executemany(DRIVE_META if d else UPSERT_META, meta_rows)
+        if track:
+            t7 = time.monotonic_ns()
+            diag.add_phase("persist_diff_ms", (t1 - t0) / 1e6)
+            diag.add_phase("persist_spend_base_ms", (t2 - t1) / 1e6)
+            diag.add_phase("persist_subjects_sql_ms", (t3 - t2) / 1e6)
+            diag.add_phase("persist_refs_ms", (t4 - t3) / 1e6)
+            diag.add_phase("persist_task_agg_ms", (t5 - t4) / 1e6)
+            diag.add_phase("persist_spend_agg_ms", (t6 - t5) / 1e6)
+            diag.add_phase("persist_meta_sql_ms", (t7 - t6) / 1e6)
+            diag.add_count("persist_upserts", len(upserts))
+            diag.add_count("persist_gone", len(gone))
 
     def replay(self, *, rebuild: bool = False) -> State:
         loaded, saved, cur, moved = (None, {}, {}, {}) if rebuild else load_state(self.db)
@@ -1269,13 +1479,20 @@ class Log:
         return state
 
     def sent(self) -> Sent:
+        t0 = time.monotonic_ns() if diag.ENABLED else 0
         on, d = self._on
-        return baselines(self.db.execute(f"select key, value from state where {on}key like 'sent:%' order by rowid", d))
+        out = baselines(self.db.execute(f"select key, value from state where {on}key like 'sent:%' order by rowid", d))
+        if diag.ENABLED:
+            diag.add_phase("sent_ms", (time.monotonic_ns() - t0) / 1e6)
+        return out
 
     def answer_request(self, request_id: str) -> tuple[int, str, dict[str, Any]] | None:
+        t0 = time.monotonic_ns() if diag.ENABLED else 0
         on, d = self._on
         q = f"select seq, subject, data from events where {on}kind = 'decision.answered' and json_extract(data, '$.request_id') = ? order by seq limit 1"
         row = self.db.execute(q, (*d, request_id)).fetchone()
+        if diag.ENABLED:
+            diag.add_phase("answer_req_sql_ms", (time.monotonic_ns() - t0) / 1e6)
         return (row[0], row[1], json.loads(row[2])) if row else None
 
     def receipt(self, prefix: str, request_id: str) -> dict[str, Any] | None:
@@ -1328,6 +1545,7 @@ class Log:
     ) -> tuple[State, Outbox, list[Event]]:
         if not rows:
             return state, [], []
+        track = diag.ENABLED and diag.current_span() is not None
         on, d = self._on
         qs, routed = ("?, " if d else ""), ()
         self.routed: tuple[str, ...] = ()
@@ -1338,7 +1556,9 @@ class Log:
         try:
             with self._tx():
                 for kind, subject, data in rows:
+                    t0 = time.monotonic_ns() if track else 0
                     seq = self.next_seq(cur.seq)
+                    t1 = time.monotonic_ns() if track else 0
                     payload = build(seq) if build is not None else data
                     encoded = json.dumps(payload)
                     ev = Event(seq, at, kind, subject, json.loads(encoded))
@@ -1349,14 +1569,18 @@ class Log:
                     if began := owned(cur, effects):
                         sent_map.update(projected(began))
                     idx_drive = f"\x1f{d[0]}\x1f" if d else scope(cur, subject, payload)
+                    t2 = time.monotonic_ns() if track else 0
                     self.db.execute(f"insert into events values(?,{qs}?,?,?,?)", (seq, *d, at, kind, subject, encoded))
+                    t3 = time.monotonic_ns() if track else 0
                     if idx_drive:
                         self.db.execute(INDEX, (seq, idx_drive, encoded))
+                    t4 = time.monotonic_ns() if track else 0
                     if step_box:
                         self.db.executemany(
                             f"insert into outbox values({qs}?,?,?)",
                             [(*d, i, e.kind, json.dumps(e.data)) for i, e in step_box],
                         )
+                    t5 = time.monotonic_ns() if track else 0
                     if isinstance(rid := payload.get("request_id"), str):
                         if kind == "cci.record":
                             key, rec = f"steer:{rid}", {"seq": seq, "lane": (payload.get("to") or [""])[0].partition("@")[0], "text": payload.get("text", "")}
@@ -1368,13 +1592,31 @@ class Log:
                             key, rec = "", None
                         if rec is not None:
                             self.db.execute(DRIVE_META if d else UPSERT_META, (*d, key, json.dumps(rec)))
+                    if track:
+                        t6 = time.monotonic_ns()
+                        diag.add_phase("next_seq_sql_ms", (t1 - t0) / 1e6)
+                        diag.add_phase("reduce_ms", (t2 - t1) / 1e6)
+                        diag.add_phase("sql_events_insert_ms", (t3 - t2) / 1e6)
+                        diag.add_phase("sql_fts_insert_ms", (t4 - t3) / 1e6)
+                        diag.add_phase("sql_outbox_insert_ms", (t5 - t4) / 1e6)
+                        diag.add_phase("sql_receipt_meta_ms", (t6 - t5) / 1e6)
+                        diag.add_count("outbox_rows", len(step_box))
+                        diag.add_count("fts_bytes", len(encoded) if idx_drive else 0)
+                td0 = time.monotonic_ns() if track else 0
                 if done is not None:
                     self.db.execute(f"delete from outbox where {on}id = ?", (*d, done))
                 if queued is not None:
                     self.db.execute(f"delete from inbox where {on}id = ?", (*d, queued))
+                td1 = time.monotonic_ns() if track else 0
                 self.persist(state, cur, sent_map)
+                td2 = time.monotonic_ns() if track else 0
                 if d:
                     routed = self._route_refs(d[0], cur.seq, state, cur)
+                if track:
+                    td3 = time.monotonic_ns()
+                    diag.add_phase("sql_done_queued_del_ms", (td1 - td0) / 1e6)
+                    diag.add_phase("persist_total_ms", (td2 - td1) / 1e6)
+                    diag.add_phase("route_refs_ms", (td3 - td2) / 1e6)
         finally:
             if mb_tok is not None:
                 meta.MAILBOX.reset(mb_tok)
@@ -1421,6 +1663,7 @@ class DriveSlice(Log):
         return row is not None and row[0] not in ("subscribe", "cci.follow")
 
     def _append_rows(self, state: State, at: float, rows: Sequence[Row], **kw: Any) -> tuple[State, Outbox, list[Event]]:
+        t0 = time.monotonic_ns() if diag.ENABLED else 0
         if self.store.inert(self.drive):
             raise StateError(f"drive {self.drive} is inert")
         if self.store.paused(self.drive):
@@ -1430,6 +1673,8 @@ class DriveSlice(Log):
             )
             if not ok:
                 raise StateError(f"drive {self.drive} is paused")
+        if diag.ENABLED:
+            diag.add_phase("inert_paused_sql_ms", (time.monotonic_ns() - t0) / 1e6)
         return super()._append_rows(state, at, rows, **kw)
 
     def enqueue(self, kind: str, subject: str, data: Mapping[str, Any]) -> None:
@@ -1450,6 +1695,7 @@ class DriveLog:
     def __init__(self, path: Path | str, *, readonly: bool = False) -> None:
         self.path, self.readonly, self.fault_mailbox, self.on_commit = Path(path), readonly, None, None
         self._wal = WalSync(self.path)
+        t0 = time.monotonic_ns() if diag.ENABLED and not readonly else 0
         target = _ro_uri(self.path) if readonly else path
         self.db = sqlite3.connect(target, uri=readonly, isolation_level=None, timeout=30.0)
         if not readonly:
@@ -1458,7 +1704,12 @@ class DriveLog:
                 self.db.close()
                 raise StateError(f"{self.path} is a legacy single-log DB, not a DriveLog")
             self.db.executescript(DRIVE_SCHEMA)
+            t1 = time.monotonic_ns() if diag.ENABLED else 0
             self._ensure_aggs()
+            if diag.ENABLED:
+                t2 = time.monotonic_ns()
+                diag.add_phase("store_connect_schema_ms", (t1 - t0) / 1e6)
+                diag.add_phase("store_ensure_aggs_ms", (t2 - t1) / 1e6)
 
     def _stale_drives(self, table: str) -> list[tuple[str, int]]:
         stale = self.db.execute(
@@ -1477,6 +1728,9 @@ class DriveLog:
 
     def _ensure_aggs(self) -> None:
         t_ready, s_ready = self._stale_drives("task_agg"), self._stale_drives("spend_agg")
+        if diag.ENABLED:
+            diag.add_count("stale_task_agg", len(t_ready))
+            diag.add_count("stale_spend_agg", len(s_ready))
         if not (t_ready or s_ready):
             return
         self.db.execute("begin immediate")
@@ -1543,8 +1797,11 @@ class DriveLog:
     def load(self, drive: str) -> State:
         loaded, saved, current, _ = load_state(self.db, drive)
         if loaded is not None and saved != current and not self.readonly:
+            t0 = time.monotonic_ns() if diag.ENABLED else 0
             with self._tx():
                 self.of(drive).persist(State(), loaded, {})
+            if diag.ENABLED:
+                diag.add_phase("schema_persist_ms", (time.monotonic_ns() - t0) / 1e6)
         return State() if loaded is None else loaded
 
     def receive_delivery(self, repo: str, guid: str, data: Mapping[str, Any]) -> None:

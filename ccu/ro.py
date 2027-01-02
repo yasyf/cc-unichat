@@ -19,6 +19,19 @@ from typing import Any
 from zoneinfo import ZoneInfo
 
 META, BUDGET, JOB, BOX, HOLD_BOX = "lane-meta", "budget", "job", "box", "hold-box"
+_DIAG_ON = bool(os.environ.get("CCU_PERF_DIAG_DIR"))
+
+
+def _diag_phase(name: str, ms: float) -> None:
+    from . import diag
+
+    diag.add_phase(name, ms)
+
+
+def _diag_count(name: str, n: int = 1) -> None:
+    from . import diag
+
+    diag.add_count(name, n)
 DECISIONS = frozenset(("Decision", "Approval", "PastQueue", "Raise"))
 RANKS = {"0": "incident", "1": "priority", "2": "other", "meta": "meta"}
 RED = frozenset({"failure", "error", "cancelled", "timed_out", "action_required", "startup_failure"})
@@ -756,14 +769,29 @@ def read_show(
 ) -> dict[str, Any]:
     if data.get("list"):
         if not subject:
-            rows = db.execute(f"select id, kind, json_extract(data, '$.wait') is not null from subjects where {on}kind = 'Lane' order by rowid", d)
-            return {sid: f"{kind} {'open' if op else 'closed'}" for sid, kind, op in rows}
+            t0 = time.monotonic_ns() if _DIAG_ON else 0
+            rows = db.execute(f"select id, kind, json_extract(data, '$.wait') is not null from subjects where {on}kind = 'Lane' order by rowid", d).fetchall()
+            t1 = time.monotonic_ns() if _DIAG_ON else 0
+            out = {sid: f"{kind} {'open' if op else 'closed'}" for sid, kind, op in rows}
+            if _DIAG_ON:
+                _diag_phase("query_sql_ms", (t1 - t0) / 1e6)
+                _diag_phase("query_py_ms", (time.monotonic_ns() - t1) / 1e6)
+                _diag_count("row_count", len(rows))
+            return out
         q = (
             f"select rowid, id, kind, json_extract(data, '$.wait') is not null from subjects where {on}json_valid(data) and json_extract(data, '$.lane') is not null and json_extract(data, '$.lane') = ? "
             f"union select rowid, id, kind, json_extract(data, '$.wait') is not null from subjects where {on}json_valid(data) and json_extract(data, '$.ask') is not null and json_extract(data, '$.ask') = ? "
             f"union select rowid, id, kind, json_extract(data, '$.wait') is not null from subjects where {on}json_valid(data) and json_extract(data, '$.about') is not null and json_extract(data, '$.about') = ? order by 1"
         )
-        return {sid: f"{kind} {'open' if op else 'closed'}" for _, sid, kind, op in db.execute(q, (*d, subject, *d, subject, *d, subject))}
+        t0 = time.monotonic_ns() if _DIAG_ON else 0
+        rows = db.execute(q, (*d, subject, *d, subject, *d, subject)).fetchall()
+        t1 = time.monotonic_ns() if _DIAG_ON else 0
+        out = {sid: f"{kind} {'open' if op else 'closed'}" for _, sid, kind, op in rows}
+        if _DIAG_ON:
+            _diag_phase("query_sql_ms", (t1 - t0) / 1e6)
+            _diag_phase("query_py_ms", (time.monotonic_ns() - t1) / 1e6)
+            _diag_count("row_count", len(rows))
+        return out
     if subject:
         row = db.execute(f"select kind, data from subjects where {on}id = ?", (*d, subject)).fetchone()
         if row is None:
@@ -890,19 +918,33 @@ def read_log(
     where, terms = " and ".join(c for c, v in clauses if v) or "1", tuple(v for _, v in clauses if v)
     after, before, limit = data.get("after", 0), data.get("before") or saved_seq + 1, data.get("limit", 50)
     if not (text := data.get("text", "")):
+        t0 = time.monotonic_ns() if _DIAG_ON else 0
         q = f"select seq, at, kind, subject, data from events where {on}seq > ? and seq < ? and ({where}) order by seq desc limit ?"
         rows = db.execute(q, (*d, after, before, *terms, limit)).fetchall()
-        return {"events": [{"seq": s, "at": a, "kind": k, "subject": sub, "data": json.loads(raw)} for s, a, k, sub, raw in reversed(rows)]}
+        t1 = time.monotonic_ns() if _DIAG_ON else 0
+        out = {"events": [{"seq": s, "at": a, "kind": k, "subject": sub, "data": json.loads(raw)} for s, a, k, sub, raw in reversed(rows)]}
+        if _DIAG_ON:
+            _diag_phase("query_sql_ms", (t1 - t0) / 1e6)
+            _diag_phase("query_py_ms", (time.monotonic_ns() - t1) / 1e6)
+            _diag_count("row_count", len(rows))
+        return out
     dr = d[0] if d else (data.get("drive") or _drive_lane(db, data.get("run") or ""))
     if not dr:
         return {"refused": "a text search reads one drive's events: name it with --drive, or search from its run"}
     if len(text) < 3:
         return {"refused": "a text search needs at least 3 characters"}
+    t0 = time.monotonic_ns() if _DIAG_ON else 0
     ev_drive = "events.drive = ? and " if d else ""
     q = f"select seq, at, kind, subject, events.data from search cross join events on seq = search.rowid where search match ? and {ev_drive}search.rowid > ? and search.rowid < ? and ({where}) order by search.rowid desc limit ?"
     match = f'drive : "\x1f{dr.replace('"', '""')}\x1f" AND data : "{text.replace('"', '""')}"'
     rows = db.execute(q, (match, *d, after, before, *terms, limit)).fetchall()
-    return {"events": [{"seq": s, "at": a, "kind": k, "subject": sub, "data": json.loads(raw)} for s, a, k, sub, raw in reversed(rows)]}
+    t1 = time.monotonic_ns() if _DIAG_ON else 0
+    out = {"events": [{"seq": s, "at": a, "kind": k, "subject": sub, "data": json.loads(raw)} for s, a, k, sub, raw in reversed(rows)]}
+    if _DIAG_ON:
+        _diag_phase("query_sql_ms", (t1 - t0) / 1e6)
+        _diag_phase("query_py_ms", (time.monotonic_ns() - t1) / 1e6)
+        _diag_count("row_count", len(rows))
+    return out
 
 
 @contextmanager
@@ -971,6 +1013,7 @@ def read_db(
     now: float | None = None, local: bool = True, drive: str | None = None, prof: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     at = now_fn() if now is None else now
+    t0 = time.monotonic_ns() if _DIAG_ON else 0
     try:
         if _has_drive(db):
             top = drive if isinstance(drive, str) and drive else None
@@ -984,17 +1027,28 @@ def read_db(
             on, d = "drive = ? and ", (dr,)
         else:
             on, d = "", ()
+        t1 = time.monotonic_ns() if _DIAG_ON else 0
         with _snapshot(db, on, d) as saved_seq:
+            t2 = time.monotonic_ns() if _DIAG_ON else 0
             if prof is None and ((local and data.get("run")) or kind == "spend" or (kind == "show" and not data.get("list"))):
                 prof = profiles()
+            t3 = time.monotonic_ns() if _DIAG_ON else 0
             if prof is not None and (why := _caller_refused(db, data, prof, local, on, d)):
                 return {"refused": why}
             if kind == "log":
-                return read_log(db, subject, data, saved_seq, on, d)
-            if kind == "spend":
+                res = read_log(db, subject, data, saved_seq, on, d)
+            elif kind == "spend":
                 assert prof is not None
-                return read_spend(db, at, prof, subject=subject, on=on, d=d)
-            return read_show(db, subject, data, at, prof, on, d)
+                res = read_spend(db, at, prof, subject=subject, on=on, d=d)
+            else:
+                res = read_show(db, subject, data, at, prof, on, d)
+            if _DIAG_ON:
+                t4 = time.monotonic_ns()
+                _diag_phase("resolve_drive_ms", (t1 - t0) / 1e6)
+                _diag_phase("snapshot_ms", (t2 - t1) / 1e6)
+                _diag_phase("profiles_ms", (t3 - t2) / 1e6)
+                _diag_phase("query_total_ms", (t4 - t3) / 1e6)
+            return res
     except RuntimeError as error:
         return {"refused": str(error)}
 
@@ -1074,7 +1128,10 @@ def read_request(
     if not (db_path := Path(path)).is_file():
         return {"refused": f"no saved log at {db_path}"}
     try:
+        t0 = time.monotonic_ns() if _DIAG_ON else 0
         with closing(_open_ro(db_path)) as db:
+            if _DIAG_ON:
+                _diag_phase("db_open_ms", (time.monotonic_ns() - t0) / 1e6)
             return read_db(db, kind, subject, data, now=now, local=local, drive=drive, prof=prof)
     except sqlite3.Error as error:
         return {"refused": f"cannot read {db_path}: {error}"}

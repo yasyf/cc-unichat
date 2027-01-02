@@ -12,6 +12,7 @@ import re
 import secrets
 import ssl
 import threading
+import time
 import uuid
 import zlib
 from collections import Counter, defaultdict
@@ -22,6 +23,7 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import parse_qs, quote, unquote
 
+from ccu import diag
 from ccu.ro import read_db
 
 from . import config, effects, hosts, meta, pages, prcard, speak, spend, webhook
@@ -992,6 +994,8 @@ def _load_drive_root(ro: Log, subs: dict[str, Subject], drive_id: str) -> Ask | 
         subs.update(ro.by_ids((drive_id,)))
     if isinstance(s := subs.get(drive_id), Ask) and not s.deleted:
         return s
+    if diag.ENABLED and (sub := diag.current_subspan()) is not None:
+        sub["root_fallback_asks"] = sub.get("root_fallback_asks", 0) + 1
     subs.update(ro.by_kind("Ask"))
     return _drive_root(_LiteState(ro.order_subs(subs), 0), drive_id)  # type: ignore[arg-type]
 
@@ -1186,6 +1190,8 @@ def drive_detail(
 
 
 def _load_drive_summary(ro: Log, drive_id: str, *, inert: bool = False) -> dict[str, Any]:
+    sub = diag.current_subspan() if diag.ENABLED else None
+    t0 = time.monotonic_ns() if sub is not None else 0
     with ro.snapshot() as seq_n:
         subs: dict[str, Subject] = {}
         subs.update(ro.by_kind("Lane"))
@@ -1196,7 +1202,14 @@ def _load_drive_summary(ro: Log, drive_id: str, *, inert: bool = False) -> dict[
         if tpages := [p for p in (f"page-{root.id}" if root else "", f"page-{root.lane}" if root and root.lane else "") if p]:
             subs.update(ro.by_ids(tpages))
         root_open = bool(root and root.open) or ro.has_open_ask()
-        return drive_summary(drive_id, _LiteState(ro.order_subs(subs), seq_n), inert=inert, root_open=root_open)  # type: ignore[arg-type]
+        ordered = ro.order_subs(subs)
+        tp0 = time.monotonic_ns() if sub is not None else 0
+        out = drive_summary(drive_id, _LiteState(ordered, seq_n), inert=inert, root_open=root_open)  # type: ignore[arg-type]
+        if sub is not None:
+            sub["py_ms"] = (time.monotonic_ns() - tp0) / 1e6
+    if sub is not None:
+        sub["total_ms"] = (time.monotonic_ns() - t0) / 1e6
+    return out
 
 
 def _existing_page_ids(ro: Log, pids: Sequence[str]) -> set[str]:
@@ -1891,12 +1904,94 @@ class Web:
         if path == "/api/drives":
             if not all(d.ready for d in self.daemon.daemons.values()):
                 return _json(503, {"error": STARTING})
+            if not diag.ENABLED or (span := diag.current_span()) is None:
+                with self._ro_drives() as ro_store:
+                    archives = set(ro_store.archives())
+                    ids = sorted((set(ro_store.drives()) | set(self.daemon.daemons)) - archives)
+                    items = [_load_drive_summary(ro_store.of(did), did) for did in ids]
+                items.sort(key=lambda d: (0 if d["waiting"] else 1 if d["running_count"] else 2, -d["waiting"], -d["running_count"], d["id"]))
+                return _json(200, {"drives": items}, accept=accept, redact=True)
+            t0 = time.monotonic_ns()
             with self._ro_drives() as ro_store:
                 archives = set(ro_store.archives())
                 ids = sorted((set(ro_store.drives()) | set(self.daemon.daemons)) - archives)
-                items = [_load_drive_summary(ro_store.of(did), did) for did in ids]
+                t1 = time.monotonic_ns()
+                items, subs_diag = [], []
+                for did in ids:
+                    sub = diag.new_subspan(drive=did)
+                    with diag.use_subspan(sub):
+                        items.append(_load_drive_summary(ro_store.of(did), did))
+                    subs_diag.append(sub)
+            t2 = time.monotonic_ns()
             items.sort(key=lambda d: (0 if d["waiting"] else 1 if d["running_count"] else 2, -d["waiting"], -d["running_count"], d["id"]))
-            return _json(200, {"drives": items}, accept=accept, redact=True)
+            t3 = time.monotonic_ns()
+            resp = _json(200, {"drives": items}, accept=accept, redact=True)
+            t4 = time.monotonic_ns()
+            diag.add_phase("list_drives_sql_ms", (t1 - t0) / 1e6, span)
+            diag.add_phase("summaries_loop_ms", (t2 - t1) / 1e6, span)
+            diag.add_phase("sort_ms", (t3 - t2) / 1e6, span)
+            diag.add_phase("encode_redact_ms", (t4 - t3) / 1e6, span)
+            cum_by_op: dict[str, list[float | int]] = {}
+            for sd in subs_diag:
+                for op, vals in sd["by_op"].items():
+                    cur = cum_by_op.get(op)
+                    if cur is None:
+                        cum_by_op[op] = [vals[0], vals[1], vals[2], vals[3]]
+                    else:
+                        cur[0] += vals[0]
+                        cur[1] += vals[1]
+                        cur[2] += vals[2]
+                        cur[3] += vals[3]
+            def _dist(vals: list[float]) -> dict[str, float]:
+                if not vals:
+                    return {}
+                s = sorted(vals)
+                n = len(s)
+                return {
+                    "min": s[0],
+                    "med": s[n // 2],
+                    "p95": s[min(n - 1, math.ceil(0.95 * n) - 1)],
+                    "max": s[-1],
+                    "sum": sum(s),
+                }
+            top3 = sorted(subs_diag, key=lambda x: x.get("total_ms", 0.0), reverse=True)[:3]
+            span["n_drives"] = len(subs_diag)
+            span["cum"] = {
+                "sql_ms": sum(x["sql_ms"] for x in subs_diag),
+                "decode_ms": sum(x["decode_ms"] for x in subs_diag),
+                "decode_schema_ms": sum(x["decode_schema_ms"] for x in subs_diag),
+                "decode_row_ms": sum(x["decode_row_ms"] for x in subs_diag),
+                "snapshot_ms": sum(x["snapshot_ms"] for x in subs_diag),
+                "py_ms": sum(x.get("py_ms", 0.0) for x in subs_diag),
+                "rows": sum(x["rows"] for x in subs_diag),
+                "queries": sum(x["queries"] for x in subs_diag),
+                "root_fallback_asks": sum(x.get("root_fallback_asks", 0) for x in subs_diag),
+                "by_op": cum_by_op,
+            }
+            span["per_summary"] = {
+                "total_ms": _dist([x.get("total_ms", 0.0) for x in subs_diag]),
+                "sql_ms": _dist([x["sql_ms"] for x in subs_diag]),
+                "decode_ms": _dist([x["decode_ms"] for x in subs_diag]),
+                "decode_schema_ms": _dist([x["decode_schema_ms"] for x in subs_diag]),
+                "decode_row_ms": _dist([x["decode_row_ms"] for x in subs_diag]),
+                "snapshot_ms": _dist([x["snapshot_ms"] for x in subs_diag]),
+                "py_ms": _dist([x.get("py_ms", 0.0) for x in subs_diag]),
+                "top_slowest": [
+                    {
+                        "drive": x["drive"],
+                        "total_ms": x.get("total_ms", 0.0),
+                        "sql_ms": x["sql_ms"],
+                        "decode_ms": x["decode_ms"],
+                        "snapshot_ms": x["snapshot_ms"],
+                        "py_ms": x.get("py_ms", 0.0),
+                        "rows": x["rows"],
+                        "queries": x["queries"],
+                        "root_fallback_asks": x.get("root_fallback_asks", 0),
+                    }
+                    for x in top3
+                ],
+            }
+            return resp
         parts = path[12:].split("/")
         if self._is_approval_path(path):
             if (scope := self._approval_scope(path, qs)) is None:
@@ -2173,11 +2268,16 @@ class Web:
         return drive_id, lane_id, pr_id
 
     async def handle(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter, local: bool) -> None:
+        t0 = time.monotonic_ns() if diag.ENABLED else 0
+        span: dict[str, Any] | None = None
+        sub: dict[str, Any] | None = None
         try:
             head = (await reader.readuntil(b"\r\n\r\n")).decode("latin-1").split("\r\n")
+            t_head = time.monotonic_ns() if diag.ENABLED else 0
             method, target, _ = head[0].split(" ", 2)
             headers = {k.strip().lower(): v.strip() for k, _, v in (line.partition(":") for line in head[1:] if line)}
             path, _, query = target.partition("?")
+            diag_op = headers.get("x-ccu-diag-op", "") if diag.ENABLED else ""
             worker = method == "POST" and path in ("/ccu", "/box")
             qs, signed = parse_qs(query, keep_blank_values=True), secrets.compare_digest(headers.get("x-ccu-token", ""), self.token)
             qdrive, same = qs.get("drive", [None])[0], bool(host := headers.get("host")) and headers.get("origin", "").partition("://")[2] == host
@@ -2187,6 +2287,15 @@ class Web:
             denied = not local and not worker and not (isinstance(p := (who or {}).get("UserProfile"), Mapping) and p.get("LoginName") == self.owner)
             ready = all(d.ready for d in self.daemon.daemons.values())
             _, err = self._dm(qdrive, read_only=True) if not denied and method == "GET" and (path in ("/stream", "/history") or is_steps) else (None, b"")
+            t_pre = time.monotonic_ns() if diag.ENABLED else 0
+            if diag.ENABLED:
+                rec_type = "web_drives" if (method == "GET" and path == "/api/drives") else "web_write" if (method == "POST" and path == "/api/answers") else "web_read"
+                span = diag.new_span(rec_type, method=method, path=path, diag_op=diag_op)
+                span["t0_ns"] = t0
+                diag.add_phase("http_head_ms", (t_head - t0) / 1e6, span)
+                diag.add_phase("http_precheck_ms", (t_pre - t_head) / 1e6, span)
+                if rec_type == "web_read":
+                    sub = diag.new_subspan()
             if denied or (not ready and (path in ("/stream", "/history", "/act", "/api/answers", "/ccu") or is_steps or is_app_post)):
                 if not denied and path == "/stream":
                     return
@@ -2197,7 +2306,11 @@ class Web:
             elif err:
                 reply = err
             elif method == "GET" and (path == "/api/drives" or path.startswith("/api/drives/")):
-                reply = self.drives_api(path, qs, headers.get("accept-encoding", ""), headers.get("x-ccu-defer", ""))
+                if span is not None:
+                    with diag.use_span(span), diag.use_subspan(sub):
+                        reply = self.drives_api(path, qs, headers.get("accept-encoding", ""), headers.get("x-ccu-defer", ""))
+                else:
+                    reply = self.drives_api(path, qs, headers.get("accept-encoding", ""), headers.get("x-ccu-defer", ""))
             elif method == "GET" and path.startswith("/api/pages/"):
                 reply = self.page_html_api(path, qdrive, headers.get("accept-encoding", ""), as_json=qs.get("format") == ["json"])
             elif method == "GET" and path == "/api/resolve":
@@ -2213,10 +2326,20 @@ class Web:
                     raw_last = headers.get("last-event-id") or ""
                     after_n = int(raw_last) if raw_last.isascii() and raw_last.isdigit() else 0
                     since_n = int(raw_since) if raw_since else None
+                    if span is not None:
+                        with diag.use_span(span), diag.use_subspan(sub):
+                            return await self.stream(reader, writer, after_n, qdrive, since=since_n)
                     return await self.stream(reader, writer, after_n, qdrive, since=since_n)
             elif method == "GET" and path == "/history":
                 assert qdrive is not None
-                reply = response(200, json.dumps(self.page(before=int(b) if (b := qs.get("before", [""])[0]) else None, drive=qdrive)).encode())
+                if span is not None:
+                    with diag.use_span(span), diag.use_subspan(sub):
+                        page_out = self.page(before=int(b) if (b := qs.get("before", [""])[0]) else None, drive=qdrive)
+                        te0 = time.monotonic_ns()
+                        reply = response(200, json.dumps(page_out).encode())
+                        diag.add_phase("encode_ms", (time.monotonic_ns() - te0) / 1e6, span)
+                else:
+                    reply = response(200, json.dumps(self.page(before=int(b) if (b := qs.get("before", [""])[0]) else None, drive=qdrive)).encode())
             elif method == "GET" and is_steps:
                 out: dict[str, Any] | None = {"error": FORBIDDEN}
                 bad = False
@@ -2234,8 +2357,29 @@ class Web:
                 code = 403 if not signed else 400 if bad else 200 if out else 404
                 reply = response(code, body, cache="no-store" if code != 200 else "no-cache", headers=NOSNIFF)
             elif method == "POST" and path == "/api/answers":
+                tb0 = time.monotonic_ns() if span is not None else 0
                 raw_body = await reader.readexactly(int(headers.get("content-length", "0")))
-                _, reply = await self._on_writer(self.answer_api(raw_body, same and signed))
+                if span is None:
+                    _, reply = await self._on_writer(self.answer_api(raw_body, same and signed))
+                else:
+                    tb1 = time.monotonic_ns()
+                    diag.add_phase("http_body_read_ms", (tb1 - tb0) / 1e6, span)
+                    t_enq = tb1
+                    t_w_end = 0
+
+                    async def _run_answer() -> tuple[int, bytes]:
+                        nonlocal t_w_end
+                        tw_start = time.monotonic_ns()
+                        diag.add_phase("writer_queue_ms", (tw_start - t_enq) / 1e6, span)
+                        with diag.use_span(span):
+                            res = await self.answer_api(raw_body, same and signed)
+                        t_w_end = time.monotonic_ns()
+                        diag.add_phase("writer_exec_ms", (t_w_end - tw_start) / 1e6, span)
+                        return res
+
+                    _, reply = await self._on_writer(_run_answer())
+                    if t_w_end:
+                        diag.add_phase("writer_return_wait_ms", (time.monotonic_ns() - t_w_end) / 1e6, span)
             elif is_app_post:
                 raw_body = await reader.readexactly(int(headers.get("content-length", "0")))
                 if (scope := self._approval_scope(path, qs)) is None:
@@ -2282,8 +2426,14 @@ class Web:
                         _, reply = await self._on_writer(self.act(body, same and signed, dm))
             else:
                 _, reply = served_board(path, self.token, headers.get("accept-encoding", "")) if method == "GET" else (404, _json(404, {"error": "not_found"}))
+            tw0 = time.monotonic_ns() if span is not None else 0
             writer.write(reply)
             await writer.drain()
+            if span is not None:
+                diag.add_phase("write_drain_ms", (time.monotonic_ns() - tw0) / 1e6, span)
+                if sub is not None:
+                    span["sub"] = sub
+                diag.finish_span(span)
         except (ConnectionError, asyncio.IncompleteReadError):
             pass
         finally:
@@ -2292,6 +2442,7 @@ class Web:
     def _parse_write_api(
         self, raw: bytes, allowed: bool, fields: tuple[str, ...], drive_id: str | None = None
     ) -> tuple[dict[str, Any] | None, Daemon | None, tuple[int, bytes] | None]:
+        t0 = time.monotonic_ns() if diag.ENABLED else 0
         if not allowed:
             return None, None, (403, _json(403, {"error": FORBIDDEN}))
         try:
@@ -2310,8 +2461,15 @@ class Web:
             return None, None, (int(err.split(b" ", 2)[1]) if err else 404, err)
         if dm._is_paused():
             return None, None, (409, _json(409, {"error": f"drive {dm.drive} is paused"}))
+        t1 = time.monotonic_ns() if diag.ENABLED else 0
         dm.flush(skip="github.delivery")
+        t2 = time.monotonic_ns() if diag.ENABLED else 0
         dm.drain()
+        if diag.ENABLED:
+            t3 = time.monotonic_ns()
+            diag.add_phase("parse_validate_ms", (t1 - t0) / 1e6)
+            diag.add_phase("parse_flush_ms", (t2 - t1) / 1e6)
+            diag.add_phase("parse_drain_ms", (t3 - t2) / 1e6)
         return body, dm, None
 
     async def answer_api(self, raw: bytes, allowed: bool) -> tuple[int, bytes]:
@@ -2319,21 +2477,34 @@ class Web:
         if fail is not None or body is None or dm is None:
             return fail or (400, _json(400, {"error": "invalid body"}))
         dec_id, opt_id, rev, req_id = body["id"], body["option_id"], body["revision"], body["request_id"]
+        if diag.ENABLED and (sp := diag.current_span()) is not None:
+            sp["request_id"] = req_id
+            sp["drive"] = dm.drive
+            sp["dec_id"] = dec_id
         dec = dm.state.subjects.get(dec_id)
         if prior := dm.log.answer_request(req_id):
             seq_p, sub_p, dp = prior
             ok = (sub_p, dp.get("option_id"), dp.get("revision")) == (dec_id, opt_id, rev) and isinstance(dec, Decision) and dec.answer_seq == seq_p and dec.answer is not None
             return (200, _json(200, {"saved": True, "private": True, "receipt": seq_p, "option_id": opt_id, "label": dec.answer})) if ok else (409, _json(409, {"error": "request_id already used for a different answer"}))
+        t_chk0 = time.monotonic_ns() if diag.ENABLED else 0
         if isinstance(dec, Approval | PastQueue):
             return 400, _json(400, {"error": "approvals require the head-bound approval path"})
         if not isinstance(dec, Decision) or not dec.open or pages.rejected(dm.state, dec) or decision_revision(dec) != rev:
             return 409, _json(409, {"error": STALE})
         if (label := {o["id"]: o["label"] for o in decision_options(dec)}.get(opt_id)) is None:
             return 409, _json(409, {"error": f"unknown option_id {opt_id}"})
+        t_sub0 = time.monotonic_ns() if diag.ENABLED else 0
         committed = dm.submit("decision.answered", dec_id, {"answer": label, "source": "web", "option_id": opt_id, "revision": rev, "request_id": req_id})[dec_id]
+        t_sub1 = time.monotonic_ns() if diag.ENABLED else 0
         if committed.answer is None or committed.answer_seq is None:
             return 409, _json(409, {"error": STALE})
-        return 200, _json(200, {"saved": True, "private": True, "receipt": committed.answer_seq, "option_id": opt_id, "label": committed.answer})
+        resp = _json(200, {"saved": True, "private": True, "receipt": committed.answer_seq, "option_id": opt_id, "label": committed.answer})
+        if diag.ENABLED:
+            t_enc1 = time.monotonic_ns()
+            diag.add_phase("answer_rev_opts_ms", (t_sub0 - t_chk0) / 1e6)
+            diag.add_phase("answer_submit_ms", (t_sub1 - t_sub0) / 1e6)
+            diag.add_phase("encode_resp_ms", (t_enc1 - t_sub1) / 1e6)
+        return 200, resp
 
     async def approve_api(
         self, drive_id: str, lane_id: str, approval_id: str, raw: bytes, allowed: bool
@@ -2490,7 +2661,13 @@ class Web:
                 + gz.compress(raw)
                 + gz.flush(zlib.Z_SYNC_FLUSH)
             )
+            tw0 = time.monotonic_ns() if diag.ENABLED else 0
             await writer.drain()
+            if diag.ENABLED and (sp := diag.current_span()) is not None:
+                diag.add_phase("write_drain_ms", (time.monotonic_ns() - tw0) / 1e6, sp)
+                if (sub := diag.current_subspan()) is not None:
+                    sp["sub"] = sub
+                diag.finish_span(sp)
             while True:
                 await woke.wait()
                 if eof.done():

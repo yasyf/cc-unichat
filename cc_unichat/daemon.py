@@ -14,6 +14,7 @@ from dataclasses import asdict
 from pathlib import Path
 from typing import Any
 
+from ccu import diag
 from ccu.ro import read_db, read_request, role_host, short_change
 
 from . import changes, clock, config, context, curate, doc, drive, hosts, pages, picture, reduce, spend
@@ -453,6 +454,7 @@ async def _handle_socket(
     resolve_box: Callable[[Mapping[str, Any]], tuple[Daemon | None, str | None]],
     respond: Callable[[Mapping[str, Any]], Awaitable[dict[str, Any]]],
 ) -> None:
+    t0 = time.monotonic_ns() if diag.ENABLED else 0
     try:
         if not (line := await reader.readline()):
             return
@@ -469,12 +471,38 @@ async def _handle_socket(
             caller = r if isinstance(r, Run) and r.open and hosts.local(r) else None
             return await dm.box(writer, caller, body, local=True)
         request = json.loads(line)
+        t1 = time.monotonic_ns() if diag.ENABLED else 0
         if isinstance(request, Mapping) and request.get("kind") in ("show", "log", "spend") and _peer_closed(writer):
             return
-        if (reply := await _serve_json(reader, writer, request, respond)) is None:
+        if not diag.ENABLED:
+            if (reply := await _serve_json(reader, writer, request, respond)) is None:
+                return
+            writer.write(json.dumps(reply, default=sorted).encode() + b"\n")
+            await writer.drain()
             return
+        req_kind = request.get("kind") if isinstance(request, Mapping) else None
+        req_drive = request.get("drive") if isinstance(request, Mapping) else None
+        mark = ""
+        if req_kind == "say" and isinstance(request, Mapping):
+            raw_s = json.dumps(request.get("data") or {})
+            if m := re.search(r"perf-send-\d+", raw_s):
+                mark = m.group(0)
+        span = diag.new_span("sock_req", kind=req_kind, drive=req_drive, subject=request.get("subject", "") if isinstance(request, Mapping) else "", mark=mark)
+        span["t0_ns"] = t0
+        diag.add_phase("sock_read_ms", (t1 - t0) / 1e6, span)
+        with diag.use_span(span):
+            reply = await _serve_json(reader, writer, request, respond)
+        if reply is None:
+            diag.finish_span(span)
+            return
+        tw0 = time.monotonic_ns()
         writer.write(json.dumps(reply, default=sorted).encode() + b"\n")
         await writer.drain()
+        tw1 = time.monotonic_ns()
+        diag.add_phase("sock_write_drain_ms", (tw1 - tw0) / 1e6, span)
+        if isinstance(reply, Mapping) and "seq" in reply:
+            span["seq"] = reply["seq"]
+        diag.finish_span(span)
     except (ConnectionError, asyncio.IncompleteReadError, json.JSONDecodeError):
         pass
     finally:
@@ -532,7 +560,10 @@ class Daemon:
         if not self.ready:
             raise RuntimeError(STARTING)
         if done is None and kind not in ("deadline.fired", "daemon.started", "host.woke"):
+            t0 = time.monotonic_ns() if diag.ENABLED else 0
             self.drain()
+            if diag.ENABLED:
+                diag.add_phase("submit_drain_ms", (time.monotonic_ns() - t0) / 1e6)
         return self.append(kind, subject, data, done, queued)
 
     def wake(self) -> None:
@@ -542,17 +573,45 @@ class Daemon:
         self.drift = drift
 
     def _commit(self, write: Callable[[State, float], tuple[State, list[tuple[str, Effect]], list[Event]]]) -> State:
-        was_paused = self._is_paused()
-        if not was_paused:
-            self.wake()
-        before, at = self.state, self.now()
-        slot_tok = hosts.SLOT_COUNTS.set(self.slots.view(self.drive)) if self.slots else None
-        try:
-            self.state, outbox, evs = write(before, at)
-        finally:
-            if slot_tok is not None:
-                hosts.SLOT_COUNTS.reset(slot_tok)
-        return self._finish_append(before, was_paused, at, outbox, evs) if evs else self.state
+        if not diag.ENABLED:
+            was_paused = self._is_paused()
+            if not was_paused:
+                self.wake()
+            before, at = self.state, self.now()
+            slot_tok = hosts.SLOT_COUNTS.set(self.slots.view(self.drive)) if self.slots else None
+            try:
+                self.state, outbox, evs = write(before, at)
+            finally:
+                if slot_tok is not None:
+                    hosts.SLOT_COUNTS.reset(slot_tok)
+            return self._finish_append(before, was_paused, at, outbox, evs) if evs else self.state
+        own_span = diag.new_span("bg_write", drive=self.drive) if diag.current_span() is None else None
+        ctx = diag.use_span(own_span) if own_span is not None else nullcontext()
+        with ctx:
+            t0 = time.monotonic_ns()
+            was_paused = self._is_paused()
+            t1 = time.monotonic_ns()
+            if not was_paused:
+                self.wake()
+            t2 = time.monotonic_ns()
+            before, at = self.state, self.now()
+            slot_tok = hosts.SLOT_COUNTS.set(self.slots.view(self.drive)) if self.slots else None
+            try:
+                self.state, outbox, evs = write(before, at)
+            finally:
+                if slot_tok is not None:
+                    hosts.SLOT_COUNTS.reset(slot_tok)
+            t3 = time.monotonic_ns()
+            res = self._finish_append(before, was_paused, at, outbox, evs) if evs else self.state
+            t4 = time.monotonic_ns()
+            diag.add_phase("commit_paused_ms", (t1 - t0) / 1e6)
+            diag.add_phase("commit_wake_ms", (t2 - t1) / 1e6)
+            diag.add_phase("commit_write_ms", (t3 - t2) / 1e6)
+            diag.add_phase("commit_finish_ms", (t4 - t3) / 1e6)
+            if own_span is not None:
+                own_span["kinds"] = [e.kind for e in evs]
+                diag.finish_span(own_span)
+            return res
 
     def submit_batch(self, rows: Sequence[Row]) -> State:
         if not self.ready:
@@ -581,6 +640,8 @@ class Daemon:
     def _finish_append(
         self, before: State, was_paused: bool, at: float, outbox: list[tuple[str, Effect]], evs: list[Event]
     ) -> State:
+        track = diag.ENABLED and diag.current_span() is not None
+        t0 = time.monotonic_ns() if track else 0
         if self._coord_ref is before.subjects:
             for _, eff in outbox:
                 if eff.kind == "run.start" and eff.data.get("role") == "owner" and (ln := eff.data.get("about")):
@@ -591,13 +652,17 @@ class Daemon:
                         turns.insert(i, item)
             self._coord_ref = self.state.subjects
         self.awake.set()
+        watchers_ns = 0
         for ev in evs:
             moved = self.state.subjects.get(ev.subject)
             for woke, task in self.followers.items():
                 if ev.subject == task or (isinstance(moved, Run) and moved.about == task) or before.subjects.get(task) is not self.state.subjects.get(task):
                     woke.set()
+            tw0 = time.monotonic_ns() if track else 0
             for watch in self.watchers:
                 watch(before, self.state, ev)
+            if track:
+                watchers_ns += time.monotonic_ns() - tw0
             if ev.kind in ("run.ended", "deadline.fired") and isinstance(moved, Run):
                 if not moved.open and (ids := {id for id, e in self.log.pending("run.follow") if e.data["run"] == ev.subject}):
                     self.log.drop(*ids)
@@ -615,19 +680,30 @@ class Daemon:
             for task in list(self._listeners):
                 if task is not asyncio.current_task():
                     task.cancel()
+        t1 = time.monotonic_ns() if track else 0
         freed = self.slots.sync(self.drive, self.state, paused=now_paused, at=at) if self.slots else False
+        t2 = time.monotonic_ns() if track else 0
         if not now_paused and not self._closing:
             for id, effect in outbox:
                 self.spawn(id, effect)
+        t3 = time.monotonic_ns() if track else 0
         if was_paused and not now_paused and not self._closing:
             self.resume()
         else:
             self.arm()
+        t4 = time.monotonic_ns() if track else 0
         if not self._closing and (freed or (was_paused and not now_paused)) and self._on_slot_free:
             self._on_slot_free()
         if not self._closing and self.notify and (routed := getattr(self.log, "routed", ())):
             self.log.routed = ()
             self.notify(routed)
+        if track:
+            t5 = time.monotonic_ns()
+            diag.add_phase("watchers_ms", watchers_ns / 1e6)
+            diag.add_phase("slots_sync_ms", (t2 - t1) / 1e6)
+            diag.add_phase("spawn_ms", (t3 - t2) / 1e6)
+            diag.add_phase("arm_ms", (t4 - t3) / 1e6)
+            diag.add_phase("finish_other_ms", ((t1 - t0) - watchers_ns + (t5 - t4)) / 1e6)
         return self.state
 
     def drop(self, ids: set[str]) -> None:
@@ -642,7 +718,11 @@ class Daemon:
             return
         if effect.kind == "publish":
             self.publishing[id] = effect.data["post"]
-        task = asyncio.create_task(self.execute(id, effect, self.log.wal_gen), name=id)
+        if diag.ENABLED:
+            with diag.use_span(None):
+                task = asyncio.create_task(self.execute(id, effect, self.log.wal_gen), name=id)
+        else:
+            task = asyncio.create_task(self.execute(id, effect, self.log.wal_gen), name=id)
         self.running.add(task)
         if effect.kind in ("subscribe", "cci.follow"):
             self._listeners.add(task)
@@ -679,12 +759,18 @@ class Daemon:
                 pairs.append((hosts.SLOT_COUNTS, self.slots.view(self.drive)))
         tokens = [(var, var.set(val)) for var, val in pairs]
         slotted, outcome, ready = False, None, True
+        pub_t0 = time.monotonic_ns() if diag.ENABLED and effect.kind == "publish" else 0
+        pub_dur_ms = 0.0
+        pub_exec_ms = 0.0
         try:
             if effect.kind == "run.follow" and (me := asyncio.current_task()) is not None:
                 self.follows[id] = me
             if effect.kind not in RETIRED:
                 ready = False
+                tw0 = time.monotonic_ns() if pub_t0 else 0
                 await self.log.wait_durable(self.log.wal_gen if target is None else target)
+                if pub_t0:
+                    pub_dur_ms = (time.monotonic_ns() - tw0) / 1e6
                 if self._closing or self._is_paused():
                     return
                 if stale():
@@ -696,7 +782,10 @@ class Daemon:
                 slotted = True
             key = start_prep(self.state, effect.data) if effect.kind == "run.start" else None
             async with self.prep.setdefault(key, asyncio.Semaphore(START_PREP[key])) if key else nullcontext():
+                te0 = time.monotonic_ns() if pub_t0 else 0
                 outcome = None if effect.kind in RETIRED else await self.executors[effect.kind](id, effect, self.state)
+                if pub_t0:
+                    pub_exec_ms = (time.monotonic_ns() - te0) / 1e6
         except asyncio.CancelledError:
             if stale():
                 return
@@ -741,6 +830,20 @@ class Daemon:
                 return
             self.submit(kind, subject, data, done=done)
         finally:
+            if pub_t0:
+                pt1 = time.monotonic_ns()
+                diag.record(
+                    {
+                        "type": "publish_effect",
+                        "drive": self.drive,
+                        "effect_id": id,
+                        "t0_ns": pub_t0,
+                        "t1_ns": pt1,
+                        "dur_ms": (pt1 - pub_t0) / 1e6,
+                        "wait_durable_ms": pub_dur_ms,
+                        "executor_ms": pub_exec_ms,
+                    }
+                )
             if effect.kind == "run.start":
                 runner.unreserve(effect.data["run"])
 
@@ -752,7 +855,11 @@ class Daemon:
             return
         if (at := next((d for d, id in clock.deadlines(self.state) if id not in self.publishing.values()), None)) is not None:
             with suppress(RuntimeError):
-                self.timer = asyncio.get_running_loop().call_later(max(0.0, at - self.now()), self.fire)
+                if diag.ENABLED:
+                    with diag.use_span(None):
+                        self.timer = asyncio.get_running_loop().call_later(max(0.0, at - self.now()), self.fire)
+                else:
+                    self.timer = asyncio.get_running_loop().call_later(max(0.0, at - self.now()), self.fire)
 
     def drain(self) -> None:
         if self._closing or self._is_paused():
@@ -764,8 +871,15 @@ class Daemon:
     def fire(self) -> None:
         if self._closing:
             return
-        self.drain()
-        self.arm()
+        if not diag.ENABLED:
+            self.drain()
+            self.arm()
+            return
+        span = diag.new_span("timer_fire", drive=self.drive)
+        with diag.use_span(span):
+            self.drain()
+            self.arm()
+        diag.finish_span(span)
 
     def _begin_close(self) -> None:
         self._closing = True
@@ -947,13 +1061,21 @@ class Daemon:
             return logged(self.log, self.state, subject, data)
         check = kind == "drive.check"
         ev_kind = "drive.started" if check else kind
+        track = diag.ENABLED and diag.current_span() is not None
+        ta0 = time.monotonic_ns() if track else 0
         if not check and self._is_paused() and ev_kind != "drive.resumed":
             return {"refused": f"drive {self.drive} is paused"}
+        ta1 = time.monotonic_ns() if track else 0
         if not check:
             self.flush(skip="github.delivery")
+            ta2 = time.monotonic_ns() if track else 0
             self.drain()
+            ta3 = time.monotonic_ns() if track else 0
             if not self._is_paused():
                 self.wake()
+            ta4 = time.monotonic_ns() if track else 0
+        else:
+            ta2 = ta3 = ta4 = ta1
         if kind == "task" and (data.get("needs") or {}).get("fyi"):
             subject = found.id if (found := reduce.owning(self.state, subject)) else subject
         if kind == "task" and data.get("role") == hosts.JOB:
@@ -971,9 +1093,12 @@ class Daemon:
             if (found := reduce.named(self.state, subject)) is None:
                 return {"refused": NAMELESS.format(subject)}
             subject = found
+        ta5 = time.monotonic_ns() if track else 0
         next_seq = self.log.next_seq(self.state.seq)
+        ta6 = time.monotonic_ns() if track else 0
         if isinstance(ev_data := prepare(self.state, ev_kind, subject, data, local=local, base_seq=next_seq), str):
             return {"refused": ev_data}
+        ta7 = time.monotonic_ns() if track else 0
         trial = Event(next_seq, self.now(), ev_kind, subject, json.loads(json.dumps(ev_data)))
         try:  # a call its handler cannot apply is refused to the caller, not logged and lost as a defect
             after, _ = reduce.applied(self.state, trial)
@@ -983,6 +1108,16 @@ class Daemon:
                 refused = {"signature": f"{kind}:{type(error).__name__}", "kind": kind, "data": data, "error": detail}
                 self.submit("tool.refused", subject, refused)
             return {"refused": f"{ev_kind} {subject} cannot be applied: {detail}"}
+        if track:
+            ta8 = time.monotonic_ns()
+            diag.add_phase("answer_paused_ms", (ta1 - ta0) / 1e6)
+            diag.add_phase("answer_flush_ms", (ta2 - ta1) / 1e6)
+            diag.add_phase("answer_drain_ms", (ta3 - ta2) / 1e6)
+            diag.add_phase("answer_wake_ms", (ta4 - ta3) / 1e6)
+            diag.add_phase("answer_named_ms", (ta5 - ta4) / 1e6)
+            diag.add_phase("answer_next_seq_sql_ms", (ta6 - ta5) / 1e6)
+            diag.add_phase("answer_prepare_ms", (ta7 - ta6) / 1e6)
+            diag.add_phase("answer_trial_reduce_ms", (ta8 - ta7) / 1e6)
         if check:
             return drive.check_summary(self.state, ev_data["plan"])
         committed: list[Mapping[str, Any]] = [ev_data]
@@ -1021,6 +1156,7 @@ class Daemon:
                     return {"refused": "transcript reader is unavailable"}
                 return await rdr.wait_transcript(self.drive or None, request.get("subject", ""), parsed[0], parsed[2], parsed[3])
         if self.ready and request["kind"] in ("say", "decide"):
+            tr0 = time.monotonic_ns() if diag.ENABLED else 0
             if self._is_paused():
                 return {"refused": f"drive {self.drive} is paused"}
             subject, data = request["subject"], request.get("data") or {}
@@ -1031,8 +1167,13 @@ class Daemon:
             raw = prepared.get("doc")
             if raw is None and isinstance(cid := prepared.get("correct"), str):
                 raw = doc.patch_field(self.state[cid].doc, prepared["field"], prepared["value"])
+            tr1 = time.monotonic_ns() if diag.ENABLED else 0
             if isinstance(raw, Mapping) and (bad := await draw_visuals(raw)):
                 return {"refused": "\n".join(bad)}
+            if diag.ENABLED:
+                tr2 = time.monotonic_ns()
+                diag.add_phase("respond_precheck_ms", (tr1 - tr0) / 1e6)
+                diag.add_phase("draw_visuals_ms", (tr2 - tr1) / 1e6)
         reply = self.answer(request, local=local)
         if request["kind"] == "context.put" and (op := f"ctx-op-{reply.get('seq')}") in self.state.subjects:
             done: asyncio.Future[Event] = asyncio.get_running_loop().create_future()
@@ -1152,14 +1293,29 @@ class Drives:
         if not drive:
             raise ValueError("drive id is required")
         if drive not in self.daemons:
-            d = Daemon(
-                self.store.of(drive), self.executors, self.now, self._replay, drive=drive,
-                slots=self.slots, prep=self.prep, notify=self._wake, on_slot_free=self._dispatch_slots,
-            )
-            d._closing = self._closing
-            d.watchers.append(lambda b, a, e, dr=drive: [w(dr, b, a, e) for w in self.watchers])
-            self.daemons[drive] = d
-            self.slots.sync(drive, d.state, paused=self.store.paused(drive), at=self.now(), adopt_only=True)
+            if not diag.ENABLED:
+                d = Daemon(
+                    self.store.of(drive), self.executors, self.now, self._replay, drive=drive,
+                    slots=self.slots, prep=self.prep, notify=self._wake, on_slot_free=self._dispatch_slots,
+                )
+                d._closing = self._closing
+                d.watchers.append(lambda b, a, e, dr=drive: [w(dr, b, a, e) for w in self.watchers])
+                self.daemons[drive] = d
+                self.slots.sync(drive, d.state, paused=self.store.paused(drive), at=self.now(), adopt_only=True)
+            else:
+                span = diag.new_span("startup_drive", drive=drive)
+                with diag.use_span(span):
+                    d = Daemon(
+                        self.store.of(drive), self.executors, self.now, self._replay, drive=drive,
+                        slots=self.slots, prep=self.prep, notify=self._wake, on_slot_free=self._dispatch_slots,
+                    )
+                    d._closing = self._closing
+                    d.watchers.append(lambda b, a, e, dr=drive: [w(dr, b, a, e) for w in self.watchers])
+                    self.daemons[drive] = d
+                    ts0 = time.monotonic_ns()
+                    self.slots.sync(drive, d.state, paused=self.store.paused(drive), at=self.now(), adopt_only=True)
+                    diag.add_phase("slots_sync_ms", (time.monotonic_ns() - ts0) / 1e6, span)
+                diag.finish_span(span)
         return self.daemons[drive]
 
     def _dispatch_slots(self) -> None:
@@ -1490,16 +1646,34 @@ class Drives:
     async def respond(self, request: Mapping[str, Any], *, local: bool = True) -> dict[str, Any]:
         if request.get("kind") in ("lane.configured", "drive.check", "drive.started"):
             return self.answer(request, local=local)
+        t0 = time.monotonic_ns() if diag.ENABLED else 0
         dr, why = self._resolve_drive(request, local=local)
+        if diag.ENABLED:
+            diag.add_phase("resolve_drive_ms", (time.monotonic_ns() - t0) / 1e6)
         if why is not None or dr is None:
             return {"refused": why or "drive id is required"}
         if request.get("kind") in ("show", "spend", "log") and (
             (dr in self.daemons and self.daemons[dr].ready) or self.store.inert(dr)
         ):
-            return await asyncio.to_thread(
-                read_request, self.store.path, request["kind"], request.get("subject", ""),
-                request.get("data") or {}, now=self.now(), local=local, drive=dr, prof=config.settings(),
-            )
+            if not diag.ENABLED:
+                return await asyncio.to_thread(
+                    read_request, self.store.path, request["kind"], request.get("subject", ""),
+                    request.get("data") or {}, now=self.now(), local=local, drive=dr, prof=config.settings(),
+                )
+            tq0 = time.monotonic_ns()
+            prof = config.settings()
+
+            def _run_read() -> dict[str, Any]:
+                tr0 = time.monotonic_ns()
+                diag.add_phase("to_thread_queue_ms", (tr0 - tq0) / 1e6)
+                out = read_request(
+                    self.store.path, request["kind"], request.get("subject", ""),
+                    request.get("data") or {}, now=self.now(), local=local, drive=dr, prof=prof,
+                )
+                diag.add_phase("read_request_ms", (time.monotonic_ns() - tr0) / 1e6)
+                return out
+
+            return await asyncio.to_thread(_run_read)
         if dr not in self.daemons:
             return {"refused": f"drive {dr} is inert" if self.store.inert(dr) else f"unknown drive {dr}"}
         return await self.daemons[dr].respond(request, local=local, reader=self.reader)

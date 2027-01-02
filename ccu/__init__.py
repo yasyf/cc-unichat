@@ -5,7 +5,10 @@ from __future__ import annotations
 import json
 import os
 import sys
+import time as _time
 from pathlib import Path
+
+_IMPORT_T0_NS = _time.monotonic_ns()
 
 TYPE_CHECKING = False
 if TYPE_CHECKING:
@@ -108,7 +111,16 @@ def build_request(
 
 
 def local_read(request: Mapping[str, Any], home: Path = HOME) -> tuple[dict[str, Any] | None, str | None]:
+    if not os.environ.get("CCU_PERF_DIAG_DIR"):
+        from .ro import read_request
+        got = read_request(home / "log.db", request["kind"], request["subject"], request.get("data") or {}, drive=request.get("drive"))
+        return (None, str(why)) if (why := got.get("refused") or got.get("failed")) else (got, None)
+    from . import diag
+
+    t0 = _time.monotonic_ns()
     from .ro import read_request
+    t1 = _time.monotonic_ns()
+    diag.add_phase("ro_import_ms", (t1 - t0) / 1e6)
     got = read_request(home / "log.db", request["kind"], request["subject"], request.get("data") or {}, drive=request.get("drive"))
     return (None, str(why)) if (why := got.get("refused") or got.get("failed")) else (got, None)
 
@@ -177,21 +189,33 @@ def brief(out: Mapping[str, Any], top: int = 10) -> str:
 
 
 def read(verb: str, subject: str, opts: Mapping[str, Any], send: Any = rpc) -> list[str]:
+    diag_on = bool(os.environ.get("CCU_PERF_DIAG_DIR"))
+
+    def _fmt(fn: Any) -> list[str]:
+        if not diag_on:
+            return fn()
+        from . import diag
+
+        t0 = _time.monotonic_ns()
+        res = fn()
+        diag.add_phase("format_ms", (_time.monotonic_ns() - t0) / 1e6)
+        return res
+
     match verb:
         case "show" if subject or opts.get("list") or opts.get("json"):
             extra = ({"json": True} if opts.get("json") else {}) | ({"full": True} if opts.get("full") else {})
             got = send("show", subject, list=bool(opts.get("list")), **extra)
             plain = not opts.get("list") and not opts.get("json") and set(got) == {"text"}
-            return [got["text"] if plain else json.dumps(got, default=sorted)]
+            return _fmt(lambda: [got["text"] if plain else json.dumps(got, default=sorted)])
         case "show":
-            return [send("show", "", **({"full": True} if opts.get("full") else {}))["text"]]
+            got = send("show", "", **({"full": True} if opts.get("full") else {}))
+            return [got["text"]]
         case "log":
             got = send("log", subject, **LOGGED | opts)
-            return [got["text"]] if "text" in got else [json.dumps(ev, default=sorted) for ev in got["events"]]
+            return _fmt(lambda: [got["text"]] if "text" in got else [json.dumps(ev, default=sorted) for ev in got["events"]])
         case "spend":
             got = send("spend", subject, **({"json": True} if opts.get("json") else {}))
-            out = got["text"] if "text" in got else json.dumps(got, default=sorted) if opts.get("json") else brief(got)
-            return [out]
+            return _fmt(lambda: [got["text"] if "text" in got else json.dumps(got, default=sorted) if opts.get("json") else brief(got)])
         case _:
             who = subject or current_run() or os.environ["CCU_RUN"]
             return [f"{i['kind']}: {i['text']}" for i in send("inbox", who)["items"]]
@@ -200,11 +224,50 @@ def read(verb: str, subject: str, opts: Mapping[str, Any], send: Any = rpc) -> l
 def main() -> None:
     """Answer reads and schedule on its own, or hand any other command line to the full program."""
     verb, *argv = sys.argv[1:] or [""]
-    if verb in READS and (got := parsed(verb, argv)) is not None:
-        for line in read(verb, *got):
-            print(line)
-        return
-    if verb == "schedule" and (got := parsed(verb, argv)) is not None and (data := schedule_data(**got[1])[0]):
-        return print(json.dumps(rpc("task.updated", got[0], **data), default=sorted))
-    from .cli import main as program
-    return program()
+    if not os.environ.get("CCU_PERF_DIAG_DIR") or verb == "daemon":
+        if verb in READS and (got := parsed(verb, argv)) is not None:
+            for line in read(verb, *got):
+                print(line)
+            return
+        if verb == "schedule" and (got := parsed(verb, argv)) is not None and (data := schedule_data(**got[1])[0]):
+            return print(json.dumps(rpc("task.updated", got[0], **data), default=sorted))
+        from .cli import main as program
+        return program()
+    t_main = _time.monotonic_ns()
+    from . import diag
+
+    t_diag_imp = _time.monotonic_ns()
+    span = diag.new_span(
+        "cli_op",
+        diag_op=diag.DIAG_OP,
+        verb=verb,
+        argv=argv,
+        import_t0_ns=_IMPORT_T0_NS,
+        main_start_ns=t_main,
+    )
+    span["t0_ns"] = _IMPORT_T0_NS
+    diag.add_phase("ccu_import_ms", (t_main - _IMPORT_T0_NS) / 1e6, span)
+    diag.add_phase("diag_import_ms", (t_diag_imp - t_main) / 1e6, span)
+    try:
+        with diag.use_span(span):
+            if verb in READS and (got := parsed(verb, argv)) is not None:
+                lines = read(verb, *got)
+                tp0 = _time.monotonic_ns()
+                out_bytes = 0
+                for line in lines:
+                    print(line)
+                    out_bytes += len(line.encode()) + 1
+                diag.add_phase("print_ms", (_time.monotonic_ns() - tp0) / 1e6, span)
+                diag.add_count("output_bytes", out_bytes, span)
+                return
+            if verb == "schedule" and (got := parsed(verb, argv)) is not None and (data := schedule_data(**got[1])[0]):
+                return print(json.dumps(rpc("task.updated", got[0], **data), default=sorted))
+            tc0 = _time.monotonic_ns()
+            from .cli import main as program
+            diag.add_phase("cli_click_import_ms", (_time.monotonic_ns() - tc0) / 1e6, span)
+            return program()
+    finally:
+        span["main_end_ns"] = _time.monotonic_ns()
+        span["hooks"] = diag.hook_count()
+        diag.finish_span(span)
+        diag.flush("cli")

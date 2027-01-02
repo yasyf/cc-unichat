@@ -365,11 +365,14 @@ def timed_checked(call_fn: Callable[[], Any], check_fn: Callable[[Any], None]) -
     return ms
 
 
-def web(method: str, path: str, *, body: str | None = None, token: str = "") -> tuple[int, bytes, str]:
+def web(
+    method: str, path: str, *, body: str | None = None, token: str = "", diag_op: str = ""
+) -> tuple[int, bytes, str]:
     conn = http.client.HTTPConnection("127.0.0.1", PORT, timeout=120)
     try:
         posted = {"Origin": f"http://127.0.0.1:{PORT}", "Content-Type": "application/json"} if body else {}
-        conn.request(method, path, body, {"X-Ccu-Token": token} | posted)
+        diag_hdr = {"X-Ccu-Diag-Op": diag_op} if diag_op else {}
+        conn.request(method, path, body, {"X-Ccu-Token": token} | posted | diag_hdr)
         r = conn.getresponse()
         ctype = r.getheader("Content-Type") or ""
         enc = (r.getheader("Content-Encoding") or "").lower()
@@ -508,7 +511,7 @@ def summarize(samples: Sequence[float | None], planned: int | None = None) -> di
 
 
 def during_search(
-    sock: Path, ask: str, *, scope: str | None = None
+    sock: Path, ask: str, *, scope: str | None = None, client_ops: list[dict[str, Any]] | None = None
 ) -> tuple[dict[str, float], dict[str, dict[str, Any]]]:
     done, lat, took, shown = threading.Event(), [], [], []
 
@@ -518,13 +521,27 @@ def during_search(
 
     (thread := threading.Thread(target=search)).start()
     while not done.is_set() or not lat:
-        t = time.perf_counter()
+        t0_ns = time.monotonic_ns()
         got = call(sock, "show", ask, scope=scope)
-        ms = (time.perf_counter() - t) * 1000
+        t1_ns = time.monotonic_ns()
+        ms = (t1_ns - t0_ns) / 1e6
         shown.append(got)
         if not isinstance(got, dict) or "refused" in got or "failed" in got or got.get("id") != ask:
             done.set()
             break
+        if client_ops is not None:
+            idx = len(lat)
+            client_ops.append(
+                {
+                    "op": "read during search",
+                    "idx": idx,
+                    "wall_ms": ms,
+                    "t0_ns": t0_ns,
+                    "t1_ns": t1_ns,
+                    "tag": f"read during search|{idx}",
+                    "ack": True,
+                }
+            )
         lat.append(ms)
     thread.join()
     if not isinstance(took[0], dict) or "refused" in took[0] or took[0].get("events") != []:
@@ -551,9 +568,13 @@ def says(took: list[tuple[float, float] | None], planned: int) -> tuple[dict[str
     )
 
 
-def answer(drive: str, dec: Mapping[str, Any], token: str, i: int) -> float:
+def answer(
+    drive: str, dec: Mapping[str, Any], token: str, i: int, *, client_ops: list[dict[str, Any]] | None = None
+) -> float:
     opt = next(o["id"] for o in dec["options"] if o["label"] == "Yes")
     payload = {"drive": drive, "id": dec["id"], "option_id": opt, "revision": dec["revision"], "request_id": f"perf-{i}"}
+    op_name = "answer saved cold" if i == 0 else "answer saved warm"
+    tag = f"{op_name}|{0 if i == 0 else i - 1}" if client_ops is not None else ""
 
     def check(res: tuple[int, bytes, str]) -> None:
         code, body, _ = res
@@ -563,30 +584,95 @@ def answer(drive: str, dec: Mapping[str, Any], token: str, i: int) -> float:
         if not (isinstance(got, dict) and got.get("saved") is True and got.get("option_id") == opt and got.get("label") == "Yes" and isinstance(got.get("receipt"), int)):
             raise RuntimeError(f"answer {dec['id']}: invalid payload {got!r}")
 
-    return timed_checked(lambda: web("POST", "/api/answers", body=json.dumps(payload), token=token), check)
+    t0_ns = time.monotonic_ns()
+    got = web("POST", "/api/answers", body=json.dumps(payload), token=token, diag_op=tag)
+    t1_ns = time.monotonic_ns()
+    ms = (t1_ns - t0_ns) / 1e6
+    check(got)
+    if client_ops is not None:
+        client_ops.append(
+            {
+                "op": op_name,
+                "idx": i,
+                "wall_ms": ms,
+                "t0_ns": t0_ns,
+                "t1_ns": t1_ns,
+                "tag": tag,
+                "ack": True,
+            }
+        )
+    return ms
 
 
-def say(sock: Path, sent: Path, ask: str, i: int, *, scope: str | None = None) -> tuple[float, float]:
-    t, mark = time.time(), f"perf-send-{i}"
+def say(
+    sock: Path, sent: Path, ask: str, i: int, *, scope: str | None = None, client_ops: list[dict[str, Any]] | None = None
+) -> tuple[float, float]:
+    t, t0_ns, mark = time.time(), time.monotonic_ns(), f"perf-send-{i}"
     doc = {"blocks": [{"kind": "text", "text": f"{mark} is synthetic"}]}
     if not isinstance(r := call(sock, "say", ask, scope=scope, doc=doc), dict) or "seq" not in r or "refused" in r or "failed" in r:
         raise RuntimeError(f"say {ask}: {r}")
-    ack, deadline = time.time(), time.time() + 60
+    ack_ns, ack, deadline = time.monotonic_ns(), time.time(), time.time() + 60
+    saved_ms = (ack - t) * 1000
+    if client_ops is not None:
+        client_ops.append(
+            {
+                "op": "say saved",
+                "idx": i,
+                "wall_ms": saved_ms,
+                "t0_ns": t0_ns,
+                "t1_ns": ack_ns,
+                "tag": f"say saved|{i}",
+                "ack": True,
+            }
+        )
     while not (hit := re.search(rf"^(\S+) {mark}$", sent.read_text() if sent.exists() else "", re.M)):
         if time.time() > deadline:
             raise RuntimeError(f"say {ask}: nothing sent in 60 s")
         time.sleep(0.002)
-    return (ack - t) * 1000, (float(hit[1]) - t) * 1000
+    return saved_ms, (float(hit[1]) - t) * 1000
 
 
-def measure(ccu: Path, fix: Path, out: Path, *, warm: int = WARM, writes: int = WRITE_SAMPLES) -> None:
+def _resolve_diag_out(out: Path, diag_out: Path | None) -> Path | None:
+    if diag_out is not None:
+        return diag_out
+    raw = os.environ.get("CCU_PERF_DIAG", "").strip()
+    if not raw or raw.lower() in ("0", "false", "no"):
+        return None
+    if raw.lower() in ("1", "true", "yes"):
+        return out.with_suffix(".diag.json")
+    return Path(raw)
+
+
+def _write_diag_report(
+    diag_out: Path, diag_dir: Path, client_ops: Sequence[dict[str, Any]], meta: Mapping[str, Any]
+) -> None:
+    import importlib.util
+
+    spec = importlib.util.spec_from_file_location("perf_diag_report", Path(__file__).with_name("perf_diag_report.py"))
+    assert spec and spec.loader
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    report = mod.build_report(diag_dir, client_ops, meta)
+    diag_out.parent.mkdir(parents=True, exist_ok=True)
+    diag_out.write_text(json.dumps(report, indent=1))
+    print(mod.format_summary(report))
+
+
+def measure(
+    ccu: Path, fix: Path, out: Path, *, warm: int = WARM, writes: int = WRITE_SAMPLES, diag_out: Path | None = None
+) -> None:
     metrics: dict[str, float] = {}
     operations: dict[str, dict[str, Any]] = {}
     errors: dict[str, str] = {}
     starts: list[float] = []
     procs: list[subprocess.Popen[bytes]] = []
+    resolved_diag = _resolve_diag_out(out, diag_out)
+    client_ops: list[dict[str, Any]] | None = [] if resolved_diag is not None else None
     with tempfile.TemporaryDirectory(prefix="ccu-perf-") as tmp:
         root = Path(tmp)
+        diag_dir = root / "diag"
+        if resolved_diag is not None:
+            diag_dir.mkdir()
         (stubs := root / "stubs").mkdir()
         stub_specs = [("cc-slack", STUB_SLACK), ("cci", STUB_CCI), *((n, "#!/bin/sh\nexit 1\n") for n in STUBS)]
         for name, body in stub_specs:
@@ -599,6 +685,8 @@ def measure(ccu: Path, fix: Path, out: Path, *, warm: int = WARM, writes: int = 
         env = {"PATH": f"{stubs}:{ccu.parent}:/usr/bin:/bin", "HOME": str(root), "LANG": "C.UTF-8"}
         env |= {"XDG_STATE_HOME": str(root / "state"), "XDG_CONFIG_HOME": str(root / "config"), "PERF_SENT": str(sent)}
         env |= dict.fromkeys(("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy"), closed)
+        if resolved_diag is not None:
+            env["CCU_PERF_DIAG_DIR"] = str(diag_dir)
         build = digest(package := loaded(ccu, root, env))
         lanes: dict[str, str] | None = None
         try:
@@ -616,7 +704,7 @@ def measure(ccu: Path, fix: Path, out: Path, *, warm: int = WARM, writes: int = 
         drive0, drive1, drive2 = ((lanes[ln] for ln in (lane0, lane1, lane2)) if lanes else (None, None, None))
 
         def start() -> subprocess.Popen[bytes]:
-            t = time.perf_counter()
+            t0_ns = time.monotonic_ns()
             with (said := root / "daemon.log").open("ab") as into:
                 proc = subprocess.Popen([ccu, "daemon"], env=env, stdout=into, stderr=into, start_new_session=True)
                 procs.append(proc)
@@ -627,7 +715,23 @@ def measure(ccu: Path, fix: Path, out: Path, *, warm: int = WARM, writes: int = 
                 r = call(sock, "show", lane0, scope=drive0, list=True)
                 if isinstance(r, dict) and "refused" not in r and "unknown" not in r and listening(PORT):
                     if drive0 is None or web("GET", "/api/drives")[0] == 200:
-                        starts.append((time.perf_counter() - t) * 1000)
+                        t1_ns = time.monotonic_ns()
+                        ms = (t1_ns - t0_ns) / 1e6
+                        starts.append(ms)
+                        if client_ops is not None:
+                            idx = len(starts) - 1
+                            client_ops.append(
+                                {
+                                    "op": "startup",
+                                    "idx": idx,
+                                    "wall_ms": ms,
+                                    "t0_ns": t0_ns,
+                                    "t1_ns": t1_ns,
+                                    "tag": f"startup|{idx}",
+                                    "ack": False,
+                                    "pid": proc.pid,
+                                }
+                            )
                         return proc
                 time.sleep(0.005)
             stop_proc(proc)
@@ -663,19 +767,36 @@ def measure(ccu: Path, fix: Path, out: Path, *, warm: int = WARM, writes: int = 
                 raise RuntimeError(f"/ failed to return dashboard token (HTTP {code_idx})")
             token = tok[1].decode()
 
-            def cli(name: str, argv: list[str]) -> float:
+            def cli(name: str, argv: list[str], phase: str, idx: int) -> float:
                 cmd = [ccu, *(a.format(**ids) for a in argv)]
-                return timed_checked(
-                    lambda: subprocess.run(cmd, env=env | {"CCU_DRIVE": drive2}, capture_output=True),
-                    lambda res: check_cli(name, res, ids),
-                )
+                op_name = f"{name} {phase}"
+                tag = f"{op_name}|{idx}" if client_ops is not None else ""
+                run_env = env | {"CCU_DRIVE": drive2} | ({"CCU_PERF_DIAG_OP": tag} if tag else {})
+                t0_ns = time.monotonic_ns()
+                res = subprocess.run(cmd, env=run_env, capture_output=True)
+                t1_ns = time.monotonic_ns()
+                ms = (t1_ns - t0_ns) / 1e6
+                check_cli(name, res, ids)
+                if client_ops is not None:
+                    client_ops.append(
+                        {"op": op_name, "idx": idx, "wall_ms": ms, "t0_ns": t0_ns, "t1_ns": t1_ns, "tag": tag, "ack": True}
+                    )
+                return ms
 
-            def page(name: str, path: str) -> float:
+            def page(name: str, path: str, phase: str, idx: int) -> float:
                 target = path.format(**ids)
-                return timed_checked(
-                    lambda: web("GET", target, token=token),
-                    lambda res: check_web(name, res, ids),
-                )
+                op_name = f"{name} {phase}"
+                tag = f"{op_name}|{idx}" if client_ops is not None else ""
+                t0_ns = time.monotonic_ns()
+                res = web("GET", target, token=token, diag_op=tag)
+                t1_ns = time.monotonic_ns()
+                ms = (t1_ns - t0_ns) / 1e6
+                check_web(name, res, ids)
+                if client_ops is not None:
+                    client_ops.append(
+                        {"op": op_name, "idx": idx, "wall_ms": ms, "t0_ns": t0_ns, "t1_ns": t1_ns, "tag": tag, "ack": True}
+                    )
+                return ms
 
             reads = [(n, cli, a) for n, a in CLI.items()] + [(n, page, p) for n, p in WEB.items()]
             cold_samples: dict[str, list[float | None]] = {n: [] for n, _, _ in reads}
@@ -688,19 +809,20 @@ def measure(ccu: Path, fix: Path, out: Path, *, warm: int = WARM, writes: int = 
                     errors[name] = str(error)
                     return None
 
-            def sweep(into: dict[str, list[float | None]]) -> None:
+            def sweep(into: dict[str, list[float | None]], phase: str) -> None:
                 for name, read, spec in reads:
-                    into[name].append(attempt(name, lambda: read(name, spec)))
+                    idx = len(into[name])
+                    into[name].append(attempt(name, lambda: read(name, spec, phase, idx)))
 
             for _ in range(COLD - 1):
-                sweep(cold_samples)
+                sweep(cold_samples, "cold")
                 stop_proc(proc)
                 settle((proc := start()).pid)
             operations["startup"] = summarize(starts)
             metrics["startup ms"], metrics["memory idle MB"] = operations["startup"]["median_ms"], memory(proc.pid, "VmRSS")
-            sweep(cold_samples)
+            sweep(cold_samples, "cold")
             for _ in range(warm):
-                sweep(warm_samples)
+                sweep(warm_samples, "warm")
             for name, _, _ in reads:
                 operations[f"{name} cold"] = summarize(cold_samples[name], COLD)
                 operations[f"{name} warm"] = summarize(warm_samples[name], warm)
@@ -713,10 +835,10 @@ def measure(ccu: Path, fix: Path, out: Path, *, warm: int = WARM, writes: int = 
                     break
                 pool += [(dr, d) for d in json.loads(web("GET", f"/api/drives/{dr}", token=token)[1]).get("decisions") or []]
             steps = (
-                ("search", lambda: during_search(sock, ids["ask"], scope=drive2)),
-                ("answer", lambda: answers([attempt("answer", lambda: settle(proc.pid) or answer(*pool[i], token, i))
+                ("search", lambda: during_search(sock, ids["ask"], scope=drive2, client_ops=client_ops)),
+                ("answer", lambda: answers([attempt("answer", lambda: settle(proc.pid) or answer(*pool[i], token, i, client_ops=client_ops))
                                             for i in range(min(writes, len(pool)))], writes)),
-                ("say", lambda: says([attempt("say", lambda: settle(proc.pid) or say(sock, sent, asks[i % len(asks)], i, scope=drive1))
+                ("say", lambda: says([attempt("say", lambda: settle(proc.pid) or say(sock, sent, asks[i % len(asks)], i, scope=drive1, client_ops=client_ops))
                                       for i in range(writes)], writes)),
             )
             for name, step in steps:
@@ -732,8 +854,23 @@ def measure(ccu: Path, fix: Path, out: Path, *, warm: int = WARM, writes: int = 
         finally:
             for proc in procs:
                 stop_proc(proc)
-    with closing(sqlite3.connect(f"file:{fix}?mode=ro", uri=True)) as db:
-        total = db.execute("select max(seq) from events").fetchone()[0]
+        with closing(sqlite3.connect(f"file:{fix}?mode=ro", uri=True)) as db:
+            total = db.execute("select max(seq) from events").fetchone()[0]
+        if resolved_diag is not None and client_ops is not None:
+            _write_diag_report(
+                resolved_diag,
+                diag_dir,
+                client_ops,
+                {
+                    "build": build,
+                    "package": str(package),
+                    "events": total,
+                    "n_drives": len(lanes or {}),
+                    "warm": warm,
+                    "writes": writes,
+                    "errors": errors,
+                },
+            )
     out.write_text(
         json.dumps(
             {
@@ -857,6 +994,7 @@ def main() -> None:
         measured.add_argument(arg, type=Path)
     measured.add_argument("--warm", type=int, default=WARM)
     measured.add_argument("--writes", type=int, default=WRITE_SAMPLES)
+    measured.add_argument("--diag", type=Path, default=None)
     compared = sub.add_parser("compare")
     for arg in ("base", "candidate"):
         compared.add_argument(arg, type=Path)
@@ -868,7 +1006,7 @@ def main() -> None:
             fixture(a.out, a.scale, legacy=a.legacy)
         case "measure":
             ensure_isolated(sys.argv)
-            measure(a.ccu.absolute(), a.fixture, a.out, warm=a.warm, writes=a.writes)
+            measure(a.ccu.absolute(), a.fixture, a.out, warm=a.warm, writes=a.writes, diag_out=a.diag)
         case "compare":
             base, cand = (json.loads(p.read_text()) for p in (a.base, a.candidate))
             rows, regressed = compare(base, cand)

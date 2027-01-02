@@ -127,7 +127,26 @@ class WalCheckpointer:
         self._thread = threading.Thread(target=self._run, name="ccu-wal-checkpoint", daemon=True)
 
     def _step(self) -> None:
-        self._db.execute("pragma wal_checkpoint(passive)").fetchone()
+        if not os.environ.get("CCU_PERF_DIAG_DIR"):
+            self._db.execute("pragma wal_checkpoint(passive)").fetchone()
+            return
+        from . import diag
+
+        t0 = time.monotonic_ns()
+        row = self._db.execute("pragma wal_checkpoint(passive)").fetchone()
+        t1 = time.monotonic_ns()
+        busy, log_n, ckpt_n = (int(row[0]), int(row[1]), int(row[2])) if row else (-1, -1, -1)
+        diag.record(
+            {
+                "type": "wal_checkpoint",
+                "t0_ns": t0,
+                "t1_ns": t1,
+                "dur_ms": (t1 - t0) / 1e6,
+                "busy": busy,
+                "log": log_n,
+                "checkpointed": ckpt_n,
+            }
+        )
 
     def kick(self) -> None:
         self._wake.set()
@@ -287,6 +306,7 @@ def freeze(live: Path, into: Path) -> Path | None:
 @click.option("--check", is_flag=True, hidden=True)
 def daemon(check: bool) -> None:
     """Run the daemon: the only writer of the event log."""
+    t_cmd = time.monotonic_ns() if os.environ.get("CCU_PERF_DIAG_DIR") else 0
     HOME.mkdir(parents=True, exist_ok=True)
     if not check and (at := freeze(Path(sys.prefix), HOME / "installs")):
         os.execv(at / "bin" / "python", [str(at / "bin" / "python"), "-P", "-m", "cc_unichat", "daemon"])
@@ -299,9 +319,14 @@ def daemon(check: bool) -> None:
         return click.echo(f"ccu would follow {sorted(_lazy('cci').drives())} with repo caps {caps}")
     click.echo(cfg.described(), err=True)
     aio.run(_lazy("remember_secrets")())
+    t_serve = time.monotonic_ns() if t_cmd else 0
+    if t_cmd:
+        from . import diag
+
+        diag.install_daemon()
     click.echo(f"{time.strftime('%Y-%m-%d %H:%M:%S %Z')} daemon starting", err=True)
     try:
-        aio.run(serve())
+        aio.run(serve(_diag_t_cmd=t_cmd, _diag_t_serve=t_serve))
     except _lazy("StateError") as error:
         raise click.ClickException(str(error)) from None
 
@@ -330,10 +355,25 @@ def _fault_mailbox(cfg: Mapping[str, Any]) -> str:
     return raw.strip() if isinstance(raw, str) else ""
 
 
-async def serve() -> None:
+async def serve(*, _diag_t_cmd: int = 0, _diag_t_serve: int = 0) -> None:
     import gc
     import tomllib
 
+    diag_on = bool(os.environ.get("CCU_PERF_DIAG_DIR"))
+    diag_mod = importlib.import_module("ccu.diag") if diag_on else None
+    startup_span = (
+        diag_mod.new_span(
+            "daemon_startup",
+            import_t0_ns=getattr(ccu, "_IMPORT_T0_NS", 0),
+            daemon_cmd_ns=_diag_t_cmd,
+            serve_start_ns=_diag_t_serve,
+        )
+        if diag_mod is not None
+        else None
+    )
+    if startup_span is not None and _diag_t_cmd and _diag_t_serve:
+        diag_mod.add_phase("cfg_secrets_ms", (_diag_t_serve - _diag_t_cmd) / 1e6, startup_span)
+    ts0 = time.monotonic_ns() if startup_span is not None else 0
     aio, chg, wh = _lazy("asyncio"), _lazy("changes"), _lazy("webhook")
     cci_mod, intk, sp, wb, eff_cls = _lazy("cci"), _lazy("intake"), _lazy("spend"), _lazy("web"), _lazy("Effect")
     with _lazy("WriterLock")("daemon"):
@@ -342,7 +382,13 @@ async def serve() -> None:
         raw = tomllib.loads((HOME / "config.toml").read_text())
         mailbox = _fault_mailbox(raw)
         table = dict(_lazy("EXECUTORS"))
-        store = _lazy("DriveLog")(HOME / "log.db")
+        ts1 = time.monotonic_ns() if startup_span is not None else 0
+        if startup_span is not None and diag_mod is not None:
+            with diag_mod.use_span(startup_span):
+                store = _lazy("DriveLog")(HOME / "log.db")
+        else:
+            store = _lazy("DriveLog")(HOME / "log.db")
+        ts2 = time.monotonic_ns() if startup_span is not None else 0
         try:
             running = _lazy("Drives")(
                 store,
@@ -354,6 +400,7 @@ async def serve() -> None:
         except BaseException:
             store.db.close()
             raise
+        ts3 = time.monotonic_ns() if startup_span is not None else 0
         checkpointer: WalCheckpointer | None = None
         dashboard = wb.Web(running)
         try:
@@ -402,18 +449,42 @@ async def serve() -> None:
                     st,
                 )
             click.echo(f"dashboard: {' '.join(await dashboard.listen(home=HOME))}")
+            ts4 = time.monotonic_ns() if startup_span is not None else 0
             loop = aio.get_running_loop()
             ckpt_failed: Any = loop.create_future()
             fail_wal = lambda err: ckpt_failed.done() or ckpt_failed.set_exception(err)
             store._wal.on_fail = lambda err: (click.echo(f"wal sync failed: {err}", err=True), fail_wal(err))
-            running.started()
+            if startup_span is not None and diag_mod is not None:
+                started_span = diag_mod.new_span("startup_started")
+                with diag_mod.use_span(started_span):
+                    running.started()
+                diag_mod.finish_span(started_span)
+            else:
+                running.started()
+            ts5 = time.monotonic_ns() if startup_span is not None else 0
             checkpointer = WalCheckpointer(store.path, lambda err: loop.call_soon_threadsafe(fail_wal, err))
             checkpointer.start()
             store.on_commit = checkpointer.kick
             store.db.execute("pragma wal_autocheckpoint = 0")
             checkpointer.kick()
+            ts6 = time.monotonic_ns() if startup_span is not None else 0
             gc.freeze()
+            ts7 = time.monotonic_ns() if startup_span is not None else 0
             async with await running.listen(HOME / "ccu.sock") as server:
+                ts8 = time.monotonic_ns() if startup_span is not None else 0
+                if startup_span is not None and diag_mod is not None:
+                    diag_mod.add_phase("serve_pre_store_ms", (ts1 - ts0) / 1e6, startup_span)
+                    diag_mod.add_phase("store_init_ms", (ts2 - ts1) / 1e6, startup_span)
+                    diag_mod.add_phase("drives_open_ms", (ts3 - ts2) / 1e6, startup_span)
+                    diag_mod.add_phase("web_listen_ms", (ts4 - ts3) / 1e6, startup_span)
+                    diag_mod.add_phase("running_started_ms", (ts5 - ts4) / 1e6, startup_span)
+                    diag_mod.add_phase("checkpointer_start_ms", (ts6 - ts5) / 1e6, startup_span)
+                    diag_mod.add_phase("gc_freeze_ms", (ts7 - ts6) / 1e6, startup_span)
+                    diag_mod.add_phase("sock_listen_resume_ms", (ts8 - ts7) / 1e6, startup_span)
+                    startup_span["n_drives"] = len(running.daemons)
+                    startup_span["ready_ns"] = ts8
+                    diag_mod.finish_span(startup_span)
+                    diag_mod.flush("daemon")
                 async with await wh.listen(running, key):
                     if reconciler is not None:
                         reconciler.attach(running)
@@ -443,6 +514,8 @@ async def serve() -> None:
                         checkpointer.close()
                 finally:
                     store.db.close()
+                    if diag_mod is not None:
+                        diag_mod.flush("daemon", include_meta=True)
 
 
 @main.command()
