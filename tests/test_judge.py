@@ -2,12 +2,14 @@ from __future__ import annotations
 
 import json
 import os
+import sys
 from collections.abc import Mapping
 from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
 import httpx
+import jsonschema
 import pytest
 import spawnllm
 
@@ -385,41 +387,62 @@ async def test_the_executor_answers_with_one_judge_answered_event(monkeypatch: p
     assert (kind, about, data["question"], data["cluster"]) == ("judge.answered", "defect-1", "defect", "c1")
 
 
-@pytest.mark.parametrize("stream", [False, True])
-async def test_sonnet_escalation_resolves_model_alias_from_model_usage(
-    monkeypatch: pytest.MonkeyPatch, stream: bool
+FAKE_PI = """
+import json, os, sys
+from pathlib import Path
+Path(os.environ["FAKE_PI_CALL"]).write_text(json.dumps({
+    "argv": sys.argv[1:], "stdin": sys.stdin.read(), "cwd": os.getcwd(),
+    "key": os.environ.get("ANTHROPIC_API_KEY"), "agent_dir": os.environ.get("PI_CODING_AGENT_DIR"),
+}))
+usage = {"input": 10, "output": 5, "cacheRead": 30, "cacheWrite": 20}
+reply = {"role": "assistant", "model": "claude-sonnet-5-6", "usage": usage, "stopReason": os.environ["FAKE_PI_STOP"],
+         "content": [{"type": "text", "text": os.environ["FAKE_PI_REPLY"]}], "errorMessage": "overloaded"}
+for event in ({"type": "session", "id": "s1"}, {"type": "message_end", "message": reply}, {"type": "agent_settled"}):
+    print(json.dumps(event))
+"""
+
+
+@pytest.mark.parametrize("cwd", [False, True])
+async def test_sonnet_runs_on_pi_with_sonnets_model_effort_tools_and_timeout_and_costs_its_usage(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, cwd: bool
 ) -> None:
-    envelope = {
-        "type": "result",
-        "subtype": "success",
-        "is_error": False,
-        "result": "",
-        "total_cost_usd": 0.03,
-        "usage": {
-            "input_tokens": 10,
-            "cache_creation_input_tokens": 20,
-            "cache_read_input_tokens": 30,
-            "output_tokens": 5,
-        },
-        "modelUsage": {"claude-sonnet-5-5": {"costUSD": 0.03}},
-    }
-    raw = json.dumps([{"type": "system", "subtype": "init"}, envelope] if stream else envelope)
-
-    async def fake_run(spec: Any, *, backend: Any) -> spawnllm.Response:
-        return spawnllm.Response(
-            spec=spec, output=spawnllm.Output(raw=raw), result=spawnllm.Result(raw='{"compatible": false}')
-        )
-
-    monkeypatch.setattr(spawnllm, "run", fake_run)
-    answers, spent = await judge.sonnet({"change": {}}, {"compatible": judge.CARRIES}, [])
+    fake = tmp_path / "pi"
+    fake.write_text(f"#!{sys.executable}\n{FAKE_PI}")
+    fake.chmod(0o755)
+    monkeypatch.setitem(config.settings(), "pi", {**config.settings()["pi"], "binary": str(fake)})
+    monkeypatch.setitem(config.KEYS, "ANTHROPIC_API_KEY", "sk-test")
+    monkeypatch.setenv("FAKE_PI_CALL", str(call := tmp_path / "call.json"))
+    monkeypatch.setenv("FAKE_PI_STOP", "stop")
+    monkeypatch.setenv("FAKE_PI_REPLY", '```json\n{"compatible": false}\n```')
+    workdir = str(tmp_path) if cwd else None
+    answers, spent = await judge.sonnet({"change": {}}, {"compatible": judge.CARRIES}, [], cwd=workdir)
     assert answers == {"compatible": False}
-    assert spent == [
-        {
-            "model": "claude-sonnet-5-5",
-            "tokens": {"input": 10, "cache_creation_input": 20, "cache_read_input": 30, "output": 5},
-            "dollars": 0.03,
-        }
-    ]
+    tokens = {"input": 10, "cache_creation_input": 20, "cache_read_input": 30, "output": 5}
+    dollars = (10 * 2.0 + 5 * 10.0 + 30 * 0.1 + 20 * 2.5) / 1_000_000
+    assert spent == [{"model": "claude-sonnet-5-6", "tokens": tokens, "dollars": pytest.approx(dollars)}]
+    ran = json.loads(call.read_text())
+    argv = ran["argv"]
+    flag = {a: argv[i + 1] for i, a in enumerate(argv[:-1]) if a.startswith("--")}
+    assert (flag["--mode"], flag["--provider"], flag["--model"], flag["--thinking"]) == (
+        "json",
+        "anthropic",
+        "claude-sonnet-5-6",
+        "medium",
+    )
+    assert {"--no-session", "--no-mcp", "--no-context-files", "--no-skills"} <= set(argv)
+    assert flag["--system-prompt"].startswith(judge.SONNET_RULES) and '"compatible"' in flag["--system-prompt"]
+    assert (flag.get("--tools"), "--no-tools" in argv) == (("read", False) if cwd else (None, True))
+    assert ran["stdin"] == json.dumps(
+        {"state": {"change": {}}, "questions": {"compatible": judge.CARRIES._asdict()}}, ensure_ascii=False
+    )
+    assert (ran["cwd"] == str(tmp_path)) is cwd and ran["key"] == "sk-test"
+    assert Path(ran["agent_dir"]).is_relative_to(judge.HOME / "pi")
+    monkeypatch.setenv("FAKE_PI_REPLY", '{"compatible": "maybe"}')
+    with pytest.raises(jsonschema.ValidationError):
+        await judge.sonnet({"change": {}}, {"compatible": judge.CARRIES}, [], cwd=workdir)
+    monkeypatch.setenv("FAKE_PI_STOP", "error")
+    with pytest.raises(RuntimeError, match="overloaded"):
+        await judge.sonnet({"change": {}}, {"compatible": judge.CARRIES}, [], cwd=workdir)
 
 
 def test_titling_emits_once_per_changed_subject_and_surfaces_prefer_the_stored_title() -> None:
