@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import hashlib
 import json
-import sys
 from dataclasses import replace
 from pathlib import Path
 from typing import Any
@@ -12,10 +11,10 @@ import pytest
 from cc_unichat import config, judge, slack, speak
 from cc_unichat.doc import Doc
 from cc_unichat.log import Log
-from cc_unichat.model import Effect, Post, State, Task, until
+from cc_unichat.model import Effect, Post, Run, State, Task, until
 from cc_unichat.speak import ROLES, prefix, problems, system
 from cc_unichat.spend import BUDGET, DEFAULT
-from tests.test_judge import FAKE_PI
+from tests.test_judge import FAKE_PI, SONNET_CALL, fake_pi
 from tests.test_reduce import ASKED, Story, routed
 
 WORDS = " ".join(f"w{i}" for i in range(50))
@@ -130,17 +129,6 @@ def test_a_held_draft_goes_out_unchanged_once_its_author_limit_passes_and_a_late
     assert story.state["post-3"].doc == draft
 
 
-def fake_pi(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, script: str) -> Path:
-    fake = tmp_path / "pi"
-    fake.write_text(f"#!{sys.executable}\n{script}")
-    fake.chmod(0o755)
-    monkeypatch.setitem(config.settings(), "pi", {**config.settings()["pi"], "binary": str(fake)})
-    monkeypatch.setitem(config.KEYS, "ANTHROPIC_API_KEY", "sk-test")
-    monkeypatch.setenv("FAKE_PI_CALL", str(call := tmp_path / "call.json"))
-    monkeypatch.setenv("FAKE_PI_STOP", "stop")
-    return call
-
-
 async def test_the_author_step_asks_opus_once_on_pi_with_no_tools_and_returns_its_post(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -167,7 +155,27 @@ async def test_the_author_step_sends_the_draft_unchanged_when_opus_is_slow_or_fa
     monkeypatch.setattr(judge, "AUTHOR_SECONDS", 0.5)
     draft = {"title": "The fix is live", **said(WORDS)}
     got = await judge.author("e-1", Effect("author", {"post": "post-3", "doc": draft}), routed().state)
-    assert got == ("post.authored", "post-3", {"doc": draft, "was": draft})
+    assert got == ("post.authored", "post-3", {"doc": draft, "was": draft, "spent": []})
+
+
+@pytest.mark.parametrize(("stop", "reply"), [("error", "{}"), ("stop", "not a post")])
+async def test_a_paid_opus_failure_sends_the_draft_unchanged_and_books_its_call_once(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, stop: str, reply: str
+) -> None:
+    fake_pi(tmp_path, monkeypatch, FAKE_PI)
+    monkeypatch.setenv("FAKE_PI_STOP", stop)
+    monkeypatch.setenv("FAKE_PI_REPLY", reply)
+    story = routed()
+    story.state = story.state.put(replace(story.state["run-2"], model="gpt-6.3-astra"))
+    draft = {"title": "The fix is live", **said(WORDS)}
+    story("say", "ask-1", run="run-2", doc=draft)
+    kind, pid, data = await judge.author("e-1", Effect("author", {"post": "post-3", "doc": draft}), story.state)
+    assert (kind, pid, data["spent"]) == ("post.authored", "post-3", [SONNET_CALL])
+    before = story.state
+    assert Effect("publish", {"post": "post-3"}) in story(kind, pid, **data)
+    assert story.state["post-3"].doc == draft and not story.state["post-3"].draft
+    booked = [r for i in story.state.changed(before) if isinstance(r := story.state[i], Run) and r.role == "judge"]
+    assert [r.dollars for r in booked] == [SONNET_CALL["dollars"]]
 
 
 async def test_the_rewrite_step_asks_neon_on_pi_with_only_its_providers_credentials_and_returns_its_edit(
@@ -195,12 +203,27 @@ async def test_the_rewrite_step_asks_neon_on_pi_with_only_its_providers_credenti
     assert not set(hidden) & set(ran["env"])
 
 
-async def test_a_failed_rewrite_raises_so_the_sent_post_keeps_its_words(
+async def test_a_failed_rewrite_keeps_the_sent_words_and_books_once_what_pi_reported(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    effect = Effect("rewrite", {"post": "post-3", "doc": said(WORDS)})
     fake_pi(tmp_path, monkeypatch, "import sys\nsys.exit(1)")
     with pytest.raises(RuntimeError, match="pi exited 1"):
-        await judge.rewrite("e-1", Effect("rewrite", {"post": "post-3", "doc": said(WORDS)}), routed().state)
+        await judge.rewrite("e-1", effect, routed().state)
+    fake_pi(tmp_path, monkeypatch, FAKE_PI)
+    monkeypatch.setenv("FAKE_PI_STOP", "error")
+    monkeypatch.setenv("FAKE_PI_REPLY", json.dumps(said(f"edited {WORDS}")))
+    story = routed()
+    story("say", "ask-1", doc=said(WORDS))
+    story("post.published", "post-3", ref="C1/3.0")
+    outcome = await judge.rewrite("e-1", effect, story.state)
+    assert outcome == ("judge.failed", "post-3", {"spent": [SONNET_CALL]})
+    before = story.state
+    assert story(outcome[0], outcome[1], **outcome[2]) == []
+    assert story.state["post-3"].doc == said(WORDS)
+    assert [(story.state[i].role, story.state[i].dollars) for i in story.state.changed(before)] == [
+        ("judge", SONNET_CALL["dollars"])
+    ]
 
 
 def test_a_post_goes_out_unjudged_and_its_advice_is_held_for_future_turns_without_waking() -> None:

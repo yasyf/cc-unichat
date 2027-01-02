@@ -311,7 +311,9 @@ def record(before: State, state: State, event: Event, effects: list[Effect]) -> 
         kind, sess = "scoped" if is_scoped else "cumulative", cur.session or d.get("session") or was.session
         extra = {"model": cur.model or d.get("model")} if late else {}
         return state.put(replace(cur, dollars=dollars, tokens=tokens, usage=kind, session=sess, **extra)), effects
-    if event.kind in ("judge.answered", "post.authored", "post.rewritten") and (calls := d.get("spent")):
+    if event.kind in ("judge.answered", "judge.failed", "post.authored", "post.rewritten") and (
+        calls := d.get("spent")
+    ):
         lane = lane_of(state, event.subject)
         for n, call in enumerate(calls):
             tokens = {f"{call['model']}/{KINDS.get(kind, kind)}": count for kind, count in call["tokens"].items()}

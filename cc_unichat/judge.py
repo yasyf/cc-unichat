@@ -47,6 +47,11 @@ SONNET_RULES = (
 )
 
 
+class Unanswered(Exception):
+    def __init__(self, spent: list[dict[str, Any]]) -> None:
+        self.spent = spent
+
+
 class Yes(NamedTuple):
     ask: str
     yes: str | None = None
@@ -338,15 +343,26 @@ async def sonnet(
     to = 240 if cwd else NOTE_SECONDS if noted else max(SONNET_SECONDS, len(questions))
     p = json.dumps({"state": context, "questions": told}, ensure_ascii=False)
     rules = f"{SONNET_RULES}\n\nReply with only one JSON object matching this JSON Schema:\n{json.dumps(schema)}"
-    out, call = await pi_once(p, "sonnet", rules, effort="medium", timeout=to, cwd=cwd)
-    answers = json.loads(extract_json_block(out))
-    Draft202012Validator(schema).validate(answers)
-    return answers, [*spent, call]
+    calls = [*spent]
+    try:
+        out = await pi_once(p, "sonnet", rules, calls, effort="medium", timeout=to, cwd=cwd)
+        answers = json.loads(extract_json_block(out))
+        Draft202012Validator(schema).validate(answers)
+    except Exception as error:
+        raise Unanswered(calls) from error
+    return answers, calls
 
 
 async def pi_once(
-    prompt: str, model: str, rules: str, *, effort: str, timeout: float, cwd: str | None = None
-) -> tuple[str, dict[str, Any]]:
+    prompt: str,
+    model: str,
+    rules: str,
+    spent: list[dict[str, Any]],
+    *,
+    effort: str,
+    timeout: float,
+    cwd: str | None = None,
+) -> str:
     profile = {
         "pi_mcp": False,
         "args": ["--no-session", "--system-prompt", rules, *(("--tools", "read") if cwd else ("--no-tools",))],
@@ -359,12 +375,15 @@ async def pi_once(
     got = await acapture_cli(argv, input=prompt, env=env, cwd=cwd, timeout=timeout)
     tr = pi.Translator()
     res = next((r for e in pi.iter_ndjson(got.stdout.encode()) if (r := tr.translate(e)).get("type") == "result"), None)
-    if res is None or res["is_error"]:
-        raise RuntimeError(res["result"] if res else got.stderr.strip() or f"pi exited {got.returncode}")
-    [(used, u)] = res["modelUsage"].items()
-    inp, cr, cw5, cw1, out = tr.usage[used]
-    tokens = {"input": inp, "cache_creation_input": cw5 + cw1, "cache_read_input": cr, "output": out}
-    return res["result"], {"model": used, "tokens": tokens, "dollars": u["costUSD"]}
+    if res is None:
+        raise RuntimeError(got.stderr.strip() or f"pi exited {got.returncode}")
+    for used, u in res["modelUsage"].items():
+        inp, cr, cw5, cw1, out = tr.usage[used]
+        tokens = {"input": inp, "cache_creation_input": cw5 + cw1, "cache_read_input": cr, "output": out}
+        spent.append({"model": used, "tokens": tokens, "dollars": u["costUSD"]})
+    if res["is_error"]:
+        raise RuntimeError(res["result"])
+    return res["result"]
 
 
 async def answer(name: str, state: State, data: Mapping[str, Any]) -> dict[str, Any]:
@@ -386,6 +405,9 @@ async def judge(id: str, effect: Effect, state: State) -> Outcome | None:
         bound = lane.context if effect.data["question"] == "advice" and isinstance(lane, Lane) else None
         data = effect.data | ({"owner": owner_lines(await context.owner_words(bound))} if bound else {})
         return "judge.answered", about, await answer(effect.data["question"], state, data)
+    except Unanswered as error:
+        print(f"ccu: judge {effect.data['question']} on {about} dropped: {error.__cause__}", file=sys.stderr)
+        return "judge.failed", about, {"question": effect.data["question"], "spent": error.spent}
     except Exception as error:
         q, to = effect.data.get("question"), effect.data.get("about")
         print(f"ccu: judge {q} on {to} dropped: {error}", file=sys.stderr)
@@ -530,6 +552,7 @@ def small(key: str) -> OpenAiEndpointBackend:
 
 
 on("title.off")(lambda state, event: (state, []))
+on("judge.failed")(lambda state, event: (state, []))
 on("judge.held")(lambda state, event: (state, [Effect("judge", dict(event.data))]))
 
 
@@ -557,14 +580,15 @@ async def author(id: str, effect: Effect, state: State) -> Outcome:
     p = Run(id=f"run-{id}", wait=until(spend.BUDGET), role="judge", about=pid, lane=spend.lane_of(state, pid))
     if spend.stopped(state.put(p), p, time.time()):
         return "post.authored", pid, {"doc": doc, "was": doc}
+    calls: list[dict[str, Any]] = []
     try:
         told = "\n\n".join((prefix(), config.text("voice/author.md"), config.text("voice/keep.md")))
         prompt = json.dumps(doc, ensure_ascii=False)
-        out, call = await pi_once(prompt, "opus", told, effort="low", timeout=AUTHOR_SECONDS)
-        return "post.authored", pid, {"doc": unfenced(out), "was": doc, "spent": [call]}
+        out = await pi_once(prompt, "opus", told, calls, effort="low", timeout=AUTHOR_SECONDS)
+        return "post.authored", pid, {"doc": unfenced(out), "was": doc, "spent": calls}
     except Exception as error:
         print(f"ccu: author {pid} goes out as drafted: {error}", file=sys.stderr)
-        return "post.authored", pid, {"doc": doc, "was": doc}
+        return "post.authored", pid, {"doc": doc, "was": doc, "spent": calls}
 
 
 @executor("rewrite")
@@ -573,9 +597,14 @@ async def rewrite(id: str, effect: Effect, state: State) -> Outcome | None:
     p = Run(id=f"run-{id}", wait=until(spend.BUDGET), role="judge", about=pid, lane=spend.lane_of(state, pid))
     if spend.stopped(state.put(p), p, time.time()):
         return None
-    told = "\n\n".join(map(config.text, ("voice/rewrite.md", "voice/keep.md")))
-    out, call = await pi_once(json.dumps(doc, ensure_ascii=False), "neon", told, effort="medium", timeout=180)
-    return "post.rewritten", pid, {"doc": unfenced(out), "was": doc, "spent": [call]}
+    told, calls = "\n\n".join(map(config.text, ("voice/rewrite.md", "voice/keep.md"))), []
+    try:
+        out = await pi_once(json.dumps(doc, ensure_ascii=False), "neon", told, calls, effort="medium", timeout=180)
+        return "post.rewritten", pid, {"doc": unfenced(out), "was": doc, "spent": calls}
+    except Exception:
+        if not calls:
+            raise
+        return "judge.failed", pid, {"spent": calls}
 
 
 def unfenced(raw: str) -> Any:

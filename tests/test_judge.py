@@ -400,26 +400,33 @@ reply = {"role": "assistant", "model": model, "usage": usage, "stopReason": os.e
 for event in ({"type": "session", "id": "s1"}, {"type": "message_end", "message": reply}, {"type": "agent_settled"}):
     print(json.dumps(event))
 """
+SONNET_CALL = {
+    "model": "claude-sonnet-5-6",
+    "tokens": {"input": 10, "cache_creation_input": 20, "cache_read_input": 30, "output": 5},
+    "dollars": pytest.approx((10 * 2.0 + 5 * 10.0 + 30 * 0.1 + 20 * 2.5) / 1_000_000),
+}
+
+
+def fake_pi(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, script: str) -> Path:
+    fake = tmp_path / "pi"
+    fake.write_text(f"#!{sys.executable}\n{script}")
+    fake.chmod(0o755)
+    monkeypatch.setitem(config.settings(), "pi", {**config.settings()["pi"], "binary": str(fake)})
+    monkeypatch.setitem(config.KEYS, "ANTHROPIC_API_KEY", "sk-test")
+    monkeypatch.setenv("FAKE_PI_CALL", str(call := tmp_path / "call.json"))
+    monkeypatch.setenv("FAKE_PI_STOP", "stop")
+    return call
 
 
 @pytest.mark.parametrize("cwd", [False, True])
 async def test_sonnet_runs_on_pi_with_sonnets_model_effort_tools_and_timeout_and_costs_its_usage(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, cwd: bool
 ) -> None:
-    fake = tmp_path / "pi"
-    fake.write_text(f"#!{sys.executable}\n{FAKE_PI}")
-    fake.chmod(0o755)
-    monkeypatch.setitem(config.settings(), "pi", {**config.settings()["pi"], "binary": str(fake)})
-    monkeypatch.setitem(config.KEYS, "ANTHROPIC_API_KEY", "sk-test")
-    monkeypatch.setenv("FAKE_PI_CALL", str(call := tmp_path / "call.json"))
-    monkeypatch.setenv("FAKE_PI_STOP", "stop")
+    call = fake_pi(tmp_path, monkeypatch, FAKE_PI)
     monkeypatch.setenv("FAKE_PI_REPLY", '```json\n{"compatible": false}\n```')
     workdir = str(tmp_path) if cwd else None
     answers, spent = await judge.sonnet({"change": {}}, {"compatible": judge.CARRIES}, [], cwd=workdir)
-    assert answers == {"compatible": False}
-    tokens = {"input": 10, "cache_creation_input": 20, "cache_read_input": 30, "output": 5}
-    dollars = (10 * 2.0 + 5 * 10.0 + 30 * 0.1 + 20 * 2.5) / 1_000_000
-    assert spent == [{"model": "claude-sonnet-5-6", "tokens": tokens, "dollars": pytest.approx(dollars)}]
+    assert (answers, spent) == ({"compatible": False}, [SONNET_CALL])
     ran = json.loads(call.read_text())
     argv = ran["argv"]
     flag = {a: argv[i + 1] for i, a in enumerate(argv[:-1]) if a.startswith("--")}
@@ -437,12 +444,36 @@ async def test_sonnet_runs_on_pi_with_sonnets_model_effort_tools_and_timeout_and
     )
     assert (ran["cwd"] == str(tmp_path)) is cwd and ran["key"] == "sk-test"
     assert Path(ran["agent_dir"]).is_relative_to(judge.HOME / "pi")
-    monkeypatch.setenv("FAKE_PI_REPLY", '{"compatible": "maybe"}')
-    with pytest.raises(jsonschema.ValidationError):
-        await judge.sonnet({"change": {}}, {"compatible": judge.CARRIES}, [], cwd=workdir)
-    monkeypatch.setenv("FAKE_PI_STOP", "error")
-    with pytest.raises(RuntimeError, match="overloaded"):
-        await judge.sonnet({"change": {}}, {"compatible": judge.CARRIES}, [], cwd=workdir)
+
+
+@pytest.mark.parametrize(
+    ("stop", "reply", "cause"),
+    [
+        ("error", "{}", RuntimeError),
+        ("stop", "no json here", ValueError),
+        ("stop", '{"cluster": "c9"}', jsonschema.ValidationError),
+    ],
+)
+async def test_a_failed_sonnet_reply_books_jevs_and_pis_spend_once_and_applies_nothing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, stop: str, reply: str, cause: type[Exception]
+) -> None:
+    fake_pi(tmp_path, monkeypatch, FAKE_PI)
+    monkeypatch.setenv("FAKE_PI_STOP", stop)
+    monkeypatch.setenv("FAKE_PI_REPLY", reply)
+    unsure = spawnllm.LabelAnswer("c1", {"new": 0.5, "c1": 0.5}, 0.5)
+    monkeypatch.setattr(spawnllm, "decide", decided({"cluster": unsure}))
+    jev = {"model": MODEL, "tokens": {"input": 1000}, "dollars": 1000 * JEV_DOLLARS_PER_TOKEN}
+    with pytest.raises(judge.Unanswered) as failed:
+        await answer("defect", lanes(), CALLS["defect"])
+    assert isinstance(failed.value.__cause__, cause) and failed.value.spent == [jev, SONNET_CALL]
+    outcome = await judge.judge("1.0", Effect("judge", {"question": "defect", **CALLS["defect"]}), lanes())
+    assert outcome == ("judge.failed", "defect-1", {"question": "defect", "spent": [jev, SONNET_CALL]})
+    story = Story()
+    before = story.state
+    assert story(outcome[0], outcome[1], **outcome[2]) == []
+    booked = [story.state[i] for i in story.state.changed(before)]
+    want = [("judge", c["model"], c["dollars"]) for c in (jev, SONNET_CALL)]
+    assert [(r.role, r.model, r.dollars) for r in booked] == want
 
 
 def test_titling_emits_once_per_changed_subject_and_surfaces_prefer_the_stored_title() -> None:
