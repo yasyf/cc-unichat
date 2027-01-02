@@ -349,9 +349,7 @@ async def test_a_posts_advice_is_one_sonnet_note(monkeypatch: pytest.MonkeyPatch
     got = await answer("advice", lanes(), CALLS["advice"])
     want = "Keep the picture; cut the opening paragraph.\n“Fixed.”: Say which retry limit you picked."
     assert (got["note"], list(told[0])) == (want, ["note"])
-    assert "will not be rewritten" in judge.ADVICE.ask and "later posts" in judge.ADVICE.ask
-    assert "async rewrite" not in judge.ADVICE.ask
-    assert "so a rewrite does not drop it" not in judge.ADVICE.ask
+    assert "async edit may still reword it" in judge.ADVICE.ask and "later posts" in judge.ADVICE.ask
 
 
 async def test_a_raw_url_rides_the_advice_note_and_a_page_is_advised_with_every_block_and_its_card(
@@ -1381,6 +1379,8 @@ async def test_a_judge_timeout_or_error_drops_silently_with_no_effect_failed_or_
     async def noop(id: str, effect: Effect, state: State) -> tuple[str, str, dict[str, Any]]:
         if effect.kind == "publish":
             return "post.published", effect.data["post"], {"ref": f"C1/{id}"}
+        if effect.kind == "rewrite":
+            return "post.rewritten", effect.data["post"], {"doc": effect.data["doc"], "was": effect.data["doc"]}
         if effect.kind == "title":
             return "titled", effect.data["about"], {"title": "t"}
         return "reacted", "C1/1.0", {"emoji": "eyes"}
@@ -1389,6 +1389,7 @@ async def test_a_judge_timeout_or_error_drops_silently_with_no_effect_failed_or_
         "judge": judge.judge,
         "react": noop,
         "publish": noop,
+        "rewrite": noop,
         "title": noop,
         "run.start": noop,
     }

@@ -6,6 +6,7 @@ import json
 import math
 import os
 import sys
+import tempfile
 import time
 from collections.abc import Callable, Mapping
 from dataclasses import replace
@@ -17,19 +18,19 @@ from weakref import WeakKeyDictionary
 import httpx
 import spawnllm
 from jsonschema import Draft202012Validator
-from spawnllm import RunSpec
+from spawnllm import GeminiCliBackend, RunSpec
 from spawnllm.backends.openai_endpoint import OpenAiEndpointBackend
 from spawnllm.proc import acapture_cli
 from spawnllm.structured import extract_json_block
 
-from . import config, context, pi, spend
+from . import config, context, hosts, pi, spend
 from .changes import Approval, Change
 from .doc import MANUAL, Doc, clean_title, title_rules, usable_title
 from .effects import HOME, Outcome, executor, wait
 from .model import OWNER, Ask, Decision, Effect, Event, Lane, Run, State, Subject, Task, dashboard, until
 from .pages import Page, answered_card, option_labels, page_title, run_titled
 from .reduce import AFTER, Result, drive_root_lane, on, owning, unanswered
-from .speak import flat, problems
+from .speak import AUTHOR_SECONDS, flat, prefix, problems
 
 MODEL, JEV_DOLLARS_PER_TOKEN = "jev-1.14.0", 0.042 / 1_000_000
 YES, NO, PICKED = 0.7, 0.3, 0.6
@@ -201,7 +202,7 @@ def owner_lines(words: Mapping[str, str]) -> list[str]:
 
 
 ADVICE = Note(
-    "`post` has already gone to the owner and will not be rewritten, with any"
+    "`post` has already gone to the owner (an async edit may still reword it; this note will not), with any"
     " `visuals` or decision `card`. Weigh it against the owner's burden, given `wrote`, `owner` (standing words),"
     " `open` (other waiting decisions) and `reports`: what they must read to act, what waits on them, and where a"
     " picture, `compare` or applet beats words. Skip defining terms they used or shown in a picture. Give one short"
@@ -339,28 +340,35 @@ async def sonnet(
     to = 240 if cwd else NOTE_SECONDS if noted else max(SONNET_SECONDS, len(questions))
     p = json.dumps({"state": context, "questions": told}, ensure_ascii=False)
     rules = f"{SONNET_RULES}\n\nReply with only one JSON object matching this JSON Schema:\n{json.dumps(schema)}"
+    out, call = await pi_once(p, "sonnet", rules, effort="medium", timeout=to, cwd=cwd)
+    answers = json.loads(extract_json_block(out))
+    Draft202012Validator(schema).validate(answers)
+    return answers, [*spent, call]
+
+
+async def pi_once(
+    prompt: str, model: str, rules: str, *, effort: str, timeout: float, cwd: str | None = None
+) -> tuple[str, dict[str, Any]]:
     profile = {
         "pi_mcp": False,
         "args": ["--no-session", "--system-prompt", rules, *(("--tools", "read") if cwd else ("--no-tools",))],
     }
-    provider, model = pi.resolve_model("judge", {"model": "sonnet"})
+    provider, resolved = pi.resolve_model("judge", {"model": model})
     agent_dir, _ = pi.prepare_home(HOME / "pi", "judge", profile, ())
     key = await config.secret("ANTHROPIC_API_KEY") or os.environ.get("ANTHROPIC_API_KEY", "")
     env = (
         os.environ | {"PI_CODING_AGENT_DIR": str(agent_dir), "ANTHROPIC_API_KEY": key} | config.settings()["pi"]["env"]
     )
-    argv = pi.pi_argv(provider, model, "medium", profile, mode="json")
-    got = await acapture_cli(argv, input=p, env=env, cwd=cwd, timeout=to)
+    argv = pi.pi_argv(provider, resolved, effort, profile, mode="json")
+    got = await acapture_cli(argv, input=prompt, env=env, cwd=cwd, timeout=timeout)
     tr = pi.Translator()
     res = next((r for e in pi.iter_ndjson(got.stdout.encode()) if (r := tr.translate(e)).get("type") == "result"), None)
     if res is None or res["is_error"]:
         raise RuntimeError(res["result"] if res else got.stderr.strip() or f"pi exited {got.returncode}")
-    answers = json.loads(extract_json_block(res["result"]))
-    Draft202012Validator(schema).validate(answers)
     [(used, u)] = res["modelUsage"].items()
     inp, cr, cw5, cw1, out = tr.usage[used]
     tokens = {"input": inp, "cache_creation_input": cw5 + cw1, "cache_read_input": cr, "output": out}
-    return answers, [*spent, {"model": used, "tokens": tokens, "dollars": u["costUSD"]}]
+    return res["result"], {"model": used, "tokens": tokens, "dollars": u["costUSD"]}
 
 
 async def answer(name: str, state: State, data: Mapping[str, Any]) -> dict[str, Any]:
@@ -545,3 +553,46 @@ def titled(state: State, event: Event) -> Result:
 def manual_title(state: State, event: Event) -> Result:
     text = " ".join(clean_title(event.data.get("title")).split())
     return state.put(replace(state[event.subject], title=text, title_digest=MANUAL)), []
+
+
+@executor("author")
+async def author(id: str, effect: Effect, state: State) -> Outcome:
+    pid, doc = effect.data["post"], effect.data["doc"]
+    p = Run(id=f"run-{id}", wait=until(spend.BUDGET), role="judge", about=pid, lane=spend.lane_of(state, pid))
+    if spend.stopped(state.put(p), p, time.time()):
+        return "post.authored", pid, {"doc": doc, "was": doc}
+    try:
+        told = "\n\n".join((prefix(), config.text("voice/author.md"), config.text("voice/keep.md")))
+        prompt = json.dumps(doc, ensure_ascii=False)
+        out, call = await pi_once(prompt, "opus", told, effort="low", timeout=AUTHOR_SECONDS)
+        return "post.authored", pid, {"doc": unfenced(out), "was": doc, "spent": [call]}
+    except Exception as error:
+        print(f"ccu: author {pid} goes out as drafted: {error}", file=sys.stderr)
+        return "post.authored", pid, {"doc": doc, "was": doc}
+
+
+@executor("rewrite")
+async def rewrite(id: str, effect: Effect, state: State) -> Outcome | None:
+    pid, doc, c, r = effect.data["post"], effect.data["doc"], (s := config.settings())["rewrite"], s["prices"]["gemini"]
+    p = Run(id=f"run-{id}", wait=until(spend.BUDGET), role="judge", about=pid, lane=spend.lane_of(state, pid))
+    if spend.stopped(state.put(p), p, time.time()):
+        return None
+    with tempfile.TemporaryDirectory() as d:
+        (g := Path(d) / ".gemini").mkdir()
+        mc = {"model": c["model"], "generateContentConfig": {"thinkingConfig": {"thinkingLevel": c["thinking_level"]}}}
+        cfg = {"modelConfigs": {"customAliases": {c["alias"]: {"extends": "chat-base-3", "modelConfig": mc}}}}
+        (g / "settings.json").write_text(json.dumps(cfg | {"tools": {"core": []}}))
+        (Path(d) / "system.md").write_text("\n\n".join(map(config.text, ("voice/rewrite.md", "voice/keep.md"))))
+        env = {"GEMINI_SYSTEM_MD": f"{d}/system.md", "GEMINI_CLI_TRUST_WORKSPACE": "true"}
+        spec = RunSpec(json.dumps(doc, ensure_ascii=False), c["alias"], cwd=d, env=env, timeout=180, max_attempts=1)
+        res = await spawnllm.run(spec, backend=GeminiCliBackend())
+    if res.error is not None:
+        raise res.error.ex
+    t = json.loads(res.output.raw)["stats"]["models"][c["model"]]["tokens"]
+    k = {"input": t["prompt"] - t["cached"], "cache_read_input": t["cached"], "output": t["candidates"] + t["thoughts"]}
+    call = {"model": c["model"], "tokens": k, "dollars": sum(n * r[f"{m}_tokens"] for m, n in k.items()) / 1e6}
+    return "post.rewritten", pid, {"doc": unfenced(res.result.raw), "was": doc, "spent": [call]}
+
+
+def unfenced(raw: str) -> Any:
+    return hosts.parse_json(raw.strip().strip("`").removeprefix("json"))

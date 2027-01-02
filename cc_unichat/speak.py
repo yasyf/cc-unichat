@@ -7,7 +7,7 @@ from typing import Any
 
 from . import config, reduce
 from .doc import MARKDOWN_LINK, REF, Change, Doc, DocError, Text
-from .model import OWNER, WEB, Ask, Decision, Effect, Event, Post, State, Subject, until
+from .model import OWNER, WEB, Ask, Decision, Effect, Event, Post, Run, State, Subject, Wait, until
 from .reduce import HANDLERS, Result, addressed, on, permalink, publish, settle, withdraw
 
 VOICE, ROLES = ("voice/rules.md", "voice/examples.md", "voice/gold.md"), ("owner", "side")
@@ -15,6 +15,7 @@ WORDLESS, BARE_NUMBER = re.compile(r"\{([^{}|\s]+)\}"), re.compile(r"(?<![\w&/#]
 RAW_URL = re.compile(r"https?://[^\s<>()|,]*[^\s<>()|,.;:!?]")
 LINK_LINE = re.compile(rf"^\s*(?:[-*•]\s*)?(?:{REF.pattern}|{MARKDOWN_LINK.pattern})\s*$")
 MD_URL, ADDRESS = re.compile(r"\[([^\]\n]+)\]\((https://[^)\s]+)\)"), re.compile(rf"[UW][A-Z0-9]+$|{WEB}|https://")
+REWRITE_WORDS, AUTHOR_SECONDS = 50, 30.0
 NOWHERE = "--to {} is no thread or person: give a Slack permalink, a person's Slack id, or an ask, decision or post"
 
 
@@ -44,6 +45,10 @@ def told(role: str) -> str:
 def flat(doc: Mapping[str, Any]) -> str:
     drawn = Doc.of(doc)
     return "\n".join(MARKDOWN_LINK.sub(r"\1", REF.sub(r"\2", text)) for text in (drawn.title, *drawn.texts) if text)
+
+
+def words(doc: Mapping[str, Any]) -> int:
+    return len(RAW_URL.sub("", REF.sub(r"\2", " ".join(Doc.of(doc).texts))).split())
 
 
 def problems(doc: Doc, state: State) -> list[str]:
@@ -112,9 +117,16 @@ def say(state: State, event: Event) -> Result:
     work = reduce.lane_work(state)[2].get(lane, set()) - ({event.subject} if kw["done"] else set()) if lane else set()
     if operator := bool(lane and lane in state.subjects and (state[lane].run or work)):
         state = reduce.deliver(state, lane, event, ask.id if (ask := reduce.owning(state, event.subject)) else None)
-    ch = any(type(b) is Change for b in Doc.of(post.doc).blocks)
+    d, ch = body(post.doc), any(type(b) is Change for b in Doc.of(post.doc).blocks)
     state, more = (publish if ch else released)(state, event, post)
     more += [] if ch else [Effect("judge", {"question": "advice", "about": post.id})]
+    by, told = state.subjects.get(data.get("run") or ""), not ch and "task" not in d
+    if told and isinstance(by, Run) and by.model and "opus" not in by.model:
+        held = Effect("publish", {"post": id})
+        state = state.put(replace(state[id], draft=True, wait=Wait(deadline=event.at + AUTHOR_SECONDS)))
+        more = [Effect("author", {"post": id, "doc": d}) if e == held else e for e in more]
+    elif told and edits(state, post):
+        more.append(Effect("rewrite", {"post": post.id, "doc": d}))
     state, woken = settle(state, lane, event) if operator else (state, [])
     return state, [*effects, *more, *woken]
 
@@ -133,23 +145,49 @@ def replied_in_thread(state: State, event: Event) -> Result:
     return state, [*effects, *more]
 
 
+@on("post.authored")
+def authored(state: State, event: Event) -> Result:
+    p = state.subjects.get(event.subject)
+    if not isinstance(p, Post) or not p.draft or p.gone or p.folded:
+        return state, []
+    n = event.data["doc"]
+    doc = {**p.doc, **n} if kept(state, p, n, event.data["was"]) else p.doc
+    state, effects = publish(state, event, replace(p, doc=doc, draft=False))
+    return state, [*effects, *([Effect("rewrite", {"post": p.id, "doc": body(doc)})] if edits(state, state[p.id]) else [])]
+
+
 @on("post.rewritten")
 def rewritten(state: State, event: Event) -> Result:
-    p, n, w = state.subjects.get(event.subject), event.data.get("doc"), event.data.get("was")
-    if not isinstance(p, Post) or p.gone or p.folded or not p.ref:
+    p, n = state.subjects.get(event.subject), event.data.get("doc")
+    if not isinstance(p, Post) or p.gone or p.folded or not p.ref or not state[p.about].open:
         return state, []
     sup = (q for q in state.of(Post) if q.supersedes == p.id and not (q.gone or q.returned) and (q.ref or q.open))
-    if {k: p.doc[k] for k in p.doc if k != "thread"} != w or reduce.post_place(p) in map(reduce.post_place, sup):
+    if reduce.post_place(p) in map(reduce.post_place, sup) or not kept(state, p, n, event.data["was"]):
         return state, []
+    return publish(state, event, replace(p, doc={**p.doc, **n}, tries=0))
+
+
+def body(doc: Mapping[str, Any]) -> dict[str, Any]:
+    return {k: doc[k] for k in doc if k != "thread"}
+
+
+def edits(state: State, post: Post) -> bool:
+    lane, live = reduce.lane_of(state, post.about), state.live(Ask)
+    ours = any(a.lane == lane and not (post.done and a.id == post.about) for a in live)
+    return bool(lane) and ours and words(body(post.doc)) >= REWRITE_WORDS
+
+
+def kept(state: State, p: Post, n: Any, w: Mapping[str, Any]) -> bool:
     try:
         d, o = Doc.of(n), Doc.of(w)
         a, b = ([s for k in x.blocks if isinstance(k, Text) and REF.fullmatch(s := k.text.strip())] for x in (d, o))
         gen = not o.title.strip() and bool(d.title.strip()) and "\n" not in d.title
         keep, keys = n.get("title") == w.get("title") or gen, set(w) | ({"title"} if gen else set())
-        ok = keep and set(n) == keys and n != w and not problems(d, state) and set(d.refs) == set(o.refs) and a == b
-    except (DocError, TypeError):
-        ok = False
-    return publish(state, event, replace(p, doc={**p.doc, **n}, tries=0)) if ok else (state, [])
+        fixed = [[k.get("kind") if k.get("kind") == "text" else k for k in x["blocks"]] for x in (n, w)]
+        same = body(p.doc) == w and fixed[0] == fixed[1] and set(d.refs) == set(o.refs) and a == b
+        return same and keep and set(n) == keys and n != w and not problems(d, state)
+    except (DocError, TypeError, AttributeError):
+        return False
 
 
 def released(state: State, event: Event, post: Post) -> Result:

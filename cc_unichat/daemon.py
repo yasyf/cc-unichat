@@ -32,7 +32,7 @@ TOOLS = frozenset(
     "context.put lane.asked ask.deliverable ask.title curated problem tell drive.started drive.revised".split()
 ) | DRIVE_OPS
 MAKES = frozenset({"change.reported", "lane.configured", "lane.asked", "ruling", "context.put", "problem"})
-RETIRED = ("canvas", "rewrite")
+RETIRED = ("canvas",)
 NAMELESS = "{} names nothing ccu holds: name an ask, decision, post, task or lane by its id, as ccu show lists them"
 ARCHIVE_CH = re.compile(r"/archives/([A-Za-z0-9_-]+)/")
 
