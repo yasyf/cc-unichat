@@ -4,6 +4,7 @@ import asyncio
 import hashlib
 import json
 import math
+import os
 import sys
 import time
 from collections.abc import Callable, Mapping
@@ -15,13 +16,16 @@ from weakref import WeakKeyDictionary
 
 import httpx
 import spawnllm
-from spawnllm import ClaudeCliBackend, ClaudeConfig, RunSpec
+from jsonschema import Draft202012Validator
+from spawnllm import RunSpec
 from spawnllm.backends.openai_endpoint import OpenAiEndpointBackend
+from spawnllm.proc import acapture_cli
+from spawnllm.structured import extract_json_block
 
-from . import config, context, spend
+from . import config, context, pi, spend
 from .changes import Approval, Change
 from .doc import MANUAL, Doc, clean_title, title_rules, usable_title
-from .effects import Outcome, executor, wait
+from .effects import HOME, Outcome, executor, wait
 from .model import OWNER, Ask, Decision, Effect, Event, Lane, Run, State, Subject, Task, dashboard, until
 from .pages import Page, answered_card, option_labels, page_title, run_titled
 from .reduce import AFTER, Result, drive_root_lane, on, owning, unanswered
@@ -332,20 +336,31 @@ async def sonnet(
     }
     schema = {"type": "object", "properties": sh, "required": list(questions), "additionalProperties": False}
     told, noted = {k: q._asdict() for k, q in questions.items()}, any(isinstance(q, Note) for q in questions.values())
-    ckw = {"tools": ("Read",), "permission_mode": "bypassPermissions"} if cwd else {"tools": ()}
     to = 240 if cwd else NOTE_SECONDS if noted else max(SONNET_SECONDS, len(questions))
     p = json.dumps({"state": context, "questions": told}, ensure_ascii=False)
-    ex = {"agent": True, "cwd": cwd} if cwd else {}
-    cfgs = {"claude": ClaudeConfig(system_prompt=SONNET_RULES, **ckw)}
-    spec = RunSpec(p, "sonnet", schema=schema, timeout=to, max_attempts=1, provider_configs=cfgs, **ex)
-    res = await spawnllm.run(spec, backend=(be := ClaudeCliBackend()))
-    if res.error is not None:
-        raise res.error.ex
-    (dollars, usage), raw = be.accounting(res.output.raw), json.loads(res.output.raw)
-    ev = next((e for e in reversed(raw) if e.get("type") == "result"), {}) if isinstance(raw, list) else raw
-    model = max((mu := ev.get("modelUsage") or {}), key=lambda m: mu[m].get("costUSD", 0.0), default="sonnet")
-    tokens = {k: usage[f"{k}_tokens"] for k in ("input", "cache_creation_input", "cache_read_input", "output")}
-    return json.loads(res.result.raw), [*spent, {"model": model, "tokens": tokens, "dollars": dollars}]
+    rules = f"{SONNET_RULES}\n\nReply with only one JSON object matching this JSON Schema:\n{json.dumps(schema)}"
+    profile = {
+        "pi_mcp": False,
+        "args": ["--no-session", "--system-prompt", rules, *(("--tools", "read") if cwd else ("--no-tools",))],
+    }
+    provider, model = pi.resolve_model("judge", {"model": "sonnet"})
+    agent_dir, _ = pi.prepare_home(HOME / "pi", "judge", profile, ())
+    key = await config.secret("ANTHROPIC_API_KEY") or os.environ.get("ANTHROPIC_API_KEY", "")
+    env = (
+        os.environ | {"PI_CODING_AGENT_DIR": str(agent_dir), "ANTHROPIC_API_KEY": key} | config.settings()["pi"]["env"]
+    )
+    argv = pi.pi_argv(provider, model, "medium", profile, mode="json")
+    got = await acapture_cli(argv, input=p, env=env, cwd=cwd, timeout=to)
+    tr = pi.Translator()
+    res = next((r for e in pi.iter_ndjson(got.stdout.encode()) if (r := tr.translate(e)).get("type") == "result"), None)
+    if res is None or res["is_error"]:
+        raise RuntimeError(res["result"] if res else got.stderr.strip() or f"pi exited {got.returncode}")
+    answers = json.loads(extract_json_block(res["result"]))
+    Draft202012Validator(schema).validate(answers)
+    [(used, u)] = res["modelUsage"].items()
+    inp, cr, cw5, cw1, out = tr.usage[used]
+    tokens = {"input": inp, "cache_creation_input": cw5 + cw1, "cache_read_input": cr, "output": out}
+    return answers, [*spent, {"model": used, "tokens": tokens, "dollars": u["costUSD"]}]
 
 
 async def answer(name: str, state: State, data: Mapping[str, Any]) -> dict[str, Any]:

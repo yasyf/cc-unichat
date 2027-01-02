@@ -239,10 +239,10 @@ def session_arg(sess_dir: Path, session_id: str) -> str:
 def pi_argv(
     provider: str | None, model: str, effort: str, profile: Mapping[str, Any], *,
     session_dir: Path | None = None, session_id: str | None = None, resume: str | None = None,
-    sys_file: Path | None = None, skills: Sequence[str | Path] = (), local: bool = True,
+    sys_file: Path | None = None, skills: Sequence[str | Path] = (), local: bool = True, mode: str = "rpc",
 ) -> list[str]:
     base_flags, mcp = resolve_args(profile), mcp_flags(profile, local=local)[0]
-    cmd = [resolve_binary(local=local), "--mode", "rpc", *base_flags, *(["--provider", provider] if provider else [])]
+    cmd = [resolve_binary(local=local), "--mode", mode, *base_flags, *(["--provider", provider] if provider else [])]
     cmd += ["--model", model, "--thinking", effort, *(("--no-mcp",) if not mcp else ())]
     pairs = (("--append-system-prompt", sys_file), ("--session-dir", session_dir), ("--session-id", session_id))
     extra = (*(a for p in skills for a in ("--skill", str(p))), *profile.get("args", ()))
