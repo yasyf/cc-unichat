@@ -155,7 +155,10 @@ async def test_load_validates_private_notes_config_once_and_rejects_malformed(
 async def test_remote_first_launch_explicit_answers_isolation_cap_and_skips(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    assert "In each brief, quote the owner answers that change the work, with their IDs." in run.config.text("roles/owner.md")
+    assert (
+        "Before writing each brief, search saved owner answers on its subject with `ccn answer search`; "
+        "quote only the answers that change the work, with their IDs."
+    ) in run.config.text("roles/owner.md")
     prompts = _stub_remote(monkeypatch, tmp_path)
     app_clone = _git_repo(tmp_path / "app", with_origin_head=True).resolve()
     notes_a = _git_repo(tmp_path / "notes-a", with_origin_head=True).resolve()
