@@ -1049,3 +1049,141 @@ async def test_route_event_owned_channel_two_lanes_owned_thread_paused_shared_dm
         assert outward == [] and started == [] and judged == []
     finally:
         await _stop_drives(dr2)
+
+
+@pytest.mark.anyio
+async def test_open_start_bounded_decode_and_restart_parity_with_large_closed_history(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Startup decodes O(open+today+deps) independent of closed history and preserves reads, reopen, spend, recovery, deadlines, indexes and projections."""
+    from cc_unichat import clock as clk
+    from cc_unichat import pages, run as runner
+    from cc_unichat.model import Ruling
+
+    now = 1_700_050_000.0
+    old_day = now - 5 * 86400.0
+    execs = dict.fromkeys(effects.EXECUTORS, _noop)
+
+    def seed(db_path: Path, n_closed: int) -> None:
+        st0 = log.DriveLog(db_path)
+        opt_doc = {"title": "Pick", "blocks": [{"kind": "options", "options": [{"label": "Go"}, {"label": "Stop"}]}]}
+        ref_doc = {"title": "Ref", "blocks": [{"kind": "text", "text": "See {dec-undo|Pick}"}]}
+        closed_tx = tmp_path / f"tx-{n_closed}.jsonl"
+        closed_tx.write_text(json.dumps({"type": "assistant", "message": {"content": [{"type": "text", "text": "closed ok"}]}}) + "\n")
+        subs: list[Any] = [
+            spend.Budget(id=spend.BUDGET, wait=Wait(deadline=now + 3600.0), ceilings={"0": 500.0, "1": 500.0, "2": 100.0}, meta=0.1, zone="UTC", scoped=True),
+            Lane(id="lane-a", wait=OWNER, channel="Ca", asks=frozenset({"ask-1"}), session="sess-cur", driver="pi"),
+            Ask(id="ask-1", wait=OWNER, words="Main drive", source="https://slack.example/archives/Ca/p1", lane="lane-a", mail="ccu-ask-1"),
+            # Closed history scaling with n_closed (none should be decoded on startup)
+            *(Ask(id=f"ask-h-{i}", wait=None, words=f"Old ask {i}", source=f"https://slack.example/archives/Ca/p{100 + i}", lane="lane-a") for i in range(n_closed)),
+            *(Task(id=f"task-h-{i}", wait=None, ask=f"ask-h-{i}", lane="lane-a", brief=f"Old task {i}", outcome="ok") for i in range(n_closed)),
+            *(Run(id=f"run-h-{i}", wait=None, role="builder", about=f"task-h-{i}", lane="lane-a", outcome="ok", dollars=9.0, started=old_day - 10, finished=old_day, stream=str(closed_tx) if i == 0 else None) for i in range(n_closed)),
+            *(Decision(id=f"dec-h-{i}", wait=None, ask=f"ask-h-{i}", lane="lane-a", doc=opt_doc, answer="Go", answered_at=old_day, answer_seq=i + 1) for i in range(n_closed)),
+            *(Undo(id=f"undo-dec-h-{i}", wait=None, decision=f"dec-h-{i}") for i in range(n_closed)),
+            *(Post(id=f"post-h-{i}", wait=None, about=f"ask-h-{i}", channel="Ca", doc={"blocks": [{"kind": "text", "text": f"old {i}"}]}, ref=f"https://slack.example/archives/Ca/p{5000 + i}", at=old_day) for i in range(n_closed)),
+            *(pages.Page(id=f"page-h-{i}", wait=None, about=f"ask-h-{i}", lane="lane-a", title=f"Page {i}", at=old_day) for i in range(n_closed)),
+            *(changes.Change(id=f"acme/r#{i + 10}", wait=None, repo="acme/r", number=i + 10, ask=f"ask-h-{i}", lane="lane-a", head=H1, active=old_day, status="merged") for i in range(n_closed)),
+            # Closed ask-scoped ruling (must NOT leak into ruling_global!)
+            Ruling(id="ruling-1", wait=None, words="Scoped only", scope="ask-h-0", at=old_day),
+            # Resident owner runs: one old session, one current session (for owner_last + run_session cumulative dedup)
+            Run(id="run-own-old", wait=None, role="owner", about="lane-a", lane="lane-a", outcome="ok", dollars=4.0, session="sess-old", started=old_day - 5, finished=old_day),
+            Run(id="run-own-cur", wait=None, role="owner", about="lane-a", lane="lane-a", outcome="ok", dollars=5.0, session="sess-cur", started=old_day + 100, finished=old_day + 110, usage="cumulative"),
+            # Today's closed run (must be counted in today's spend)
+            Run(id="run-today", wait=None, role="builder", about="task-dep", lane="lane-a", outcome="ok", dollars=12.5, started=now - 60, finished=now - 30, result="Closed dep completed cleanly"),
+            # Closed dependency task + open task depending on it + live run + open deadline task
+            Task(id="task-dep", wait=None, ask="ask-1", lane="lane-a", brief="Dep task", outcome="ok"),
+            Task(id="task-open", wait=Wait(until=frozenset({"run-open"})), ask="ask-1", lane="lane-a", brief="Open work", after=("task-dep",)),
+            Run(id="run-open", wait=Wait(deadline=now + 300.0), role="builder", about="task-open", lane="lane-a", started=now - 10, stream=str(closed_tx)),
+            Run(id="run-own-live", wait=Wait(deadline=now + 300.0), role="owner", about="lane-a", lane="lane-a", session="sess-cur", started=now - 5),
+            Task(id="task-due", wait=Wait(deadline=now + 20.0), ask="ask-1", lane="lane-a", brief="Due soon"),
+            # Closed decision with open Undo + closed dependent task (must reopen on undo!) + closed referencing post
+            Decision(id="dec-undo", wait=None, ask="ask-1", lane="lane-a", doc=opt_doc, answer="Go", answered_at=now - 20.0, answer_seq=20),
+            Undo(id="undo-dec-undo", wait=Wait(deadline=now + 200.0), decision="dec-undo"),
+            Post(id="post-dec-undo", wait=None, about="dec-undo", channel="Ca", doc=opt_doc, ref="https://slack.example/archives/Ca/p9001", at=now - 40.0),
+            Task(id="task-after-undo", wait=None, ask="ask-1", lane="lane-a", brief="After undo", outcome="ok", after=("dec-undo",)),
+            Post(id="post-ref-undo", wait=None, about="ask-h-1", channel="Ca", doc=ref_doc, ref="https://slack.example/archives/Ca/p9002", at=old_day),
+            # Stale answered decision missing Undo (must be recovered by daemon.started)
+            Decision(id="dec-stale", wait=None, ask="ask-1", lane="lane-a", doc=opt_doc, answer="Go", answered_at=old_day, answer_seq=21),
+            Post(id="post-dec-stale", wait=None, about="dec-stale", channel="Ca", doc=opt_doc, ref="https://slack.example/archives/Ca/p9003", at=old_day),
+        ]
+        st = replace(State().put(*subs), seq=500)
+        with st0._tx():
+            st0.of("ask-1").persist(State(), st, {}, full=True)
+        st0.db.close()
+
+    def count_boot(db_path: Path) -> tuple[int, int]:
+        real_decode = log.decode
+        decoded: list[str] = []
+
+        def spy(cls: type, data: str, known: Any, moved: Any = (), id: str = "") -> Any:
+            decoded.append(id)
+            return real_decode(cls, data, known, moved, id)
+
+        monkeypatch.setattr(log, "decode", spy)
+        st = log.DriveLog(db_path)
+        dr = Drives(st, execs, now=lambda: now)
+        boot_n = len(decoded)
+        dr.started()
+        dr.daemons["ask-1"].submit("say", "ask-1", {"doc": {"blocks": [{"kind": "text", "text": "ping"}]}})
+        after_write_n = len(decoded)
+        st.db.close()
+        return boot_n, after_write_n - boot_n
+
+    small_db, large_db = tmp_path / "small.db", tmp_path / "large.db"
+    seed(small_db, 20)
+    seed(large_db, 250)
+    boot_small, write_small = count_boot(small_db)
+    boot_large, write_large = count_boot(large_db)
+    assert boot_large == boot_small and boot_large < 60
+    assert write_small == 0 and write_large == 0
+
+    # Restart parity checks on the large-history DB
+    st_full = log.DriveLog(large_db, readonly=True)
+    full_state = st_full.load("ask-1")
+    st_full.db.close()
+
+    st = log.DriveLog(large_db)
+    dr = Drives(st, execs, now=lambda: now)
+    try:
+        dm = dr.daemons["ask-1"]
+        # Indexes & projections match full state
+        assert not dm.state.linked("ruling_global", "")
+        assert list(dm.state.linked("owner_last", "lane-a")) == ["run-own-cur"]
+        assert runner.projection(dm.state, "task-open") == runner.projection(full_state, "task-open")
+        assert clk.deadlines(dm.state) == clk.deadlines(full_state)
+        assert sum(r.dollars for r in spend.spent(dm.state, now, "UTC")) == 12.5
+
+        # Reads: closed records, list, spend, closed transcript, workers
+        assert dr.answer({"drive": "ask-1", "kind": "show", "subject": "run-h-0"})["id"] == "run-h-0"
+        listed = dr.answer({"drive": "ask-1", "kind": "show", "subject": "lane-a", "data": {"list": True}})
+        assert listed["ask-h-0"] == "Ask closed" and listed["task-h-249"] == "Task closed"
+        assert dr.answer({"drive": "ask-1", "kind": "spend", "subject": ""})["dollars"] == 12.5
+        tx = dr.answer({"drive": "ask-1", "kind": "transcript", "subject": "run-h-0"})
+        assert tx.get("unknown") is None and tx["lines"]
+        workers = dr.answer({"drive": "ask-1", "kind": "workers", "subject": ""})
+        assert "run-own-old" in workers["coordinator"]["runs"] and "run-own-cur" in workers["coordinator"]["runs"]
+
+        # Recovery: daemon.started checks live run and creates missing Undo for dec-stale
+        dr.started()
+        assert "undo-dec-stale" in dm.state.subjects and not dm.state["undo-dec-stale"].open
+        assert any(e.kind == "run.check" and e.data["run"] == "run-open" for _, e in dm.log.pending())
+
+        # Cumulative session billing across restart deducts run-own-cur ($5.0) from $18.0 -> $13.0
+        dm.submit("run.ended", "run-own-live", {"outcome": "ok", "dollars": 18.0, "session": "sess-cur"})
+        assert dm.state["run-own-live"].dollars == pytest.approx(13.0)
+
+        # Reopen via decision.undone reopens closed dependent task-after-undo and redraws closed post-ref-undo
+        dm.submit("decision.undone", "dec-undo", {})
+        assert dm.state["dec-undo"].open and dm.state["task-after-undo"].open
+        assert any(e.kind == "publish" and e.data["post"] == "post-ref-undo" for _, e in dm.log.pending())
+
+        # Reopen/edit closed historical ask via owner.edited routed through Drives
+        assert dr.route_event("owner.edited", "https://slack.example/archives/Ca/p100", {"channel": "Ca", "frame": "fr-ed-0", "text": "Edited old ask"}) is True
+        assert dm.state["ask-h-0"].words == "Edited old ask"
+
+        # Deadline fires after restart
+        dr.now = dm.now = lambda: now + 25.0
+        dm.drain()
+        assert not dm.state["task-due"].open and dm.state["task-due"].outcome == "due"
+    finally:
+        await _stop_drives(dr)

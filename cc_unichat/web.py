@@ -1597,8 +1597,10 @@ class Web:
     def heard(self, action: str, daemon: Daemon) -> Outcome:
         """Turn an undo on the dashboard into the event Slack would produce for it."""
         verb, _, rest = action.partition(":")
-        if verb == "undo" and isinstance(daemon.state.subjects.get(rest), Decision):
-            return "decision.undone", rest, {"source": "web"}
+        if verb == "undo":
+            daemon._hydrate_ids(rest)
+            if isinstance(daemon.state.subjects.get(rest), Decision):
+                return "decision.undone", rest, {"source": "web"}
         raise WebError(f"not a control the dashboard draws: {action}")
 
     def _record(self, said: list[dict[str, Any]], drive: str, seq_n: int = 0, notify_dirty: bool = True) -> None:
@@ -2319,6 +2321,7 @@ class Web:
         if fail is not None or body is None or dm is None:
             return fail or (400, _json(400, {"error": "invalid body"}))
         dec_id, opt_id, rev, req_id = body["id"], body["option_id"], body["revision"], body["request_id"]
+        dm._hydrate_ids(dec_id)
         dec = dm.state.subjects.get(dec_id)
         if prior := dm.log.answer_request(req_id):
             seq_p, sub_p, dp = prior
@@ -2343,6 +2346,7 @@ class Web:
             return fail or (400, _json(400, {"error": "invalid body"}))
         action, head, req_id = body["action"], body["head"], body["request_id"]
         want, flag = APPROVAL_ACTIONS[action], "approved" if action == "approve" else "held"
+        dm._hydrate_ids(approval_id)
         if prior := dm.log.answer_request(req_id):
             seq_p, sub_p, dp = prior
             cur = dm.state.subjects.get(approval_id)
@@ -2384,6 +2388,8 @@ class Web:
                 if (seen.get("text"), seen.get("about")) == (text, about):
                     return out(200, {"seq": seen["seq"], "request_id": req_id})
                 return out(409, {"error": f"request_id {req_id} already used for a different question"})
+            if about is not None:
+                dm._hydrate_ids(about)
             if (lane := _question_lane(dm.state, dm.drive, about)) is None:
                 msg = f"{about} is not an item in {dm.drive}" if about else f"drive {dm.drive} has no active lane"
                 return out(409, {"error": msg})
@@ -2436,6 +2442,7 @@ class Web:
                     return out(200, {"seq": seen["seq"], "task": task_id, "expected_run": expected_run, "request_id": req_id})
                 return out(409, {"error": f"request_id {req_id} already used for a different stop"})
             if expected_run is not None:
+                dm._hydrate_ids(task_id)
                 t = dm.state.subjects.get(task_id)
                 cur = current_task_run(dm.state.subjects, t) if isinstance(t, Task) else None
                 if not isinstance(t, Task) or (t.open and cur is not None and cur.id == expected_run and not _stop_eligible(dm.state, cur, writable=True)):

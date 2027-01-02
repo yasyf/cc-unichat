@@ -415,12 +415,17 @@ def found(node: Node, key: object) -> Row | None:
     return node.get(key)
 
 
-def placed(node: Node, key: Any, value: Any, h: int, bits: Callable[[Any], int], shift: int = TOP) -> Node:
+def placed(
+    node: Node, key: Any, value: Any, h: int, bits: Callable[[Any], int], shift: int = TOP, *, ordered: bool = False
+) -> Node:
     if type(node) is tuple:
         i = h >> shift & 31
-        node = (*node[:i], placed(node[i], key, value, h, bits, shift - 5), *node[i + 1 :])
+        node = (*node[:i], placed(node[i], key, value, h, bits, shift - 5, ordered=ordered), *node[i + 1 :])
         return node if any(node) else EMPTY
-    return split({k: v for k, v in node.items() if k != key} if value is None else {**node, key: value}, shift, bits)
+    leaf = {k: v for k, v in node.items() if k != key} if value is None else {**node, key: value}
+    if ordered and value is not None:
+        leaf = dict(sorted(leaf.items(), key=lambda kv: bits(kv[0])))
+    return split(leaf, shift, bits)
 
 
 def split(leaf: dict[Any, Any], shift: int, bits: Callable[[Any], int]) -> Node:
@@ -457,11 +462,14 @@ class Ordered[K, V](Mapping[K, V]):
 
     __slots__ = ("at", "rows", "size", "end")
 
-    def __init__(self, pairs: Iterable[tuple[K, V]] = ()) -> None:
+    def __init__(
+        self, pairs: Iterable[tuple[K, V]] = (), *, ordinals: Mapping[K, int] | None = None, end: int | None = None
+    ) -> None:
         values = dict(pairs)
-        where = {k: n for n, k in enumerate(values)}
+        where = {k: ordinals[k] for k in values} if ordinals is not None else {k: n for n, k in enumerate(values)}
         self.at = split({k: (where[k], v) for k, v in values.items()}, TOP, hash)
-        self.rows, self.size, self.end = split(values, TOP, where.__getitem__), len(values), len(values)
+        self.rows, self.size = split(values, TOP, where.__getitem__), len(values)
+        self.end = (max(where.values(), default=-1) + 1 if ordinals is not None else len(values)) if end is None else end
 
     def __getitem__(self, key: K) -> V:
         if (row := found(self.at, key)) is None:
@@ -490,15 +498,17 @@ class Ordered[K, V](Mapping[K, V]):
         """Where key sits in this map's order: a larger ordinal iterates later."""
         return found(self.at, key)[0]
 
-    def set(self, key: K, value: V | None) -> Self:
+    def set(self, key: K, value: V | None, *, at_ordinal: int | None = None) -> Self:
         """This map with key set to value, kept in its place if present and last if new, or without key for None."""
         if ((old := found(self.at, key)) and old[1]) is value:
             return self
-        n = self.end if old is None else old[0]
+        n = (at_ordinal if at_ordinal is not None else self.end) if old is None else old[0]
         at = placed(self.at, key, None if value is None else (n, value), hash(key), hash)
         new = object.__new__(type(self))
-        new.at, new.rows = at, placed(self.rows, key, value, n, lambda k: found(at, k)[0])
-        new.size, new.end = self.size + (old is None) - (value is None), self.end + (old is None)
+        new.at = at
+        new.rows = placed(self.rows, key, value, n, lambda k: found(at, k)[0], ordered=old is None and at_ordinal is not None)
+        new.size = self.size + (old is None) - (value is None)
+        new.end = max(self.end, n + 1) if old is None else self.end
         return new
 
     def changed(self, before: Ordered[K, V]) -> list[K]:
@@ -704,8 +714,10 @@ class Subjects(Ordered[str, Subject]):
 
     __slots__ = ("active", "links", "digests")
 
-    def __init__(self, subjects: Mapping[str, Subject] = EMPTY) -> None:
-        super().__init__(pairs := [*subjects.items()])
+    def __init__(
+        self, subjects: Mapping[str, Subject] = EMPTY, *, ordinals: Mapping[str, int] | None = None, end: int | None = None
+    ) -> None:
+        super().__init__(pairs := [*subjects.items()], ordinals=ordinals, end=end)
         ties: defaultdict[tuple[str, str], set[str]] = defaultdict(set)
         owners: dict[str, Run] = {}
         for id, s in pairs:
@@ -726,10 +738,10 @@ class Subjects(Ordered[str, Subject]):
         self.links = Ordered((e, packed(ids)) for e, ids in ties.items())
         self.digests = frozenset(k[1] for k in ties if k[0] == "title_stale")
 
-    def set(self, id: str, s: Subject | None) -> Subjects:
+    def set(self, id: str, s: Subject | None, *, at_ordinal: int | None = None) -> Subjects:
         if (old := self.get(id)) is s:
             return self
-        new = super().set(id, s)
+        new = super().set(id, s, at_ordinal=at_ordinal)
         links, digests = tied(self.links, self.digests, id, old, s)
         od, nd = DERIVED.get(type(old)), DERIVED.get(type(s))
         if (od or nd) and not (od is nd and od[0](old) == od[0](s)):
@@ -798,6 +810,13 @@ class State:
 
     def put(self, *subjects: Subject) -> State:
         return replace(self, subjects=reduce(lambda sub, s: sub.set(s.id, s), subjects, self.subjects))
+
+    def hydrate(self, rows: Iterable[tuple[int, Subject]]) -> State:
+        sub = self.subjects
+        for rowid, s in rows:
+            if s.id not in sub:
+                sub = sub.set(s.id, s, at_ordinal=rowid)
+        return self if sub is self.subjects else replace(self, subjects=sub)
 
     def drop(self, *ids: str) -> State:
         return replace(self, subjects=reduce(lambda sub, id: sub.set(id, None), ids, self.subjects))

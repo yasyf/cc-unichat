@@ -7,6 +7,7 @@ import json
 import math
 import os
 import sqlite3
+import time
 from collections.abc import Callable, Collection, Iterable, Iterator, Mapping, Sequence
 from contextlib import closing, contextmanager, suppress
 from decimal import Decimal, localcontext
@@ -14,12 +15,15 @@ from pathlib import Path
 from types import MappingProxyType
 from typing import Any
 
-from . import meta
+from ccu.ro import bounds
+
+from . import doc, meta
+from .hosts import PROFILES
 from .model import (
-    Ask, Decision, Effect, Event, Run, State, Subject, Task, Undo, Wait,
+    Ask, Decision, Effect, Event, Lane, Post, Release, Ruling, Run, State, Subject, Subjects, Task, Undo, Wait,
     live_post, ref_changes, ref_targets, until,
 )
-from .reduce import drive_lane, reduce
+from .reduce import drive_lane, permalink, reduce
 
 SCHEMA = """
 pragma journal_mode = wal; pragma synchronous = normal; pragma checkpoint_fullfsync = 1;
@@ -371,16 +375,28 @@ def decode(cls: type[Subject], data: str, known: Collection[str], moved: Collect
         raise StateError(f"saved state cannot load {who}: {e}") from e
 
 
-def load_state(
+STARTUP_KINDS = ("Lane", "Budget", "Follower", "Transport", "Ruling", "Record", "Defect", "Alert", "Heard", "Raise", "Idle")
+OUTBOX_ID_KEYS = ("run", "post", "about", "change", "decision", "release", "task")
+DATA_ID_KEYS = (
+    "run", "about", "post", "decision", "change", "parent", "correct", "replaces", "task", "ask", "lane",
+    "expected_run", "port_of", "supersedes", "cover",
+)
+FAST_EVENTS = frozenset((
+    "deadline.fired", "slots.available", "host.woke", "daemon.started", "inbox.read",
+    "transport.heard", "transport.up", "transport.lost", "cci.up", "cci.lost",
+))
+
+
+def _load_meta(
     db: sqlite3.Connection, *drive: str
-) -> tuple[State | None, dict[str, Any], dict[str, dict[str, str]], dict[str, set[str]]]:
+) -> tuple[int, dict[str, Any], dict[str, Any], dict[str, dict[str, str]], dict[str, type[Subject]], dict[str, set[str]]] | None:
     on = "drive = ? and " if drive else ""
-    meta = dict(db.execute(f"select key, value from state where {on}key in ('seq', 'defects', 'schema')", drive))
-    if "seq" not in meta:
-        return None, {}, {}, {}
+    raw = dict(db.execute(f"select key, value from state where {on}key in ('seq', 'defects', 'schema')", drive))
+    if "seq" not in raw:
+        return None
     try:
-        seq, defects = json.loads(meta["seq"]), json.loads(meta.get("defects", "{}"))
-        saved = json.loads(meta["schema"]) if "schema" in meta else {}
+        seq, defects = json.loads(raw["seq"]), json.loads(raw.get("defects", "{}"))
+        saved = json.loads(raw["schema"]) if "schema" in raw else {}
         if type(seq) is not int or not isinstance(defects, dict) or not isinstance(saved, dict):
             raise ValueError("invalid metadata")
     except ValueError as e:
@@ -394,11 +410,273 @@ def load_state(
                 if (k, f) not in MIGRATE:
                     raise StateError(f"saved state cannot load {k}.{f}: type changed from {t!r} to {cur[f]!r}")
                 moved.setdefault(k, set()).add(f)
+    return seq, defects, saved, current, table, moved
+
+
+def load_state(
+    db: sqlite3.Connection, *drive: str
+) -> tuple[State | None, dict[str, Any], dict[str, dict[str, str]], dict[str, set[str]]]:
+    if (loaded := _load_meta(db, *drive)) is None:
+        return None, {}, {}, {}
+    seq, defects, saved, current, table, moved = loaded
+    on = "drive = ? and " if drive else ""
     rows = db.execute(f"select id, kind, data from subjects where {on}1 order by rowid", drive).fetchall()
     if bad := next(((k, i) for i, k, _ in rows if k not in table), None):
         raise StateError(f"saved state cannot load {bad[0]} ({bad[1]}): unknown subject class")
     subjects = {id: decode(table[kind], data, current[kind], moved.get(kind, ()), id) for id, kind, data in rows}
     return State(MappingProxyType(subjects), seq, MappingProxyType(defects)), saved, current, moved
+
+
+def _check_kinds(db: sqlite3.Connection, drive: str, table: Mapping[str, type[Subject]]) -> None:
+    sql = (
+        "with recursive ks(k) as ("
+        "select min(kind) from subjects where drive = ? "
+        "union all "
+        "select (select min(kind) from subjects where drive = ? and kind > ks.k) from ks where ks.k is not null"
+        ") select k from ks where k is not null"
+    )
+    for (k,) in db.execute(sql, (drive, drive)):
+        if k not in table:
+            row_bad = db.execute("select id from subjects where drive = ? and kind = ? limit 1", (drive, k)).fetchone()
+            raise StateError(f"saved state cannot load {k} ({row_bad[0] if row_bad else ''}): unknown subject class")
+
+
+def _direct_deps(s: Subject) -> set[str]:
+    out: set[str] = set(s.wait.until) if s.wait else set()
+    for attr in ("ask", "parent", "about", "front", "decision", "change", "approval", "holder", "run", "port_of", "post", "cover", "supersedes", "target"):
+        if isinstance(v := getattr(s, attr, None), str) and v:
+            out.add(v)
+    if isinstance(s, Task):
+        out.update(d for d in s.after if isinstance(d, str) and d)
+        for k in ("work", "for", "follow", "yielded_run"):
+            if isinstance(v := s.needs.get(k), str) and v:
+                out.add(v)
+        if s.open or s.needs.get("node") == "work":
+            out.update(c for c in (s.needs.get("children") or ()) if isinstance(c, str) and c)
+    elif isinstance(s, Run | Lane):
+        out.update(a for a in s.asks if a)
+    elif isinstance(s, Ask):
+        if s.source and s.source != s.id and not s.source.startswith(("https://", "web/")):
+            out.add(s.source)
+    elif isinstance(s, Decision):
+        if s.open:
+            out.update(t for t in doc.doc_cited(s.doc) if isinstance(t, str) and t)
+        elif s.answer is not None and s.closed is None:
+            out.add(f"undo-{s.id}")
+    elif isinstance(s, Release):
+        out.add(s.id.removeprefix("release-"))
+    elif isinstance(s, Ruling) and s.scope:
+        out.add(s.scope)
+    return out
+
+
+class _Loader:
+    """Bounded indexed subject decoder for startup open-load and on-demand hydration."""
+
+    def __init__(
+        self,
+        db: sqlite3.Connection,
+        drive: str,
+        skip: Mapping[str, Subject] = MappingProxyType({}),
+        table: Mapping[str, type[Subject]] | None = None,
+        current: Mapping[str, Collection[str]] | None = None,
+        moved: Mapping[str, Collection[str]] = MappingProxyType({}),
+    ) -> None:
+        self.db, self.drive, self.skip = db, drive, skip
+        self.table = kinds() if table is None else table
+        self.current = {n: frozenset(f.name for f in dataclasses.fields(c) if f.init) for n, c in self.table.items()} if current is None else current
+        self.moved, self.out = moved, dict[str, tuple[int, Subject]]()
+
+    def get(self, sid: str) -> Subject | None:
+        return pair[1] if (pair := self.out.get(sid)) is not None else self.skip.get(sid)
+
+    def add(self, rows: Iterable[tuple[int, str, str, str]]) -> list[Subject]:
+        added: list[Subject] = []
+        for rowid, sid, kind, data in rows:
+            if sid in self.out or sid in self.skip:
+                continue
+            if kind not in self.table:
+                raise StateError(f"saved state cannot load {kind} ({sid}): unknown subject class")
+            sub = decode(self.table[kind], data, self.current[kind], self.moved.get(kind, ()), sid)
+            self.out[sid] = (int(rowid), sub)
+            added.append(sub)
+        return added
+
+    def query(self, index: str | None, where: str, *params: Any) -> list[Subject]:
+        sql = f"select rowid, id, kind, data from subjects where drive = ? and {where}"
+        cur = _indexed(self.db, index, sql, (self.drive, *params)) if index else self.db.execute(sql, (self.drive, *params))
+        return self.add(cur)
+
+    def ids(self, ids: Iterable[str]) -> list[Subject]:
+        need, added = [i for i in dict.fromkeys(ids) if i and i not in self.out and i not in self.skip], list[Subject]()
+        for off in range(0, len(need), 400):
+            chunk = need[off : off + 400]
+            added.extend(self.query(None, f"id in ({','.join('?' * len(chunk))})", *chunk))
+        return added
+
+    def about(self, abouts: Iterable[str], kinds_filter: Sequence[str] = ()) -> list[Subject]:
+        vals, added = list(dict.fromkeys(v for v in abouts if v)), list[Subject]()
+        kf = f" and kind in ({','.join('?' * len(kinds_filter))})" if kinds_filter else ""
+        for off in range(0, len(vals), 400):
+            chunk = vals[off : off + 400]
+            w = f"json_valid(data) and json_extract(data, '$.about') is not null and json_extract(data, '$.about') in ({','.join('?' * len(chunk))}){kf}"
+            added.extend(self.query("subjects_about", w, *chunk, *kinds_filter))
+        return added
+
+    def refs(self, targets: Iterable[str]) -> list[Subject]:
+        seen, frontier, added = set[str](), [t for t in dict.fromkeys(targets) if t], list[Subject]()
+        while batch := [t for t in frontier if t not in seen]:
+            seen.update(batch)
+            found: list[str] = []
+            for off in range(0, len(batch), 400):
+                chunk = batch[off : off + 400]
+                q = f"select distinct subject from refs where drive = ? and target in ({','.join('?' * len(chunk))})"
+                found.extend(sid for (sid,) in self.db.execute(q, (self.drive, *chunk)))
+            new = self.ids(found)
+            added.extend(new)
+            frontier = [s.id for s in new if isinstance(s, Decision) and s.closed is not None]
+        return added
+
+    def lane_runs(self, lane_id: str, want_sess: set[str], *, need_ok: bool = True) -> Run | None:
+        q = "select rowid, id, kind, data from subjects where drive = ? and json_valid(data) and json_extract(data, '$.about') = ? and kind = 'Run' order by rowid desc"
+        cur, owner_last, found_ok, sess_done = _indexed(self.db, "subjects_about", q, (self.drive, lane_id)), None, not need_ok, not want_sess
+        try:
+            for rowid, sid, kind, raw in cur:
+                r = self.get(sid) or self.add(((rowid, sid, kind, raw),))[0]
+                if isinstance(r, Run) and r.role == "owner" and r.finished is not None:
+                    if r.outcome == "ok":
+                        found_ok = True
+                        if owner_last is None or (r.finished or 0.0) > (owner_last.finished or 0.0):
+                            owner_last = r
+                    if want_sess and r.session not in want_sess:
+                        sess_done = True
+                if found_ok and sess_done:
+                    break
+        finally:
+            cur.close()
+        return owner_last
+
+    def expand(
+        self, seeds: Iterable[Subject], *, run_abouts: Iterable[str] = (), post_abouts: Iterable[str] = (), ref_targets_in: Iterable[str] = ()
+    ) -> None:
+        want_runs, want_posts, want_refs = set(run_abouts), set(post_abouts), set(ref_targets_in)
+        done_runs, done_posts, done_refs, done_asks, frontier = set[str](), set[str](), set[str](), set[str](), list(seeds)
+        while True:
+            while frontier:
+                need: set[str] = set()
+                for s in frontier:
+                    need.update(_direct_deps(s))
+                    if isinstance(s, Task) and (s.open or s.id in want_runs):
+                        want_runs.update((s.id, *(d for d in s.after if isinstance(d, str) and d)))
+                        if isinstance(w := s.needs.get("work"), str) and w:
+                            want_runs.add(w)
+                        want_runs.update(c for c in (s.needs.get("children") or ()) if isinstance(c, str) and c)
+                    elif isinstance(s, Decision) and (s.open or (isinstance(u := self.get(f"undo-{s.id}"), Undo) and u.open)):
+                        want_posts.add(s.id)
+                        want_refs.add(s.id)
+                    elif isinstance(s, Undo) and s.open:
+                        want_posts.add(s.decision)
+                        want_refs.add(s.decision)
+                    elif isinstance(s, Release) and isinstance(r := self.get(s.id.removeprefix("release-")), Run) and r.about:
+                        want_runs.add(r.about)
+                    elif type(s).__name__ == "Page":
+                        want_posts.add(s.id)
+                    elif isinstance(s, Ask) and s.id not in done_asks:
+                        done_asks.add(s.id)
+                        self.query("subjects_work", "kind = 'Task' and json_valid(data) and json_extract(data, '$.needs.node') = 'work' and json_extract(data, '$.ask') = ? limit 1", s.id)
+                        if s.open:
+                            base = "json_valid(data) and json_extract(data, '$.about') = ? and kind = 'Post' and json_extract(data, '$.ref') is not null"
+                            self.query("subjects_about", f"{base} and not coalesce(json_extract(data, '$.gone'), 0) and json_extract(data, '$.returned.\"~t\"[0]') is null order by rowid desc limit 1", s.id)
+                            self.query("subjects_about", f"{base} and json_extract(data, '$.done') = 1 limit 1", s.id)
+                            self.query("subjects_about", f"{base} and not coalesce(json_extract(data, '$.gone'), 0) and data like '%\"status\"%'", s.id)
+                            self.about((s.id,), ("Page",))
+                frontier = self.ids(need)
+            extra: list[Subject] = []
+            for tid in list(want_runs):
+                if isinstance(t := self.get(tid), Task):
+                    if isinstance(w := t.needs.get("work"), str) and w:
+                        want_runs.add(w)
+                        if isinstance(wt := self.get(w), Task):
+                            want_runs.update(c for c in (wt.needs.get("children") or ()) if isinstance(c, str) and c)
+                    want_runs.update(c for c in (t.needs.get("children") or ()) if isinstance(c, str) and c)
+            if new_runs := want_runs - done_runs:
+                done_runs.update(new_runs)
+                extra.extend(self.about(new_runs, ("Run",)))
+            if new_posts := want_posts - done_posts:
+                done_posts.update(new_posts)
+                extra.extend(self.about(new_posts, ("Post", "Page")))
+            if new_refs := want_refs - done_refs:
+                done_refs.update(new_refs)
+                extra.extend(self.refs(new_refs))
+            if not extra:
+                break
+            frontier = extra
+
+
+def load_open_state(
+    db: sqlite3.Connection, drive: str, *, at: float | None = None
+) -> tuple[State | None, dict[str, Any], dict[str, dict[str, str]], dict[str, set[str]]]:
+    if (loaded := _load_meta(db, drive)) is None:
+        return None, {}, {}, {}
+    seq, defects, saved, current, table, moved = loaded
+    _check_kinds(db, drive, table)
+    end = int(db.execute("select coalesce(max(rowid), 0) from subjects").fetchone()[0]) + 1
+    ldr = _Loader(db, drive, table=table, current=current, moved=moved)
+    ldr.query("subjects_open", "json_valid(data) and json_extract(data, '$.wait') is not null")
+    ldr.query("subjects_kind", f"kind in ({','.join('?' * len(STARTUP_KINDS))})", *STARTUP_KINDS)
+    ldr.ids([drive, *(s.id.removeprefix("cci:ccu-") for _, s in ldr.out.values() if s.id.startswith("cci:ccu-"))])
+    ldr.query("subjects_kind", "kind = 'Ask' and json_valid(data) and (json_extract(data, '$.mail') is not null or json_extract(data, '$.operator_session') is not null)")
+    outbox_ids: list[str] = []
+    for _, raw_d in db.execute("select kind, data from outbox where drive = ?", (drive,)):
+        if isinstance(d := json.loads(raw_d), Mapping):
+            for k in OUTBOX_ID_KEYS:
+                if isinstance(v := d.get(k), str) and v:
+                    outbox_ids.append(v)
+                    if k == "release" and v.startswith("release-"):
+                        outbox_ids.append(v.removeprefix("release-"))
+    ldr.ids(outbox_ids)
+    bud = ldr.out.get("budget")
+    start, _ = bounds(time.time() if at is None else at, (getattr(bud[1], "zone", None) if bud else None) or PROFILES["budget"]["zone"])
+    ldr.query("subjects_run_finished", "kind = 'Run' and json_valid(data) and json_extract(data, '$.finished') is not null and json_extract(data, '$.finished') >= ?", start)
+    ldr.query("subjects_merged", "kind = 'Change' and json_valid(data) and json_extract(data, '$.status') = 'merged' and json_extract(data, '$.active') >= ?", start)
+    ldr.query("subjects_done_post", "kind = 'Post' and json_valid(data) and json_extract(data, '$.done') = 1 and json_extract(data, '$.at') >= ?", start)
+    ldr.query("subjects_work", "kind = 'Task' and json_valid(data) and json_extract(data, '$.needs.node') = 'work' and json_extract(data, '$.needs.pending') is not null")
+    run_abouts, post_abouts, owner_lasts = set[str](), set[str](), dict[str, Run | None]()
+    for ln in [s for _, s in ldr.out.values() if isinstance(s, Lane)]:
+        want_sess = {s for s in (ln.session, *(r.session for _, r in ldr.out.values() if isinstance(r, Run) and r.open and r.about == ln.id)) if s}
+        owner_lasts[ln.id] = ldr.lane_runs(ln.id, want_sess)
+        ldr.query("subjects_run_finished", "kind = 'Run' and json_valid(data) and json_extract(data, '$.finished') is not null and json_extract(data, '$.wait') is null and json_extract(data, '$.lane') = ? and json_extract(data, '$.role') not in ('owner', 'judge', 'operator') order by json_extract(data, '$.finished') desc limit 1", ln.id)
+        if ln.stopped is not None:
+            for td in ldr.query("subjects_work", "kind = 'Task' and json_valid(data) and json_extract(data, '$.needs.node') = 'work' and json_extract(data, '$.lane') = ? and json_extract(data, '$.needs.teardown') is not null", ln.id):
+                run_abouts.add(td.id)
+    if open_lanes := {s.lane for _, s in ldr.out.values() if isinstance(s, Ask) and s.open and s.lane}:
+        if starts := [(r.started or 0.0) for lid in open_lanes if (r := owner_lasts.get(lid)) is not None]:
+            if (cutoff := min(starts)) < start:
+                ldr.query("subjects_run_finished", "kind = 'Run' and json_valid(data) and json_extract(data, '$.finished') is not null and json_extract(data, '$.finished') > ? and json_extract(data, '$.finished') < ?", cutoff, start)
+    for idx, ks in (("subjects_dec_answered", "('Decision', 'Raise')"), ("subjects_kind", "('Approval', 'PastQueue')")):
+        q_st = (
+            f"select s.rowid, s.id, s.kind, s.data from subjects s indexed by {idx} "
+            f"where s.drive = ? and s.kind in {ks} and json_valid(s.data) "
+            "and json_extract(s.data, '$.wait') is null and json_extract(s.data, '$.answer') is not null "
+            "and not exists (select 1 from subjects u where u.drive = s.drive and u.id = 'undo-' || s.id) "
+            "and json_extract(s.data, '$.closed') is null"
+        )
+        try:
+            st_rows = db.execute(q_st, (drive,)).fetchall()
+        except sqlite3.OperationalError:
+            st_rows = db.execute(q_st.replace(f" indexed by {idx}", ""), (drive,)).fetchall()
+        post_abouts.update(d.id for d in ldr.add(st_rows))
+    if defect_asks := [s.ask for _, s in ldr.out.values() if type(s).__name__ == "Defect" and getattr(s, "ask", None)]:
+        seen_da, cur_da = set[str](), list(defect_asks)
+        while batch := [a for a in cur_da if a not in seen_da]:
+            seen_da.update(batch)
+            cur_da = [a.id for a in ldr.query("subjects_ask_parent", f"kind = 'Ask' and json_valid(data) and json_extract(data, '$.parent') is not null and json_extract(data, '$.parent') in ({','.join('?' * len(batch))})", *batch)]
+        for aid in seen_da:
+            ldr.query("subjects_ask", "json_valid(data) and json_extract(data, '$.ask') = ? and kind = 'Change'", aid)
+    ldr.expand([s for _, s in ldr.out.values()], run_abouts=run_abouts, post_abouts=post_abouts)
+    ordered = sorted(ldr.out.values(), key=lambda p: p[0])
+    subs = Subjects({s.id: s for _, s in ordered}, ordinals={s.id: rid for rid, s in ordered}, end=end)
+    return State(subs, seq, MappingProxyType(defects)), saved, current, moved
 
 
 def baselines(rows: Iterable[tuple[str, str]]) -> Sent:
@@ -1408,11 +1686,140 @@ class Log:
 class DriveSlice(Log):
     """One drive's Log view over a DriveLog; every read and write is bound to that drive."""
 
-    def __init__(self, store: DriveLog, drive: str) -> None:
+    def __init__(self, store: DriveLog, drive: str, *, now: Callable[[], float] | None = None) -> None:
         self.store, self.drive, self._on, self.path, self.db, self._wal = store, drive, ("drive = ? and ", (drive,)), store.path, store.db, store._wal
+        self._now = now
 
     def replay(self, *, rebuild: bool = False) -> State:
-        return self.store.load(self.drive)
+        return self.store.load_open(self.drive, at=self._now() if self._now is not None else None)
+
+    def has_kind(self, kind: str) -> bool:
+        q = "select 1 from subjects where drive = ? and kind = ? limit 1"
+        return _indexed(self.db, "subjects_kind", q, (self.drive, kind)).fetchone() is not None
+
+    def hydrate_ids(self, state: State, ids: Iterable[str]) -> State:
+        need = [i for i in dict.fromkeys(ids) if isinstance(i, str) and i and i not in state.subjects]
+        if not need:
+            return state
+        ldr = _Loader(self.db, self.drive, skip=state.subjects)
+        if not (added := ldr.ids(need)):
+            return state
+        ldr.expand(added)
+        return state.hydrate(sorted(ldr.out.values(), key=lambda p: p[0]))
+
+    def hydrate(self, state: State, kind: str, subject: str, data: Mapping[str, Any] = ()) -> State:
+        if kind in FAST_EVENTS and (not subject or subject in state.subjects):
+            return state
+        data = data or {}
+        ids: list[str] = [subject] if isinstance(subject, str) and subject else []
+        ids.extend(v for k in DATA_ID_KEYS if isinstance(v := data.get(k), str) and v)
+        for k in ("after", "fold", "keep"):
+            if isinstance(vs := data.get(k), Sequence) and not isinstance(vs, str):
+                ids.extend(v for v in vs if isinstance(v, str) and v)
+        if isinstance(cov := data.get("covers"), Mapping):
+            ids.extend(v for v in cov.values() if isinstance(v, str) and v)
+        if kind == "host.released" and isinstance(subject, str) and subject.startswith("release-"):
+            ids.append(subject.removeprefix("release-"))
+        if kind == "cci.record" and isinstance(subject, str) and subject.startswith("cci:ccu-"):
+            ids.append(subject.removeprefix("cci:ccu-"))
+        ldr, run_abouts, post_abouts, ref_targets_in = _Loader(self.db, self.drive, skip=state.subjects), set[str](), set[str](), set[str]()
+        ldr.ids(ids)
+        if (
+            isinstance(subject, str) and subject and ldr.get(subject) is None
+            and kind not in ("owner.said", "owner.edited", "owner.deleted", "github", "cci.record", "ref.changed", "change.reported")
+        ):
+            pref = self.db.execute("select rowid, id, kind, data from subjects where drive = ? and id >= ? and id < ? limit 2", (self.drive, f"{subject}.", f"{subject}/")).fetchall()
+            if len(pref) == 1:
+                ldr.add(pref)
+        if kind in ("owner.said", "owner.edited", "owner.deleted") or (isinstance(subject, str) and ("/archives/" in subject or subject.startswith("message:"))):
+            urls = [u for u in dict.fromkeys((subject, subject.partition("?")[0])) if isinstance(u, str) and u]
+            th, ch = (data.get("thread") if isinstance(data.get("thread"), str) else ""), (data.get("channel") if isinstance(data.get("channel"), str) else "")
+            root_suffix = ""
+            if th and ch:
+                root_suffix = f"/archives/{ch}/p{th.replace('.', '')}"
+                if isinstance(subject, str) and "/archives/" in subject:
+                    urls.append(f"{subject.partition('/archives/')[0]}{root_suffix}")
+            elif isinstance(subject, str) and (pk := permalink(subject)):
+                ch_p, _, ts_p = pk.partition("/")
+                root_suffix = f"/archives/{ch_p}/p{ts_p}"
+            if urls:
+                qs = ",".join("?" * len(urls))
+                ldr.query("subjects_ask_source", f"kind = 'Ask' and json_valid(data) and json_extract(data, '$.source') in ({qs})", *urls)
+                ldr.query("subjects_post_to", f"kind = 'Post' and json_valid(data) and json_extract(data, '$.to') is not null and json_extract(data, '$.to') in ({qs})", *urls)
+            if root_suffix:
+                want_key = f"{ch}/{th.replace('.', '')}" if th and ch else (permalink(subject) or "")
+                all_s = (*state.subjects.values(), *(s for _, s in ldr.out.values()))
+                found_ask = any(isinstance(a, Ask) and permalink(a.source) == want_key for a in all_s)
+                found_post = any(isinstance(p, Post) and (permalink(p.ref) == want_key or permalink(p.to) == want_key) for p in all_s)
+                if not found_ask and kind in ("owner.edited", "owner.deleted"):
+                    ldr.query("subjects_kind", "kind = 'Ask' and data like ?", f"%{root_suffix}%")
+                if not found_ask and not found_post:
+                    ldr.query("subjects_kind", "kind = 'Post' and data like ?", f"%{root_suffix}%")
+        if kind in ("decision.undone", "decision.answered", "decision.explain", "ref.changed", "decide"):
+            tids = [t for t in (subject, data.get("correct"), data.get("replaces")) if isinstance(t, str) and t]
+            if kind in ("decision.undone", "ref.changed") or any(t not in state.subjects for t in tids):
+                ldr.ids([f"undo-{t}" for t in tids])
+                post_abouts.update(tids)
+                ref_targets_in.update(tids)
+            if kind == "decision.undone" and isinstance(subject, str) and subject:
+                self._hydrate_dependents(ldr, (subject,))
+        if kind in ("change.reported", "github", "change.read", "change.graded", "change.landing", "change.withdrawn", "change.compared", "change.matched"):
+            repo, nums = ("", ())
+            if kind == "github":
+                repo, nums = subject, tuple(n for n in (data.get("numbers") or ()) if isinstance(n, int))
+            elif isinstance(subject, str) and "#" in subject:
+                repo, _, tail = subject.partition("#")
+                nums = (int(h),) if (h := tail.split(".", 1)[0]).isdigit() else ()
+            for num in nums if repo else ():
+                ldr.query("subjects_change_num", "kind = 'Change' and json_valid(data) and json_extract(data, '$.repo') = ? and json_extract(data, '$.number') = ?", repo, num)
+            for cid in ({subject} if isinstance(subject, str) and "#" in subject else {f"{repo}#{n}" for n in nums if repo}):
+                post_abouts.update(a.id for a in ldr.query(None, "id >= ? and id < ?", f"{cid}@", f"{cid}A"))
+        if kind in ("run.ended", "run.usage", "run.started", "host.released"):
+            rid = subject.removeprefix("release-") if kind == "host.released" else subject
+            if isinstance(r := ldr.get(rid), Run):
+                if kind == "host.released" and r.about:
+                    run_abouts.add(r.about)
+                if kind in ("run.ended", "run.usage") and (sid := data.get("session") or r.session):
+                    if isinstance(ldr.get(r.about), Lane):
+                        ldr.lane_runs(r.about, {sid}, need_ok=False)
+                    elif r.about:
+                        run_abouts.add(r.about)
+        if kind in ("task", "task.updated", "task.stopped", "task.answered"):
+            if isinstance(subject, str) and subject and kind != "task":
+                run_abouts.add(subject)
+            if isinstance(aft := data.get("after"), Sequence) and not isinstance(aft, str):
+                run_abouts.update(d for d in aft if isinstance(d, str) and d)
+        if kind in ("drive.started", "drive.revised", "drive.check"):
+            for aid in ([subject] if isinstance(ldr.get(subject), Ask) else [a.id for a in state.live(Ask) if a.lane == subject]):
+                run_abouts.update(t.id for t in ldr.query("subjects_ask", "json_valid(data) and json_extract(data, '$.ask') = ? and kind = 'Task'", aid))
+        if kind == "lane.stopped" and isinstance(subject, str) and subject:
+            run_abouts.update(w.id for w in ldr.query("subjects_work", "kind = 'Task' and json_valid(data) and json_extract(data, '$.needs.node') = 'work' and json_extract(data, '$.lane') = ?", subject))
+            if open_decs := [d.id for d in state.live(Decision) if d.lane == subject]:
+                self._hydrate_dependents(ldr, open_decs)
+        if kind == "post.published" and isinstance(p := ldr.get(subject), Post) and (isinstance(ldr.get(p.about), Decision) or not p.ref):
+            post_abouts.add(p.about)
+        if ldr.out or run_abouts or post_abouts or ref_targets_in:
+            seeds = [s for _, s in ldr.out.values()] + [s for sid in (*run_abouts, *post_abouts, *ref_targets_in) if (s := state.subjects.get(sid)) is not None]
+            ldr.expand(seeds, run_abouts=run_abouts, post_abouts=post_abouts, ref_targets_in=ref_targets_in)
+        return state.hydrate(sorted(ldr.out.values(), key=lambda p: p[0])) if ldr.out else state
+
+    def _hydrate_dependents(self, ldr: _Loader, roots: Iterable[str]) -> None:
+        seen, frontier = set[str](), [r for r in roots if r]
+        q = "select rowid, id, kind, data from subjects where drive = ? and kind = 'Task' and json_valid(data) and data like ?"
+        while cur := [r for r in frontier if r not in seen]:
+            seen.update(cur)
+            nxt: list[str] = []
+            for dep in cur:
+                for rowid, tid, kind, raw in _indexed(self.db, "subjects_kind", q, (self.drive, f'%"{dep}"%')):
+                    if (t := ldr.get(tid)) is None:
+                        after_raw = parsed.get("after") if isinstance(parsed := json.loads(raw), dict) else None
+                        after_vals = after_raw.get("~t", ()) if isinstance(after_raw, dict) else (after_raw or ())
+                        if dep not in after_vals:
+                            continue
+                        t = ldr.add(((rowid, tid, kind, raw),))[0]
+                    if isinstance(t, Task) and dep in t.after and t.id not in seen:
+                        nxt.append(t.id)
+            frontier = nxt
 
     def _completing(self, done: Any) -> bool:
         if not isinstance(done, str):
@@ -1488,8 +1895,8 @@ class DriveLog:
 
     _committed, _tx, wal_gen, wait_durable = Log._committed, Log._tx, Log.wal_gen, Log.wait_durable
 
-    def of(self, drive: str) -> DriveSlice:
-        return DriveSlice(self, drive)
+    def of(self, drive: str, *, now: Callable[[], float] | None = None) -> DriveSlice:
+        return DriveSlice(self, drive, now=now)
 
     def drives(self) -> list[str]:
         q = "select drive from state where key = 'seq' and drive not in (select drive from state where key = 'inert')"
@@ -1545,6 +1952,19 @@ class DriveLog:
         if loaded is not None and saved != current and not self.readonly:
             with self._tx():
                 self.of(drive).persist(State(), loaded, {})
+        return State() if loaded is None else loaded
+
+    def load_open(self, drive: str, *, at: float | None = None) -> State:
+        loaded, saved, current, moved = load_open_state(self.db, drive, at=at)
+        if loaded is not None and saved != current and not self.readonly:
+            with self._tx():
+                if moved:
+                    table = kinds()
+                    for k in moved:
+                        rows = self.db.execute("select id, kind, data from subjects where drive = ? and kind = ?", (drive, k)).fetchall()
+                        if upserts := [(drive, *row(decode(table[k], d, current[k], moved[k], i))) for i, _, d in rows]:
+                            self.db.executemany(DRIVE_SUB, upserts)
+                self.db.execute(DRIVE_META, (drive, "schema", json.dumps(current, sort_keys=True)))
         return State() if loaded is None else loaded
 
     def receive_delivery(self, repo: str, guid: str, data: Mapping[str, Any]) -> None:

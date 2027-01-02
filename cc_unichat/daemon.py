@@ -526,6 +526,20 @@ class Daemon:
     def _is_paused(self) -> bool:
         return isinstance(self.log, DriveSlice) and self.log.store.paused(self.drive)
 
+    def _hydrate(self, kind: str, subject: str, data: Mapping[str, Any] = ()) -> None:
+        if isinstance(self.log, DriveSlice):
+            old = self.state.subjects
+            self.state = self.log.hydrate(self.state, kind, subject, data)
+            if self._coord_ref is old:
+                self._coord_ref = self.state.subjects
+
+    def _hydrate_ids(self, *ids: str) -> None:
+        if isinstance(self.log, DriveSlice) and ids:
+            old = self.state.subjects
+            self.state = self.log.hydrate_ids(self.state, ids)
+            if self._coord_ref is old:
+                self._coord_ref = self.state.subjects
+
     def submit(
         self, kind: str, subject: str, data: Mapping[str, Any], done: str | None = None, queued: int | None = None
     ) -> State:
@@ -541,10 +555,16 @@ class Daemon:
             self.append("host.woke", "host", {}, None, None)
         self.drift = drift
 
-    def _commit(self, write: Callable[[State, float], tuple[State, list[tuple[str, Effect]], list[Event]]]) -> State:
+    def _commit(
+        self,
+        write: Callable[[State, float], tuple[State, list[tuple[str, Effect]], list[Event]]],
+        rows: Sequence[Row] = (),
+    ) -> State:
         was_paused = self._is_paused()
         if not was_paused:
             self.wake()
+        for k, s, d in rows:
+            self._hydrate(k, s, d)
         before, at = self.state, self.now()
         slot_tok = hosts.SLOT_COUNTS.set(self.slots.view(self.drive)) if self.slots else None
         try:
@@ -558,7 +578,7 @@ class Daemon:
         if not self.ready:
             raise RuntimeError(STARTING)
         self.drain()
-        return self._commit(lambda before, at: self.log.append_batch(before, at, rows))
+        return self._commit(lambda before, at: self.log.append_batch(before, at, rows), rows)
 
     def append(
         self, kind: str, subject: str, data: Mapping[str, Any], done: str | None, queued: int | None,
@@ -576,7 +596,7 @@ class Daemon:
                 after, outbox = self.log.append(before, at, kind, subject, data, done, queued)
             return after, outbox, [Event(after.seq, at, kind, subject, ev_data)]
 
-        return self._commit(write)
+        return self._commit(write, ((kind, subject, data),))
 
     def _finish_append(
         self, before: State, was_paused: bool, at: float, outbox: list[tuple[str, Effect]], evs: list[Event]
@@ -660,6 +680,8 @@ class Daemon:
         return self.live_run(run_id)
 
     async def execute(self, id: str, effect: Effect, target: int | None = None) -> None:
+        self._hydrate_ids(*(v for k in ("run", "about", "post", "change", "decision") if isinstance(v := effect.data.get(k), str) and v))
+
         def stale() -> bool:
             return (effect.kind == "run.follow" and not self.state[effect.data["run"]].open) or (
                 effect.kind == "cci.follow" and f"cci:{effect.data['drive']}" not in self.state.subjects
@@ -721,8 +743,10 @@ class Daemon:
                 or (isinstance(self.log, DriveSlice) and self.log.store.inert(self.drive))
             ):
                 return
-            if outcome is not None and outcome[0] == "run.ended" and not (run := self.state[outcome[1]]).open:
-                outcome = ("run.usage", run.id, paid) if (paid := spend.late_usage(run, outcome[2])) else None
+            if outcome is not None and outcome[0] == "run.ended":
+                self._hydrate_ids(outcome[1])
+                if not (run := self.state[outcome[1]]).open:
+                    outcome = ("run.usage", run.id, paid) if (paid := spend.late_usage(run, outcome[2])) else None
             if outcome is None:
                 self.log.drop(id)
                 return
@@ -857,11 +881,17 @@ class Daemon:
         if not lane:
             return []
         if self._coord_ref is not self.state.subjects:
-            by_lane: dict[str, list[tuple[int, str]]] = {}
-            for r in self.state.of(Run):
-                if r.role == "owner" and r.held is None and r.about:
-                    by_lane.setdefault(r.about, []).append((hosts.seq(r.id), r.id))
-            self._coord_runs, self._coord_ref = {ln: sorted(v) for ln, v in by_lane.items()}, self.state.subjects
+            if isinstance(self.log, DriveSlice):
+                self._coord_runs = {lane: sorted((hosts.seq(rid), rid) for rid in self.log.owner_run_ids(lane))}
+            else:
+                by_lane: dict[str, list[tuple[int, str]]] = {}
+                for r in self.state.of(Run):
+                    if r.role == "owner" and r.held is None and r.about:
+                        by_lane.setdefault(r.about, []).append((hosts.seq(r.id), r.id))
+                self._coord_runs = {ln: sorted(v) for ln, v in by_lane.items()}
+            self._coord_ref = self.state.subjects
+        elif isinstance(self.log, DriveSlice) and lane not in self._coord_runs:
+            self._coord_runs[lane] = sorted((hosts.seq(rid), rid) for rid in self.log.owner_run_ids(lane))
         return self._coord_runs.get(lane, [])
 
     def answer(self, request: Mapping[str, Any], *, local: bool = True) -> dict[str, Any]:
@@ -876,6 +906,8 @@ class Daemon:
         if kind == "transcript":
             if isinstance(parsed := _transcript_args(request, data), str):
                 return {"refused": parsed}
+            if isinstance(subject, str) and subject:
+                self._hydrate_ids(subject)
             r = self.state.subjects.get(subject) if isinstance(subject, str) else None
             return runner.transcript(p, parsed[0]) if isinstance(r, Run) and r.stream and (p := Path(r.stream)).is_file() else {"unknown": subject}
         if kind == "workers":
@@ -913,6 +945,10 @@ class Daemon:
             self.flush()
             note = {"kind": "note", "lane": drv.operator or "operator", "text": text, "to": [f"{target}@{drv.mail}"], "request_id": rid}
             return {"status": "queued", "seq": self.submit("cci.record", f"cci:{drv.mail}", note).seq}
+        if kind in ("show", "spend", "log") and isinstance(self.log, DriveSlice) and self.state.seq > 0:
+            return read_db(
+                self.log.db, kind, subject, data, now=self.now(), local=local, drive=self.drive, prof=config.settings()
+            )
         if kind == "show" and data.get("list"):
             ties, subjects = ("lane", "ask", "about"), self.state.subjects.values()
             under = [s for s in subjects if subject in (getattr(s, f, None) for f in ties)]
@@ -938,6 +974,8 @@ class Daemon:
                 return spend.hosts(self.state, self.now())
             return {"text": spend.live(self.state, self.now()) if data.get("full") else spend.attention(self.state)}
         if kind == "inbox":
+            if isinstance(subject, str) and subject:
+                self._hydrate_ids(subject)
             if fresh := (run := self.state[subject]).inbox[run.read :]:
                 self.submit("inbox.read", subject, {"read": len(run.inbox)})
             return {"items": [mail(e) for e in self.log.events(list(fresh))]}
@@ -955,13 +993,17 @@ class Daemon:
             if not self._is_paused():
                 self.wake()
         if kind == "task" and (data.get("needs") or {}).get("fyi"):
+            self._hydrate_ids(subject)
             subject = found.id if (found := reduce.owning(self.state, subject)) else subject
         if kind == "task" and data.get("role") == hosts.JOB:
+            if isinstance(rid := data.get("run"), str) and rid:
+                self._hydrate_ids(rid)
             if (t := changes.task_of(self.state.subjects, data.get("run"))) is not None:
                 subject = subject or t.ask
                 data = {**data, "repo": t.repo} if not data.get("repo") and t.repo else data
         if kind == "change.reported":
             subject, data = normalize_change(subject, data)
+        self._hydrate(ev_kind, subject, data)
         if ev_kind in DRIVE_OPS:
             if (drv := reduce.drive_named(self.state.subjects, subject)) is not None:
                 subject = drv.id
@@ -1024,6 +1066,7 @@ class Daemon:
             if self._is_paused():
                 return {"refused": f"drive {self.drive} is paused"}
             subject, data = request["subject"], request.get("data") or {}
+            self._hydrate(request["kind"], subject, data)
             if (found := reduce.named(self.state, subject)) is None:
                 return {"refused": NAMELESS.format(subject)}
             if isinstance(prepared := prepare(self.state, request["kind"], found, data, local=local), str):
@@ -1069,7 +1112,7 @@ class Daemon:
             data["needs"] = needs | {"follow": caller.id}
             ans = self.answer({"kind": "task", "subject": "", "data": data}, local=local)
             task = f"task-{ans.get('seq')}"
-        elif not isinstance(t := self.state.subjects.get(task), Task) or (t.role, t.lane) != (hosts.JOB, caller.lane):
+        elif not isinstance(t := (self._hydrate("task.stopped", task, {}) or self.state.subjects.get(task)), Task) or (t.role, t.lane) != (hosts.JOB, caller.lane):
             ans = {"refused": f"{task} is not a box job of this run's lane"}
         if "refused" in ans:
             writer.write(picture.response(403, json.dumps(ans).encode()))
@@ -1153,7 +1196,7 @@ class Drives:
             raise ValueError("drive id is required")
         if drive not in self.daemons:
             d = Daemon(
-                self.store.of(drive), self.executors, self.now, self._replay, drive=drive,
+                self.store.of(drive, now=self.now), self.executors, self.now, self._replay, drive=drive,
                 slots=self.slots, prep=self.prep, notify=self._wake, on_slot_free=self._dispatch_slots,
             )
             d._closing = self._closing
@@ -1212,11 +1255,25 @@ class Drives:
 
         if exact := [dr for dr, dm in self.daemons.items() if subject in dm.state.subjects]:
             return exact
+        if isinstance(subject, str) and subject and (exact_db := [dr for dr, _ in self.store.subject_drives(subject) if dr in self.daemons]):
+            return exact_db
         th = data.get("thread") if isinstance(data.get("thread"), str) and data.get("thread") else ""
-        if th and ch and (by_thread := [dr for dr, dm in self.daemons.items() if bound(dm.state, ch, th) is not None]):
-            return by_thread
-        if isinstance(subject, str) and (by_src := [dr for dr, dm in self.daemons.items() if source(dm.state, subject) is not None]):
-            return by_src
+        if th and ch:
+            if by_thread := [dr for dr, dm in self.daemons.items() if bound(dm.state, ch, th) is not None]:
+                return by_thread
+            cands = [dr for dr, dm in self.daemons.items() if any(dm.state[lid].channel == ch for lid in dm.state.linked("lane", ""))] or list(self.daemons)
+            for dr in cands:
+                self.daemons[dr]._hydrate(kind, subject, data)
+            if by_thread := [dr for dr in cands if bound(self.daemons[dr].state, ch, th) is not None]:
+                return by_thread
+        if isinstance(subject, str) and subject:
+            if by_src := [dr for dr, dm in self.daemons.items() if source(dm.state, subject) is not None]:
+                return by_src
+            urls = list(dict.fromkeys((subject, subject.partition("?")[0])))
+            qs = ",".join("?" * len(urls))
+            q_src = f"select 1 from subjects where drive = ? and kind = 'Ask' and json_valid(data) and json_extract(data, '$.source') in ({qs}) limit 1"
+            if by_src_db := [dr for dr in self.daemons if self.store.db.execute(q_src, (dr, *urls)).fetchone() is not None]:
+                return by_src_db
         if ch:
             return [dr for dr, dm in self.daemons.items() if any(dm.state[lid].channel == ch for lid in dm.state.linked("lane", ""))]
         return []
@@ -1373,7 +1430,7 @@ class Drives:
         dr = rows[0][0]
         if self.store.inert(dr):
             return None, f"drive {dr} is inert"
-        if (dm := self.daemons.get(dr)) is not None and not any(dm.state.of(Ask)):
+        if (dm := self.daemons.get(dr)) is not None and not dm.log.has_kind("Ask"):
             return dr, None
         return None, "drive id is required"
 
@@ -1428,7 +1485,7 @@ class Drives:
                 return {"refused": f"drive {owner} is inert"}
             if (dm := self.daemons.get(owner)) is None:
                 return {"refused": f"unknown drive {owner}"}
-            if dr is None and any(dm.state.of(Ask)):
+            if dr is None and dm.log.has_kind("Ask"):
                 return {"refused": "drive id is required"}
             target = owner
         else:
