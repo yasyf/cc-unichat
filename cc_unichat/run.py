@@ -428,9 +428,7 @@ async def inherited_env(
     extra: Mapping[str, str] | None = None, *, allow: Collection[str] = (), verify: bool = False
 ) -> dict[str, str]:
     await remember_secrets()
-    blocked = config.kept() | {"CCU_URL"} | ({"OPENAI_API_KEY", "EXA_API_KEY"} - set(allow))
-    prefixes = ("CLAUDE_CODE_SESSION", "CLAUDECODE")
-    env = {k: v for k, v in os.environ.items() if k not in blocked and not k.startswith(prefixes)} | dict(extra or ())
+    env = config.inherited(allow) | dict(extra or ())
     env |= {"GIT_CONFIG_PARAMETERS": push_guard(HOME, env.get("GIT_CONFIG_PARAMETERS", ""))}
     if verify:
         await verify_push_guard(env, HOME)
@@ -441,19 +439,11 @@ def mcp_allow(profile: Mapping[str, Any]) -> set[str]:
     return set(re.findall(r"\$\{([A-Za-z_]\w*)(?::?-[^}]*)?\}", json.dumps(profile.get("mcp", {}))))
 
 
-async def pi_auth(
-    role: str, profile: Mapping[str, Any], lane_model: str | None, task_model: str | None = None
-) -> tuple[set[str], dict[str, str]]:
-    prov = pi.resolve_model(role, profile, lane_model, task_model=task_model)[0]
-    key = await config.secret("ANTHROPIC_API_KEY") or os.environ.get("ANTHROPIC_API_KEY") if prov == "anthropic" else ""
-    return ({"OPENAI_API_KEY"} if prov == "openai" else set()), ({"ANTHROPIC_API_KEY": key} if key else {})
-
-
 async def pi_secrets(
     role: str, profile: Mapping[str, Any], lane_model: str | None, *, task_model: str | None = None
 ) -> dict[str, str]:
     await remember_secrets()
-    extra_allow, extra_env = await pi_auth(role, profile, lane_model, task_model)
+    extra_allow, extra_env = await pi.credentials(pi.resolve_model(role, profile, lane_model, task_model=task_model)[0])
     allow = mcp_allow(profile) | extra_allow
     names = (config.settings()["secrets"].keys() | allow) - config.kept() - ({"OPENAI_API_KEY", "EXA_API_KEY"} - allow)
     return {k: v for k in sorted(names) if (v := os.environ.get(k))} | extra_env
@@ -496,7 +486,7 @@ async def environment(
         verbs = () if role == "owner" else profile.get("verbs", ("show", "problem", "tell"))
         agent_dir, sess_dir = pi.prepare_home(HOME / "pi", role, profile, verbs)
         extra |= {"PI_CODING_AGENT_DIR": str(agent_dir), "PI_CODING_AGENT_SESSION_DIR": str(sess_dir)}
-        pi_allow, pi_key = await pi_auth(role, profile, lane_model, task_model)
+        pi_allow, pi_key = await pi.credentials(pi.resolve_model(role, profile, lane_model, task_model=task_model)[0])
         allow |= pi_allow
         extra |= pi_key | PROFILES["pi"].get("env", {})
     elif is_codex:

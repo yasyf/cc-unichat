@@ -391,9 +391,11 @@ from pathlib import Path
 Path(os.environ["FAKE_PI_CALL"]).write_text(json.dumps({
     "argv": sys.argv[1:], "stdin": sys.stdin.read(), "cwd": os.getcwd(),
     "key": os.environ.get("ANTHROPIC_API_KEY"), "agent_dir": os.environ.get("PI_CODING_AGENT_DIR"),
+    "env": sorted(os.environ),
 }))
 usage = {"input": 10, "output": 5, "cacheRead": 30, "cacheWrite": 20}
-reply = {"role": "assistant", "model": "claude-sonnet-5-6", "usage": usage, "stopReason": os.environ["FAKE_PI_STOP"],
+model = os.environ.get("FAKE_PI_MODEL", "claude-sonnet-5-6")
+reply = {"role": "assistant", "model": model, "usage": usage, "stopReason": os.environ["FAKE_PI_STOP"],
          "content": [{"type": "text", "text": os.environ["FAKE_PI_REPLY"]}], "errorMessage": "overloaded"}
 for event in ({"type": "session", "id": "s1"}, {"type": "message_end", "message": reply}, {"type": "agent_settled"}):
     print(json.dumps(event))
