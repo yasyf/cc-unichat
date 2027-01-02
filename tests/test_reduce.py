@@ -2349,6 +2349,27 @@ def test_last_retry_releases_workspace_once_for_lost_twice_unstarted_and_sibling
     assert "release-run-100" not in story.state.subjects
 
 
+def test_boat_unanswered_twice_waits_23_hours_then_rejoins_the_line_unless_stopped() -> None:
+    story = routed()
+    for stop in (False, True):
+        story("task", "ask-1", brief="box work", role="builder")
+        task, r1 = f"task-{story.state.seq}", f"run-{story.state.seq}"
+        story("run.ended", r1, outcome="unstarted", result="record kept", unanswered=True)
+        [r2] = [r.id for r in story.state.live(Run) if r.about == task]
+        story.at += 5.0
+        held = story("run.ended", r2, outcome="unstarted", result="record kept", unanswered=True)
+        hold = story.state[f"hold-box-{task}"]
+        assert story.state[task].open and story.state[task].wait == until(hold.id)
+        assert hold.wait.deadline == story.at + 23 * 3600 and "run.start" not in story.kinds(held)
+        assert not [r for r in story.state.live(Run) if r.about == task]
+        if stop:
+            story("lane.stopped", "lane-a", why="done")
+        story.at = hold.wait.deadline
+        rejoined = [e for e in story("deadline.fired", hold.id, deadline=story.at) if e.kind == "run.start"]
+        assert [e.data["about"] for e in rejoined] == ([] if stop else [task])
+        assert story.state[task].open is not stop
+
+
 def test_last_retry_release_preserves_foreign_live_owner_protection() -> None:
     def releases(effects: list[Effect]) -> list[Effect]:
         return [e for e in effects if e.kind == "host.release"]
