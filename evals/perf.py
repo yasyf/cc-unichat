@@ -26,7 +26,7 @@ startup and delivery completion distinct from acknowledgments.
 
 Commands:
     PYTHON evals/perf.py fixture OUT.db [--scale 1]         history plus the candidate build's saved state
-    python3 evals/perf.py measure CCU FIXTURE OUT.json [--warm 5] [--writes 3]  one build's numbers; CCU is its ccu
+    python3 evals/perf.py measure CCU FIXTURE OUT.json [--warm 5] [--writes 3]  one build's numbers; CCU is its ccu executable
     python3 evals/perf.py compare BASE.json CANDIDATE.json  prints both, exits 1 on a regression
     python3 evals/perf.py accept CANDIDATE.json             prints per-op maxima/misses, exits 1 on failure
 """

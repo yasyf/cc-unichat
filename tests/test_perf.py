@@ -127,10 +127,20 @@ def test_perf_accept_catches_median_hidden_outlier_and_missing_samples() -> None
     assert "150.0 ms (answer saved warm" in acc_text
 
     # Missing or incomplete samples fail acceptance explicitly
-    short_ops = {k: v for k, v in ops.items() if k != "read during search"} | {"cli show ask cold": perf.summarize([20.0, 25.0])}
+    _, short_ans = perf.answers([10.0, 20.0, 25.0], 5)
+    short_warm = short_ans["answer saved warm"]
+    assert (short_warm["count"], short_warm["errors"], short_warm["missing"]) == (2, 0, 2)
+    short_ops = {k: v for k, v in ops.items() if k != "read during search"} | {"cli show ask cold": perf.summarize([20.0, 25.0])} | short_ans
     _, missing_failures = perf.accept(clean | {"operations": short_ops})
     assert any("read during search: missing sample (0/1)" in f for f in missing_failures)
     assert any("cli show ask cold: missing sample (2/3)" in f for f in missing_failures)
+    assert any("answer saved warm: missing sample (2/4)" in f for f in missing_failures)
+
+    # Nearest-rank p99 needs 100 samples; failed tries count as both errors and missing
+    hundred = [float(i) for i in range(100, 0, -1)]
+    assert perf.summarize(hundred)["p99_ms"] == 99.0 and perf.summarize(hundred[1:])["p99_ms"] is None
+    failed = perf.summarize([20.0, None, 25.0])
+    assert (failed["count"], failed["errors"], failed["missing"]) == (2, 1, 1)
 
 
 def test_delivery_accept_enforces_nonmissing_search_max() -> None:
