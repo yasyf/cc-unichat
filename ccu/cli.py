@@ -121,7 +121,7 @@ class WalCheckpointer:
         import sqlite3
         import threading
 
-        self._shm = Path(f"{path}-shm")
+        self._wal = Path(f"{path}-wal")
         self._db = sqlite3.connect(path, isolation_level=None, check_same_thread=False)
         self._db.execute("pragma checkpoint_fullfsync = 1")
         self._on_fail = on_fail
@@ -130,13 +130,10 @@ class WalCheckpointer:
         self._thread = threading.Thread(target=self._run, name="ccu-wal-checkpoint", daemon=True)
 
     def waiting_bytes(self) -> int:
-        import struct
-
-        with self._shm.open("rb") as shm:
-            header = shm.read(100)
-        page_size, frames = struct.unpack_from("=HI", header, 14)
-        (backfilled,) = struct.unpack_from("=I", header, 96)
-        return (frames - backfilled) * (page_size + 24)
+        try:
+            return self._wal.stat().st_size
+        except FileNotFoundError:
+            return 0
 
     def _step(self) -> None:
         import sqlite3

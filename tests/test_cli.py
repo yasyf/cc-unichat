@@ -2866,11 +2866,8 @@ async def test_wal_checkpointer_fails_loudly_and_stops_serving(
 
 
 def _wal_db(path: Path) -> sqlite3.Connection:
-    db = sqlite3.connect(path, isolation_level=None)
-    db.executescript(
-        "pragma journal_mode = wal; pragma synchronous = normal; pragma wal_autocheckpoint = 0;"
-        "create table saves (n integer primary key, body blob)"
-    )
+    db = DriveLog(path).db
+    db.executescript("pragma wal_autocheckpoint = 0; create table saves (n integer primary key, body blob)")
     return db
 
 
@@ -2920,6 +2917,7 @@ def test_wal_checkpointer_waits_for_a_gap_yields_to_saves_and_forces_at_the_boun
     disk = PausedDisk(ckpt._db)
     monkeypatch.setattr(ckpt, "_db", disk)
     ckpt.start()
+    copied_before = path.stat().st_size
     try:
         for _ in range(40):
             save()
@@ -2931,7 +2929,7 @@ def test_wal_checkpointer_waits_for_a_gap_yields_to_saves_and_forces_at_the_boun
         assert copies == ["start", "stopped", "start"], "a new save stops the copy, which retries after the next gap"
         disk.resume.set()
         wait_done(1)
-        assert ckpt.waiting_bytes() == 0
+        assert path.stat().st_size > copied_before
 
         monkeypatch.setattr(cli, "WAL_CHECKPOINT_INTERVAL", 30.0)
         monkeypatch.setattr(cli, "WAL_FORCE_CHECKPOINT_BYTES", 1)
@@ -2942,7 +2940,6 @@ def test_wal_checkpointer_waits_for_a_gap_yields_to_saves_and_forces_at_the_boun
         disk.resume.set()
         wait_done(2)
         assert copies[4:] == ["start", "done"], "saves during a forced copy do not stop it"
-        assert ckpt.waiting_bytes() == 0
     finally:
         ckpt.close()
         writer.close()
@@ -2963,14 +2960,16 @@ def test_wal_checkpointer_under_steady_saves_forces_copies_and_keeps_every_save_
             writer.execute("insert into saves values (?, randomblob(1000))", (n,))
             ckpt.kick()
         deadline = time.monotonic() + 2.0
-        while ckpt.waiting_bytes() >= bound:
-            assert time.monotonic() < deadline, ckpt.waiting_bytes()
+        while path.stat().st_size <= 1 << 20:
+            assert time.monotonic() < deadline, "copies reach the main file with no gap between saves"
             time.sleep(0.01)
     finally:
         ckpt.close()
-        writer.close()
+    writer.execute("pragma wal_checkpoint(passive)")
+    writer.execute("insert into saves values (2000, randomblob(1000))")
+    assert ckpt.waiting_bytes() < bound, "once copied, the side file shrinks so the bound counts only new saves"
+    writer.close()
     assert failures == []
-    assert path.stat().st_size > 1 << 20, "copies reached the main file with no gap between saves"
     with contextlib.closing(sqlite3.connect(path)) as reopened:
         assert reopened.execute("pragma integrity_check").fetchone() == ("ok",)
-        assert [n for (n,) in reopened.execute("select n from saves order by rowid")] == list(range(2000))
+        assert [n for (n,) in reopened.execute("select n from saves order by rowid")] == list(range(2001))
