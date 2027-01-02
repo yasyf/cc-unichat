@@ -2892,8 +2892,9 @@ def test_wal_checkpointer_waits_for_a_gap_yields_to_saves_and_forces_at_the_boun
                 err = sqlite3.OperationalError("interrupted")
                 err.sqlite_errorname = "SQLITE_INTERRUPT"
                 raise err
+            cur = self.db.execute(sql)
             copies.append("done")
-            return self.db.execute(sql)
+            return cur
 
         def interrupt(self) -> None:
             self.stopped = True
