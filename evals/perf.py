@@ -16,6 +16,8 @@ measure inside a network namespace of its own: unshare -rn sh -c 'ip link set lo
 
 A read is timed cold, as the first after each of three starts, and warm, as five more on the last start;
 each metric is a median while per-operation individual maxima and counts over 100 ms are also recorded.
+measure --warm N --writes N takes N warm reads per read and N unique answers and says instead; an operation
+with at least 100 samples also reports its nearest-rank p99, and a sparser one reports none.
 A time regresses past 3x its base plus 50 ms and memory past 1.1x plus 20 MB: the same build measured
 twice on a shared VM differed by up to 2.7x in a median time and 1.3% in memory. A cold median never
 fails relative comparison, since one first read swung from 15 to 860 ms. Acceptance is a separate gate
@@ -24,7 +26,7 @@ startup and delivery completion distinct from acknowledgments.
 
 Commands:
     PYTHON evals/perf.py fixture OUT.db [--scale 1]         history plus the candidate build's saved state
-    python3 evals/perf.py measure CCU FIXTURE OUT.json      one build's numbers; CCU is its ccu executable
+    python3 evals/perf.py measure CCU FIXTURE OUT.json [--warm 5] [--writes 3]  one build's numbers; CCU is its ccu
     python3 evals/perf.py compare BASE.json CANDIDATE.json  prints both, exits 1 on a regression
     python3 evals/perf.py accept CANDIDATE.json             prints per-op maxima/misses, exits 1 on failure
 """
@@ -36,6 +38,7 @@ import hashlib
 import heapq
 import http.client
 import json
+import math
 import multiprocessing
 import os
 import random
@@ -58,7 +61,7 @@ from pathlib import Path
 from typing import Any
 
 EVENTS_1X, DRIVES_1X, STEP, UNDO, CURATE, HORIZON, BYTES_PER_EVENT = 820_000, 24, 0.5, 600.0, 1800.0, 1300, 400
-PORT, HIT, ABSENT, COLD, WARM, MISS_MS = 41330, "progress", "perf-absent-text", 3, 5, 100.0
+PORT, HIT, ABSENT, COLD, WARM, MISS_MS, P99_MIN = 41330, "progress", "perf-absent-text", 3, 5, 100.0, 100
 START_TIMEOUT, STOP_TIMEOUT, KILL_TIMEOUT = 120.0, 10.0, 5.0
 VOCAB = "the queue claim host retry page card drive build merge test review store read write slot lane".split()
 CLI = {
@@ -490,12 +493,17 @@ def settle(pid: int) -> None:
         quiet, last = quiet + 1 if (now := ticks()) == last else 0, now
 
 
-def summarize(values: Sequence[float]) -> dict[str, Any]:
+def summarize(samples: Sequence[float | None], planned: int | None = None) -> dict[str, Any]:
+    ordered = sorted(v for v in samples if v is not None)
+    n = len(ordered)
     return {
-        "count": len(values),
-        "median_ms": statistics.median(values),
-        "max_ms": max(values),
-        "over_100ms": sum(1 for v in values if v > MISS_MS),
+        "count": n,
+        "median_ms": statistics.median(ordered) if n else None,
+        "p99_ms": ordered[math.ceil(0.99 * n) - 1] if n >= P99_MIN else None,
+        "max_ms": ordered[-1] if n else None,
+        "over_100ms": sum(1 for v in ordered if v > MISS_MS),
+        "errors": len(samples) - n,
+        "missing": (len(samples) if planned is None else planned) - n,
     }
 
 
@@ -527,16 +535,16 @@ def during_search(
     return {"read during search max ms": summary["max_ms"]}, {"read during search": summary}
 
 
-def answers(took: list[float]) -> tuple[dict[str, float], dict[str, dict[str, Any]]]:
-    cold, warm = summarize(took[:1]), summarize(took[1:])
+def answers(took: list[float | None], planned: int) -> tuple[dict[str, float], dict[str, dict[str, Any]]]:
+    cold, warm = summarize(took[:1], 1), summarize(took[1:], planned - 1)
     return (
         {"answer saved cold ms": cold["median_ms"], "answer saved warm ms": warm["median_ms"]},
         {"answer saved cold": cold, "answer saved warm": warm},
     )
 
 
-def says(took: list[tuple[float, float]]) -> tuple[dict[str, float], dict[str, dict[str, Any]]]:
-    saved, sent = summarize([t[0] for t in took]), summarize([t[1] for t in took])
+def says(took: list[tuple[float, float] | None], planned: int) -> tuple[dict[str, float], dict[str, dict[str, Any]]]:
+    saved, sent = summarize([t and t[0] for t in took], planned), summarize([t and t[1] for t in took], planned)
     return (
         {"say saved ms": saved["median_ms"], "say sent ms": sent["median_ms"]},
         {"say saved": saved, "say sent": sent},
@@ -571,7 +579,7 @@ def say(sock: Path, sent: Path, ask: str, i: int, *, scope: str | None = None) -
     return (ack - t) * 1000, (float(hit[1]) - t) * 1000
 
 
-def measure(ccu: Path, fix: Path, out: Path) -> None:
+def measure(ccu: Path, fix: Path, out: Path, *, warm: int = WARM, writes: int = WRITE_SAMPLES) -> None:
     metrics: dict[str, float] = {}
     operations: dict[str, dict[str, Any]] = {}
     errors: dict[str, str] = {}
@@ -670,15 +678,19 @@ def measure(ccu: Path, fix: Path, out: Path) -> None:
                 )
 
             reads = [(n, cli, a) for n, a in CLI.items()] + [(n, page, p) for n, p in WEB.items()]
-            cold_samples: dict[str, list[float]] = {n: [] for n, _, _ in reads}
-            warm_samples: dict[str, list[float]] = {n: [] for n, _, _ in reads}
+            cold_samples: dict[str, list[float | None]] = {n: [] for n, _, _ in reads}
+            warm_samples: dict[str, list[float | None]] = {n: [] for n, _, _ in reads}
 
-            def sweep(into: dict[str, list[float]]) -> None:
+            def attempt(name: str, one: Callable[[], Any]) -> Any:
+                try:
+                    return one()
+                except (RuntimeError, OSError, ValueError) as error:
+                    errors[name] = str(error)
+                    return None
+
+            def sweep(into: dict[str, list[float | None]]) -> None:
                 for name, read, spec in reads:
-                    try:
-                        into[name].append(read(name, spec))
-                    except (RuntimeError, OSError, ValueError) as error:
-                        errors[name] = str(error)
+                    into[name].append(attempt(name, lambda: read(name, spec)))
 
             for _ in range(COLD - 1):
                 sweep(cold_samples)
@@ -687,26 +699,30 @@ def measure(ccu: Path, fix: Path, out: Path) -> None:
             operations["startup"] = summarize(starts)
             metrics["startup ms"], metrics["memory idle MB"] = operations["startup"]["median_ms"], memory(proc.pid, "VmRSS")
             sweep(cold_samples)
-            for _ in range(WARM):
+            for _ in range(warm):
                 sweep(warm_samples)
             for name, _, _ in reads:
-                cold_got, warm_got = cold_samples[name], warm_samples[name]
-                if cold_got:
-                    operations[f"{name} cold"] = summarize(cold_got)
-                if warm_got:
-                    operations[f"{name} warm"] = summarize(warm_got)
-                if name not in errors and len(cold_got) == COLD and len(warm_got) == WARM:
+                operations[f"{name} cold"] = summarize(cold_samples[name], COLD)
+                operations[f"{name} warm"] = summarize(warm_samples[name], warm)
+                if name not in errors:
                     metrics[f"{name} cold ms"] = operations[f"{name} cold"]["median_ms"]
                     metrics[f"{name} warm ms"] = operations[f"{name} warm"]["median_ms"]
-            writes = (
+            pool = [(drive0, d) for d in decs]
+            for dr in (lanes[ln] for ln in lane_names if lanes[ln] != drive0):
+                if len(pool) >= writes:
+                    break
+                pool += [(dr, d) for d in json.loads(web("GET", f"/api/drives/{dr}", token=token)[1]).get("decisions") or []]
+            steps = (
                 ("search", lambda: during_search(sock, ids["ask"], scope=drive2)),
-                ("answer", lambda: answers([settle(proc.pid) or answer(drive0, d, token, i) for i, d in enumerate(decs[:WRITE_SAMPLES])])),
-                ("say", lambda: says([settle(proc.pid) or say(sock, sent, a, i, scope=drive1) for i, a in enumerate(asks[:WRITE_SAMPLES])])),
+                ("answer", lambda: answers([attempt("answer", lambda: settle(proc.pid) or answer(*pool[i], token, i))
+                                            for i in range(min(writes, len(pool)))], writes)),
+                ("say", lambda: says([attempt("say", lambda: settle(proc.pid) or say(sock, sent, asks[i % len(asks)], i, scope=drive1))
+                                      for i in range(writes)], writes)),
             )
-            for name, write in writes:
+            for name, step in steps:
                 try:
-                    m, ops = write()
-                    metrics |= m
+                    m, ops = step()
+                    metrics |= {k: v for k, v in m.items() if v is not None}
                     operations |= ops
                 except (RuntimeError, OSError, ValueError) as error:
                     errors[name] = str(error)
@@ -760,7 +776,7 @@ def accept(cand: Mapping[str, Any] | None) -> tuple[list[str], list[str]]:
     if not isinstance(cand, Mapping) or not isinstance(cand.get("operations"), Mapping):
         return ["result                         missing operations"], ["missing operations"]
     ops, failures = cand["operations"], []
-    rows = [f"{'operation':30} {'group':20} {'n':>4} {'median ms':>10} {'max ms':>10} {'>100ms':>7}  status"]
+    rows = [f"{'operation':30} {'group':20} {'n':>4} {'median ms':>10} {'p99 ms':>10} {'max ms':>10} {'>100ms':>7} {'err':>4} {'miss':>4}  status"]
     groups: dict[str, list[tuple[str, Mapping[str, Any]]]] = {}
     ack_valid: list[tuple[str, Mapping[str, Any]]] = []
 
@@ -780,12 +796,12 @@ def accept(cand: Mapping[str, Any] | None) -> tuple[list[str], list[str]]:
                 or isinstance(over, bool)
             ):
                 failures.append(f"{name}: missing sample (0/{min_n})")
-                rows.append(f"{name:30} {group:20} {0:4d} {'missing':>10} {'missing':>10} {'-':>7}  FAIL")
+                rows.append(f"{name:30} {group:20} {0:4d} {'missing':>10} {'-':>10} {'missing':>10} {'-':>7} {'-':>4} {'-':>4}  FAIL")
                 continue
             med_f, mx_f = float(med), float(mx)
-            short = n < min_n
+            short = n < (want := max(min_n, n + int(op.get("missing") or 0)))
             if short:
-                failures.append(f"{name}: missing sample ({n}/{min_n})")
+                failures.append(f"{name}: missing sample ({n}/{want})")
             missed = False
             if enforce_bound:
                 groups.setdefault(group, []).append((name, op))
@@ -794,8 +810,10 @@ def accept(cand: Mapping[str, Any] | None) -> tuple[list[str], list[str]]:
                     failures.append(f"{name}: max {mx_f:.1f} ms > {MISS_MS:.1f} ms ({over}/{n} over {MISS_MS:.0f} ms)")
             tags = [*(["missing samples"] if short else []), *(["over 100 ms"] if missed else [])]
             status = f"FAIL ({', '.join(tags)})" if tags else ("PASS" if enforce_bound else "INFO")
-            over_s = f"{over}/{n}"
-            rows.append(f"{name:30} {group:20} {n:4d} {med_f:10.1f} {mx_f:10.1f} {over_s:>7}  {status}")
+            over_s, p99 = f"{over}/{n}", op.get("p99_ms")
+            p99_s = "-" if p99 is None else f"{float(p99):.1f}"
+            err_miss = f"{op.get('errors', 0):4d} {op.get('missing', 0):4d}"
+            rows.append(f"{name:30} {group:20} {n:4d} {med_f:10.1f} {p99_s:>10} {mx_f:10.1f} {over_s:>7} {err_miss}  {status}")
 
     check(ACK_OPERATIONS, enforce_bound=True)
     rows.append("")
@@ -837,6 +855,8 @@ def main() -> None:
     measured = sub.add_parser("measure")
     for arg in ("ccu", "fixture", "out"):
         measured.add_argument(arg, type=Path)
+    measured.add_argument("--warm", type=int, default=WARM)
+    measured.add_argument("--writes", type=int, default=WRITE_SAMPLES)
     compared = sub.add_parser("compare")
     for arg in ("base", "candidate"):
         compared.add_argument(arg, type=Path)
@@ -848,7 +868,7 @@ def main() -> None:
             fixture(a.out, a.scale, legacy=a.legacy)
         case "measure":
             ensure_isolated(sys.argv)
-            measure(a.ccu.absolute(), a.fixture, a.out)
+            measure(a.ccu.absolute(), a.fixture, a.out, warm=a.warm, writes=a.writes)
         case "compare":
             base, cand = (json.loads(p.read_text()) for p in (a.base, a.candidate))
             rows, regressed = compare(base, cand)
