@@ -499,6 +499,8 @@ class Daemon:
         self.drive = drive or (log.drive if isinstance(log, DriveSlice) else "")
         self.ready, self.slots, self.notify, self._on_slot_free = True, slots, notify, on_slot_free
         self.sent: dict[str, tuple[str, dict[str, Any]]] | None = {} if self.drive else None
+        if hasattr(log, "_now"):
+            log._now = now
         tok = runner.SENT_SCOPE.set(self.sent) if self.sent is not None else None
         try:
             self.state = replay(log)
@@ -1196,7 +1198,7 @@ class Drives:
             raise ValueError("drive id is required")
         if drive not in self.daemons:
             d = Daemon(
-                self.store.of(drive, now=self.now), self.executors, self.now, self._replay, drive=drive,
+                self.store.of(drive), self.executors, self.now, self._replay, drive=drive,
                 slots=self.slots, prep=self.prep, notify=self._wake, on_slot_free=self._dispatch_slots,
             )
             d._closing = self._closing

@@ -1598,7 +1598,8 @@ class Web:
         """Turn an undo on the dashboard into the event Slack would produce for it."""
         verb, _, rest = action.partition(":")
         if verb == "undo":
-            daemon._hydrate_ids(rest)
+            if hasattr(daemon, "_hydrate_ids"):
+                daemon._hydrate_ids(rest)
             if isinstance(daemon.state.subjects.get(rest), Decision):
                 return "decision.undone", rest, {"source": "web"}
         raise WebError(f"not a control the dashboard draws: {action}")

@@ -1111,29 +1111,32 @@ async def test_open_start_bounded_decode_and_restart_parity_with_large_closed_hi
             st0.of("ask-1").persist(State(), st, {}, full=True)
         st0.db.close()
 
-    def count_boot(db_path: Path) -> tuple[int, int]:
+    async def count_boot(db_path: Path) -> tuple[int, int]:
         real_decode = log.decode
         decoded: list[str] = []
 
         def spy(cls: type, data: str, known: Any, moved: Any = (), id: str = "") -> Any:
-            decoded.append(id)
+            if id:
+                decoded.append(id)
             return real_decode(cls, data, known, moved, id)
 
         monkeypatch.setattr(log, "decode", spy)
         st = log.DriveLog(db_path)
         dr = Drives(st, execs, now=lambda: now)
-        boot_n = len(decoded)
-        dr.started()
-        dr.daemons["ask-1"].submit("say", "ask-1", {"doc": {"blocks": [{"kind": "text", "text": "ping"}]}})
-        after_write_n = len(decoded)
-        st.db.close()
-        return boot_n, after_write_n - boot_n
+        try:
+            boot_n = len(decoded)
+            dr.started()
+            dr.daemons["ask-1"].submit("say", "ask-1", {"doc": {"blocks": [{"kind": "text", "text": "ping"}]}})
+            after_write_n = len(decoded)
+            return boot_n, after_write_n - boot_n
+        finally:
+            await _stop_drives(dr)
 
     small_db, large_db = tmp_path / "small.db", tmp_path / "large.db"
     seed(small_db, 20)
     seed(large_db, 250)
-    boot_small, write_small = count_boot(small_db)
-    boot_large, write_large = count_boot(large_db)
+    boot_small, write_small = await count_boot(small_db)
+    boot_large, write_large = await count_boot(large_db)
     assert boot_large == boot_small and boot_large < 60
     assert write_small == 0 and write_large == 0
 

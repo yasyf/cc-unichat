@@ -381,10 +381,8 @@ DATA_ID_KEYS = (
     "run", "about", "post", "decision", "change", "parent", "correct", "replaces", "task", "ask", "lane",
     "expected_run", "port_of", "supersedes", "cover",
 )
-FAST_EVENTS = frozenset((
-    "deadline.fired", "slots.available", "host.woke", "daemon.started", "inbox.read",
-    "transport.heard", "transport.up", "transport.lost", "cci.up", "cci.lost",
-))
+SYSTEM_EVENTS = frozenset(("daemon.started", "host.woke", "slots.available"))
+FAST_EVENTS = frozenset(("deadline.fired", "inbox.read", "transport.heard", "transport.up", "transport.lost", "cci.up", "cci.lost"))
 
 
 def _load_meta(
@@ -1708,7 +1706,7 @@ class DriveSlice(Log):
         return state.hydrate(sorted(ldr.out.values(), key=lambda p: p[0]))
 
     def hydrate(self, state: State, kind: str, subject: str, data: Mapping[str, Any] = ()) -> State:
-        if kind in FAST_EVENTS and (not subject or subject in state.subjects):
+        if kind in SYSTEM_EVENTS or (kind in FAST_EVENTS and (not subject or subject in state.subjects)):
             return state
         data = data or {}
         ids: list[str] = [subject] if isinstance(subject, str) and subject else []
@@ -1895,8 +1893,8 @@ class DriveLog:
 
     _committed, _tx, wal_gen, wait_durable = Log._committed, Log._tx, Log.wal_gen, Log.wait_durable
 
-    def of(self, drive: str, *, now: Callable[[], float] | None = None) -> DriveSlice:
-        return DriveSlice(self, drive, now=now)
+    def of(self, drive: str) -> DriveSlice:
+        return DriveSlice(self, drive)
 
     def drives(self) -> list[str]:
         q = "select drive from state where key = 'seq' and drive not in (select drive from state where key = 'inert')"

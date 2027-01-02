@@ -1093,7 +1093,8 @@ async def test_closed_drive_reopens_on_addressed_mail_and_owned_slack_reply_pres
             meta_dm = d1.daemons["ask-meta-1"]
             assert meta_dm.state["ask-meta-1"].open and meta_dm.state["ask-meta-1"].mail_cursor == 503
             assert meta_dm.state["cci:ccu-ask-meta-1"].cursor == 503
-            assert "task-hist-1" in meta_dm.state.subjects
+            assert d1.answer({"drive": "ask-meta-1", "kind": "show", "subject": "task-hist-1"})["outcome"] == "ok"
+            assert "task-hist-1" in s1.load("ask-meta-1").subjects
             assert started[-1] == ("ask-meta-1", "owner", META)
             assert not d1.daemons["ask-fin"].state["ask-fin"].open
             # operator.bound now succeeds on the reopened drive.
@@ -1117,7 +1118,9 @@ async def test_closed_drive_reopens_on_addressed_mail_and_owned_slack_reply_pres
             )
             await wait_for(lambda: d1.daemons["ask-fin"].state["ask-fin"].open and len(started) == 3)
             fin_dm = d1.daemons["ask-fin"]
-            assert fin_dm.state["ask-fin"].open and "task-fin-hist" in fin_dm.state.subjects
+            assert fin_dm.state["ask-fin"].open
+            assert d1.answer({"drive": "ask-fin", "kind": "show", "subject": "task-fin-hist"})["outcome"] == "ok"
+            assert "task-fin-hist" in s1.load("ask-fin").subjects
             new_asks = [a for a in fin_dm.state.of(Ask) if a.id != "ask-fin"]
             assert len(new_asks) == 1 and new_asks[0].open and new_asks[0].lane == "lane-fin" and new_asks[0].words == "follow up on finished drive"
             assert started[-1] == ("ask-fin", "owner", "lane-fin")
