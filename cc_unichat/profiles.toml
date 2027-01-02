@@ -201,7 +201,7 @@ gemini = { input_tokens = 3.0, output_tokens = 15.0, cache_read_input_tokens = 0
 args = ["--no-approve", "--no-skills", "--no-context-files", "--no-prompt-templates", "--no-themes", "--exclude-tools", "enter_plan_mode,exit_plan_mode,AskUserQuestion,ask"]
 packages = []
 local_packages = [
-    { source = "git:github.com/yasyf/captain-hook@60e5dffdf9756ee198646b3f0bfff6017a0e0c41", skills = [] },
+    { source = "git:github.com/yasyf/captain-hook@ddf9a56184cbcdd3ba5c9be981f5ebceb28ebd2c", skills = [] },
     "git:github.com/yasyf/cc-notes@c43624403aec378ab98f5b85b89bc90e9d7bcc4d",
     "git:github.com/yasyf/pi-harness@cc85958c45ff9c43c4aa56eb16b266624a43c1c0",
 ]
@@ -213,7 +213,7 @@ remote_packages = [
     "git:github.com/yasyf/cc-context@772015ec067adbc52d5dfabd3ea2f05818131bc7",
     "git:github.com/yasyf/cc-unichat@e305411d435e0e26fd41e27ba827d7854a0ca92b",
     { source = "git:github.com/yasyf/cc-ui@b0cf807a1633dc2a20c1e502e14ed34cdb6dd4de", extensions = [], skills = ["skills/cc-ui"] },
-    { source = "git:github.com/yasyf/captain-hook@60e5dffdf9756ee198646b3f0bfff6017a0e0c41", skills = [] },
+    { source = "git:github.com/yasyf/captain-hook@ddf9a56184cbcdd3ba5c9be981f5ebceb28ebd2c", skills = [] },
     "git:github.com/yasyf/pi-harness@cc85958c45ff9c43c4aa56eb16b266624a43c1c0",
 ]
 mcp = true
