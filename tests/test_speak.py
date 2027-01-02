@@ -2,18 +2,20 @@ from __future__ import annotations
 
 import hashlib
 import json
+import sys
 from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
 import pytest
 
-from cc_unichat import judge, slack, speak
+from cc_unichat import config, judge, slack, speak
 from cc_unichat.doc import Doc
 from cc_unichat.log import Log
 from cc_unichat.model import Effect, Post, State, Task, until
 from cc_unichat.speak import ROLES, prefix, problems, system
 from cc_unichat.spend import BUDGET, DEFAULT
+from tests.test_judge import FAKE_PI
 from tests.test_reduce import ASKED, Story, routed
 
 WORDS = " ".join(f"w{i}" for i in range(50))
@@ -91,7 +93,7 @@ def test_a_post_from_a_model_other_than_opus_goes_out_as_opus_wrote_it_then_gemi
     draft, opus, human = ({"title": "The fix is live", **said(f"{w} {WORDS}")} for w in ("draft", "opus", "human"))
     effects = story("say", "ask-1", run="run-2", doc=draft)
     assert Effect("author", {"post": "post-3", "doc": draft}) in effects and "publish" not in story.kinds(effects)
-    assert story.state["post-3"].draft and story.state["post-3"].wait.deadline == 2 * speak.AUTHOR_SECONDS
+    assert story.state["post-3"].draft and story.state["post-3"].wait.deadline == speak.AUTHOR_SECONDS
     assert story("post.authored", "post-3", doc=opus, was=draft) == [
         Effect("publish", {"post": "post-3"}),
         Effect("rewrite", {"post": "post-3", "doc": opus}),
@@ -116,11 +118,51 @@ def test_an_opus_draft_that_touches_anything_but_text_goes_out_as_the_agent_draf
     assert story.state["post-3"].doc == draft and not story.state["post-3"].draft
 
 
-async def test_the_author_step_sends_the_draft_unchanged_when_opus_fails(monkeypatch: pytest.MonkeyPatch) -> None:
-    async def down(spec: Any) -> Any:
-        raise RuntimeError("opus is down")
+def test_a_held_draft_goes_out_unchanged_once_its_author_limit_passes_and_a_late_opus_post_is_dropped() -> None:
+    story = routed()
+    story.state = story.state.put(replace(story.state["run-2"], model="gpt-6.3-astra"))
+    draft, opus = ({"title": "The fix is live", **said(f"{w} {WORDS}")} for w in ("draft", "opus"))
+    story("say", "ask-1", run="run-2", doc=draft)
+    story.at = speak.AUTHOR_SECONDS
+    assert story("deadline.fired", "post-3", deadline=speak.AUTHOR_SECONDS) == [Effect("publish", {"post": "post-3"})]
+    assert story.state["post-3"].doc == draft and not story.state["post-3"].draft
+    assert story("post.authored", "post-3", doc=opus, was=draft) == []
+    assert story.state["post-3"].doc == draft
 
-    monkeypatch.setattr(judge, "claude", down)
+
+def fake_pi(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, script: str) -> Path:
+    fake = tmp_path / "pi"
+    fake.write_text(f"#!{sys.executable}\n{script}")
+    fake.chmod(0o755)
+    monkeypatch.setitem(config.settings(), "pi", {**config.settings()["pi"], "binary": str(fake)})
+    monkeypatch.setitem(config.KEYS, "ANTHROPIC_API_KEY", "sk-test")
+    monkeypatch.setenv("FAKE_PI_CALL", str(call := tmp_path / "call.json"))
+    monkeypatch.setenv("FAKE_PI_STOP", "stop")
+    return call
+
+
+async def test_the_author_step_asks_opus_once_on_pi_with_no_tools_and_returns_its_post(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    call = fake_pi(tmp_path, monkeypatch, FAKE_PI)
+    draft, opus = ({"title": "The fix is live", **said(f"{w} {WORDS}")} for w in ("draft", "opus"))
+    monkeypatch.setenv("FAKE_PI_REPLY", f"```json\n{json.dumps(opus)}\n```")
+    kind, pid, data = await judge.author("e-1", Effect("author", {"post": "post-3", "doc": draft}), routed().state)
+    assert (kind, pid, data["doc"], data["was"], len(data["spent"])) == ("post.authored", "post-3", opus, draft, 1)
+    ran = json.loads(call.read_text())
+    argv = ran["argv"]
+    flag = {a: argv[i + 1] for i, a in enumerate(argv[:-1]) if a.startswith("--")}
+    assert (flag["--mode"], flag["--provider"], flag["--model"]) == ("json", "anthropic", "claude-opus-5-6")
+    assert {"--no-session", "--no-tools", "--no-mcp"} <= set(argv) and "--tools" not in argv
+    assert flag["--system-prompt"].startswith(prefix()) and json.loads(ran["stdin"]) == draft
+
+
+@pytest.mark.parametrize("script", ["import time\ntime.sleep(5)", "import sys\nsys.exit(1)"])
+async def test_the_author_step_sends_the_draft_unchanged_when_opus_is_slow_or_fails(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, script: str
+) -> None:
+    fake_pi(tmp_path, monkeypatch, script)
+    monkeypatch.setattr(judge, "AUTHOR_SECONDS", 0.5)
     draft = {"title": "The fix is live", **said(WORDS)}
     got = await judge.author("e-1", Effect("author", {"post": "post-3", "doc": draft}), routed().state)
     assert got == ("post.authored", "post-3", {"doc": draft, "was": draft})
