@@ -8161,6 +8161,16 @@ async def test_live_daemon_follower_reads_appended_lines_without_rereading_growi
         server.log.db.close()
 
 
+def test_only_a_boat_create_whose_record_is_kept_counts_as_unanswered() -> None:
+    kept = (
+        "cc-remote: wait for boat sandbox bx_1: entered state error; ccu-1 was allocated as bx_1 but not provisioned, "
+        "so its record is kept: run destroy ccu-1 once the provider answers"
+    )
+    assert run.boat_hold(kept) == {"unanswered": True}
+    assert run.boat_hold(kept.replace("boat", "sprite")) == {}
+    assert run.boat_hold("cc-remote: boat api HTTP 500") == {}
+
+
 async def test_failed_claim_and_pre_host_stop_create_no_checkout(
     clone: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

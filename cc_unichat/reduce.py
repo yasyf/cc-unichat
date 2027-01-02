@@ -14,6 +14,7 @@ from .hosts import JOB, META, blockers, boxed, capped, deps, host, queued, reach
 from .model import OWNER, WEB, Ask, Decision, Effect, Event, Hold, Lane, Post, Run, State, Subject, Task, Wait, until
 
 JUDGE_LEASE, RUN_LEASE, CHECK_LEASE, HEARTBEAT_LIMIT, HOLD_MAX = 20.0, 600.0, 60.0, 3, 86400.0
+UNANSWERED_RETRY = 23 * 3600.0
 PUBLISH_LEASE, PUBLISH_TRIES, RELEASE_LEASE, RELEASE_TRIES, UNDO_WINDOW, WARM_BOX = 30.0, 3, 120.0, 3, 600.0, 900.0
 UNDO_PASSED = "the ten minutes to undo this answer have passed; reply in the thread to change it"
 MAIN = "lane-main"
@@ -1062,6 +1063,11 @@ def ended(state: State, event: Event, run: Run, outcome: str, reason: str | None
                     state = state.defect(f"host.lost:{host(run)}") if lost else state
                     if retry:
                         state = state.put(replace(task, wait=OWNER))
+                    elif data.get("unanswered"):
+                        hid, retry = f"{hosts.HOLD_BOX}-{task.id}", True
+                        why = "Boat did not answer; trying again"
+                        state = state.put(Hold(id=hid, wait=Wait(deadline=event.at + UNANSWERED_RETRY), why=why))
+                        state = state.put(replace(task, wait=until(hid)))
                     else:
                         state, effects = finish_task_run(state, event, task, run, outcome, text)
             state, more = schedule(state, event)

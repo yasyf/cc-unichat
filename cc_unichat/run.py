@@ -108,7 +108,8 @@ def live_run(state: State, about: str) -> Run | None:
 def task_row(state: State, t: Task, runs: Mapping[str, Run] | None = None) -> dict[str, Any]:
     r = live_run(state, t.id) if runs is None else runs.get(t.id)
     blk = hosts.blocked_by(state, t) if r is None else {}
-    idle = "blocked" if blk else "held" if hosts.HOLD_BOX in t.wait.until else "queued"
+    held = any(isinstance(state.subjects.get(i), Hold) for i in t.wait.until)
+    idle = "blocked" if blk else "held" if held else "queued"
     st = ("held" if r.held is not None else "running") if r else idle
     row: dict[str, Any] = {"task": t.id, "role": t.role, "title": t.title or t.brief[:160], "status": st}
     row |= {"blocked_by": blk} if blk else {}
@@ -958,10 +959,10 @@ async def cleanup_checkouts(id: str, gate: Path) -> None:
             await output("git", "-C", str(target.clone), "worktree", "prune")
 
 
-def quota_hold(text: str) -> dict[str, Any]:
+def boat_hold(text: str) -> dict[str, Any]:
     m = re.search(r"\bfreesAt\s+(\d{4}-\d{2}-\d{2}T[0-9:.]+(?:Z|[+-]\d{2}:\d{2}))", text)
     if "start_window_exhausted" not in text or not m:
-        return {}
+        return {"unanswered": True} if "boat" in text and "so its record is kept" in text else {}
     try:
         until = datetime.fromisoformat(m[1]).timestamp()
     except ValueError:
@@ -1116,7 +1117,7 @@ async def start_job(
         if "workspace" in head:
             await output(*remote("destroy", head["workspace"]))
         await cleanup_checkouts(id, gate)
-        held = quota_hold(str(error)) if kind != "local" and "workspace" not in head else {}
+        held = boat_hold(str(error)) if kind != "local" and "workspace" not in head else {}
         return "run.ended", data["run"], {"outcome": "unstarted", "result": f"{type(error).__name__}: {error}"} | held
     extra = {"workspace": head["workspace"], "attach": remote("attach", head["workspace"])}
     return "run.started", data["run"], {"stream": str(stream), "pid": read_pid(gate), "host": head["host"]} | extra
@@ -1574,7 +1575,7 @@ async def start(id: str, effect: Effect, state: State) -> Outcome:
             raise
         await cleanup_checkouts(id, gate)
         outcome = "lost" if found or head.get("kept") or head.get("workspace") in ws else "unstarted"
-        held = quota_hold(str(error)) if profile["host"] == "remote" and not found and "workspace" not in head else {}
+        held = boat_hold(str(error)) if profile["host"] == "remote" and not found and "workspace" not in head else {}
         msg = f"{type(error).__name__}: {error}" + (f"; {park_err}" if park_err else "")
         return "run.ended", data["run"], {"outcome": outcome, "result": msg} | held
     finally:
