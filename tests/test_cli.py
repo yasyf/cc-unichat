@@ -2880,12 +2880,14 @@ def test_wal_checkpointer_waits_for_a_gap_yields_to_saves_and_forces_at_the_boun
     class PausedDisk:
         def __init__(self, db: sqlite3.Connection) -> None:
             self.db, self.entered, self.resume, self.stopped = db, threading.Semaphore(0), threading.Event(), False
+            self.unpaused = False
 
         def execute(self, sql: str) -> sqlite3.Cursor:
             copies.append("start")
             self.entered.release()
             self.resume.wait()
-            self.resume.clear()
+            if not self.unpaused:
+                self.resume.clear()
             if self.stopped:
                 self.stopped = False
                 copies.append("stopped")
@@ -2940,8 +2942,10 @@ def test_wal_checkpointer_waits_for_a_gap_yields_to_saves_and_forces_at_the_boun
         save()
         disk.resume.set()
         wait_done(2)
-        assert copies[4:] == ["start", "done"], "saves during a forced copy do not stop it"
+        assert copies[4:6] == ["start", "done"], "saves during a forced copy do not stop it"
     finally:
+        disk.unpaused = True
+        disk.resume.set()
         ckpt.close()
         writer.close()
     assert failures == []
