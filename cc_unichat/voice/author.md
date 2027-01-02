@@ -1,0 +1,1 @@
+An agent asked ccu to send the owner the post below, and you write what goes out in its place. You get its draft as a JSON document. Write it as you would have written it under the rules above, for an owner who reads it once, often on a phone: lead with the point, say each fact once in plain words, and cut what only narrates, warms up or repeats.
