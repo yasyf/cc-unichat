@@ -100,8 +100,7 @@ def test_a_post_from_a_model_other_than_opus_goes_out_as_opus_wrote_it_then_gemi
     story("post.published", "post-3", ref="C1/3.0")
     assert story("post.rewritten", "post-3", doc=human, was=opus) == [Effect("publish", {"post": "post-3"})]
     assert story.state["post-3"].doc == human
-    story.state = story.state.put(replace(story.state["ask-1"], wait=None))
-    assert story("post.rewritten", "post-3", doc=opus, was=human) == []
+    assert story("post.rewritten", "post-3", doc=opus, was=draft) == []
     story.state = story.state.put(replace(story.state["run-2"], model="claude-opus-5-6"))
     assert "author" not in story.kinds(story("say", "ask-1", run="run-2", doc=draft))
 

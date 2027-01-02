@@ -159,7 +159,7 @@ def authored(state: State, event: Event) -> Result:
 @on("post.rewritten")
 def rewritten(state: State, event: Event) -> Result:
     p, n = state.subjects.get(event.subject), event.data.get("doc")
-    if not isinstance(p, Post) or p.gone or p.folded or not p.ref or not state[p.about].open:
+    if not isinstance(p, Post) or p.gone or p.folded or not p.ref:
         return state, []
     sup = (q for q in state.of(Post) if q.supersedes == p.id and not (q.gone or q.returned) and (q.ref or q.open))
     if reduce.post_place(p) in map(reduce.post_place, sup) or not kept(state, p, n, event.data["was"]):
