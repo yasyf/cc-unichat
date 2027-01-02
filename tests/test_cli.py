@@ -2579,6 +2579,15 @@ def test_direct_reader_open_card_and_ask_order_parity_with_daemon(
             assert [row["task"] for row in got_ask["running"]] == [row["task"] for row in want_ask["running"]]
             want_list = source.answer({"kind": "show", "subject": "ask-100", "data": {"list": True}})
             assert list(json.loads(listed.output).items()) == list(want_list.items())
+        assert list(json.loads(listed.output).items()) == [
+            ("dec-200", "Decision open"),
+            (open_pr, "Change open"),
+            ("dec-201", "Approval open"),
+            ("task-100.z", "Task open"),
+            ("task-100.a", "Task open"),
+            ("task-100.m", "Task open"),
+        ]
+        assert json.loads(runner.invoke(main, ["show", "dec-10"]).output)["id"] == "dec-10"
 
         # Closed dependencies used for blockers never leak into waiting/open cards; all open cards remain.
         waiting_section = bare.output.split("Holds:")[0]
@@ -2609,6 +2618,9 @@ def test_direct_reader_open_card_and_ask_order_parity_with_daemon(
             json.dumps(daemon.answer({"kind": "show", "subject": "ask-100", "data": {}}), default=sorted)
         )
         assert json.loads(asked.output) == want_reopened
+        assert list(daemon.answer({"kind": "show", "subject": "ask-100", "data": {"list": True}}).items()) == list(
+            json.loads(listed.output).items()
+        )
     finally:
         committed.log.db.close()
         daemon.log.db.close()

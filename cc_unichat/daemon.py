@@ -914,10 +914,15 @@ class Daemon:
             note = {"kind": "note", "lane": drv.operator or "operator", "text": text, "to": [f"{target}@{drv.mail}"], "request_id": rid}
             return {"status": "queued", "seq": self.submit("cci.record", f"cci:{drv.mail}", note).seq}
         if kind == "show" and data.get("list"):
-            ties, subjects = ("lane", "ask", "about"), self.state.subjects.values()
-            under = [s for s in subjects if subject in (getattr(s, f, None) for f in ties)]
-            under = under if subject else [s for s in subjects if isinstance(s, Lane)]
-            return {s.id: f"{type(s).__name__} {'open' if s.open else 'closed'}" for s in under}
+            if not subject:
+                lanes = (s for s in self.state.subjects.values() if isinstance(s, Lane))
+                return {s.id: f"{type(s).__name__} {'open' if s.open else 'closed'}" for s in lanes}
+            ties = ("lane", "ask", "about")
+            under = sorted(
+                (s for s in self.state.active.values() if s.open and subject in (getattr(s, f, None) for f in ties)),
+                key=lambda s: self.state.subjects.ordinal(s.id),
+            )
+            return {s.id: f"{type(s).__name__} open" for s in under}
         if kind == "show":
             if (found := self.state.subjects.get(subject)) is not None:
                 if isinstance(found, Task):
