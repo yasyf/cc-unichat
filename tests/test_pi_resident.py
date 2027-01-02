@@ -2721,7 +2721,7 @@ async def test_local_pi_environment_selects_pi_pack_ids_and_role_plugin(
     local_pkgs = hosts.PROFILES["pi"]["local_packages"]
     remote_pkgs = hosts.PROFILES["pi"]["remote_packages"]
     assert "local_plugin_packages" not in hosts.PROFILES["pi"]
-    ch_pkg, notes_pkg = local_pkgs
+    ch_pkg, notes_pkg, harness_pkg = local_pkgs
     pin_of = lambda p: (p if isinstance(p, str) else p["source"]).rsplit("@", 1)[1]
 
     def read_pkgs(env: dict[str, str]) -> list[Any]:
@@ -2732,7 +2732,7 @@ async def test_local_pi_environment_selects_pi_pack_ids_and_role_plugin(
     owner_pi = await run.environment("run-owner-pi", "owner", lane_model="pi:neon")
     assert find_pi["CAPT_HOOK_PACKS"] == "cc-notes@pi"
     assert op_pi["CAPT_HOOK_PACKS"] == owner_pi["CAPT_HOOK_PACKS"] == os.pathsep.join(["cc-notes@pi", str(run.PLUGIN)])
-    assert read_pkgs(find_pi) == read_pkgs(op_pi) == read_pkgs(owner_pi) == [ch_pkg, notes_pkg]
+    assert read_pkgs(find_pi) == read_pkgs(op_pi) == read_pkgs(owner_pi) == [ch_pkg, notes_pkg, harness_pkg]
     impl_default = pi.remote_prepare("implement", hosts.PROFILES["role"]["implement"], step="ccu-1-0")
     assert json.loads(impl_default["files"]["settings.json"] or "{}")["packages"] == list(remote_pkgs)
 
@@ -2748,12 +2748,14 @@ async def test_local_pi_environment_selects_pi_pack_ids_and_role_plugin(
     assert checked == [
         (str(find_dir / "git/github.com/yasyf/captain-hook/.git"), pin_of(ch_pkg)),
         (str(find_dir / "git/github.com/yasyf/cc-notes/.git"), pin_of(notes_pkg)),
+        (str(find_dir / "git/github.com/yasyf/pi-harness/.git"), pin_of(harness_pkg)),
     ]
     checked.clear()
     await pi.verify_packages(op_dir, hosts.PROFILES["role"]["operator"], fake_git)
     assert checked == [
         (str(op_dir / "git/github.com/yasyf/captain-hook/.git"), pin_of(ch_pkg)),
         (str(op_dir / "git/github.com/yasyf/cc-notes/.git"), pin_of(notes_pkg)),
+        (str(op_dir / "git/github.com/yasyf/pi-harness/.git"), pin_of(harness_pkg)),
     ]
 
     async def stale_notes(*argv: str) -> tuple[int, str]:
