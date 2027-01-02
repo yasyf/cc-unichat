@@ -203,6 +203,7 @@ packages = []
 local_packages = [
     { source = "git:github.com/yasyf/captain-hook@60e5dffdf9756ee198646b3f0bfff6017a0e0c41", skills = [] },
     "git:github.com/yasyf/cc-notes@c43624403aec378ab98f5b85b89bc90e9d7bcc4d",
+    "git:github.com/yasyf/pi-harness@f182aad4cd5ab4232280852ffbaa87e6b0dbd6d3",
 ]
 local_web_packages = [
     "npm:pi-web-access@0.49.0",
@@ -213,7 +214,7 @@ remote_packages = [
     "git:github.com/yasyf/cc-unichat@e305411d435e0e26fd41e27ba827d7854a0ca92b",
     { source = "git:github.com/yasyf/cc-ui@b0cf807a1633dc2a20c1e502e14ed34cdb6dd4de", extensions = [], skills = ["skills/cc-ui"] },
     { source = "git:github.com/yasyf/captain-hook@60e5dffdf9756ee198646b3f0bfff6017a0e0c41", skills = [] },
-    "git:github.com/yasyf/pi-harness@8e660a67ad40446c10b3ced9175ad5b92500bf9a",
+    "git:github.com/yasyf/pi-harness@f182aad4cd5ab4232280852ffbaa87e6b0dbd6d3",
 ]
 mcp = true
 exposure = "direct"
@@ -221,6 +222,7 @@ exposure = "direct"
 [pi.env]
 PI_CC_PERMISSION_MODE = "bypassPermissions"
 PI_SKIP_VERSION_CHECK = "1"
+PI_COMPACTION_MAX_TOKENS = "350000"
 
 [pi.aliases]
 fable = "anthropic/claude-fable-5-2"
