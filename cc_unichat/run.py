@@ -459,8 +459,8 @@ async def pi_secrets(
     return {k: v for k in sorted(names) if (v := os.environ.get(k))} | extra_env
 
 
-def hook_packs(profile: Mapping[str, Any], *, is_pi: bool, local: bool = True) -> str:
-    more = ("ccu@pi" if is_pi and not local else str(PLUGIN),) if profile.get("plugin") else ()
+def hook_packs(profile: Mapping[str, Any], *, is_pi: bool) -> str:
+    more = (str(PLUGIN),) if profile.get("plugin") else ()
     return os.pathsep.join((*PROFILES["session"]["pi_packs" if is_pi else "packs"], *more))
 
 
@@ -1512,7 +1512,6 @@ async def start(id: str, effect: Effect, state: State) -> Outcome:
                         got = json.loads(await output(*prep_cmd, stdin=json.dumps(payload)))
                         pi_env, ef, ad = PROFILES["pi"].get("env", {}), payload["env_file"], got["agent_dir"]
                         extra |= {"PI_CODING_AGENT_DIR": ad, "PI_CODING_AGENT_SESSION_DIR": got["sess_dir"]}
-                        extra["CAPT_HOOK_PACKS"] = hook_packs(profile, is_pi=True, local=False)
                         sdir = Path(got["sess_dir"]).parent / "steps" / head["step"]
                         fifo, w_pid = str(sdir / "rpc"), str(sdir / "pid")
                         argv += ["--append-system-prompt", str(sdir / "sys.md")] if lead else []

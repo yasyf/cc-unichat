@@ -10192,7 +10192,7 @@ async def test_remote_pi_wrapper_propagates_crash_ignores_stale_pid_and_cancels_
 
 
 @pytest.mark.usefixtures("quiet_meta")
-async def test_remote_pi_sets_hook_packs_waits_for_get_state_and_verifies_git_packages(
+async def test_remote_pi_omits_hook_packs_waits_for_get_state_and_verifies_git_packages(
     fakes: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     def git(*a: str) -> str:
@@ -10301,36 +10301,43 @@ async def test_remote_pi_sets_hook_packs_waits_for_get_state_and_verifies_git_pa
                 for r in runs
             )
             assert [json.loads(ln) for ln in rpc_log.read_text().splitlines()] == [
-                {"mode": bad, "type": "get_state", "packs": want_packs, "leaked": []}
+                {"mode": bad, "type": "get_state", "packs": None, "leaked": []}
             ] * len(runs)
             assert not run.WATCHER.entries and not list((run.HOME / "runs").glob("*.step"))
             stops = sum(c.startswith("step stop bx_1 ") for c in (fakes / "cc-remote").read_text().splitlines())
             assert stops == stops_before + len(runs)
             stops_before = stops
 
-        mode_file.write_text("ok")
-        monkeypatch.setitem(
-            PROFILES["role"], "builder", {**PROFILES["role"]["builder"], "model": "pi:neon", "plugin": True}
+        assert (await run.environment("r-np", "find", task_model="pi:neon"))["CAPT_HOOK_PACKS"] == want_packs
+        want_local_plugin = os.pathsep.join(["cc-notes@pi", "extra@pi", str(run.PLUGIN)])
+        assert (await run.environment("r-pl", "operator", task_model="pi:neon"))["CAPT_HOOK_PACKS"] == want_local_plugin
+        assert (await run.environment("r-cl", "review"))["CAPT_HOOK_PACKS"] == os.pathsep.join(
+            PROFILES["session"]["packs"]
         )
-        want_plugin_packs = os.pathsep.join(["cc-notes@pi", "extra@pi", "ccu@pi"])
-        for role, expected_packs in (("implement", want_packs), ("builder", want_plugin_packs)):
+
+        mode_file.write_text("ok")
+        for role, extra_cfg in (
+            ("builder", {"model": "pi:neon", "plugin": True}),
+            ("rote", {"model": "pi:neon"}),
+            ("review", {"host": "remote", "model": "pi:neon"}),
+            ("find", {"host": "remote", "model": "pi:neon"}),
+        ):
+            monkeypatch.setitem(PROFILES["role"], role, {**PROFILES["role"][role], **extra_cfg})
+        for role in ("implement", "builder", "rote", "review", "find"):
             rpc_log.unlink(missing_ok=True)
             seq = server.submit("task", "ask-1", {"brief": f"ok {role}", "role": role, "repo": "o/r"}).seq
             await settle(server)
             [r_ok] = [x for x in server.state.of(Run) if x.about == f"task-{seq}"]
             assert r_ok.outcome == "ok" and r_ok.session == "sess-ok"
             assert [json.loads(ln) for ln in rpc_log.read_text().splitlines()] == [
-                {"mode": "ok", "type": "get_state", "packs": expected_packs, "leaked": []},
-                {"mode": "ok", "type": "prompt", "packs": expected_packs, "leaked": []},
+                {"mode": "ok", "type": "get_state", "packs": None, "leaked": []},
+                {"mode": "ok", "type": "prompt", "packs": None, "leaked": []},
             ]
         agent_dir = fakes / "bx_1" / ".local" / "state" / "cc-unichat" / "pi" / "agents" / "implement"
         for name in ("captain-hook", "cc-notes"):
             assert git("-C", str(agent_dir / "git" / "github.com" / "org" / name), "rev-parse", "HEAD") == new_sha
         remote_log = (fakes / "cc-remote").read_text()
-        assert all(k not in remote_log for k in ("HOOKS_CCU=", "HOOKS_CCN_REPOS=", str(run.PLUGIN)))
-        assert (await run.environment("r-np", "find", task_model="pi:neon"))["CAPT_HOOK_PACKS"] == want_packs
-        want_local_plugin = os.pathsep.join(["cc-notes@pi", "extra@pi", str(run.PLUGIN)])
-        assert (await run.environment("r-pl", "operator", task_model="pi:neon"))["CAPT_HOOK_PACKS"] == want_local_plugin
+        assert all(k not in remote_log for k in ("CAPT_HOOK_PACKS=", "HOOKS_CCU=", "HOOKS_CCN_REPOS=", str(run.PLUGIN)))
     finally:
         if server.timer:
             server.timer.cancel()
