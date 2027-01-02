@@ -64,6 +64,7 @@ TASK_BUCKET_EXPR = (
 OK_TASK_OUTCOMES = frozenset(("ok", "handoff", "forwarded", "answered"))
 DRIVE_SCHEMA = f"""
 pragma journal_mode = wal; pragma synchronous = normal; pragma checkpoint_fullfsync = 1;
+pragma journal_size_limit = 0;
 create table if not exists events (seq integer primary key, drive text not null check (drive != ''), at real not null,
     kind text not null, subject text not null, data text not null);
 create index if not exists events_drive on events (drive, seq);
