@@ -548,13 +548,8 @@ def returned(state: State, event: Event, log: Log | None = None) -> dict[str, An
         glast = hosts.latest_run(state, task.id) if kids and kids[-1] == task.id and task.outcome == "ok" else None
         wr = hosts.latest_run(state, work.id) if work and glast and glast.id == r.id else None
         art = {"work": {"task": work.id, "run": wr.id}} if wr and wr.result is not None else {}
-        consumed = {s for s in (event.data.get("consumed") or ()) if type(s) is int}
-        unread = [s for s in r.inbox[r.read :] if s not in consumed] if event.kind == "run.ended" else []
-        missed = (
-            [e.seq for e in log.events(unread) if e.kind == "task.answered" and e.subject == task.id]
-            if log and unread
-            else []
-        )
+        unread = r.inbox[r.read :] if event.kind == "run.ended" else ()
+        missed = [e.seq for e in log.events(unread) if e.kind == "task.answered"] if log and unread else []
         extra = ({"changes": changes} if changes else {}) | ({"unconsumed_replies": missed} if missed else {})
         return {"task": task.id, "outcome": task.outcome} | extra | why | art
     if event.kind == "decision.answered" and isinstance(d := state.subjects.get(event.subject), Decision):

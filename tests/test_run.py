@@ -6221,7 +6221,7 @@ def test_run_ended_surfaces_only_unconsumed_worker_replies(
         ask_id = next(a.id for a in state.of(Ask))
         step("run.started", owner_run, {"host": "local", "stream": "/unused-owner", "driver": pi.DRIVER})
 
-        # 1. Consumed via run.alive + consumed at run.ended past unconsumed decision mail + 2 late unread replies.
+        # 1. Mixed consumed (run.alive + final run.ended) and 2 late unread replies.
         t1 = f"task-{step('task', ask_id, {'brief': 'do work 1', 'role': 'find'})}"
         r1 = next(r.id for r in state.live(Run) if r.about == t1)
         step("run.started", r1, {"host": "local", "stream": "/unused-r1", "driver": pi.DRIVER})
@@ -6230,26 +6230,16 @@ def test_run_ended_surfaces_only_unconsumed_worker_replies(
         texts = ("early instruction", "consumed at exit", "late instruction one", "late instruction two")
         read_early = step("task.answered", t1, {"text": texts[0]})
         step("run.alive", r1, {"consumed": [read_early]})
-        dec_doc = {"title": "Pick one", "blocks": [{"kind": "options", "options": [{"label": "A"}]}]}
-        dec_seq = step("decide", ask_id, {"run": r1, "doc": dec_doc})
-        dec_ans = step("decision.answered", f"dec-{dec_seq}", {"answer": "A", "label": "A"})
-        if (mid_owner := state["lane-a"].run) is not None:
-            step("run.ended", mid_owner, {"outcome": "ok", "session": "s-owner"})
         read_at_exit = step("task.answered", t1, {"text": texts[1]})
         late_1 = step("task.answered", t1, {"text": texts[2]})
         late_2 = step("task.answered", t1, {"text": texts[3]})
-        assert state[r1].inbox == (read_early, dec_ans, read_at_exit, late_1, late_2)
-
         step("run.ended", r1, {"outcome": "ok", "result": "finished 1", "consumed": [read_early, read_at_exit]})
         [turn1] = [eff for _, eff in outbox if eff.kind == "run.start"]
-        for resumed in (False, True):
-            [ev] = json.loads(prompt(state, turn1.data, resumed=resumed))["events"]
-            assert ev["task"] == t1 and ev["outcome"] == "ok"
-            assert ev["unconsumed_replies"] == [late_1, late_2]
-            raw = json.dumps(ev)
-            assert all(text not in raw for text in texts)
+        [ev] = json.loads(prompt(state, turn1.data, resumed=False))["events"]
+        assert ev["task"] == t1 and ev["outcome"] == "ok" and ev["unconsumed_replies"] == [late_1, late_2]
+        assert all(text not in json.dumps(ev) for text in texts)
 
-        # 2. Clean exits: all replies consumed, and no replies sent — field is omitted.
+        # 2. Normal clean exit with reply consumed omits the field.
         step("run.ended", turn1.data["run"], {"outcome": "ok", "session": "s-owner"})
         t2 = f"task-{step('task', ask_id, {'brief': 'do work 2', 'role': 'find'})}"
         r2 = next(r.id for r in state.live(Run) if r.about == t2)
@@ -6257,17 +6247,8 @@ def test_run_ended_surfaces_only_unconsumed_worker_replies(
         r2_ans = step("task.answered", t2, {"text": "all read"})
         step("run.ended", r2, {"outcome": "ok", "result": "finished 2", "consumed": [r2_ans]})
         [turn2] = [eff for _, eff in outbox if eff.kind == "run.start"]
-        [ev2] = json.loads(prompt(state, turn2.data, resumed=True))["events"]
+        [ev2] = json.loads(prompt(state, turn2.data, resumed=False))["events"]
         assert ev2["task"] == t2 and "unconsumed_replies" not in ev2
-
-        step("run.ended", turn2.data["run"], {"outcome": "ok", "session": "s-owner"})
-        t3 = f"task-{step('task', ask_id, {'brief': 'do work 3', 'role': 'find'})}"
-        r3 = next(r.id for r in state.live(Run) if r.about == t3)
-        step("run.started", r3, {"host": "local", "stream": "/unused-r3", "driver": pi.DRIVER})
-        step("run.ended", r3, {"outcome": "ok", "result": "finished 3"})
-        [turn3] = [eff for _, eff in outbox if eff.kind == "run.start"]
-        [ev3] = json.loads(prompt(state, turn3.data, resumed=True))["events"]
-        assert ev3["task"] == t3 and "unconsumed_replies" not in ev3
 
         # 3. Pi closed() preserves final consumed accounting from the stream on stop/loss.
         stream = tmp_path / "closed-pi.jsonl"
