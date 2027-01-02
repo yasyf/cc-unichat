@@ -2017,7 +2017,7 @@ async def test_remote_pi_builder_start_and_kept_session_resume(tmp_path: Path, m
     assert len(fifo_writes) == 2 and all("sk-ant-box-secret" not in json.dumps(w[1]) for w in fifo_writes)
     assert [[r["type"] for r in w[1]] for w in fifo_writes] == [["get_state"], ["prompt"]]
     assert len(git_checks) == 1 and "0123456789abcdef0123456789abcdef01234567^{commit}" in git_checks[0]
-    assert "CAPT_HOOK_PACKS=cc-notes@pi" in argv
+    assert not any(a.startswith("CAPT_HOOK_PACKS=") for a in argv)
 
     assert len(prep_seen) == 1
     assert prep_seen[0]["env_file"] == "/dev/shm/ccu-3-1.env"
@@ -2732,9 +2732,6 @@ async def test_local_pi_environment_selects_pi_pack_ids_and_role_plugin(
     owner_pi = await run.environment("run-owner-pi", "owner", lane_model="pi:neon")
     assert find_pi["CAPT_HOOK_PACKS"] == "cc-notes@pi"
     assert op_pi["CAPT_HOOK_PACKS"] == owner_pi["CAPT_HOOK_PACKS"] == os.pathsep.join(["cc-notes@pi", str(run.PLUGIN)])
-    assert run.hook_packs(hosts.PROFILES["role"]["operator"], is_pi=True, local=False) == os.pathsep.join(
-        ["cc-notes@pi", "ccu@pi"]
-    )
     assert read_pkgs(find_pi) == read_pkgs(op_pi) == read_pkgs(owner_pi) == [ch_pkg, notes_pkg]
     impl_default = pi.remote_prepare("implement", hosts.PROFILES["role"]["implement"], step="ccu-1-0")
     assert json.loads(impl_default["files"]["settings.json"] or "{}")["packages"] == list(remote_pkgs)
