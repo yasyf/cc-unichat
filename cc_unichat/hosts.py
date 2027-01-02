@@ -10,7 +10,7 @@ from ccu.ro import BOX, JOB, META, dep_depths, role_host, seq
 from ccu.ro import HOLD_BOX as HOLD_BOX
 
 from . import config
-from .model import Decision, Lane, Run, State, Task
+from .model import Decision, Hold, Lane, Run, State, Task
 
 PROFILES = config.settings()
 CAPS = {int(rank): cap for rank, cap in PROFILES["caps"].items()}
@@ -153,6 +153,8 @@ def failed_ancestor(state: State, task: Task) -> bool:
 
 
 def runnable(state: State, task: Task) -> bool:
+    if any(isinstance(h := state.subjects.get(i), Hold) and h.open for i in task.wait.until):
+        return False
     return task.open and task.wait.deadline is None and task.role != "parent" and not any(blockers(state, task))
 
 
