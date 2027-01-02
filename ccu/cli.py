@@ -113,6 +113,7 @@ DEFAULT_VERBS = (
 )
 BOX_CONNECTS, BOX_RECONNECTS = 9, 20  # httpx backs off ~2 min over 9 refused connects, as a restart takes
 WAL_CHECKPOINT_INTERVAL = 0.5
+WAL_FORCE_CHECKPOINT_BYTES = 40 << 20
 
 
 class WalCheckpointer:
@@ -120,25 +121,53 @@ class WalCheckpointer:
         import sqlite3
         import threading
 
+        self._shm = Path(f"{path}-shm")
         self._db = sqlite3.connect(path, isolation_level=None, check_same_thread=False)
         self._db.execute("pragma checkpoint_fullfsync = 1")
         self._on_fail = on_fail
         self._stop, self._wake = threading.Event(), threading.Event()
+        self._copying = self._forced = False
         self._thread = threading.Thread(target=self._run, name="ccu-wal-checkpoint", daemon=True)
 
+    def waiting_bytes(self) -> int:
+        import struct
+
+        with self._shm.open("rb") as shm:
+            header = shm.read(100)
+        page_size, frames = struct.unpack_from("=HI", header, 14)
+        (backfilled,) = struct.unpack_from("=I", header, 96)
+        return (frames - backfilled) * (page_size + 24)
+
     def _step(self) -> None:
-        self._db.execute("pragma wal_checkpoint(passive)").fetchone()
+        import sqlite3
+
+        self._forced, self._copying = self.waiting_bytes() >= WAL_FORCE_CHECKPOINT_BYTES, True
+        try:
+            self._db.execute("pragma wal_checkpoint(passive)").fetchone()
+        except sqlite3.OperationalError as err:
+            if err.sqlite_errorname != "SQLITE_INTERRUPT":
+                raise
+        finally:
+            self._copying = False
 
     def kick(self) -> None:
         self._wake.set()
+        if self._copying and not self._forced:
+            self._db.interrupt()
 
     def _run(self) -> None:
         try:
             while not self._stop.is_set():
                 self._wake.wait()
-                if self._stop.wait(WAL_CHECKPOINT_INTERVAL):
-                    break
                 self._wake.clear()
+                while (
+                    not self._stop.is_set()
+                    and self.waiting_bytes() < WAL_FORCE_CHECKPOINT_BYTES
+                    and self._wake.wait(WAL_CHECKPOINT_INTERVAL)
+                ):
+                    self._wake.clear()
+                if self._stop.is_set():
+                    break
                 self._step()
         except BaseException as err:
             click.echo(f"wal checkpoint failed: {err}", err=True)
