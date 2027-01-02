@@ -95,8 +95,8 @@ def test_perf_accept_catches_median_hidden_outlier_and_missing_samples() -> None
     assert clean_failures == []
 
     # Outliers hidden behind <= 100 ms medians fail acceptance while relative comparison preserves median criteria
-    ans_metrics, ans_ops = perf.answers([30.0, 10.0, 150.0])
-    say_metrics, say_ops = perf.says([(12.0, 200.0), (14.0, 210.0), (130.0, 220.0)])
+    ans_metrics, ans_ops = perf.answers([30.0, 10.0, 150.0], 3)
+    say_metrics, say_ops = perf.says([(12.0, 200.0), (14.0, 210.0), (130.0, 220.0)], 3)
     assert ans_metrics["answer saved warm ms"] == 80.0
     assert say_metrics["say saved ms"] == 14.0
 
