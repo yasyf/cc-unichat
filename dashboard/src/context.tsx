@@ -405,7 +405,7 @@ export function DriveContext({ drive, loading = false, error = null, highlighted
                 {past.map((item, i) => (
                   <li key={item.id || `${item.title}-${i}`} className={`past-decision-item ${ITEM_CLS}`} data-decision-id={item.id || undefined} data-answer-seq={item.answer_seq !== null ? String(item.answer_seq) : undefined} data-undo-until={item.undo_until !== null ? String(item.undo_until) : undefined}>
                     <div className={`past-decision-head ${ROW_CLS}`}>
-                      <span className="past-decision-title min-w-0 flex-1 text-[0.8125rem] font-semibold text-foreground [overflow-wrap:anywhere]">{item.title}</span>
+                      <span className="past-decision-title w-full min-w-0 text-[0.8125rem] font-semibold text-foreground [overflow-wrap:anywhere]">{item.title}</span>
                       {item.answer && <Badge variant="ok" className="past-decision-answer">{item.answer}</Badge>}
                       <RowAskLink about={item.id} title={item.title} onAskItem={onAskItem} />
                     </div>
